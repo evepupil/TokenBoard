@@ -98,6 +98,21 @@ try {
   console.error(errorMessage(error))
   process.exit(1)
 }
+// Test-only guard. setup has no dry run, and its CLI tests assert on refusals -- which,
+// if the refusal regressed, would fall through to the real install phases and rewrite
+// the host's LaunchAgent, systemd units or hooks with a temp config directory. Under
+// NODE_TEST_CONTEXT (set by node --test for every test file) setup therefore refuses to
+// run an install phase at all; the tests that must reach one opt in with
+// TOKENBOARD_SETUP_TEST_INSTALL. A --test subprocess is recognized here by the env
+// variable alone because it cannot inherit the parent's skip flags.
+if (
+  process.env.NODE_TEST_CONTEXT !== undefined &&
+  process.env.TOKENBOARD_SETUP_TEST_INSTALL === undefined &&
+  !(flags['skip-collector'] && flags['skip-schedule'] && flags['skip-initial-sync'] && flags['skip-hook'])
+) {
+  console.error('setup: refusing to run under a test runner; see TOKENBOARD_SETUP_TEST_INSTALL')
+  process.exit(1)
+}
 let activeProfile
 // Resolved by whichever branch runs below and reused for the install step.
 // Deliberately kept out of the profile write: `clientType` names a client that

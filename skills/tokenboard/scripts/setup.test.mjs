@@ -286,7 +286,7 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
   const runSetup = (args) =>
     new Promise((resolve) => {
       const child = spawn(process.execPath, [fileURLToPath(new URL('./setup.mjs', import.meta.url)), ...args], {
-        env,
+        env: { NODE_TEST_CONTEXT: '1', ...env },
         stdio: ['ignore', 'pipe', 'pipe']
       })
       let stderr = ''
@@ -305,7 +305,11 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
       'tb_pair_preflight',
       '--client',
       'binary',
-      '--release-tag'
+      '--release-tag',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
     ])
     assert.equal(malformed.status, 1)
     assert.match(malformed.stderr, /--release-tag requires a value/)
@@ -318,7 +322,11 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
       '--client',
       'git',
       '--release-tag',
-      'v1.0.0'
+      'v1.0.0',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
     ])
     assert.equal(wrongClient.status, 1)
     assert.match(wrongClient.stderr, /only to the binary client/)
@@ -335,7 +343,7 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
 function runSetupCli(args, env) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./setup.mjs', import.meta.url)), ...args], {
-      env,
+      env: { NODE_TEST_CONTEXT: '1', ...env },
       stdio: ['ignore', 'pipe', 'pipe']
     })
     let stderr = ''
@@ -430,7 +438,10 @@ test('setup refuses release flags for a new server before pairing, regardless of
         'tb_pair_new_server',
         '--release-tag',
         'v1.0.0',
-        '--skip-collector'
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
       ],
       { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
     )
@@ -479,7 +490,16 @@ test('setup refuses a bad release environment even when pairing over an incomple
   )
   try {
     const result = await runSetupCli(
-      ['--base-url', origin, '--pairing-code', 'tb_pair_incomplete', '--skip-collector'],
+      [
+        '--base-url',
+        origin,
+        '--pairing-code',
+        'tb_pair_incomplete',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
       {
         PATH: process.env.PATH,
         TOKENBOARD_CONFIG_DIR: directory,
@@ -499,33 +519,29 @@ test('setup refuses a bad release environment even when pairing over an incomple
 })
 
 // setup has no "dry run": a CLI case that gets past the preflight will really install.
-// A case that only exercises a refusal is safe because it exits before the install
-// phases, but that relies on its own assertion staying at status 1 — so every case must
-// also carry --skip-collector (which short-circuits the installer) and the refusal cases
-// are pinned at exit 1. A missing skip flag once rewrote this host's LaunchAgent with a
-// temp config dir and silently broke the machine's scheduled sync.
-test('every setup CLI case is isolated from the install phases', () => {
+// Every spawned setup must carry all four skip flags -- a missing one rewrote this host's
+// LaunchAgent with a temp config dir (twice while developing this change), breaking the
+// real scheduled sync. The skip flags are the structural guarantee; the status/request
+// assertions in each case are what prove the refusal itself.
+test('every setup CLI case skips the install phases', () => {
   const source = readFileSync(new URL('./setup.test.mjs', import.meta.url), 'utf8')
-  const cases = source
+  const spawnCases = source
     .split(/^(?=test\()/m)
-    .filter((chunk) => chunk.includes('await runSetupCli('))
+    .filter(
+      (chunk) =>
+        !chunk.startsWith("test('every setup CLI case") &&
+        ((chunk.includes('await runSetupCli(') && chunk.includes("'--base-url'")) ||
+          (chunk.includes("new URL('./setup.mjs'") && chunk.includes('process.execPath')))
+    )
     .map((chunk) => chunk.slice(0, chunk.indexOf('\n})\n') + 3))
-  assert.ok(cases.length >= 2, 'expected the CLI cases to be found')
-  for (const chunk of cases) {
-    const name = chunk.slice(chunk.indexOf("'") + 1, chunk.indexOf("', async"))
-    const invocations = [...chunk.matchAll(/runSetupCli\(\s*\[([\s\S]*?)\]\s*,/g)].map((match) => match[1])
+  assert.ok(spawnCases.length >= 6, 'expected the spawning setup cases to be found')
+  for (const chunk of spawnCases) {
+    const name = chunk.slice(6, chunk.indexOf("', "))
+    const invoked = [...chunk.matchAll(/runSetupCli\(\s*\[([\s\S]*?)\]\s*,/g)].map((match) => match[1])
+    const invocations = invoked.length > 0 ? invoked : [chunk]
     for (const literal of invocations) {
-      assert.ok(literal.includes("'--skip-collector'"), `setup CLI case lacks --skip-collector: ${name}`)
-      const refusal = chunk.includes('assert.equal(result.status, 1)')
-      if (!refusal) {
-        for (const flag of ['--skip-schedule', '--skip-initial-sync', '--skip-hook']) {
-          assert.ok(literal.includes(`'${flag}'`), `setup CLI case lacks ${flag}: ${name}`)
-        }
-      } else {
-        assert.ok(
-          chunk.includes('assert.equal(requests, 0)'),
-          `refusal case does not prove it stopped before pairing: ${name}`
-        )
+      for (const flag of ['--skip-collector', '--skip-schedule', '--skip-initial-sync', '--skip-hook']) {
+        assert.ok(literal.includes(`'${flag}'`), `setup CLI case is missing ${flag}: ${name}`)
       }
     }
   }

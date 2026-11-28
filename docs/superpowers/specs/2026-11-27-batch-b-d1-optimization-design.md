@@ -462,8 +462,12 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
      服务端可触发。
   2. 非法 `--client` 值与 release flag 同时给出时先报 `Unsupported client type`（两者都在配对前
      拒绝，仅提示优先级不同）。
-  3. setup 层用例必须带 skip 标志或钉住「配对前退出」：setup 没有 dry-run，漏一个标志就会在
-     真实宿主机上重写 LaunchAgent（本轮实际发生过一次，已恢复，并加结构守卫用例钉住）。
+  3. setup 层用例：setup 没有 dry-run，只要走到安装阶段就会在真实宿主机上重写 LaunchAgent
+     （本轮开发中实际发生过两次，均已恢复）。两层防护：每个 spawn 的 setup 用例必须带齐四个
+     skip 标志（结构守卫用例逐条检查，删一个即红）；同时 setup 在 `NODE_TEST_CONTEXT` 下
+     ——`node --test` 对每个测试文件都会设置，子进程无法继承父进程的 skip 标志——默认拒绝
+     执行任何安装阶段，除非显式设 `TOKENBOARD_SETUP_TEST_INSTALL`。核验：临时撤掉预检后，
+     三个拒绝类用例变红而真实 plist 的 sha256 不变。
 - 已知边界（接受）：`status.mjs`、`rotate-token.mjs`、`setup.mjs`、`device-link-config.mjs` 等
   入口仍用 `existsSync` 判定配置存在，父目录不可读时会把权限问题显示成「未配置/找不到」；
   全部 fail-closed（写路径在凭据锁处失败，不覆盖配置），只是诊断措辞不准确。C6 只改了
