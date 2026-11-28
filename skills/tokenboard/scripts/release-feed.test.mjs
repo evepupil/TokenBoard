@@ -226,13 +226,16 @@ test('an unparseable release base URL is a usage error, not a late download fail
   )
 })
 
-test('an invalid base URL is reported without its userinfo', () => {
-  try {
-    resolveReleaseFeed({ flags: { 'release-base-url': 'https://user:s3cr3t@' }, env: {}, saved: {} })
-  } catch (error) {
-    assert.doesNotMatch(error.message, /s3cr3t/)
-    assert.match(error.message, /https:\/\/$|https:\/\/ /)
-    return
+test('an invalid base URL is reported without echoing the value', () => {
+  // Schemes that are not `scheme://` (a dropped colon, say) slip past the shared
+  // redactor's userinfo rule, so the message carries no part of the value at all.
+  for (const value of ['https://user:s3cr3t@', 'https//user:s3cr3t@mirror.example/prefix']) {
+    try {
+      resolveReleaseFeed({ flags: { 'release-base-url': value }, env: {}, saved: {} })
+    } catch (error) {
+      assert.equal(error.message, '--release-base-url is not a valid URL')
+      continue
+    }
+    assert.fail(`expected a usage error for ${value}`)
   }
-  assert.fail('expected a usage error')
 })

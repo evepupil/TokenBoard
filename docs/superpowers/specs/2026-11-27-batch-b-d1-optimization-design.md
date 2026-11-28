@@ -465,9 +465,10 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
   3. 显式 `--release-base-url`/`TOKENBOARD_RELEASE_BASE_URL` 必须能解析为 http(s) URL：
      拼错的地址（如 `not-a-url`）既非空白也非空的清除值，旧校验放行后要到安装器拼下载地址时才
      抛 `Invalid URL`，届时 setup 已配对（配对码作废）并写入 profile。`resolveReleaseFeed`
-     在输入处即拒绝，两个入口共用；helper 与 setup 层各有用例，删掉校验均变红。错误消息里的
-     值先经 `redactUrlCredentials`——拼错的 URL 仍可能带 userinfo（`https://user:secret@`），
-     而 setup/install-collector 的错误出口不脱敏。
+     在输入处即拒绝，两个入口共用；helper 与 setup 层各有用例，删掉校验均变红。错误消息**不回显
+     值**：setup/install-collector 的错误出口不脱敏，而拼错的 URL 可能带 userinfo，且
+     `redactUrlCredentials` 的 userinfo 规则要求 `scheme://`，形如 `https//user:secret@host`
+     的畸形串会漏网；只保留 flag 名即可诊断。
   4. setup 层用例：setup 没有 dry-run，只要走到安装阶段就会在真实宿主机上重写 LaunchAgent
      （本轮开发中实际发生过两次，均已恢复）。两层防护：每个 spawn 的 setup 用例必须带齐四个
      skip 标志（结构守卫用例逐条检查，删一个即红）；同时 setup 在 `NODE_TEST_CONTEXT` 下
