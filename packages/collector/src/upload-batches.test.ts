@@ -232,6 +232,18 @@ describe('skipSnapshotCheck', () => {
     const good = async () => jsonResponse({ upserted: 0, counts: sameCounts(1) })
     const result = await uploadSnapshots(config, snapshots, good, { skipSnapshotCheck: true })
     expect(result).toEqual({ upserted: 0, skipped: 1 })
+    // Without outcomes no row can be named, so a stale/unknown tally cannot be withheld
+    // precisely: acknowledging it would discard the measurement. Refuse and retry.
+    for (const status of ['stale', 'unknown'] as const) {
+      const unhealthy = async () =>
+        jsonResponse({
+          upserted: 0,
+          counts: { received: 1, written: 0, same: 0, protected: 0, stale: 0, unknown: 0, [status]: 1 }
+        })
+      await expect(uploadSnapshots(config, snapshots, unhealthy, { skipSnapshotCheck: true })).rejects.toThrow(
+        /invalid response/
+      )
+    }
   })
 
   test('an old server without counts keeps skipped at zero in skip mode', async () => {

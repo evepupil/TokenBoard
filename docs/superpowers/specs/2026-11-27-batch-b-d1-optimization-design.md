@@ -504,8 +504,10 @@ stale, unknown }`。`received` = 本次请求行数，恒等于 `written` + 四�
   缺省即旧服务端，`skipped` 归零；出现时校验 `received == 本次批宽`、`written ==
 upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 侧另拒绝大小写别名）。
   skip 模式下 `stale`/`unknown` 行仍 withheld（不 ack、保持 pending），与 `/check`
-  路径一致。`outcomes` 缺失而 `counts` 存在时同样校验一致性（两客户端对齐；真实服务端
-  恒发 `outcomes`，属代理剥字段的防御）。`counts` 还必须与逐行 `outcomes` 的**逐状态**
+  路径一致。`outcomes` 缺失而 `counts` 存在时（真实服务端恒发 `outcomes`，属代理剥字段的
+  防御）两端统一语义：总量必须自洽，`stale`/`unknown` 非零即拒绝整批（没有 outcomes 就
+  定位不到具体行，ack 掉会永久丢弃该测量；拒绝则保持 pending 重试），`same`/`protected`
+  计数照常计入 `skipped` 并视为已投递。两端各带正反用例。`counts` 还必须与逐行 `outcomes` 的**逐状态**
   计数一致——只校验总量自洽会放过「同一行既 withheld 又计 skipped」的矛盾响应（codex
   审查指出，两客户端均已收紧并有反例用例）。开关只认精确 `"1"`（Go 侧有 config 构造用例
   与 helper 单测钉住接线与其余取值）。

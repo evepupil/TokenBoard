@@ -512,7 +512,7 @@ func uploadBatch(
 		if response.upserted > len(snapshots) {
 			return batchOutcome{}, fmt.Errorf("Upload returned invalid response")
 		}
-		same, err := validateCounts(response, len(snapshots), response.outcomes)
+		same, err := validateCountsWithoutOutcomes(response, len(snapshots))
 		if err != nil {
 			return batchOutcome{}, err
 		}
@@ -545,6 +545,26 @@ func uploadBatch(
 		withheld = append(withheld, WithheldSnapshot{Snapshot: snapshots[outcome.Index], Status: outcome.Status})
 	}
 	return batchOutcome{upserted: response.upserted, same: same, withheld: withheld}, nil
+}
+
+// validateCountsWithoutOutcomes checks counts from a response that named no rows.
+// Written/same/protected rows are deliverable, but a stale/unknown tally cannot be
+// withheld precisely -- no outcome names the row -- so acknowledging it would discard
+// that measurement; refusing the response keeps the batch pending instead. The TS
+// collector applies the same rule.
+func validateCountsWithoutOutcomes(response parsedResponse, posted int) (int, error) {
+	if !response.countsPresent {
+		return 0, nil
+	}
+	counts := response.counts
+	if counts.received != posted ||
+		counts.written != response.upserted ||
+		counts.written+counts.same+counts.protected+counts.stale+counts.unknown != counts.received ||
+		counts.stale > 0 ||
+		counts.unknown > 0 {
+		return 0, fmt.Errorf("Upload returned invalid response")
+	}
+	return counts.same, nil
 }
 
 // validateCounts checks the optional per-status tallies against the batch it

@@ -527,12 +527,17 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
     if (parsed.upserted > snapshots.length) throw new Error('Upload returned invalid response')
     // A server that omits `outcomes` still has to make its counts agree with the batch
     // (the Go client enforces the same rule); only an absent `counts` is skipped over.
+    // Without outcomes no row can be named, so a tally of stale/unknown rows cannot be
+    // withheld precisely — acknowledging them would discard those measurements, and the
+    // only fail-closed answer is to refuse the response and retry the batch.
     if (parsed.counts !== undefined) {
       const counts = parsed.counts
       if (
         counts.received !== snapshots.length ||
         counts.written !== parsed.upserted ||
-        counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received
+        counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received ||
+        counts.stale > 0 ||
+        counts.unknown > 0
       ) {
         throw new Error('Upload returned invalid response')
       }

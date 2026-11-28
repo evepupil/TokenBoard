@@ -340,6 +340,49 @@ func TestUploadRejectsATallyThatDisagreesWithOutcomes(t *testing.T) {
 	}
 }
 
+func TestUploadCountsWithoutOutcomesAreFailClosedForUnwrittenRows(t *testing.T) {
+	// No outcomes means no row can be named. Written/same/protected rows are still
+	// deliverable, but acknowledging a stale/unknown tally would discard the
+	// measurement, so that response is refused and the batch stays pending.
+	cases := []struct {
+		name     string
+		counts   map[string]any
+		accepted bool
+	}{
+		{
+			name:     "same rows are delivered",
+			counts:   map[string]any{"received": 1, "written": 0, "same": 1, "protected": 0, "stale": 0, "unknown": 0},
+			accepted: true,
+		},
+		{
+			name:   "a stale tally is refused",
+			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 1, "unknown": 0},
+		},
+		{
+			name:   "an unknown tally is refused",
+			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 1},
+		},
+	}
+	for _, tc := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 0, "counts": tc.counts})
+		}))
+		config := testConfig(server.URL)
+		config.SkipSnapshotCheck = true
+		result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+		server.Close()
+		if tc.accepted {
+			if err != nil || result.Skipped != 1 {
+				t.Errorf("%s: result %+v err %v, want skipped 1", tc.name, result, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: response must be refused", tc.name)
+		}
+	}
+}
+
 func TestUploadSkipSnapshotCheckToleratesAServerWithoutCounts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
