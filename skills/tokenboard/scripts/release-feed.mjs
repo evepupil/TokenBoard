@@ -21,6 +21,10 @@ export function resolveReleaseFeed({ flags = {}, env = process.env, saved = {} }
   const explicitBase = baseInput !== undefined
   const requestedRepo = feedValue(repoInput, '--release-repo')
   const requestedBase = feedValue(baseInput, '--release-base-url')
+  // A base URL that cannot be parsed would not fail here but later, while the installer
+  // builds a download URL from it -- after setup has already paired (spending the one-time
+  // code) and written the server profile. Refuse it at the point of input, like a blank.
+  if (requestedBase) releaseBaseUrl(requestedBase)
 
   const repo = explicitRepo ? requestedRepo || defaultReleaseRepo : saved.releaseRepo || defaultReleaseRepo
   const baseUrl = explicitBase ? requestedBase || undefined : saved.releaseBaseUrl || undefined
@@ -70,6 +74,19 @@ export function assertReleaseInputs({ flags = {}, clientType, env = process.env 
   }
   resolveReleaseFeed({ flags, env, saved: {} })
   resolveReleaseTag({ flags, env })
+}
+
+function releaseBaseUrl(value) {
+  let parsed
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error(`--release-base-url is not a valid URL: ${value}`)
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`--release-base-url must use http or https, not ${parsed.protocol}`)
+  }
+  return value
 }
 
 // A bare `--release-repo` with no value parses as `true`. Treating that as "clear the

@@ -203,3 +203,25 @@ test('pre-flight validates release environment for a binary client', () => {
     /--release-repo value is blank/
   )
 })
+
+// A base URL that parses is what the installer builds download links from; a typo would
+// otherwise surface only after setup paired (spending the one-time code) and wrote the
+// profile. Both spellings -- flag and environment -- are refused at input time.
+test('an unparseable release base URL is a usage error, not a late download failure', () => {
+  assert.throws(
+    () => resolveReleaseFeed({ flags: { 'release-base-url': 'not-a-url' }, env: {}, saved: {} }),
+    /--release-base-url is not a valid URL/
+  )
+  assert.throws(
+    () => resolveReleaseFeed({ flags: {}, env: { TOKENBOARD_RELEASE_BASE_URL: 'not-a-url' }, saved: {} }),
+    /--release-base-url is not a valid URL/
+  )
+  assert.throws(
+    () => resolveReleaseFeed({ flags: { 'release-base-url': 'ftp://mirror.example' }, env: {}, saved: {} }),
+    /must use http or https/
+  )
+  assert.throws(
+    () => assertReleaseInputs({ flags: {}, clientType: 'binary', env: { TOKENBOARD_RELEASE_BASE_URL: 'not-a-url' } }),
+    /--release-base-url is not a valid URL/
+  )
+})

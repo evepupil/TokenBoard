@@ -332,6 +332,25 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
     assert.match(wrongClient.stderr, /only to the binary client/)
     assert.match(wrongClient.stderr, /--client binary/)
 
+    // A typo'd base URL would otherwise surface while building the download URL, after
+    // the pairing code is spent and the profile is written.
+    const badBaseUrl = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--client',
+      'binary',
+      '--release-base-url',
+      'not-a-url',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(badBaseUrl.status, 1)
+    assert.match(badBaseUrl.stderr, /--release-base-url is not a valid URL/)
+
     assert.equal(requests, 0)
     assert.equal(existsSync(join(directory, 'config.json')), false)
   } finally {

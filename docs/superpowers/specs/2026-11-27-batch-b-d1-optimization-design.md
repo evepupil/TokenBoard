@@ -462,7 +462,11 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
      服务端可触发。
   2. 非法 `--client` 值与 release flag 同时给出时先报 `Unsupported client type`（两者都在配对前
      拒绝，仅提示优先级不同）。
-  3. setup 层用例：setup 没有 dry-run，只要走到安装阶段就会在真实宿主机上重写 LaunchAgent
+  3. 显式 `--release-base-url`/`TOKENBOARD_RELEASE_BASE_URL` 必须能解析为 http(s) URL：
+     拼错的地址（如 `not-a-url`）既非空白也非空的清除值，旧校验放行后要到安装器拼下载地址时才
+     抛 `Invalid URL`，届时 setup 已配对（配对码作废）并写入 profile。`resolveReleaseFeed`
+     在输入处即拒绝，两个入口共用；helper 与 setup 层各有用例，删掉校验均变红。
+  4. setup 层用例：setup 没有 dry-run，只要走到安装阶段就会在真实宿主机上重写 LaunchAgent
      （本轮开发中实际发生过两次，均已恢复）。两层防护：每个 spawn 的 setup 用例必须带齐四个
      skip 标志（结构守卫用例逐条检查，删一个即红）；同时 setup 在 `NODE_TEST_CONTEXT` 下
      ——`node --test` 对每个测试文件都会设置，子进程无法继承父进程的 skip 标志——默认拒绝
