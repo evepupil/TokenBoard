@@ -77,14 +77,21 @@ const savedProfile = reusableServerProfile(currentConfig, serverOrigin)
 const useDeviceLink = shouldUseDeviceLink(flags)
 // Refuse bad feed input before pairing or any profile write: pairing consumes the
 // pairing code, so failing afterwards would strand the retry on an already-used code.
-// The client type has to be the one this run will install with — the reused profile of
-// the *target* server (or the flag/env override) — not the active profile's: with
-// several servers configured, the active one can be a different client than the one
-// being set up.
+// The client type has to be the one this run will install with — the *target* server's
+// saved profile (or the flag/env override) — not the active profile's: with several
+// servers configured, the active one can be a different client than the one being set
+// up. The raw profile is used, not the reusable one: an incomplete profile (endpoint but
+// no token, i.e. a device that needs re-pairing) still decides the client the paired
+// install will run with.
+const targetProfile = currentConfig?.servers?.[serverOrigin]
 try {
   assertReleaseInputs({
     flags,
-    clientType: readClientType({ flags, env: process.env, config: savedProfile ?? {} }),
+    clientType: readClientType({
+      flags,
+      env: process.env,
+      config: targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
+    }),
     env: process.env
   })
 } catch (error) {

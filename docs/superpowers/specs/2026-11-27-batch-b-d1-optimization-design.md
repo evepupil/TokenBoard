@@ -452,10 +452,18 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
   两个方向，删掉预检或改回激活 profile 都变红。`upgrade.test.mjs` 的「无参 `--to-binary` 沿用已存 feed」用例改为走默认
   读取器（真实 `TOKENBOARD_CONFIG_DIR` + `config.json`），原先注入 `readSavedConfig` 使
   「读后即丢弃」的变异存活；改写后该变异实测变红。
-- 接受边界（F1 修复的残留）：目标 origin 存在**不可复用**（缺 endpoint/uploadToken）的 binary
-  profile、但又走配对分支时，预检看不到它，会按 git 拒绝 release flag；提示里给出的
-  `--client binary` 即可通过，方向是显式优先而非静默。同 origin 的可复用 profile 走
-  saved-profile 分支，预检与安装使用的是同一个 profile，不存在此偏差。
+- 复审（7ff87a2c 之后再修）：预检读取**目标 origin 的原始 profile**（不设可复用门槛），
+  与配对分支 `existingProfile` 的取法一致——缺 uploadToken 的“待重配对”binary profile 也参与
+  判定，因此脏 release 环境值在配对前就被拒（否则配对码照样被烧；该场景实测过 A/B 对照）。
+  预检的客户端类型链与 `resolveSetupInstallOptions` 相同：flag → env → 目标 profile → `git`。
+- 接受边界：
+  1. 配对响应里的 `endpoint` 若指向**另一个 origin**且该 origin 的 profile 决定不同客户端，
+     预检在配对前无从得知；生产 `device/pair` 以请求 URL 生成同源 endpoint，仅非合规/改写型
+     服务端可触发。
+  2. 非法 `--client` 值与 release flag 同时给出时先报 `Unsupported client type`（两者都在配对前
+     拒绝，仅提示优先级不同）。
+  3. setup 层用例必须带 skip 标志或钉住「配对前退出」：setup 没有 dry-run，漏一个标志就会在
+     真实宿主机上重写 LaunchAgent（本轮实际发生过一次，已恢复，并加结构守卫用例钉住）。
 - 已知边界（接受）：`status.mjs`、`rotate-token.mjs`、`setup.mjs`、`device-link-config.mjs` 等
   入口仍用 `existsSync` 判定配置存在，父目录不可读时会把权限问题显示成「未配置/找不到」；
   全部 fail-closed（写路径在凭据锁处失败，不覆盖配置），只是诊断措辞不准确。C6 只改了

@@ -372,7 +372,16 @@ test('setup judges release flags by the target server profile, not the active on
       })
     )
     const result = await runSetupCli(
-      ['--base-url', 'https://binary.example.com', '--release-repo', 'mirror/TokenBoard', '--skip-collector'],
+      [
+        '--base-url',
+        'https://binary.example.com',
+        '--release-repo',
+        'mirror/TokenBoard',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
       { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
     )
     // The run may still fail later (the target profile's binary is not installed and
@@ -414,7 +423,15 @@ test('setup refuses release flags for a new server before pairing, regardless of
   const { port } = server.address()
   try {
     const result = await runSetupCli(
-      ['--base-url', `http://127.0.0.1:${port}`, '--pairing-code', 'tb_pair_new_server', '--release-tag', 'v1.0.0'],
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--pairing-code',
+        'tb_pair_new_server',
+        '--release-tag',
+        'v1.0.0',
+        '--skip-collector'
+      ],
       { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
     )
     assert.equal(result.status, 1)
@@ -425,5 +442,91 @@ test('setup refuses release flags for a new server before pairing, regardless of
   } finally {
     await new Promise((resolve) => server.close(resolve))
     rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// An incomplete profile (endpoint but no token — a device that needs re-pairing) is not
+// reusable, so setup pairs again, but the install still judges the client by that saved
+// profile. A release flag or environment value that would be refused after pairing has
+// to be refused before it.
+test('setup refuses a bad release environment even when pairing over an incomplete binary profile', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-incomplete-profile-'))
+  let requests = 0
+  const server = createServer((request, response) => {
+    requests += 1
+    response.setHeader('content-type', 'application/json')
+    response.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const origin = `http://127.0.0.1:${port}`
+  writeFileSync(
+    join(directory, 'config.json'),
+    JSON.stringify({
+      activeServer: 'https://binary.example.com',
+      servers: {
+        'https://binary.example.com': {
+          endpoint: 'https://binary.example.com/api/v1/ingest',
+          uploadToken: 'binary-token',
+          clientType: 'binary'
+        },
+        [origin]: {
+          endpoint: `${origin}/api/v1/ingest`,
+          clientType: 'binary'
+        }
+      }
+    })
+  )
+  try {
+    const result = await runSetupCli(
+      ['--base-url', origin, '--pairing-code', 'tb_pair_incomplete', '--skip-collector'],
+      {
+        PATH: process.env.PATH,
+        TOKENBOARD_CONFIG_DIR: directory,
+        TOKENBOARD_RELEASE_REPO: '  '
+      }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /--release-repo value is blank/)
+    assert.equal(requests, 0)
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.equal(config.activeServer, 'https://binary.example.com')
+    assert.deepEqual(Object.keys(config.servers).sort(), ['https://binary.example.com', origin].sort())
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// setup has no "dry run": a CLI case that gets past the preflight will really install.
+// A case that only exercises a refusal is safe because it exits before the install
+// phases, but that relies on its own assertion staying at status 1 — so every case must
+// also carry --skip-collector (which short-circuits the installer) and the refusal cases
+// are pinned at exit 1. A missing skip flag once rewrote this host's LaunchAgent with a
+// temp config dir and silently broke the machine's scheduled sync.
+test('every setup CLI case is isolated from the install phases', () => {
+  const source = readFileSync(new URL('./setup.test.mjs', import.meta.url), 'utf8')
+  const cases = source
+    .split(/^(?=test\()/m)
+    .filter((chunk) => chunk.includes('await runSetupCli('))
+    .map((chunk) => chunk.slice(0, chunk.indexOf('\n})\n') + 3))
+  assert.ok(cases.length >= 2, 'expected the CLI cases to be found')
+  for (const chunk of cases) {
+    const name = chunk.slice(chunk.indexOf("'") + 1, chunk.indexOf("', async"))
+    const invocations = [...chunk.matchAll(/runSetupCli\(\s*\[([\s\S]*?)\]\s*,/g)].map((match) => match[1])
+    for (const literal of invocations) {
+      assert.ok(literal.includes("'--skip-collector'"), `setup CLI case lacks --skip-collector: ${name}`)
+      const refusal = chunk.includes('assert.equal(result.status, 1)')
+      if (!refusal) {
+        for (const flag of ['--skip-schedule', '--skip-initial-sync', '--skip-hook']) {
+          assert.ok(literal.includes(`'${flag}'`), `setup CLI case lacks ${flag}: ${name}`)
+        }
+      } else {
+        assert.ok(
+          chunk.includes('assert.equal(requests, 0)'),
+          `refusal case does not prove it stopped before pairing: ${name}`
+        )
+      }
+    }
   }
 })
