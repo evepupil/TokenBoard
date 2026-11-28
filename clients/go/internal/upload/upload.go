@@ -55,6 +55,10 @@ type Config struct {
 	// Now overrides the clock used for the upload-date window. Zero means the
 	// wall clock; tests set it so a fixture date stays inside the window.
 	Now time.Time
+	// SkipSnapshotCheck posts every row without the /check pre-filter and takes
+	// the already-present count from the ingest response's `counts.same`. Opt-in:
+	// off until the server's row outcomes have a week of delivery evidence.
+	SkipSnapshotCheck bool
 }
 
 // ExistingSnapshotHash is one row of the /check response.
@@ -244,11 +248,11 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 		client = http.DefaultClient
 	}
 	if len(snapshots) == 0 {
-		upserted, withheld, err := uploadBatch(ctx, config, nil, client)
+		batch, err := uploadBatch(ctx, config, nil, client)
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{Upserted: upserted, Withheld: withheld}, nil
+		return Result{Upserted: batch.upserted, Withheld: batch.withheld}, nil
 	}
 
 	// The server rejects a whole batch when any snapshot's usageDate falls outside
@@ -290,19 +294,27 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 	withheldSet := make(map[contract.Snapshot]bool)
 	uploaded := false
 	for _, batch := range chunk(uploadable, snapshotBatchSize) {
-		checked, err := filterChanged(ctx, config, batch, client)
-		if err != nil {
-			return Result{}, err
+		// /check is a pre-filter, not part of the delivery contract: with
+		// SkipSnapshotCheck the whole batch is posted and the ingest response's
+		// `same` count keeps the skipped reporting identical.
+		checked := filterResult{snapshots: batch}
+		if !config.SkipSnapshotCheck {
+			var err error
+			checked, err = filterChanged(ctx, config, batch, client)
+			if err != nil {
+				return Result{}, err
+			}
 		}
 		result.Skipped += checked.skipped
 		if len(checked.snapshots) == 0 {
 			continue
 		}
-		upserted, blockedRows, withheldRows, err := uploadBatchWithIsolation(ctx, config, checked.snapshots, client)
+		batchResult, blockedRows, withheldRows, err := uploadBatchWithIsolation(ctx, config, checked.snapshots, client)
 		if err != nil {
 			return Result{}, err
 		}
-		result.Upserted += upserted
+		result.Upserted += batchResult.upserted
+		result.Skipped += batchResult.same
 		for _, row := range blockedRows {
 			blocked[row.Snapshot] = true
 			result.Blocked = append(result.Blocked, row)
@@ -314,12 +326,12 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 		uploaded = true
 	}
 	if !uploaded {
-		upserted, withheldRows, err := uploadBatch(ctx, config, nil, client)
+		batch, err := uploadBatch(ctx, config, nil, client)
 		if err != nil {
 			return Result{}, err
 		}
-		result.Upserted += upserted
-		result.Withheld = append(result.Withheld, withheldRows...)
+		result.Upserted += batch.upserted
+		result.Withheld = append(result.Withheld, batch.withheld...)
 	}
 	// Every uploadable row reached the server or already sat there — except the
 	// ones the server named as rejected (blocked) and the ones it reported but did
@@ -343,18 +355,18 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 // rounds exhausted) fails the upload as it would have before.
 func uploadBatchWithIsolation(
 	ctx context.Context, config Config, snapshots []contract.Snapshot, client *http.Client,
-) (int, []BlockedSnapshot, []WithheldSnapshot, error) {
+) (batchOutcome, []BlockedSnapshot, []WithheldSnapshot, error) {
 	send := snapshots
 	blocked := make([]BlockedSnapshot, 0)
 	withheld := make([]WithheldSnapshot, 0)
 	for round := 0; ; round++ {
-		upserted, withheldRows, err := uploadBatch(ctx, config, send, client)
+		batch, err := uploadBatch(ctx, config, send, client)
 		if err == nil {
-			return upserted, blocked, append(withheld, withheldRows...), nil
+			return batch, blocked, append(withheld, batch.withheld...), nil
 		}
 		var validation *ValidationError
-		if !errors.As(err, &validation) || round == maxIsolationRounds {
-			return 0, blocked, withheld, err
+		if !errors.As(err, &validation) || round >= maxIsolationRounds {
+			return batchOutcome{}, blocked, withheld, err
 		}
 		removed := map[int]bool{}
 		for _, issue := range validation.Snapshots {
@@ -364,7 +376,7 @@ func uploadBatchWithIsolation(
 			}
 		}
 		if len(removed) == 0 {
-			return 0, blocked, withheld, err
+			return batchOutcome{}, blocked, withheld, err
 		}
 		kept := make([]contract.Snapshot, 0, len(send)-len(removed))
 		for index, snapshot := range send {
@@ -373,10 +385,19 @@ func uploadBatchWithIsolation(
 			}
 		}
 		if len(kept) == 0 {
-			return 0, blocked, withheld, nil
+			return batchOutcome{}, blocked, withheld, nil
 		}
 		send = kept
 	}
+}
+
+// batchOutcome is what one posted batch reports back: rows written, rows the
+// server already held (`counts.same`, zero from a server without counts), and
+// the rows it did not write without explaining them as present.
+type batchOutcome struct {
+	upserted int
+	same     int
+	withheld []WithheldSnapshot
 }
 
 type filterResult struct {
@@ -471,7 +492,7 @@ func fetchExistingHashes(ctx context.Context, config Config, keys []map[string]s
 
 func uploadBatch(
 	ctx context.Context, config Config, snapshots []contract.Snapshot, client *http.Client,
-) (int, []WithheldSnapshot, error) {
+) (batchOutcome, error) {
 	// A nil slice would marshal as `null`, but the server (and the TS
 	// collector) expect `[]` for the empty keep-alive batch.
 	if snapshots == nil {
@@ -479,26 +500,34 @@ func uploadBatch(
 	}
 	body, err := json.Marshal(map[string]any{"snapshots": snapshots})
 	if err != nil {
-		return 0, nil, err
+		return batchOutcome{}, err
 	}
 	response, err := postWithRetries(ctx, config, config.Endpoint, body, client, parseUploadResponse)
 	if err != nil {
-		return 0, nil, err
+		return batchOutcome{}, err
 	}
 	if !response.outcomesPresent {
 		// An old server writes at most one row per posted one; a larger count cannot
 		// have happened, and this path acknowledges every row.
 		if response.upserted > len(snapshots) {
-			return 0, nil, fmt.Errorf("Upload returned invalid response")
+			return batchOutcome{}, fmt.Errorf("Upload returned invalid response")
 		}
-		return response.upserted, nil, nil
+		same, err := validateCounts(response, len(snapshots))
+		if err != nil {
+			return batchOutcome{}, err
+		}
+		return batchOutcome{upserted: response.upserted, same: same}, nil
 	}
 	// The outcomes array names every row this batch did not write, so every posted
 	// row is accounted for exactly once. Enforcing that closes the one path where a
 	// contradictory response could ack a row nobody vouched for: an in-range outcome
 	// for one row plus a bogus index for another.
 	if response.upserted+len(response.outcomes) != len(snapshots) {
-		return 0, nil, fmt.Errorf("Upload returned invalid response")
+		return batchOutcome{}, fmt.Errorf("Upload returned invalid response")
+	}
+	same, err := validateCounts(response, len(snapshots))
+	if err != nil {
+		return batchOutcome{}, err
 	}
 	seen := make(map[int]bool, len(response.outcomes))
 	withheld := make([]WithheldSnapshot, 0, len(response.outcomes))
@@ -507,7 +536,7 @@ func uploadBatch(
 		// repeat of one is a contract breakage, and withholding (or acknowledging)
 		// an unnamed row would be a guess.
 		if outcome.Index >= len(snapshots) || seen[outcome.Index] {
-			return 0, nil, fmt.Errorf("Upload returned invalid response")
+			return batchOutcome{}, fmt.Errorf("Upload returned invalid response")
 		}
 		seen[outcome.Index] = true
 		if deliveredOutcomeStatuses[outcome.Status] {
@@ -515,7 +544,23 @@ func uploadBatch(
 		}
 		withheld = append(withheld, WithheldSnapshot{Snapshot: snapshots[outcome.Index], Status: outcome.Status})
 	}
-	return response.upserted, withheld, nil
+	return batchOutcome{upserted: response.upserted, same: same, withheld: withheld}, nil
+}
+
+// validateCounts checks the optional per-status tallies against the batch it
+// describes. A contradictory tally is as untrustworthy as a contradictory
+// outcome; an absent one is an old server and reports zero already-present rows.
+func validateCounts(response parsedResponse, posted int) (int, error) {
+	if !response.countsPresent {
+		return 0, nil
+	}
+	counts := response.counts
+	if counts.received != posted ||
+		counts.written != response.upserted ||
+		counts.written+counts.same+counts.protected+counts.stale+counts.unknown != counts.received {
+		return 0, fmt.Errorf("Upload returned invalid response")
+	}
+	return counts.same, nil
 }
 
 type parsedResponse struct {
@@ -527,6 +572,14 @@ type parsedResponse struct {
 	outcomesPresent bool
 	existing        []ExistingSnapshotHash
 	unsupported     bool
+	// counts and countsPresent carry the per-status tallies; absent from old
+	// servers, whose response the client accepts as before.
+	counts        uploadCounts
+	countsPresent bool
+}
+
+type uploadCounts struct {
+	received, written, same, protected, stale, unknown int
 }
 
 // rowOutcome is one entry of the ingest response's `outcomes` array, addressed by
@@ -621,7 +674,7 @@ func parseUploadResponse(response *http.Response) (parsedResponse, error) {
 	if err := decodeExactlyOne(json.NewDecoder(response.Body), &payload); err != nil {
 		return parsedResponse{}, fmt.Errorf("Upload returned invalid response: %w", err)
 	}
-	if err := rejectCaseAliasedKeys(payload, "upserted", "outcomes"); err != nil {
+	if err := rejectCaseAliasedKeys(payload, "upserted", "outcomes", "counts"); err != nil {
 		return parsedResponse{}, err
 	}
 	var upserted *int
@@ -668,7 +721,64 @@ func parseUploadResponse(response *http.Response) (parsedResponse, error) {
 			outcomes = append(outcomes, rowOutcome{Index: *index, Status: *status})
 		}
 	}
-	return parsedResponse{upserted: *upserted, outcomes: outcomes, outcomesPresent: outcomesPresent}, nil
+	rawCounts, countsPresent := payload["counts"]
+	counts, countsPresent, err := parseUploadCounts(rawCounts, countsPresent)
+	if err != nil {
+		return parsedResponse{}, err
+	}
+	return parsedResponse{
+		upserted:        *upserted,
+		outcomes:        outcomes,
+		outcomesPresent: outcomesPresent,
+		counts:          counts,
+		countsPresent:   countsPresent,
+	}, nil
+}
+
+// parseUploadCounts reads the optional tallies. Every field must be a
+// non-negative integer and no case variant of a field name may appear.
+func parseUploadCounts(raw json.RawMessage, present bool) (uploadCounts, bool, error) {
+	if !present {
+		return uploadCounts{}, false, nil
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return uploadCounts{}, false, fmt.Errorf("Upload returned invalid response")
+	}
+	names := []string{"received", "written", "same", "protected", "stale", "unknown"}
+	if err := rejectCaseAliasedKeys(payload, names...); err != nil {
+		return uploadCounts{}, false, err
+	}
+	read := func(name string) (int, error) {
+		rawValue, ok := payload[name]
+		if !ok {
+			return 0, fmt.Errorf("Upload returned invalid response")
+		}
+		var value *int
+		if err := json.Unmarshal(rawValue, &value); err != nil || value == nil || *value < 0 {
+			return 0, fmt.Errorf("Upload returned invalid response")
+		}
+		return *value, nil
+	}
+	var counts uploadCounts
+	for _, field := range []struct {
+		name string
+		dest *int
+	}{
+		{"received", &counts.received},
+		{"written", &counts.written},
+		{"same", &counts.same},
+		{"protected", &counts.protected},
+		{"stale", &counts.stale},
+		{"unknown", &counts.unknown},
+	} {
+		value, err := read(field.name)
+		if err != nil {
+			return uploadCounts{}, false, err
+		}
+		*field.dest = value
+	}
+	return counts, true, nil
 }
 
 // rejectCaseAliasedKeys refuses a key that differs from one of the exact names only by

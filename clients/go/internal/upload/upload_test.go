@@ -220,6 +220,121 @@ func TestUploadRejectsMalformedResponses(t *testing.T) {
 	}
 }
 
+func TestUploadSkipSnapshotCheckPostsEveryRowAndCountsSame(t *testing.T) {
+	checkCalls := 0
+	ingestBodies := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			checkCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		ingestBodies++
+		var body struct {
+			Snapshots []contract.Snapshot `json:"snapshots"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		outcomes := make([]map[string]any, 0, len(body.Snapshots))
+		for index := range body.Snapshots {
+			outcomes = append(outcomes, map[string]any{"index": index, "status": "same"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": outcomes,
+			"counts": map[string]any{
+				"received": len(body.Snapshots), "written": 0, "same": len(body.Snapshots),
+				"protected": 0, "stale": 0, "unknown": 0,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{
+		baseSnapshot("gpt-5", 17), baseSnapshot("gpt-5.6-sol", 42),
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No /check at all; the ingest response's `same` count is what the skipped
+	// number reports, so sync output keeps its meaning without the pre-filter.
+	if checkCalls != 0 || ingestBodies != 1 {
+		t.Errorf("checkCalls=%d ingestBodies=%d, want 0 and 1", checkCalls, ingestBodies)
+	}
+	if result.Upserted != 0 || result.Skipped != 2 {
+		t.Errorf("result %+v, want upserted 0 skipped 2", result)
+	}
+}
+
+func TestUploadSkipSnapshotCheckWithholdsStaleRows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": []map[string]any{{"index": 0, "status": "stale"}},
+			"counts": map[string]any{
+				"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 1, "unknown": 0,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	snapshot := baseSnapshot("gpt-5", 17)
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{snapshot}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Withheld) != 1 || len(result.Delivered) != 0 {
+		t.Errorf("withheld=%d delivered=%d, want 1 and 0", len(result.Withheld), len(result.Delivered))
+	}
+}
+
+func TestUploadRejectsContradictoryCounts(t *testing.T) {
+	cases := []map[string]any{
+		// received disagrees with the one posted row
+		{"received": 2, "written": 0, "same": 2, "protected": 0, "stale": 0, "unknown": 0},
+		// written disagrees with `upserted` (0)
+		{"received": 1, "written": 1, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
+		// the tallies do not add up to received
+		{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
+	}
+	for _, counts := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upserted": 0,
+				"outcomes": []map[string]any{{"index": 0, "status": "same"}},
+				"counts":   counts,
+			})
+		}))
+		config := testConfig(server.URL)
+		config.SkipSnapshotCheck = true
+		_, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+		server.Close()
+		if err == nil {
+			t.Errorf("counts %v must be rejected", counts)
+		}
+	}
+}
+
+func TestUploadSkipSnapshotCheckToleratesAServerWithoutCounts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Upserted != 1 || result.Skipped != 0 {
+		t.Errorf("result %+v, want upserted 1 skipped 0", result)
+	}
+}
+
 func TestUploadChunksAtTwoHundred(t *testing.T) {
 	var batchSizes []int
 	var checkSizes []int

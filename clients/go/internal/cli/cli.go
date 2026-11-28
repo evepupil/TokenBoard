@@ -254,6 +254,12 @@ func runSync(
 	})
 }
 
+// skipSnapshotCheckEnv reads the opt-in switch once, so the env name and the
+// exact value live in one place the tests can pin.
+func skipSnapshotCheckEnv(env Env) bool {
+	return env("TOKENBOARD_SKIP_SNAPSHOT_CHECK") == "1"
+}
+
 func syncLocked(
 	ctx context.Context, options Options, env Env, stateDir string,
 	startedAt time.Time, stdout, stderr io.Writer,
@@ -295,7 +301,14 @@ func syncLocked(
 		return ExitOK
 	}
 
-	config := upload.Config{Endpoint: options.Endpoint, UploadToken: options.UploadToken}
+	config := upload.Config{
+		Endpoint:    options.Endpoint,
+		UploadToken: options.UploadToken,
+		// Opt-in, and off until the server-side row outcomes have a week of
+		// delivery evidence: /check is skipped, every row is posted, and the
+		// ingest response's `same` count keeps the skipped reporting identical.
+		SkipSnapshotCheck: skipSnapshotCheckEnv(env),
+	}
 	phaseStarted = time.Now()
 	result, uploadErr := upload.UploadSnapshots(ctx, config, outcome.snapshots, nil)
 	timings["upload"] = elapsedMillis(phaseStarted)
