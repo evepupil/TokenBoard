@@ -482,3 +482,28 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
   入口仍用 `existsSync` 判定配置存在，父目录不可读时会把权限问题显示成「未配置/找不到」；
   全部 fail-closed（写路径在凭据锁处失败，不覆盖配置），只是诊断措辞不准确。C6 只改了
   `readConfig` 及其两个 feed 消费者；其余入口按需再收敛。
+
+### 4.6 C5 ingest 行级计数与可选停用 `/check`
+
+- 前置（观察期）：计划的门槛是「B + C1 + C2 稳定且有行级交付证明（观察一周）」。
+  2026-11-29 把分支部署到私人 CF（`tokenboard-independent`，版本 `c624447e`，
+  `TOKENBOARD_USAGE_SUMMARY_STRICT=true`），并用真实 D1 复核 C2：首次上传
+  `{"upserted":1,"outcomes":[]}`，同一快照重复上传两次均
+  `{"upserted":0,"outcomes":[{"index":0,"status":"same"}]}`，`/check` 仍返回存量哈希。
+  观察期自 2026-11-29 起算；**客户端开关默认关闭**，一周证据到位后才谈启用。
+- 服务端（`c8239b1f`）：ingest 响应新增 `counts: { received, written, same, protected,
+stale, unknown }`。`received` = 本次请求行数，恒等于 `written` + 四个状态计数
+  （单测跨内部 30 行语句批累计，并以字面值断言混合批）。命名刻意不用 `skipped`：
+  那个词属于客户端 `/check` 预筛，服务端从未参与。`upserted` 与 `outcomes` 原样保留，
+  旧客户端只读 `upserted` 不受影响。
+- 客户端（TS `1acfdddc`、Go `98a2eda2`）：`TOKENBOARD_SKIP_SNAPSHOT_CHECK=1` 时跳过
+  `/check`、整批直传，`counts.same` 计入 `skipped`，报告口径不变。`counts` 为可选字段：
+  缺省即旧服务端，`skipped` 归零；出现时校验 `received == 本次批宽`、`written ==
+upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 侧另拒绝大小写别名）。
+  skip 模式下 `stale`/`unknown` 行仍 withheld（不 ack、保持 pending），与 `/check`
+  路径一致。开关只认精确 `"1"`（Go 侧有专门单测钉住其余取值）。
+- 变异核验：删服务端状态累计 → 4 例红；删 TS 计数一致性校验 → 1 例红；TS 忽略开关 →
+  3 例红；Go 忽略开关 → skip 用例红；Go 删计数校验 → 矛盾计数用例红。
+- 边界：`protected` 不计入 `skipped`（/check 的语义只按哈希跳过；protected 行是
+  Codex 全零上报被更富存量挡住，服务端写入路径未发生但也不属于「已存在同 hash」）；
+  观察期内的真实启用由用户/上游决定，本分支只提供开关。
