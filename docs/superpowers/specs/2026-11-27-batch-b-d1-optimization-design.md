@@ -486,11 +486,14 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
 ### 4.6 C5 ingest 行级计数与可选停用 `/check`
 
 - 前置（观察期）：计划的门槛是「B + C1 + C2 稳定且有行级交付证明（观察一周）」。
-  2026-11-29 把分支部署到私人 CF（`tokenboard-independent`，版本 `c624447e`，
-  `TOKENBOARD_USAGE_SUMMARY_STRICT=true`），并用真实 D1 复核 C2：首次上传
-  `{"upserted":1,"outcomes":[]}`，同一快照重复上传两次均
-  `{"upserted":0,"outcomes":[{"index":0,"status":"same"}]}`，`/check` 仍返回存量哈希。
-  观察期自 2026-11-29 起算；**客户端开关默认关闭**，一周证据到位后才谈启用。
+  2026-11-29 把分支部署到私人 CF（`tokenboard-independent`）。先后两个版本：
+  `c624447e`（只含 C2，`TOKENBOARD_USAGE_SUMMARY_STRICT=true`）复核 C2 的真实 D1 行为——
+  首次上传 `{"upserted":1,"outcomes":[]}`，同一快照重复上传两次均
+  `{"upserted":0,"outcomes":[{"index":0,"status":"same"}]}`，`/check` 仍返回存量哈希；
+  随后 `0daaee52`（含本节的 counts）用真实请求复核 C5：种子请求的响应
+  `{"upserted":1,"outcomes":[],"counts":{"received":1,"written":1,…}}`，skip 模式只发
+  1 个请求（无 `/check`）、`skipped` 来自 `counts.same`；默认模式仍是 `/check` + ingest
+  两跳。观察期自 2026-11-29 起算；**客户端开关默认关闭**，一周证据到位后才谈启用。
 - 服务端（`c8239b1f`）：ingest 响应新增 `counts: { received, written, same, protected,
 stale, unknown }`。`received` = 本次请求行数，恒等于 `written` + 四个状态计数
   （单测跨内部 30 行语句批累计，并以字面值断言混合批）。命名刻意不用 `skipped`：
@@ -501,9 +504,13 @@ stale, unknown }`。`received` = 本次请求行数，恒等于 `written` + 四�
   缺省即旧服务端，`skipped` 归零；出现时校验 `received == 本次批宽`、`written ==
 upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 侧另拒绝大小写别名）。
   skip 模式下 `stale`/`unknown` 行仍 withheld（不 ack、保持 pending），与 `/check`
-  路径一致。开关只认精确 `"1"`（Go 侧有专门单测钉住其余取值）。
-- 变异核验：删服务端状态累计 → 4 例红；删 TS 计数一致性校验 → 1 例红；TS 忽略开关 →
-  3 例红；Go 忽略开关 → skip 用例红；Go 删计数校验 → 矛盾计数用例红。
+  路径一致。`outcomes` 缺失而 `counts` 存在时同样校验一致性（两客户端对齐；真实服务端
+  恒发 `outcomes`，属代理剥字段的防御）。开关只认精确 `"1"`（Go 侧有 config 构造用例
+  与 helper 单测钉住接线与其余取值）。
+- 变异核验：删服务端状态累计 → apps/web ingest 15 例红；删 TS 计数一致性校验（两条分支
+  各一）→ 各 1 例红；TS 忽略开关 → 3 例红；Go 忽略开关 → skip 用例红；Go 删计数校验 →
+  矛盾计数用例红；删 Go CLI 的 env→Config 接线 → 新增的 config 用例红（此前的 helper 单测
+  与 uploader 单测各自为政，删接线曾全绿）。
 - 边界：`protected` 不计入 `skipped`（/check 的语义只按哈希跳过；protected 行是
   Codex 全零上报被更富存量挡住，服务端写入路径未发生但也不属于「已存在同 hash」）；
   观察期内的真实启用由用户/上游决定，本分支只提供开关。

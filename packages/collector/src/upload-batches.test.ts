@@ -208,6 +208,17 @@ describe('skipSnapshotCheck', () => {
     }
   })
 
+  test('a counts-only response is held to the same agreement as one with outcomes', async () => {
+    const snapshots = largeSnapshotSet().slice(0, 1)
+    const bad = async () => jsonResponse({ upserted: 0, counts: sameCounts(2) })
+    await expect(uploadSnapshots(config, snapshots, bad, { skipSnapshotCheck: true })).rejects.toThrow(
+      /invalid response/
+    )
+    const good = async () => jsonResponse({ upserted: 0, counts: sameCounts(1) })
+    const result = await uploadSnapshots(config, snapshots, good, { skipSnapshotCheck: true })
+    expect(result).toEqual({ upserted: 0, skipped: 1 })
+  })
+
   test('an old server without counts keeps skipped at zero in skip mode', async () => {
     const snapshots = largeSnapshotSet().slice(0, 1)
     const fetch = async () => jsonResponse({ upserted: 1 })

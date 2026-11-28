@@ -254,6 +254,20 @@ func runSync(
 	})
 }
 
+// uploadConfigFor builds the uploader configuration. Kept as one function so the
+// env-to-Config wiring is pinned by a test: deleting the switch here used to keep
+// every test green because the helper and the uploader were each tested alone.
+func uploadConfigFor(options Options, env Env) upload.Config {
+	return upload.Config{
+		Endpoint:    options.Endpoint,
+		UploadToken: options.UploadToken,
+		// Opt-in, and off until the server-side row outcomes have a week of
+		// delivery evidence: /check is skipped, every row is posted, and the
+		// ingest response's `same` count keeps the skipped reporting identical.
+		SkipSnapshotCheck: skipSnapshotCheckEnv(env),
+	}
+}
+
 // skipSnapshotCheckEnv reads the opt-in switch once, so the env name and the
 // exact value live in one place the tests can pin.
 func skipSnapshotCheckEnv(env Env) bool {
@@ -301,14 +315,7 @@ func syncLocked(
 		return ExitOK
 	}
 
-	config := upload.Config{
-		Endpoint:    options.Endpoint,
-		UploadToken: options.UploadToken,
-		// Opt-in, and off until the server-side row outcomes have a week of
-		// delivery evidence: /check is skipped, every row is posted, and the
-		// ingest response's `same` count keeps the skipped reporting identical.
-		SkipSnapshotCheck: skipSnapshotCheckEnv(env),
-	}
+	config := uploadConfigFor(options, env)
 	phaseStarted = time.Now()
 	result, uploadErr := upload.UploadSnapshots(ctx, config, outcome.snapshots, nil)
 	timings["upload"] = elapsedMillis(phaseStarted)
