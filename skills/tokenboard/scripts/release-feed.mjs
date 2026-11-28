@@ -87,7 +87,9 @@ function releaseBaseUrl(value) {
     throw new Error('--release-base-url is not a valid URL')
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`--release-base-url must use http or https, not ${parsed.protocol}`)
+    // No protocol in the message either: a value like `glpat-...:@host` parses that
+    // token as its scheme, and this error reaches unredacted sinks.
+    throw new Error('--release-base-url must use http or https')
   }
   return value
 }

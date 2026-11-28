@@ -468,7 +468,10 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
      在输入处即拒绝，两个入口共用；helper 与 setup 层各有用例，删掉校验均变红。错误消息**不回显
      值**：setup/install-collector 的错误出口不脱敏，而拼错的 URL 可能带 userinfo，且
      `redactUrlCredentials` 的 userinfo 规则要求 `scheme://`，形如 `https//user:secret@host`
-     的畸形串会漏网；只保留 flag 名即可诊断。
+     的畸形串会漏网；只保留 flag 名即可诊断。scheme 分支同样不回显 `parsed.protocol`——
+     `glpat-<token>:@host` 会把 token 解析成 scheme 原样回显。同一形态的既有泄漏（setup 的
+     `--base-url` 解析失败回显整值）一并改为固定消息，`setup-options.test.mjs` 与
+     `release-feed.test.mjs` 以 token 形态输入钉住。
   4. setup 层用例：setup 没有 dry-run，只要走到安装阶段就会在真实宿主机上重写 LaunchAgent
      （本轮开发中实际发生过两次，均已恢复）。两层防护：每个 spawn 的 setup 用例必须带齐四个
      skip 标志（结构守卫用例逐条检查，删一个即红）；同时 setup 在 `NODE_TEST_CONTEXT` 下

@@ -199,7 +199,14 @@ test('setup base url refuses plain http outside loopback', () => {
     () => readSetupBaseUrl({ flags: {}, env: { TOKENBOARD_BASE_URL: 'http://192.0.2.10:8787' } }),
     /must use https/
   )
-  assert.throws(() => readSetupBaseUrl({ flags: { 'base-url': 'not-a-url' } }), /not a valid URL/)
+  assert.throws(
+    () => readSetupBaseUrl({ flags: { 'base-url': 'not-a-url' } }),
+    (error) => error.message === 'TokenBoard base URL is not a valid URL'
+  )
+  assert.throws(
+    () => readSetupBaseUrl({ flags: { 'base-url': 'https//user:s3cr3t@mirror.example' } }),
+    (error) => !error.message.includes('s3cr3t') && error.message === 'TokenBoard base URL is not a valid URL'
+  )
 })
 
 test('device-link reconnect setup is explicit opt-in', () => {

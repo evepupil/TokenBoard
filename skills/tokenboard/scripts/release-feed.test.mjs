@@ -239,3 +239,12 @@ test('an invalid base URL is reported without echoing the value', () => {
     assert.fail(`expected a usage error for ${value}`)
   }
 })
+
+test('the scheme error does not echo the parsed scheme', () => {
+  // `glpat-<token>:@host` parses the token as the scheme; the message must not repeat it.
+  assert.throws(
+    () =>
+      resolveReleaseFeed({ flags: { 'release-base-url': 'glpat-AbCd1234EfGh:@mirror.example' }, env: {}, saved: {} }),
+    (error) => error.message === '--release-base-url must use http or https'
+  )
+})

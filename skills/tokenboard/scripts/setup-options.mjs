@@ -41,7 +41,9 @@ export function assertSecureSetupBaseUrl(baseUrl) {
   try {
     parsed = new URL(baseUrl)
   } catch {
-    throw new Error(`TokenBoard base URL is not a valid URL: ${baseUrl}`)
+    // The value is not echoed: it can carry userinfo, and this message reaches the
+    // terminal and logs unredacted (same rule as release-feed's base URL error).
+    throw new Error('TokenBoard base URL is not a valid URL')
   }
   if (parsed.protocol === 'https:') return baseUrl
   if (parsed.protocol === 'http:' && loopbackSetupHostnames.has(parsed.hostname)) return baseUrl
