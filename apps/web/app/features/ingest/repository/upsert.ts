@@ -13,11 +13,25 @@ import {
 
 const snapshotUpsertBatchSize = 30
 
+// Per-status tallies of one request, for clients that report what a sync delivered. The
+// names are deliberately not `skipped`: that word belongs to the client's /check pre-filter
+// (`filterChangedSnapshots`), which never asks the server about a row at all. `received`
+// always equals `written` plus the four outcome counts.
+export type IngestOutcomeCounts = {
+  received: number
+  written: number
+  same: number
+  protected: number
+  stale: number
+  unknown: number
+}
+
 export type IngestResult = {
   upserted: number
   // Why each *not written* row was skipped, addressed by its index in the posted array.
   // Absent entries were written. Old clients read `upserted` and ignore this.
   outcomes: IngestRowOutcome[]
+  counts: IngestOutcomeCounts
 }
 
 export async function upsertUsageSnapshots(db: D1Database, records: IngestRecord[]): Promise<IngestResult> {
@@ -32,18 +46,28 @@ export async function upsertUsageSnapshots(db: D1Database, records: IngestRecord
   const hashes = await Promise.all(records.map((record) => snapshotHash(record)))
   let upserted = 0
   const outcomes: IngestRowOutcome[] = []
+  const counts: IngestOutcomeCounts = {
+    received: records.length,
+    written: 0,
+    same: 0,
+    protected: 0,
+    stale: 0,
+    unknown: 0
+  }
   for (let offset = 0; offset < records.length; offset += snapshotUpsertBatchSize) {
     const batch = records.slice(offset, offset + snapshotUpsertBatchSize)
     const batchHashes = hashes.slice(offset, offset + snapshotUpsertBatchSize)
     const result = await upsertUsageSnapshotBatch(db, batch, batchHashes, stamps)
     upserted += result.upserted
+    counts.written += result.upserted
     // Re-key to the position in the posted array: the client indexes its own list.
     for (const outcome of result.outcomes) {
       outcomes.push({ index: offset + outcome.index, status: outcome.status })
+      counts[outcome.status] += 1
     }
   }
 
-  return { upserted, outcomes }
+  return { upserted, outcomes, counts }
 }
 
 async function upsertUsageSnapshotBatch(

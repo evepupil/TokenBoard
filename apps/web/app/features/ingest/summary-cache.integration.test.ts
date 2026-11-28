@@ -8,6 +8,7 @@ import worker from '../../server'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
 import { getUsageSummary } from '../usage/queries'
 import { backfillUsageSummaryCache, upsertUsageSnapshots, type IngestRecord } from './repository'
+import { expectedIngestResult } from './expected-result.test-helper'
 
 const currentDir = dirname(fileURLToPath(import.meta.url))
 const migrationsDir = resolve(currentDir, '../../../db/migrations')
@@ -315,7 +316,7 @@ describe('usage summary cache integration', () => {
 
     const syncResult = await upsertUsageSnapshots(db, [makeIngestRecord({ usageDate: today })])
 
-    expect(syncResult).toEqual({ upserted: 1, outcomes: [] })
+    expect(syncResult).toEqual(expectedIngestResult(1, []))
     await expectScalar(db, 'SELECT COUNT(*) FROM user_usage_totals WHERE user_id = ?', 0, ['smoke-user'])
   })
 
@@ -333,7 +334,7 @@ describe('usage summary cache integration', () => {
 
     const syncResult = await upsertUsageSnapshots(db, [makeIngestRecord({ usageDate: today })])
 
-    expect(syncResult).toEqual({ upserted: 1, outcomes: [] })
+    expect(syncResult).toEqual(expectedIngestResult(1, []))
     await expectScalar(db, 'SELECT total_tokens AS value FROM user_usage_totals WHERE user_id = ?', 100, ['smoke-user'])
 
     const response = await worker.fetch(
@@ -761,7 +762,7 @@ describe('usage summary cache integration', () => {
 
     const result = await upsertUsageSnapshots(db, [snapshot])
 
-    expect(result).toEqual({ upserted: 0, outcomes: [{ index: 0, status: 'same' }] })
+    expect(result).toEqual(expectedIngestResult(0, [{ index: 0, status: 'same' }]))
     await expectScalar(db, 'SELECT total_tokens AS value FROM daily_usage_summary WHERE user_id = ?', 1000, [
       'smoke-user'
     ])
@@ -814,7 +815,7 @@ describe('usage summary cache integration', () => {
       collectedAt: '2026-06-02T10:05:00.000Z'
     })
 
-    await expect(upsertUsageSnapshots(db, [sessionOnly])).resolves.toEqual({ upserted: 1, outcomes: [] })
+    await expect(upsertUsageSnapshots(db, [sessionOnly])).resolves.toEqual(expectedIngestResult(1, []))
     await expectScalar(
       db,
       `SELECT total_tokens AS value FROM daily_usage
@@ -834,10 +835,9 @@ describe('usage summary cache integration', () => {
       sessionCount: 0,
       collectedAt: '2026-06-02T10:06:00.000Z'
     }
-    await expect(upsertUsageSnapshots(db, [zeroSessionOnly])).resolves.toEqual({
-      upserted: 0,
-      outcomes: [{ index: 0, status: 'protected' }]
-    })
+    await expect(upsertUsageSnapshots(db, [zeroSessionOnly])).resolves.toEqual(
+      expectedIngestResult(0, [{ index: 0, status: 'protected' }])
+    )
     await expectScalar(
       db,
       `SELECT total_tokens AS value FROM daily_usage
@@ -851,10 +851,9 @@ describe('usage summary cache integration', () => {
       costUsd: 0.5,
       collectedAt: '2026-06-02T10:06:30.000Z'
     }
-    await expect(upsertUsageSnapshots(db, [anomalousCostOnly])).resolves.toEqual({
-      upserted: 0,
-      outcomes: [{ index: 0, status: 'protected' }]
-    })
+    await expect(upsertUsageSnapshots(db, [anomalousCostOnly])).resolves.toEqual(
+      expectedIngestResult(0, [{ index: 0, status: 'protected' }])
+    )
     await expectScalar(
       db,
       `SELECT cost_usd AS value FROM daily_usage
@@ -868,7 +867,7 @@ describe('usage summary cache integration', () => {
       correction: 'codex-context-pricing' as const,
       collectedAt: '2026-06-02T10:07:00.000Z'
     }
-    await expect(upsertUsageSnapshots(db, [contextCorrection])).resolves.toEqual({ upserted: 1, outcomes: [] })
+    await expect(upsertUsageSnapshots(db, [contextCorrection])).resolves.toEqual(expectedIngestResult(1, []))
     await expectScalar(
       db,
       `SELECT total_tokens AS value FROM daily_usage
@@ -894,7 +893,7 @@ describe('usage summary cache integration', () => {
       outputTokens: 300,
       collectedAt: '2026-06-02T10:05:00.000Z'
     })
-    await expect(upsertUsageSnapshots(db, [newer])).resolves.toEqual({ upserted: 1, outcomes: [] })
+    await expect(upsertUsageSnapshots(db, [newer])).resolves.toEqual(expectedIngestResult(1, []))
 
     const older = {
       ...newer,
@@ -903,10 +902,9 @@ describe('usage summary cache integration', () => {
       outputTokens: 20,
       collectedAt: '2026-06-02T10:00:00.000Z'
     }
-    await expect(upsertUsageSnapshots(db, [older])).resolves.toEqual({
-      upserted: 0,
-      outcomes: [{ index: 0, status: 'stale' }]
-    })
+    await expect(upsertUsageSnapshots(db, [older])).resolves.toEqual(
+      expectedIngestResult(0, [{ index: 0, status: 'stale' }])
+    )
     await expectScalar(
       db,
       `SELECT total_tokens AS value FROM daily_usage
@@ -938,7 +936,7 @@ describe('usage summary cache integration', () => {
       outputTokens: 20,
       collectedAt: '2026-06-02T10:00:00.000Z'
     })
-    await expect(upsertUsageSnapshots(db, [existing])).resolves.toEqual({ upserted: 1, outcomes: [] })
+    await expect(upsertUsageSnapshots(db, [existing])).resolves.toEqual(expectedIngestResult(1, []))
     await db
       .prepare(
         `UPDATE daily_usage
@@ -955,7 +953,7 @@ describe('usage summary cache integration', () => {
       outputTokens: 300,
       collectedAt: '2026-06-02T09:00:00.000Z'
     }
-    await expect(upsertUsageSnapshots(db, [replacement])).resolves.toEqual({ upserted: 1, outcomes: [] })
+    await expect(upsertUsageSnapshots(db, [replacement])).resolves.toEqual(expectedIngestResult(1, []))
     await expectScalar(
       db,
       `SELECT total_tokens AS value FROM daily_usage
@@ -1001,12 +999,11 @@ describe('usage summary cache integration', () => {
       collectedAt: '2026-06-02T10:00:00.050Z'
     }
 
-    await expect(upsertUsageSnapshots(db, [secondPrecision])).resolves.toEqual({ upserted: 1, outcomes: [] })
-    await expect(upsertUsageSnapshots(db, [millisecondPrecision])).resolves.toEqual({ upserted: 1, outcomes: [] })
-    await expect(upsertUsageSnapshots(db, [olderMillisecondPrecision])).resolves.toEqual({
-      upserted: 0,
-      outcomes: [{ index: 0, status: 'stale' }]
-    })
+    await expect(upsertUsageSnapshots(db, [secondPrecision])).resolves.toEqual(expectedIngestResult(1, []))
+    await expect(upsertUsageSnapshots(db, [millisecondPrecision])).resolves.toEqual(expectedIngestResult(1, []))
+    await expect(upsertUsageSnapshots(db, [olderMillisecondPrecision])).resolves.toEqual(
+      expectedIngestResult(0, [{ index: 0, status: 'stale' }])
+    )
     await expectScalar(
       db,
       `SELECT total_tokens AS value FROM daily_usage

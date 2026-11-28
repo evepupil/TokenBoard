@@ -13,6 +13,7 @@ import {
   type StoredRow
 } from './repository/outcomes'
 import { snapshotHash } from './repository/types'
+import { expectedIngestResult } from './expected-result.test-helper'
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../db/migrations')
 
@@ -46,7 +47,7 @@ describe('ingest row outcomes', () => {
 
     const retry = await upsertUsageSnapshots(db, [record])
 
-    expect(retry).toEqual({ upserted: 0, outcomes: [{ index: 0, status: 'same' }] })
+    expect(retry).toEqual(expectedIngestResult(0, [{ index: 0, status: 'same' }]))
   })
 
   test('a Codex all-zero report against a stored row with usage reports protected', async () => {
@@ -68,7 +69,7 @@ describe('ingest row outcomes', () => {
       })
     ])
 
-    expect(nothing).toEqual({ upserted: 0, outcomes: [{ index: 0, status: 'protected' }] })
+    expect(nothing).toEqual(expectedIngestResult(0, [{ index: 0, status: 'protected' }]))
   })
 
   // The session-only CASE guard *writes* (session_count and hash land), so it reports
@@ -94,7 +95,7 @@ describe('ingest row outcomes', () => {
       })
     ])
 
-    expect(sessionOnly).toEqual({ upserted: 1, outcomes: [] })
+    expect(sessionOnly).toEqual(expectedIngestResult(1, []))
   })
 
   test('an older collectedAt against a newer stored row reports stale', async () => {
@@ -106,7 +107,7 @@ describe('ingest row outcomes', () => {
       makeRecord({ totalTokens: 100, collectedAt: '2026-04-28T08:00:00.000Z' })
     ])
 
-    expect(older).toEqual({ upserted: 0, outcomes: [{ index: 0, status: 'stale' }] })
+    expect(older).toEqual(expectedIngestResult(0, [{ index: 0, status: 'stale' }]))
   })
 
   test('outcomes carry the index in the posted array, not the position inside the batch', async () => {
@@ -129,12 +130,15 @@ describe('ingest row outcomes', () => {
 
     const mixed = await upsertUsageSnapshots(db, [same, written, stale])
 
+    // Literal counts on the one mixed batch: same + written + stale. `received` is the
+    // whole batch; the four status tallies and `written` add up to it.
     expect(mixed).toEqual({
       upserted: 1,
       outcomes: [
         { index: 0, status: 'same' },
         { index: 2, status: 'stale' }
-      ]
+      ],
+      counts: { received: 3, written: 1, same: 1, protected: 0, stale: 1, unknown: 0 }
     })
   })
 
@@ -151,7 +155,7 @@ describe('ingest row outcomes', () => {
       makeRecord({ totalTokens: 100, collectedAt: '2026-04-28T09:00:00.000Z' })
     ])
 
-    expect(truncated).toEqual({ upserted: 0, outcomes: [{ index: 0, status: 'stale' }] })
+    expect(truncated).toEqual(expectedIngestResult(0, [{ index: 0, status: 'stale' }]))
   })
 
   // The stored-row lookup queries per (user, device); the classifier must key its map the
@@ -180,13 +184,12 @@ describe('ingest row outcomes', () => {
     })
     const result = await upsertUsageSnapshots(db, [aOlder, deviceB])
 
-    expect(result).toEqual({
-      upserted: 0,
-      outcomes: [
+    expect(result).toEqual(
+      expectedIngestResult(0, [
         { index: 0, status: 'stale' },
         { index: 1, status: 'same' }
-      ]
-    })
+      ])
+    )
   })
 
   // Two rows for one key inside a single statement batch: the first insert wins, and the
@@ -199,7 +202,7 @@ describe('ingest row outcomes', () => {
 
     const result = await upsertUsageSnapshots(db, [first, second])
 
-    expect(result).toEqual({ upserted: 1, outcomes: [{ index: 1, status: 'stale' }] })
+    expect(result).toEqual(expectedIngestResult(1, [{ index: 1, status: 'stale' }]))
   })
 
   // 40 rows span two upsert batches (30 + 10): the second batch's outcomes must be re-keyed
@@ -261,6 +264,23 @@ describe('classifyUnchangedRow fail-closed cases', () => {
       storedHasUsage: 1
     }
     expect(classifyUnchangedRow(record, await snapshotHash(record), stored)).toBe('unknown')
+  })
+  // Counts accumulate across the internal 30-row statement batches: a 40-row retry spans
+  // two of them, and `received` must still equal written plus the outcome tallies.
+  test('counts span the internal statement batches', async () => {
+    const dirs: string[] = []
+    try {
+      const { db } = createDb(dirs)
+      const rows = Array.from({ length: 40 }, (_, index) => makeRecord({ model: `m-chunk-${index}` }))
+      await upsertUsageSnapshots(db, rows)
+
+      const retry = await upsertUsageSnapshots(db, rows)
+      expect(retry.upserted).toBe(0)
+      expect(retry.outcomes).toHaveLength(40)
+      expect(retry.counts).toEqual({ received: 40, written: 0, same: 40, protected: 0, stale: 0, unknown: 0 })
+    } finally {
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
