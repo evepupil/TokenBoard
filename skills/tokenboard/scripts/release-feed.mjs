@@ -1,4 +1,5 @@
 import { defaultReleaseRepo } from './client-binary.mjs'
+import { redactUrlCredentials } from './redact-credentials.mjs'
 
 // resolveReleaseFeed decides which release feed an install uses and what the config
 // should record for later `self-update` runs.
@@ -81,7 +82,9 @@ function releaseBaseUrl(value) {
   try {
     parsed = new URL(value)
   } catch {
-    throw new Error(`--release-base-url is not a valid URL: ${value}`)
+    // The value reaches stderr through the callers; a typo'd URL can still carry
+    // userinfo (https://user:secret@), which must not be echoed into logs.
+    throw new Error(`--release-base-url is not a valid URL: ${redactUrlCredentials(value)}`)
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`--release-base-url must use http or https, not ${parsed.protocol}`)

@@ -225,3 +225,14 @@ test('an unparseable release base URL is a usage error, not a late download fail
     /--release-base-url is not a valid URL/
   )
 })
+
+test('an invalid base URL is reported without its userinfo', () => {
+  try {
+    resolveReleaseFeed({ flags: { 'release-base-url': 'https://user:s3cr3t@' }, env: {}, saved: {} })
+  } catch (error) {
+    assert.doesNotMatch(error.message, /s3cr3t/)
+    assert.match(error.message, /https:\/\/$|https:\/\/ /)
+    return
+  }
+  assert.fail('expected a usage error')
+})
