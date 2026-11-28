@@ -143,7 +143,7 @@ export async function uploadSnapshots(
   config: CollectorConfig,
   snapshots: UsageSnapshot[],
   fetcher: Fetcher = fetch,
-  options: { now?: Date; stderr?: (line: string) => void } = {}
+  options: { now?: Date; stderr?: (line: string) => void; skipSnapshotCheck?: boolean } = {}
 ): Promise<unknown> {
   // The server rejects a whole batch when any snapshot's usageDate falls outside
   // [minUploadIsoDate, today + 1], and the client cannot retry its way out of that: the
@@ -189,14 +189,21 @@ export async function uploadSnapshots(
   const withheld: WithheldUploadSnapshot[] = []
 
   for (const batch of chunkSnapshots(uploadable, snapshotBatchSize)) {
-    const checked = await filterChangedWithIsolation(config, batch, fetcher)
+    // `/check` is a pre-filter, not part of the delivery contract. Skipping it posts every
+    // row and lets the ingest response say what was already there: the same rows land as
+    // `same` outcomes, no writes happen for them, and one round trip per batch disappears.
+    const checked = options.skipSnapshotCheck
+      ? { snapshots: batch, skipped: 0 }
+      : await filterChangedWithIsolation(config, batch, fetcher)
     skipped += checked.skipped
 
     if (checked.snapshots.length === 0) {
       continue
     }
 
-    upserted += await uploadBatchWithIsolation(config, checked.snapshots, fetcher, blocked, withheld)
+    const accepted = await uploadBatchWithIsolation(config, checked.snapshots, fetcher, blocked, withheld)
+    upserted += accepted.upserted
+    skipped += accepted.same
     uploaded = true
   }
 
@@ -286,7 +293,7 @@ async function uploadBatchWithIsolation(
   fetcher: Fetcher,
   blockedAcc: BlockedUploadSnapshot[],
   withheldAcc: WithheldUploadSnapshot[]
-): Promise<number> {
+): Promise<{ upserted: number; same: number }> {
   let send = snapshots
   for (let round = 0; ; round += 1) {
     try {
@@ -294,7 +301,7 @@ async function uploadBatchWithIsolation(
       // Outcome indexes referred to the array this round posted (`send`, after any blocked
       // removals); uploadSnapshotBatch already re-keyed them to snapshot objects.
       withheldAcc.push(...accepted.withheld)
-      return accepted.upserted
+      return { upserted: accepted.upserted, same: accepted.same }
     } catch (error) {
       if (!(error instanceof ValidationRejection) || error.snapshots.length === 0 || round >= maxIsolationRounds) {
         throw error
@@ -308,7 +315,7 @@ async function uploadBatchWithIsolation(
       }
       if (removed.size === 0) throw error
       send = send.filter((_, index) => !removed.has(index))
-      if (send.length === 0) return 0
+      if (send.length === 0) return { upserted: 0, same: 0 }
     }
   }
 }
@@ -518,7 +525,7 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
     // response the server cannot have produced — and an old-server reply must still
     // leave every row acknowledged only if the count is plausible.
     if (parsed.upserted > snapshots.length) throw new Error('Upload returned invalid response')
-    return { upserted: parsed.upserted, withheld: [] }
+    return { upserted: parsed.upserted, withheld: [], same: 0 }
   }
   // The outcomes array names every row this batch did not write, so — against a server
   // that emits it — every posted row is accounted for exactly once. Enforcing that
@@ -536,7 +543,21 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
     if (deliveredOutcomeStatuses.has(entry.status)) continue
     withheld.push({ snapshot, status: entry.status })
   }
-  return { upserted: parsed.upserted, withheld }
+  // `counts`, when present, must describe the batch this call posted and agree with the
+  // fields above — a contradictory tally is as untrustworthy as a contradictory outcome.
+  let same = 0
+  if (parsed.counts !== undefined) {
+    const counts = parsed.counts
+    if (
+      counts.received !== snapshots.length ||
+      counts.written !== parsed.upserted ||
+      counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received
+    ) {
+      throw new Error('Upload returned invalid response')
+    }
+    same = counts.same
+  }
+  return { upserted: parsed.upserted, withheld, same }
 }
 
 function chunkSnapshots(snapshots: UsageSnapshot[], size: number) {
@@ -676,11 +697,23 @@ function isExistingSnapshotHash(value: unknown): value is ExistingSnapshotHash {
   )
 }
 
+export type UploadCounts = {
+  received: number
+  written: number
+  same: number
+  protected: number
+  stale: number
+  unknown: number
+}
+
 type ParsedUploadResponse = {
   upserted: number
   // Every row the server reported as not written, addressed by its index in the posted
   // array — or undefined from an old server that does not emit `outcomes` at all.
   outcomes: Array<{ index: number; status: string }> | undefined
+  // Per-status tallies (never `skipped`: that word is the client-side /check pre-filter).
+  // Undefined from a server that predates them.
+  counts: UploadCounts | undefined
 }
 
 // The outcomes that mean "the server already holds this measurement": `same` — the row's
@@ -692,10 +725,11 @@ function parseUploadResponse(value: unknown): ParsedUploadResponse {
   if (!isRecord(value) || !isNonNegativeInteger(value.upserted)) {
     throw new Error('Upload returned invalid response')
   }
+  const counts = parseUploadCounts(value.counts)
   // Old servers omit `outcomes` entirely; that is not a contract breakage. Our field
   // shape checks happen here; the index checks need the posted array and live in
   // uploadSnapshotBatch.
-  if (value.outcomes === undefined) return { upserted: value.upserted, outcomes: undefined }
+  if (value.outcomes === undefined) return { upserted: value.upserted, outcomes: undefined, counts }
   if (!Array.isArray(value.outcomes)) throw new Error('Upload returned invalid response')
   const outcomes: Array<{ index: number; status: string }> = []
   for (const outcome of value.outcomes) {
@@ -709,7 +743,21 @@ function parseUploadResponse(value: unknown): ParsedUploadResponse {
     }
     outcomes.push({ index: outcome.index, status: outcome.status })
   }
-  return { upserted: value.upserted, outcomes }
+  return { upserted: value.upserted, outcomes, counts }
+}
+
+// `counts` is optional: absent from old servers, and its agreement with the posted batch
+// is checked in uploadSnapshotBatch, where the array is known.
+function parseUploadCounts(value: unknown): UploadCounts | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new Error('Upload returned invalid response')
+  const fields = ['received', 'written', 'same', 'protected', 'stale', 'unknown'] as const
+  const counts = {} as UploadCounts
+  for (const field of fields) {
+    if (!isNonNegativeInteger(value[field])) throw new Error('Upload returned invalid response')
+    counts[field] = value[field]
+  }
+  return counts
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

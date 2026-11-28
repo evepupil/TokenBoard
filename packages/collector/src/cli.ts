@@ -230,7 +230,13 @@ export async function runCollectorCli(
           },
           collection.snapshots,
           undefined,
-          { stderr: collectorDeps.stderr }
+          {
+            stderr: collectorDeps.stderr,
+            // Opt-in, and off until the server-side row outcomes have a week of delivery
+            // evidence: /check is skipped, every row is posted, and the ingest response's
+            // `same` count keeps the skipped-number reporting identical.
+            skipSnapshotCheck: env.TOKENBOARD_SKIP_SNAPSHOT_CHECK === '1'
+          }
         )
       )
       delivered = readUploadDelivered(result) ?? collection.snapshots

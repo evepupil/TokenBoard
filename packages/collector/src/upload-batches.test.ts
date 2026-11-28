@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, test } from 'vitest'
-import { maxIsolationRounds, maxServerNamedRejects, snapshotBatchSize, uploadSnapshots } from './upload'
+import {
+  maxIsolationRounds,
+  maxServerNamedRejects,
+  readUploadWithheld,
+  snapshotBatchSize,
+  uploadSnapshots
+} from './upload'
 import { unchangedSnapshot } from './upload-test-helpers'
 
 // The server rejects an array larger than 500 outright, and its array-level detail
@@ -128,6 +134,87 @@ function uploadRequest(snapshots: (typeof unchangedSnapshot)[]) {
     body: { snapshots }
   }
 }
+
+// `/check` is a pre-filter: with the server reporting per-row outcomes, the client can
+// post every row and learn from the ingest response instead. The switch is opt-in; the
+// default path above is untouched.
+describe('skipSnapshotCheck', () => {
+  const config = { endpoint: 'https://tokenboard.example.com/api/v1/ingest', uploadToken: 't', timezone: 'UTC' }
+
+  function jsonResponse(payload: unknown): Response {
+    return {
+      ok: true,
+      async json() {
+        return payload
+      }
+    } as Response
+  }
+
+  function sameCounts(received: number) {
+    return { received, written: 0, same: received, protected: 0, stale: 0, unknown: 0 }
+  }
+
+  test('posts every row directly and reports same as skipped', async () => {
+    const snapshots = largeSnapshotSet().slice(0, 2)
+    const urls: string[] = []
+    const fetch = async (url: string, init: RequestInit) => {
+      urls.push(url)
+      const body = JSON.parse(String(init.body))
+      return jsonResponse({
+        upserted: 0,
+        outcomes: body.snapshots.map((_: unknown, index: number) => ({ index, status: 'same' })),
+        counts: sameCounts(body.snapshots.length)
+      })
+    }
+
+    const result = await uploadSnapshots(config, snapshots, fetch, { skipSnapshotCheck: true })
+
+    // No /check request at all: every batch goes straight to ingest.
+    expect(urls).toEqual(['https://tokenboard.example.com/api/v1/ingest'])
+    expect(result).toEqual({ upserted: 0, skipped: 2 })
+  })
+
+  test('withholds rows the server did not write and did not explain as present', async () => {
+    const snapshots = largeSnapshotSet().slice(0, 1)
+    const fetch = async () =>
+      jsonResponse({
+        upserted: 0,
+        outcomes: [{ index: 0, status: 'stale' }],
+        counts: { received: 1, written: 0, same: 0, protected: 0, stale: 1, unknown: 0 }
+      })
+
+    const result = await uploadSnapshots(config, snapshots, fetch, { skipSnapshotCheck: true })
+    expect(result).toEqual({ upserted: 0, skipped: 0 })
+    // The row reached the server but was not written and not explained as already present:
+    // it must stay withheld (pending), exactly as in the /check path.
+    expect(readUploadWithheld(result)).toHaveLength(1)
+  })
+
+  test('rejects counts that contradict the posted batch or the outcome fields', async () => {
+    const snapshots = largeSnapshotSet().slice(0, 1)
+    const cases = [
+      // received does not match the batch
+      { counts: sameCounts(2) },
+      // written disagrees with `upserted`
+      { counts: { ...sameCounts(1), written: 1, same: 0 }, upserted: 0 },
+      // the tallies do not add up to `received`
+      { counts: { received: 1, written: 0, same: 0, protected: 0, stale: 0, unknown: 0 } }
+    ]
+    for (const { counts, upserted = 0 } of cases) {
+      const fetch = async () => jsonResponse({ upserted, outcomes: [{ index: 0, status: 'same' }], counts })
+      await expect(uploadSnapshots(config, snapshots, fetch, { skipSnapshotCheck: true })).rejects.toThrow(
+        /invalid response/
+      )
+    }
+  })
+
+  test('an old server without counts keeps skipped at zero in skip mode', async () => {
+    const snapshots = largeSnapshotSet().slice(0, 1)
+    const fetch = async () => jsonResponse({ upserted: 1 })
+    const result = await uploadSnapshots(config, snapshots, fetch, { skipSnapshotCheck: true })
+    expect(result).toEqual({ upserted: 1, skipped: 0 })
+  })
+})
 
 // The upload carries the bearer token, and a redirect would replay the request — header
 // and all — at a Location the server chose. `redirect: 'manual'` is what stops fetch from

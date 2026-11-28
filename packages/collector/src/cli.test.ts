@@ -591,6 +591,37 @@ describe('runCollectorCli', () => {
     })
   })
 
+  test('passes skipSnapshotCheck to the uploader only when the env opts in', async () => {
+    const seen: Array<{ skipSnapshotCheck?: boolean } | undefined> = []
+    const run = (env: Record<string, string>) =>
+      runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai',
+          ...env
+        },
+        {
+          stdout: () => undefined,
+          stderr: () => undefined,
+          collectClaudeCodeUsage: async () => {
+            throw new Error('codex-only test must not collect Claude Code')
+          },
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async (_config, _snapshots, _fetcher, options) => {
+            seen.push(options)
+            return { upserted: 1 }
+          }
+        }
+      )
+
+    expect(await run({})).toBe(0)
+    expect(await run({ TOKENBOARD_SKIP_SNAPSHOT_CHECK: '1' })).toBe(0)
+    expect(seen[0]?.skipSnapshotCheck).toBe(false)
+    expect(seen[1]?.skipSnapshotCheck).toBe(true)
+  })
+
   test('keeps the preview output a bare snapshot array', async () => {
     const stdout: string[] = []
 
