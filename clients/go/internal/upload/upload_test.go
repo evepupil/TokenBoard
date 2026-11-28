@@ -318,6 +318,28 @@ func TestUploadRejectsContradictoryCounts(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsATallyThatDisagreesWithOutcomes(t *testing.T) {
+	// Self-consistent totals, but the row is reported stale while the counts call it
+	// same: accepting both would withhold the row and count it as skipped at once.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": []map[string]any{{"index": 0, "status": "stale"}},
+			"counts": map[string]any{
+				"received": 1, "written": 0, "same": 1, "protected": 0, "stale": 0, "unknown": 0,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	_, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("a tally disagreeing with the outcomes must be rejected")
+	}
+}
+
 func TestUploadSkipSnapshotCheckToleratesAServerWithoutCounts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})

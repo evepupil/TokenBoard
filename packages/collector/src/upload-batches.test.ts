@@ -208,6 +208,21 @@ describe('skipSnapshotCheck', () => {
     }
   })
 
+  test('rejects a tally that disagrees with the row-level outcomes', async () => {
+    // Self-consistent totals, but the row is reported stale while the counts call it
+    // same: accepting both would withhold the row and count it as skipped at once.
+    const snapshots = largeSnapshotSet().slice(0, 1)
+    const fetch = async () =>
+      jsonResponse({
+        upserted: 0,
+        outcomes: [{ index: 0, status: 'stale' }],
+        counts: { received: 1, written: 0, same: 1, protected: 0, stale: 0, unknown: 0 }
+      })
+    await expect(uploadSnapshots(config, snapshots, fetch, { skipSnapshotCheck: true })).rejects.toThrow(
+      /invalid response/
+    )
+  })
+
   test('a counts-only response is held to the same agreement as one with outcomes', async () => {
     const snapshots = largeSnapshotSet().slice(0, 1)
     const bad = async () => jsonResponse({ upserted: 0, counts: sameCounts(2) })

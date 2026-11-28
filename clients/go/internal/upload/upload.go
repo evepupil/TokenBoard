@@ -512,7 +512,7 @@ func uploadBatch(
 		if response.upserted > len(snapshots) {
 			return batchOutcome{}, fmt.Errorf("Upload returned invalid response")
 		}
-		same, err := validateCounts(response, len(snapshots))
+		same, err := validateCounts(response, len(snapshots), response.outcomes)
 		if err != nil {
 			return batchOutcome{}, err
 		}
@@ -525,7 +525,7 @@ func uploadBatch(
 	if response.upserted+len(response.outcomes) != len(snapshots) {
 		return batchOutcome{}, fmt.Errorf("Upload returned invalid response")
 	}
-	same, err := validateCounts(response, len(snapshots))
+	same, err := validateCounts(response, len(snapshots), response.outcomes)
 	if err != nil {
 		return batchOutcome{}, err
 	}
@@ -550,7 +550,7 @@ func uploadBatch(
 // validateCounts checks the optional per-status tallies against the batch it
 // describes. A contradictory tally is as untrustworthy as a contradictory
 // outcome; an absent one is an old server and reports zero already-present rows.
-func validateCounts(response parsedResponse, posted int) (int, error) {
+func validateCounts(response parsedResponse, posted int, outcomes []rowOutcome) (int, error) {
 	if !response.countsPresent {
 		return 0, nil
 	}
@@ -558,6 +558,19 @@ func validateCounts(response parsedResponse, posted int) (int, error) {
 	if counts.received != posted ||
 		counts.written != response.upserted ||
 		counts.written+counts.same+counts.protected+counts.stale+counts.unknown != counts.received {
+		return 0, fmt.Errorf("Upload returned invalid response")
+	}
+	// The tallies must name the same statuses the row-level outcomes do. A tally that
+	// is internally consistent but disagrees with them would let one row count both as
+	// withheld and as already present.
+	tallies := map[string]int{}
+	for _, outcome := range outcomes {
+		tallies[outcome.Status]++
+	}
+	if counts.same != tallies["same"] ||
+		counts.protected != tallies["protected"] ||
+		counts.stale != tallies["stale"] ||
+		counts.unknown != tallies["unknown"] {
 		return 0, fmt.Errorf("Upload returned invalid response")
 	}
 	return counts.same, nil

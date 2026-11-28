@@ -557,7 +557,8 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
     withheld.push({ snapshot, status: entry.status })
   }
   // `counts`, when present, must describe the batch this call posted and agree with the
-  // fields above — a contradictory tally is as untrustworthy as a contradictory outcome.
+  // row-level outcomes — a tally that is self-consistent but names other statuses than
+  // the outcomes would let one row count both as withheld and as skipped.
   let same = 0
   if (parsed.counts !== undefined) {
     const counts = parsed.counts
@@ -565,6 +566,16 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
       counts.received !== snapshots.length ||
       counts.written !== parsed.upserted ||
       counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received
+    ) {
+      throw new Error('Upload returned invalid response')
+    }
+    const tallies = { same: 0, protected: 0, stale: 0, unknown: 0 }
+    for (const entry of parsed.outcomes) tallies[entry.status as keyof typeof tallies] += 1
+    if (
+      counts.same !== tallies.same ||
+      counts.protected !== tallies.protected ||
+      counts.stale !== tallies.stale ||
+      counts.unknown !== tallies.unknown
     ) {
       throw new Error('Upload returned invalid response')
     }
