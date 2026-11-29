@@ -68,6 +68,10 @@ func TestLatestLookupIsCachedForSixHours(t *testing.T) {
 	if lookups.Load() != 1 {
 		t.Fatalf("lookups after the first run = %d, want 1", lookups.Load())
 	}
+	before, err := os.ReadFile(filepath.Join(configDir, releaseCheckFileName))
+	if err != nil {
+		t.Fatalf("the first run did not record its lookup: %v", err)
+	}
 
 	// Second run within the window: a fresh process after the update reports
 	// the new version, and the cached lookup must answer without touching the
@@ -99,6 +103,15 @@ func TestLatestLookupIsCachedForSixHours(t *testing.T) {
 	}
 	if lookups.Load() != 1 {
 		t.Fatalf("lookups after the cached run = %d, want still 1", lookups.Load())
+	}
+	// A success served from the cache must not refresh checkedAt: sliding the
+	// TTL forward on every no-op would keep a new release undiscovered forever.
+	after, err := os.ReadFile(filepath.Join(configDir, releaseCheckFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("the cached no-op rewrote the lookup record: %s", after)
 	}
 }
 
@@ -266,6 +279,8 @@ func TestCachedLookupIsDroppedWhenTheInstallFails(t *testing.T) {
 		tarball:     buildTarball(t, "tokenboard", stubBinary("1.2.3")),
 		badChecksum: true,
 	}
+	brokenLookups := &atomic.Int32{}
+	broken.lookups = brokenLookups
 	brokenServer := broken.server(t)
 	writeLookupCache(t, configDir, map[string]any{
 		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": brokenServer.URL,
@@ -274,11 +289,23 @@ func TestCachedLookupIsDroppedWhenTheInstallFails(t *testing.T) {
 	if _, err := runAgainstWithConfigDir(t, brokenServer, target, "", configDir); err == nil {
 		t.Fatal("want the checksum failure")
 	}
+	if brokenLookups.Load() != 0 {
+		t.Fatalf("the cache-hit run asked the feed %d times, want 0", brokenLookups.Load())
+	}
 	if _, err := os.Stat(filepath.Join(configDir, releaseCheckFileName)); !os.IsNotExist(err) {
 		t.Fatalf("the lookup that named a broken install survived: %v", err)
 	}
 
-	// The next run must ask the feed again rather than reuse the dropped entry.
+	// Against the same feed, the next run must ask /releases/latest again rather
+	// than reuse the dropped entry — otherwise the counter stays at 0.
+	if _, err := runAgainstWithConfigDir(t, brokenServer, target, "", configDir); err == nil {
+		t.Fatal("want the checksum failure again")
+	}
+	if brokenLookups.Load() != 1 {
+		t.Fatalf("the run after the drop asked the feed %d times, want 1", brokenLookups.Load())
+	}
+
+	// A feed that now serves a good release records the fresh lookup.
 	healthy := fakeRelease{tag: "v1.2.3", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3"))}
 	lookups := &atomic.Int32{}
 	healthy.lookups = lookups
@@ -393,6 +420,12 @@ func TestReleaseCheckStateDirPrefersTheSameDirectoryAsTheLock(t *testing.T) {
 	if got := releaseCheckStateDir(env(nil)); got != filepath.Join(home, ".tokenboard") {
 		t.Fatalf("home fallback = %q", got)
 	}
+	// Input.Env's nil means "no environment": the process environment must not
+	// leak into one half of the cache identity while the other half ignores it.
+	t.Setenv("TOKENBOARD_STATE_DIR", "/from-process")
+	if got := releaseCheckStateDir(nil); got != filepath.Join(home, ".tokenboard") {
+		t.Fatalf("a nil env read the process environment: %q", got)
+	}
 }
 
 // The downgrade guard is a finished run: the feed resolved its latest tag, and
@@ -425,5 +458,76 @@ func TestDowngradeGuardRecordsTheLookup(t *testing.T) {
 	var record releaseCheckRecord
 	if json.Unmarshal(raw, &record) != nil || record.Tag != "v1.9.0" {
 		t.Fatalf("recorded lookup %s", raw)
+	}
+}
+
+// The lookup that named a broken install must not be recorded in the first
+// place: a live resolve followed by a failed install has nothing worth caching.
+func TestFailedInstallIsNotCached(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("0.0.1")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	fake := fakeRelease{
+		tag: "v1.2.3", platform: "darwin_arm64",
+		tarball:     buildTarball(t, "tokenboard", stubBinary("1.2.3")),
+		badChecksum: true,
+	}
+	server := fake.server(t)
+	configDir := t.TempDir()
+	if _, err := runAgainstWithConfigDir(t, server, target, "", configDir); err == nil {
+		t.Fatal("want the checksum failure")
+	}
+	if _, err := os.Stat(filepath.Join(configDir, releaseCheckFileName)); !os.IsNotExist(err) {
+		t.Fatalf("a failed install recorded its lookup: %v", err)
+	}
+}
+
+// The cache identity treats a trailing slash as the same feed: an operator's
+// TOKENBOARD_RELEASE_BASE_URL with and without the slash must hit one entry.
+func TestTrailingSlashBaseURLHitsTheSameCacheEntry(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("1.2.3"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("1.2.3")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	fake := fakeRelease{tag: "v1.2.3", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3"))}
+	server := fake.server(t)
+	configDir := t.TempDir()
+	writeLookupCache(t, configDir, map[string]any{
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": server.URL,
+		"tag": "v1.2.3", "checkedAt": time.Now().UTC().Format(time.RFC3339),
+	})
+	result, err := Run(Input{
+		Repo:     "evepupil/TokenBoard",
+		Target:   target,
+		Platform: "darwin",
+		Arch:     "arm64",
+		// A cache hit resolves the pinned tag without touching the network; any
+		// request fails the test.
+		HTTPClient: &http.Client{Transport: failingTransport(t)},
+		Env: func(key string) string {
+			switch key {
+			case "TOKENBOARD_RELEASE_BASE_URL":
+				return server.URL + "/"
+			case "TOKENBOARD_CONFIG_DIR":
+				return configDir
+			}
+			return ""
+		},
+		Stderr: func(string) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Updated || result.Version != "1.2.3" {
+		t.Fatalf("result %+v, want a cached no-op", result)
 	}
 }

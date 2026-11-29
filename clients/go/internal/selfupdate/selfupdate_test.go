@@ -224,6 +224,7 @@ func TestRunDoesNotDowngradeWhenTheFeedPointsBelowTheInstalledVersion(t *testing
 	server := fake.server(t)
 	server.Config.Handler = countingDownloads(server.Config.Handler, &downloads)
 
+	configDir := t.TempDir()
 	var lines []string
 	result, err := Run(Input{
 		Repo:       "evepupil/TokenBoard",
@@ -236,7 +237,7 @@ func TestRunDoesNotDowngradeWhenTheFeedPointsBelowTheInstalledVersion(t *testing
 			case "TOKENBOARD_RELEASE_BASE_URL":
 				return server.URL
 			case "TOKENBOARD_CONFIG_DIR":
-				return t.TempDir()
+				return configDir
 			}
 			return ""
 		},

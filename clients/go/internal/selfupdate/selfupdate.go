@@ -82,7 +82,9 @@ type Input struct {
 	Arch     string
 	// HTTPClient overrides the client; nil uses a 30s one.
 	HTTPClient *http.Client
-	// Env resolves TOKENBOARD_RELEASE_REPO; nil means none.
+	// Env resolves TOKENBOARD_RELEASE_REPO, and the lookup cache's identity
+	// (STATE_DIR/CONFIG_DIR, release base URL); nil means none — no lookup of
+	// the process environment.
 	Env func(string) string
 	// Stderr receives progress and diagnostics. Nil discards them.
 	Stderr func(line string)

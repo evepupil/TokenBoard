@@ -38,13 +38,20 @@ type releaseCheckRecord struct {
 // releaseCheckStateDir resolves the state directory exactly the way the
 // self-update lock does (state.ResolveDir): the cache lives beside the lock, so
 // two different resolutions could never disagree about where it is. The home
-// fallback mirrors the CLI's: os.UserHomeDir, and its failure value, because
-// Windows has no HOME and a relative ".tokenboard" is where the CLI also ends
-// up in that case.
+// fallback mirrors the CLI's, quirk included: os.UserHomeDir, and its failure
+// value, so a Windows box without HOME lands in a relative
+// ".tokenboard/.tokenboard" exactly where the CLI's lock would.
+//
+// A nil env means "no environment" (Input.Env's contract), not "read the
+// process environment": the cache's base URL is also read through Input.Env,
+// and half the identity must not come from a source the other half ignores.
 func releaseCheckStateDir(env func(string) string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		home = ".tokenboard"
+	}
+	if env == nil {
+		env = func(string) string { return "" }
 	}
 	return state.ResolveDir(env, home)
 }

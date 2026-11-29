@@ -672,8 +672,37 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
 - **新增测试**：缓存命中但安装失败（checksum 错）→ 条目被删、下一轮重新联网并成功记录；pin 不写
   缓存（既有条目逐字节不变、无条目时不产生）；降级守卫照常记录；TTL 精确边界（TTL-1ns 有效、
   正好 TTL 失效）；`effectiveReleaseBaseURL` 归一化；`releaseCheckStateDir` 的 STATE_DIR >
-  CONFIG_DIR > home 优先级。共 11 个测试函数。
+  CONFIG_DIR > home 优先级。本提交新增 6 个测试函数（文件累计 11 个）。
 - 验证：变异 7 项全部 KILLED（记录写缓存、失败删除、TTL 边界、pin 分支、降级守卫 `finished`、
-  ResolveDir 委托、base URL 归一化；`bash -O pipefail` 取退出码）；`go vet ./...`、
-  `GOOS=windows go build/vet`、`go test ./internal/selfupdate/` 与 `notify.test.mjs` 全绿。
+  ResolveDir 委托、base URL 归一化；`bash -O pipefail` 取退出码）；其中 stateDir 委托与 base URL
+  归一化是**函数体级**变异（委托的回退路径与 CLI 的锁目录行为等价，归一化在函数体内可直接变异）；
+  `go vet ./...`、`GOOS=windows go build/vet`、`go test ./internal/selfupdate/` 与
+  `notify.test.mjs` 全绿。
 - 顺带：删除 9d8c7473 在 `pruneBackups` 上留下的重复注释块（两段 doc comment 叠加）。
+
+### 4.13 批次 D · D3 第二轮复核（2026-11-29）
+
+两个只读 agent 复核 §4.12 增量，均报 0 P0/P1/P2 产品缺陷；测试缺口与表述问题修复如下：
+
+- **P2（agent 共同）：两条核心不变量没有测试钉住。** ①「缓存命中的成功不刷新 `checkedAt`」——
+  若回归成每轮 no-op 都续期，新版本将永远发现不了，而全部测试仍绿；②「联网解析成功但安装失败
+  不写缓存」（原 P2 的另一半）——只有 drop 半边有测试。补：`TestLatestLookupIsCachedForSixHours`
+  第二次运行后断言记录**逐字节不变**（`checkedAt` 未被刷新）；新增 `TestFailedInstallIsNotCached`
+  （无预置缓存、checksum 错 → 记录文件不存在）。两者经变异（`case finished:` / `case !fromCache:`）
+  均 KILLED。
+- **P3：drop 后「重新联网」子断言是空转断言。** 原本 recovery run 换了 URL 不同的服务器，身份比对
+  必然 miss，`lookups==1` 恒真；改为**同一 broken 服务器**再跑一轮并断言 lookup 计数 0→1，真正钉住
+  条目已被删除；healthy 服务器只用于断言成功记录。
+- **P3：base URL 归一化只测了函数体。** 补端到端用例 `TestTrailingSlashBaseURLHitsTheSameCacheEntry`：
+  记录以无尾斜杠写入、运行以尾斜杠读取，必须缓存命中零联网（mutant「使用裸 envValue」KILLED）。
+- **P3：`Input.Env` 的 nil 契约与 `state.ResolveDir` 不一致。** `ResolveDir(nil)` 会回落
+  `os.Getenv`，使缓存目录读到进程环境而 base URL 不读——同一身份两半来自不同来源。`releaseCheckStateDir`
+  对 nil env 显式替换为「全部为空」的解析器（`Input.Env` 注释同步说明），并用 `t.Setenv` 断言
+  nil env 不读进程环境（mutant 已 KILLED）。唯一生产调用方 CLI 恒传非 nil env，行为不变。
+- **P3：测试卫生。** 降级守卫测试的 `TOKENBOARD_CONFIG_DIR` 从「每次调用返回新 `t.TempDir()`」改为
+  循环外固定变量（否则缓存目录与 bin 探测目录可能不一致）；`releaseCheckStateDir` 注释订正 home
+  解析失败时实际落在相对 `.tokenboard/.tokenboard`（与 CLI 锁的同款怪癖，行为等价，仅措辞）。
+- **P3：规范文档补齐。** `docs/specs/go-client-spec.md` 的 6h 缓存句补上「成功收尾才记录、缓存命中
+  的失败删条目、成功不刷新时间戳」三条规则。
+- 验证：新增 4 项变异全部 KILLED；`go test ./internal/selfupdate/`、`go vet`、
+  `GOOS=windows go build/vet`、`notify.test.mjs` 全绿（文件累计 13 个测试函数）。
