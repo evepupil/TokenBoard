@@ -889,6 +889,13 @@ func postWithRetries(ctx context.Context, config Config, url string, body []byte
 		return parsed, nil
 	}
 	if lastErr != nil {
+		// A run that ended on a transport error still learned a floor from an earlier
+		// rate-limited attempt; dropping it would let the scheduled chain retry before
+		// the server asked. The message and unwrapping stay the transport error's, so
+		// transient classification is unchanged.
+		if resumeAfter > 0 {
+			return parsedResponse{}, &floorCarrier{err: lastErr, retryAfter: resumeAfter}
+		}
 		return parsedResponse{}, lastErr
 	}
 	return parsedResponse{}, errors.New("upload: retries exhausted")
@@ -989,11 +996,27 @@ type StatusError struct {
 
 func (e *StatusError) Error() string { return e.message }
 
-// ReadRetryAfter reports the server floor carried by a retryable-status failure.
+// floorCarrier attaches an earlier attempt's server floor to the transport error that
+// ended the run. It wraps rather than replaces: the message and the error chain stay
+// the transport error's.
+type floorCarrier struct {
+	err        error
+	retryAfter time.Duration
+}
+
+func (e *floorCarrier) Error() string { return e.err.Error() }
+func (e *floorCarrier) Unwrap() error { return e.err }
+
+// ReadRetryAfter reports the server floor carried by a retryable-status failure, or by
+// a transport failure that ended a run which saw one earlier.
 func ReadRetryAfter(err error) (time.Duration, bool) {
 	var status *StatusError
 	if errors.As(err, &status) && status.RetryAfter > 0 {
 		return status.RetryAfter, true
+	}
+	var carrier *floorCarrier
+	if errors.As(err, &carrier) && carrier.retryAfter > 0 {
+		return carrier.retryAfter, true
 	}
 	return 0, false
 }

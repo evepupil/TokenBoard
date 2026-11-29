@@ -188,6 +188,15 @@ attempts only lock contention, makes at most five attempts with a one-minute del
 continued lock contention, skips checkout upgrade, and stops immediately on a collector error.
 `status.mjs` exposes the retry phase and attempt count without printing local paths or error details.
 
+The collector records a rate-limited or overloaded server's own `Retry-After` floor in
+`upload-deferral.json` (shared by both clients, until one day out, cleared by a successful upload).
+The scheduled retry honours it: before each attempt it reads the floor and, when it is within five
+minutes, waits until that instant instead of the fixed delay; a longer floor ends the retry chain as
+`deferred` (`nextRetryAt` names the instant, exit 0) and the next natural trigger retries, with the
+snapshots still queued in the cursor. The collectors themselves never refuse to upload because of
+the file — each natural trigger still makes one attempt, so recovery is immediate once the window
+passes.
+
 `notify.cjs` coalesces pending work by source and starts at most one detached dispatcher while an
 existing dispatcher or cooldown trailing process is alive. The legacy signal file is used only when
 atomic queueing fails, and that failure remains visible. For verified append-only Claude Code and
@@ -238,7 +247,7 @@ Check local config and installed schedule metadata:
 node scripts/status.mjs
 ```
 
-The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. It must not print upload tokens, install claims, device identifiers, endpoints, or local paths.
+The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
 
 When the dual-run log exists it also reports a `shadowDualRun` block: the last 50 records condensed into per-outcome counts (`match`, `empty`, `diff`, `notInstalled`, `busy`, `error`), the span they cover, and `lastDiffAt`/`lastErrorAt` when present. It is the same window `shadow-dual-run.mjs --summary` prints, read through the harness's own summarizer, and it carries counts and timestamps only — record messages can hold client error text with local paths, which status never prints. The block is omitted when no comparison has run.
 

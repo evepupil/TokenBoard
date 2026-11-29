@@ -545,3 +545,40 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
 - 边界：hook 路径的上传失败不进调度链（collector 已记录 floor，但 hook 的 trailing retry
   由 coordinator 排期，本项未改 coordinator 的 hook 重试时序）；服务端只对 429 自动补默认
   窗口，配额类 5xx 的识别以 `Retry-After` 头为准，未引入错误码白名单。
+
+### 4.8 D5 审查修复与接受边界（2026-11-29，双 agent + codex 复核）
+
+- 修复：
+  - 0ms floor 两端对齐：`Retry-After: 0`（或已过去的 HTTP-date）不再写一条立即过期条目；
+    TS `attachUploadRetryAfter` 与 Go `ReadRetryAfter` 同口径忽略（此前 TS 会记录并打误导日志）。
+  - 混合失败保留 floor：先收到带 `Retry-After` 的 429、随后以传输错误收场时，两端都把已累积
+    floor 附到最终错误上（TS 在 symbol 上补充；Go 用 `floorCarrier` 包装并 `Unwrap`，消息与
+    错误链保持传输错误原样，`IsTransientNetworkError` 不受影响）——否则 fail 后不落 deferral，
+    调度链会早于服务端窗口重试。
+  - 读侧上限：skill 读入侧对 `resumeNotBefore` 超过 now+24h 视为不存在（写侧已有 1 天上限；
+    更远的只可能是回拨时钟或损坏/手改文件），并新增测试。
+  - `deferredByServer` 的同步退出码从 1 改为 0：与 skip 一致（OS 调度器不应对客户端无法
+    立即行动的等待记失败），状态文件仍记 `deferred` + `nextRetryAt`。
+  - `status.mjs` 的 `uploadDeferral` 只输出 `resumeNotBefore`，不带 `reason`（status 输出
+    永不携带错误文本的既有不变量，同 `readUploadBackoff` 不带 `lastErrorSummary`）。
+  - Windows CI：deferral 测试的 0600 断言按仓库既有约定在 Windows 跳过（Windows 合成 0666）；
+    同一类缺陷存在于 `internal/watermark/watermark_test.go`（ec5531ff 引入），单独一个
+    测试-only 提交修复，否则 windows-latest 的 `go test ./... -race` 必红。skill 测试中
+    拼接路径的断言改用 `normalizeMemoryPath`（`path.win32.join` 会输出反斜杠）。
+- 测试补强：Go 增加了"跨尝试取最早≥最晚（3/2/1 → 3s）"与"传输错误终局仍携带 floor"
+  用例；TS 增加 Go 无毫秒时间拼写读取、0 floor 不携带、传输终局携带用例。新增守卫变异核验：
+  TS 0 floor、TS 传输携带、Go 传输携带、读侧上限、deferred 退出码各删/反转后对应用例变红。
+- 接受边界（有意保留）：
+  - 采集端永不因 deferral 拒绝上传；下一次自然触发仍做一轮（≤3 次进程内尝试）。这防住了
+    「一条坏头部把机器卡死」，代价是服务端窗口内可能收到一次触发级尝试（非风暴）。
+  - per-source 链会回落到 `all` 键的 floor（`all` 只在其自身上传成功时清除）；反向不成立
+    （`all` 链不读 per-source 键）。陈旧 `all` floor 对其它来源链的延迟受 floor 时长与
+    24h 读侧上限约束，不丢数据。
+  - > 5 分钟的长 floor 直接交下一次自然触发；对纯定时用户可能推到下一轮（服务端 ingest
+    > 窗口 ≤60s，当前风险低）。
+  - 链顶部读 floor 不区分上一轮 75 的成因（锁竞争 + 未过期 floor 同时存在时按 deferral
+    处理）；窗口 ≤ floor，数据仍在 cursor。
+  - hook 路径的 trailing/failure-backoff 不消费 floor（coordinator 时序未改，§4.7 已声明）。
+  - systemd oneshot 单元未设 `TimeoutStartSec`（默认 90s），重试链在 Linux 上可能被 SIGTERM
+    打断（D5 之前 5×60s 已超出；D5 让首轮等待也计入）。状态停在 deferred/retrying，下一轮
+    自然触发恢复，不丢数据；作为独立跟进项补单元超时。

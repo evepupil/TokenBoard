@@ -786,10 +786,10 @@ test('status surfaces an active server retry floor and omits an absent one', () 
   const deferred = buildStatus({
     configPath: '/home/user/.tokenboard/config.json',
     config: base,
-    uploadDeferral: { all: { resumeNotBefore: '2026-11-29T10:05:00.000Z', reason: 'Upload failed with status 429' } }
+    uploadDeferral: { all: { resumeNotBefore: '2026-11-29T10:05:00.000Z' } }
   })
   assert.deepEqual(deferred.uploadDeferral, {
-    all: { resumeNotBefore: '2026-11-29T10:05:00.000Z', reason: 'Upload failed with status 429' }
+    all: { resumeNotBefore: '2026-11-29T10:05:00.000Z' }
   })
 })
 

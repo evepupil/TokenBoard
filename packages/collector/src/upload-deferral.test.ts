@@ -90,6 +90,22 @@ describe('upload deferral', () => {
     }
   })
 
+  test('reads the Go client spelling without milliseconds', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'upload-deferral-go-'))
+    try {
+      await writeFile(
+        join(stateDir, uploadDeferralFileName),
+        JSON.stringify({ version: 1, sources: { all: { resumeNotBefore: '2026-11-29T10:01:00Z', reason: '' } } })
+      )
+      expect(await loadUploadDeferral(stateDir)).toEqual({
+        version: 1,
+        sources: { all: { resumeNotBefore: '2026-11-29T10:01:00Z', reason: '' } }
+      })
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
   test('writes the shared file shape the Go client and skill scripts read', async () => {
     const stateDir = await mkdtemp(join(tmpdir(), 'upload-deferral-shape-'))
     try {

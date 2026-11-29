@@ -333,6 +333,32 @@ describe('uploadSnapshots resilience', () => {
     }
   })
 
+  test('does not carry a zero floor and keeps an earlier floor through transport failures', async () => {
+    const zeroFloor = async () => retryAfterResponse(429, '0')
+    const zero = await uploadSnapshots(config, [unchangedSnapshot], zeroFloor).catch((caught) => caught)
+    expect((zero as Error).message).toBe('Snapshot check failed with status 429')
+    expect(readUploadRetryAfter(zero)).toBeUndefined()
+  })
+
+  test('keeps the floor when a later attempt fails in transport', async () => {
+    vi.stubEnv('TOKENBOARD_FETCH_RETRY_DELAY_MS', '0')
+    const attempts = new Map<string, number>()
+    const fetcher = async (url: string) => {
+      const count = attempts.get(url) ?? 0
+      attempts.set(url, count + 1)
+      if (count === 0) return retryAfterResponse(429, '120')
+      throw new TypeError('fetch failed')
+    }
+
+    try {
+      const error = await uploadSnapshots(config, [unchangedSnapshot], fetcher).catch((caught) => caught)
+      expect((error as Error).message).toBe('fetch failed')
+      expect(readUploadRetryAfter(error)).toBe(120_000)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   test('does not carry a floor on non-retryable or non-rate-limit failures', async () => {
     const fetcher = async () =>
       ({

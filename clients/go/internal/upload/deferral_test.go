@@ -3,6 +3,7 @@ package upload
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -33,12 +34,16 @@ func TestRecordDeferralWritesTheSharedFileShape(t *testing.T) {
 	if string(raw) != want {
 		t.Errorf("file %s, want %s", raw, want)
 	}
-	info, err := os.Stat(filepath.Join(dir, deferralFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("mode %o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		// Windows synthesizes 0666 for any writable file, so the POSIX mode is not a
+		// meaningful assertion there.
+		info, err := os.Stat(filepath.Join(dir, deferralFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("mode %o", info.Mode().Perm())
+		}
 	}
 }
 

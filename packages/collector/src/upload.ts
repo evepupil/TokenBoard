@@ -121,7 +121,9 @@ export function readUploadWithheld(value: unknown): WithheldUploadSnapshot[] | u
 export const uploadRetryAfterSymbol = Symbol('tokenboard.uploadRetryAfter')
 
 export function attachUploadRetryAfter<T extends Error>(error: T, retryAfterMs: number | undefined): T {
-  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs < 0) return error
+  // A zero floor means "retry now" and has nothing to defer; the Go client reads it the
+  // same way, so neither side records a useless immediate-expiry entry.
+  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return error
   Object.defineProperty(error, uploadRetryAfterSymbol, {
     configurable: false,
     enumerable: false,
@@ -672,6 +674,11 @@ async function fetchWithRetries<T>(
       }
     }
   }
+  // A run that ended on a transport error still learned a floor from an earlier
+  // rate-limited attempt; dropping it would let the scheduled chain retry before the
+  // server asked. The message and type stay the transport error's — only the symbol is
+  // added, so transient classification is unchanged.
+  if (lastError instanceof Error) attachUploadRetryAfter(lastError, retryAfterFloorMs)
   throw lastError
 }
 

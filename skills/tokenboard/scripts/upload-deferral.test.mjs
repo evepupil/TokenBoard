@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 import {
   listServerDeferrals,
   maxServerDeferralWaitMs,
@@ -33,7 +34,10 @@ test('reads the floor recorded under the exact source', () => {
     remainingMs: 120_000,
     reason: '429'
   })
-  assert.deepEqual(calls, [`/state/${uploadDeferralFileName}`])
+  // Memory-path normalization keeps the assertion stable under path.win32 (`\state\...`),
+  // which is how CI's skill-windows job joins the same paths.
+  assert.equal(calls.length, 1)
+  assert.equal(normalizeMemoryPath(calls[0]), `/state/${uploadDeferralFileName}`)
 })
 
 test('falls back to the all-source record and keeps the later of the two', () => {
@@ -101,10 +105,25 @@ test('lists active floors for status and omits expired ones', () => {
     }
   })
   const listed = listServerDeferrals({ stateDir: '/state', now, readFile: readerFor(content).readFile })
-  assert.deepEqual(listed, { all: { resumeNotBefore: '2026-11-29T10:05:00.000Z', reason: 'rate limited' } })
+  // status never carries the recorded reason text (collector error text), only the instant.
+  assert.deepEqual(listed, { all: { resumeNotBefore: '2026-11-29T10:05:00.000Z' } })
   const empty = JSON.stringify({ version: 1, sources: { codex: { resumeNotBefore: '2026-11-29T09:00:00.000Z' } } })
   assert.equal(listServerDeferrals({ stateDir: '/state', now, readFile: readerFor(empty).readFile }), null)
   assert.equal(listServerDeferrals({ stateDir: '/state', now, readFile: readerFor(undefined).readFile }), null)
+})
+
+test('a floor beyond the read horizon is treated as absent', () => {
+  const content = JSON.stringify({
+    version: 1,
+    sources: { all: { resumeNotBefore: '2026-11-30T12:00:01.000Z', reason: 'clock skewed' } }
+  })
+  // 26 hours out: a collector writing itself would cap at one day; anything later is a
+  // corrupt file or a backwards clock, and must not disable the retry chain.
+  assert.equal(
+    readServerDeferral({ stateDir: '/state', source: 'all', now, readFile: readerFor(content).readFile }),
+    null
+  )
+  assert.equal(listServerDeferrals({ stateDir: '/state', now, readFile: readerFor(content).readFile }), null)
 })
 
 test('the chain wait cap is a documented constant', () => {

@@ -308,9 +308,10 @@ export async function runSyncInvocation({
   const skipped = result.skipped === true
   const deferredByServer = result.deferredByServer === true
   const status = skipped || deferredByServer ? 'deferred' : result.exhausted || exitCode !== 0 ? 'failed' : 'success'
-  // A server-deferred run is like a skip: the chain handed the work off and nothing was
-  // uploaded, so it reports a (deferred) failure without leaking the internal code.
-  const recordedExitCode = result.exhausted || deferredByServer ? 1 : exitCode
+  // A server-deferred run is like a skip: the chain handed the retry to the next natural
+  // trigger and nothing was uploaded, so it exits 0 — the OS scheduler must not record a
+  // failure the user cannot act on — while the state file still says `deferred`.
+  const recordedExitCode = result.exhausted ? 1 : deferredByServer ? 0 : exitCode
   const recordedError =
     result.error ??
     (result.exhausted && exitCode === transientSyncExitCode

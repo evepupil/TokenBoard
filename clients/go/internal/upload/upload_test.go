@@ -228,6 +228,65 @@ func TestReadRetryAfterIgnoresNonRetryableFailures(t *testing.T) {
 	}
 }
 
+func TestRetryFloorKeepsTheLatestAcrossAttempts(t *testing.T) {
+	headers := []string{"3", "2", "1"}
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		index := int(attempts.Add(1)) - 1
+		w.Header().Set("Retry-After", headers[min(index, len(headers)-1)])
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 429 failure")
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != 3*time.Second {
+		t.Fatalf("retry-after %v ok=%v, want the latest 3s floor", retryAfter, ok)
+	}
+}
+
+func TestRetryFloorSurvivesATransportFailureThatEndsTheRun(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		// A dropped connection: the transport error that ends the run.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.RetryDelayMs = 1
+	_, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a transport failure")
+	}
+	if strings.Contains(err.Error(), "429") {
+		t.Fatalf("the terminal error must stay the transport error's: %v", err)
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != time.Second {
+		t.Fatalf("retry-after %v ok=%v, want the earlier 1s floor", retryAfter, ok)
+	}
+}
+
 func TestRetryAfterFloorCapsAbsurdValuesAndReadsBothFormats(t *testing.T) {
 	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 	response := func(header string, status int) *http.Response {

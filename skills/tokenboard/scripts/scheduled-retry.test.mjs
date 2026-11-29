@@ -1063,7 +1063,9 @@ test('sync invocation records a server-deferred retry as deferred without the in
     writeState: (state) => states.push(state)
   })
 
-  assert.equal(exitCode, 1)
+  // Like a skip: deferred, exit 0 — the OS scheduler must not log a failure for a wait
+  // the client cannot act on; the state file carries the reason instead.
+  assert.equal(exitCode, 0)
   assert.equal(states[0].status, 'running')
   assert.equal(states[1].status, 'deferred')
   assert.equal('exitCode' in states[1], false)

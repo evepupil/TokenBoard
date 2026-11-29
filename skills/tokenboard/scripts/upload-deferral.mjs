@@ -16,6 +16,10 @@ export const uploadDeferralFileName = 'upload-deferral.json'
 // Longest server floor the retry chain will sleep out itself. Past this the chain leaves
 // the retry to the next natural trigger instead of holding the scheduled-sync process.
 export const maxServerDeferralWaitMs = 5 * 60_000
+// Read-side horizon. The collectors cap what they write at one day; a later instant can
+// only come from a clock that moved backwards or a hand-edited/corrupt file, and treating
+// it as a floor would disable the retry chain's in-chain retries for that long.
+export const maxServerDeferralHorizonMs = 24 * 60 * 60 * 1000
 
 // readServerDeferral reports the active floor for a source, or null when there is none.
 // The scheduled retry chain runs for one source; a run that failed under `all` records its
@@ -31,6 +35,7 @@ export function readServerDeferral({ stateDir, source, now = Date.now, readFile 
     if (!entry) continue
     const at = Date.parse(entry.resumeNotBefore)
     if (!Number.isFinite(at) || at <= now()) continue
+    if (at - now() > maxServerDeferralHorizonMs) continue
     if (latest === null || at > latest.at) {
       latest = { at, resumeNotBefore: new Date(at).toISOString(), reason: entry.reason }
     }
@@ -50,8 +55,11 @@ export function listServerDeferrals({ stateDir, now = Date.now, readFile = defau
   if (!sources) return null
   const active = {}
   for (const [source, entry] of Object.entries(sources)) {
-    if (Date.parse(entry.resumeNotBefore) <= now()) continue
-    active[source] = { resumeNotBefore: entry.resumeNotBefore, reason: entry.reason }
+    const at = Date.parse(entry.resumeNotBefore)
+    if (at <= now() || at - now() > maxServerDeferralHorizonMs) continue
+    // No `reason`: it is collector error text, and status output never carries error
+    // text (SKILL.md) — the same rule readUploadBackoff follows with lastErrorSummary.
+    active[source] = { resumeNotBefore: entry.resumeNotBefore }
   }
   return Object.keys(active).length > 0 ? active : null
 }

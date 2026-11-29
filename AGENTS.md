@@ -208,7 +208,7 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 - **上传端点强制 https**，loopback（`localhost`/`127.0.0.1`/`::1`）例外（TS `endpoint.ts`，Go `cli/endpoint.go`）。上传请求一律 `redirect: 'manual'` / `CheckRedirect`（Go 同 host 异 port 会带 Authorization 转发）。
 - **上传前过滤 usageDate 越界行**（usage-core `uploadIsoDateIssue`，Go `contract.UploadIsoDateIssue`）。服务端对整批 fail-closed，一行坏日期会把同批最多 200 行全堵死并触发 24h 上传暂停。
 - **cursor 确认集 = 已送达行 ∪ 永久不可上传行**（TS `cli.ts` 的 `ackSnapshots`，Go `cli.go` 的 `acknowledgeUploadCursors`）。`invalid`/`before-history-window` 的日期永远不会变成可上传，确认掉以免每轮重扫并重复告警；`too-far-future` 必须保留 pending 以便时钟追上后重试。Codex 文件级确认无法辨识被丢行来自哪个文件，因此本轮出现 `too-far-future` 时跳过整文件确认、退回按组确认（组规则不会过度确认）。改 ack 逻辑必须两侧同步并跑 `clients/go` 与 `packages/collector` 的 ack 测试。
-- **上传延后文件是共享协议**：`upload-deferral.json` 由 TS collector（`upload-deferral.ts`）与 Go 客户端（`internal/upload/deferral.go`）写、由 skill 的 `upload-deferral.mjs` 读（调度器与 `status.mjs`）。服务端 `Retry-After`（含 429 的 60s 默认窗口）的未截断 floor 记在这里，调度器据此避免按固定 60s 空转重采；上传成功即清除。改结构必须三处同时改。
+- **上传延后文件是共享协议**：`upload-deferral.json` 由 TS collector（`upload-deferral.ts`）与 Go 客户端（`internal/upload/deferral.go`）写、由 skill 的 `upload-deferral.mjs` 读（调度器与 `status.mjs`）。服务端 `Retry-After`（含 429 的 60s 默认窗口）按"不截到进程内 5s"的口径记录在这里（上限 1 天），调度器据此避免按固定 60s 空转重采；上传成功即清除。改结构必须三处同时改。
 - **cursor 条目在「所有根都解析成功且未见于本次扫描」时回收**（TS `preserveMissingCursorEntries` 的 `allRootsResolved`，Go 同名参数）。pending 条目永不回收；根解析失败时全部保留。
 - **ccusage 折叠语义是双向后缀剥离**，比 `foldToBaseModelId` 宽得多；两端实现必须保持同序同次数（见 `docs/model-pricing.md` 的「Known limitation」一节）。
 
