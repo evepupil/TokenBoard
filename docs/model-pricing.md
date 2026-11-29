@@ -205,7 +205,17 @@ The catalogue cache is `TOKENBOARD_STATE_DIR/model-pricing-cache.json`, is writt
 has a 24-hour TTL. A regular or manual sync refreshes an expired cache with ETag support. Hook mode
 does not make network requests: it uses a fresh or stale last-successful cache, then the bundled
 static config. A failed refresh never blocks token collection. Diagnostics identify the selected
-source and refresh failure. A model with no TokenBoard override is not by itself a problem —
+source and refresh failure.
+
+The Go client records a failed refresh in `TOKENBOARD_STATE_DIR/model-pricing-refresh.json` and skips
+the next network attempt for ten minutes (`internal/pricing/RefreshFailureBackoff`): the cache file
+only records successes, so without the marker one failing endpoint is re-fetched by the second
+provider prepare in the same run (Claude Code and Codex are the only network-capable sources) and
+again by every later run that day. A successful refresh clears the marker; a malformed marker, one
+for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The file
+is Go-only state — the TypeScript collector keeps its behaviour, and both clients still share the
+cache file. The two clients therefore print a different number of "refresh failed" lines during an
+outage; the resolved catalogue is identical. A model with no TokenBoard override is not by itself a problem —
 `ccusage` prices it from its own builtin catalogue — so the warning is emitted only for a model
 that came back with real usage and zero cost, which is what an unpriced model actually looks like.
 

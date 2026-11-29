@@ -582,3 +582,28 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   - systemd oneshot 单元未设 `TimeoutStartSec`（默认 90s），重试链在 Linux 上可能被 SIGTERM
     打断（D5 之前 5×60s 已超出；D5 让首轮等待也计入）。状态停在 deferred/retrying，下一轮
     自然触发恢复，不丢数据；作为独立跟进项补单元超时。
+
+### 4.9 批次 D · D2：Go 定价 Prepare 的失败短退避（2026-11-29）
+
+- 问题：动态定价联网路径只有 Claude Code 与 Codex 两个来源（工具族 Prepare 不传 Endpoint）。
+  成功路径由 24h 缓存文件天然同轮共享——首个 Prepare 写缓存，后续读到新鲜缓存不再联网；
+  但**失败路径**不写缓存，于是同一轮第二个来源、以及当天随后的每轮同步（每次最多 100 页
+  分页、单请求 20s 超时）都会重打失败的端点。
+- 方案（Go only，`clients/go/internal/pricing/catalogue.go`）：刷新失败写
+  `model-pricing-refresh.json`（`{version,endpointOrigin,failedAt}`，0600 原子写）；过期缓存的
+  联网前先读它，同 origin 且 `failedAt` 在 10 分钟（`RefreshFailureBackoff`）内则直接落
+  缓存/静态回退并打印 "refresh failed recently; not retrying for another …"；成功刷新删除标记
+  （删除失败只报一行）。损坏标记、异 origin 标记、`elapsed < 0`（时钟回拨）一律视为无标记，
+  即退回原行为。hook 模式离线，不读写标记。
+- 为什么不在进程内缓存 Catalogue：成功路径已由缓存文件共享结果；失败路径两条 Prepare 顺序
+  执行，第一条写标记后第二条即命中——文件标记同时覆盖"同轮共享"与"跨轮退避"，不需要再引入
+  进程级全局状态（会与测试的同进程多 stateDir 相互干扰）。
+- 有意分歧：TS collector 不实现该标记（按计划 D2 只列 Go；TS 退役在途）。共享的
+  `model-pricing-cache.json` 不变，两端解析出的目录完全一致，只是中断期间的 "refresh failed"
+  诊断行数不同；`docs/model-pricing.md` 已记录。
+- 验证：新增 6 个用例（失败写标记并跳过下一次联网、窗口过后重试并清标记、成功清除既有标记、
+  异 origin 忽略、损坏标记忽略并被覆写、hook 模式不写标记）；变异 5 项（跳过判断、写标记、
+  成功清除、origin 比对、损坏容错）全部按预期变红；`go vet`、`GOOS=windows` build/vet、
+  Go 全测试套件绿。
+- 边界：标记只抑制"过期缓存的刷新"，新鲜缓存路径本就不联网；窗口期内端点恢复最多被推迟
+  10 分钟（下一次自然触发即可刷新）；标记按 origin 区分，切换服务器不受旧标记影响。
