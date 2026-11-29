@@ -232,8 +232,11 @@ func TestRunDoesNotDowngradeWhenTheFeedPointsBelowTheInstalledVersion(t *testing
 		Arch:       "arm64",
 		HTTPClient: server.Client(),
 		Env: func(key string) string {
-			if key == "TOKENBOARD_RELEASE_BASE_URL" {
+			switch key {
+			case "TOKENBOARD_RELEASE_BASE_URL":
 				return server.URL
+			case "TOKENBOARD_CONFIG_DIR":
+				return t.TempDir()
 			}
 			return ""
 		},

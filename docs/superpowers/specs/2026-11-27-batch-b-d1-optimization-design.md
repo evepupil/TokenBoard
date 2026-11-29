@@ -639,9 +639,41 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   既不读也不写缓存——缓存一次 pinned 选择会把下一次无 pin 的运行冻在那个一次性选择上。
 - stateDir 取 `TOKENBOARD_STATE_DIR || TOKENBOARD_CONFIG_DIR || ~/.tokenboard`（镜像
   `state.ResolveDir`，与 self-update 锁同目录）。
-- 验证：新增 6 个用例（窗口内命中缓存零联网、过期/未来/异 feed/异 repo/空 tag 各回落联网、
-  pin 绕过缓存、失败不缓存、损坏缓存回落）；变异 5 项（TTL、读缓存、pin 绕过、身份比对、写缓存）
-  全部按预期变红；`go vet`、`GOOS=windows` build/vet、Go 全量测试绿。
+- 验证：新增 5 个测试函数/9 个场景（窗口内命中缓存零联网、过期/未来/异 feed/异 repo/空 tag
+  各回落联网、pin 绕过缓存、失败不缓存、损坏缓存回落）；变异 5 项（TTL、读缓存、pin 绕过、
+  身份比对、写缓存）全部按预期变红；`go vet`、`GOOS=windows` build/vet、Go 全量测试绿。
 - 边界：缓存只省"是否已到最新"的查询，新版本发布后最迟 6 小时被发现（定时同步的下一轮）；
   `dev` 未打戳构建不参与等值判断，行为与缓存前一致（仍会尝试下载）；skill 的首次安装
   （install-collector 解析一次 latest）不经此缓存。
+
+### 4.12 批次 D · D3 审查修复（2026-11-29）
+
+第一轮双轨审查（agent + codex）对 9d8c7473 报出 1 个 P2 与若干 P3，修复如下：
+
+- **P2（codex）：解析成功即写缓存在下载/校验/验证失败时也被固定。** 原实现只要 `/releases/latest`
+  解析出 tag 就立刻落盘，随后 tarball 下载、checksum、探针任何一步失败，下次运行仍会在 6h 窗口内
+  命中那个 tag，于是被撤包（yanked）或损坏的发布会导致"每轮都失败、直到 TTL 过期"，而发布源其实
+  早已前进。改为 **success-conditional 记录 + 失败失效**：`resolveAssets` 不再写缓存，只回报 tag
+  是否来自缓存；`Run` 注册 deferred finalizer——pin 的调用不读写缓存；只有在"已是最新（no-op）"、
+  "降级守卫"、"更新完成"三个收尾点（`finished = true`）且本轮是联网解析时才写缓存；任何未收尾的
+  失败，若 tag 来自缓存则删除该条目（删除失败只报一行诊断）。来自缓存的成功收尾不刷新
+  `checkedAt`，否则 TTL 会随每轮 no-op 无限滑动、新版本永远发现不了。缓存身份的解析收进
+  `releaseCheck`（stateDir/repo/baseURL/now），lookup、record、drop 共用一份计算。
+- **P3：stateDir 复制 `state.ResolveDir` 逻辑。** 改为直接委托 `state.ResolveDir(env, home)`
+  （home 从 `os.UserHomeDir`，失败回落 `.tokenboard`，与 CLI 的 self-update 锁完全一致）。
+- **P3：缓存临时文件在 `WriteFile` 失败时未清理。** 补 `os.Remove(tmp)`（rename 失败分支本已清理）。
+- **P3：测试写真实 home。** `TestRunDoesNotDowngradeWhenTheFeedPointsBelowTheInstalledVersion` 的
+  Env 缺 `TOKENBOARD_CONFIG_DIR`，加了缓存后会把 `~/.tokenboard/self-update-check.json` 写到真实
+  主目录（实测已复现并删除该污染文件）；测试已改为 `t.TempDir()`。其余直接调 `Run` 的用例都在
+  platform/repo 校验前返回或已带 CONFIG_DIR。
+- **P3：失败诊断会顶掉 notify 的终端行。** `notify.mjs` 的 `expectedDiagnosticPrefixes` 新增
+  `/^TokenBoard release check could not be (?:recorded|discarded) \(/`，并挂进既有
+  "pre-collect warnings never own the terminal failure line" 用例。
+- **新增测试**：缓存命中但安装失败（checksum 错）→ 条目被删、下一轮重新联网并成功记录；pin 不写
+  缓存（既有条目逐字节不变、无条目时不产生）；降级守卫照常记录；TTL 精确边界（TTL-1ns 有效、
+  正好 TTL 失效）；`effectiveReleaseBaseURL` 归一化；`releaseCheckStateDir` 的 STATE_DIR >
+  CONFIG_DIR > home 优先级。共 11 个测试函数。
+- 验证：变异 7 项全部 KILLED（记录写缓存、失败删除、TTL 边界、pin 分支、降级守卫 `finished`、
+  ResolveDir 委托、base URL 归一化；`bash -O pipefail` 取退出码）；`go vet ./...`、
+  `GOOS=windows go build/vet`、`go test ./internal/selfupdate/` 与 `notify.test.mjs` 全绿。
+- 顺带：删除 9d8c7473 在 `pruneBackups` 上留下的重复注释块（两段 doc comment 叠加）。

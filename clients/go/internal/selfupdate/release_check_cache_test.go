@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/release"
 )
 
 // The release feed's `/releases/latest` is resolved on every self-update, and a
@@ -242,5 +244,186 @@ func TestMalformedLookupCacheIsIgnored(t *testing.T) {
 	}
 	if lookups.Load() != 1 {
 		t.Fatalf("lookups = %d, want the garbage cache to fall through to the feed", lookups.Load())
+	}
+}
+
+// A cached lookup is only worth keeping while the release it names still
+// installs. A release yanked (or a download that keeps failing its checksum)
+// inside the six-hour window must cost one failed run, not every run until the
+// TTL lapses.
+func TestCachedLookupIsDroppedWhenTheInstallFails(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("0.0.1")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+	configDir := t.TempDir()
+
+	broken := fakeRelease{
+		tag: "v1.2.3", platform: "darwin_arm64",
+		tarball:     buildTarball(t, "tokenboard", stubBinary("1.2.3")),
+		badChecksum: true,
+	}
+	brokenServer := broken.server(t)
+	writeLookupCache(t, configDir, map[string]any{
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": brokenServer.URL,
+		"tag": "v1.2.3", "checkedAt": time.Now().UTC().Format(time.RFC3339),
+	})
+	if _, err := runAgainstWithConfigDir(t, brokenServer, target, "", configDir); err == nil {
+		t.Fatal("want the checksum failure")
+	}
+	if _, err := os.Stat(filepath.Join(configDir, releaseCheckFileName)); !os.IsNotExist(err) {
+		t.Fatalf("the lookup that named a broken install survived: %v", err)
+	}
+
+	// The next run must ask the feed again rather than reuse the dropped entry.
+	healthy := fakeRelease{tag: "v1.2.3", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3"))}
+	lookups := &atomic.Int32{}
+	healthy.lookups = lookups
+	healthyServer := healthy.server(t)
+	if _, err := runAgainstWithConfigDir(t, healthyServer, target, "", configDir); err != nil {
+		t.Fatalf("recovery run: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups on the recovery run = %d, want 1", lookups.Load())
+	}
+	raw, err := os.ReadFile(filepath.Join(configDir, releaseCheckFileName))
+	if err != nil {
+		t.Fatalf("the successful run did not record its lookup: %v", err)
+	}
+	var record releaseCheckRecord
+	if json.Unmarshal(raw, &record) != nil || record.Tag != "v1.2.3" || record.BaseURL != healthyServer.URL {
+		t.Fatalf("recorded lookup %s", raw)
+	}
+}
+
+// A pinned tag writes nothing: caching an operator's one-off choice would pin
+// the machine's next unpinned run to it.
+func TestPinnedRunNeverWritesTheLookupCache(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("1.2.3"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("1.2.3")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	fake := fakeRelease{tag: "v1.2.3", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3"))}
+	server := fake.server(t)
+
+	// An existing cache from an earlier unpinned run must be left byte-for-byte
+	// alone — neither refreshed nor dropped.
+	seeded := t.TempDir()
+	writeLookupCache(t, seeded, map[string]any{
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": server.URL,
+		"tag": "v9.9.9", "checkedAt": "2026-11-29T09:00:00Z",
+	})
+	before, err := os.ReadFile(filepath.Join(seeded, releaseCheckFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runAgainstWithConfigDir(t, server, target, "v1.2.3", seeded); err != nil {
+		t.Fatalf("pinned run: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(seeded, releaseCheckFileName))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("the pinned run rewrote the cache: %s (err %v)", after, err)
+	}
+
+	// And with no cache at all, a pinned run still leaves none behind.
+	empty := t.TempDir()
+	if _, err := runAgainstWithConfigDir(t, server, target, "v1.2.3", empty); err != nil {
+		t.Fatalf("pinned run without a cache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(empty, releaseCheckFileName)); !os.IsNotExist(err) {
+		t.Fatalf("the pinned run wrote a cache: %v", err)
+	}
+}
+
+func TestReadReleaseCheckTtlBoundary(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	if err := writeReleaseCheck(dir, "evepupil/TokenBoard", release.DefaultBaseURL, "v1.2.3", now); err != nil {
+		t.Fatal(err)
+	}
+	if tag, ok := readReleaseCheck(dir, "evepupil/TokenBoard", release.DefaultBaseURL, now); !ok || tag != "v1.2.3" {
+		t.Fatalf("a fresh record did not read back: %q %v", tag, ok)
+	}
+	if _, ok := readReleaseCheck(dir, "evepupil/TokenBoard", release.DefaultBaseURL, now.Add(releaseCheckTTL-time.Nanosecond)); !ok {
+		t.Fatal("a record one nanosecond inside the TTL was rejected")
+	}
+	if _, ok := readReleaseCheck(dir, "evepupil/TokenBoard", release.DefaultBaseURL, now.Add(releaseCheckTTL)); ok {
+		t.Fatal("a record exactly at the TTL was accepted")
+	}
+}
+
+func TestEffectiveReleaseBaseURL(t *testing.T) {
+	cases := map[string]string{
+		"":                          release.DefaultBaseURL,
+		"   ":                       release.DefaultBaseURL,
+		"https://mirror.example":    "https://mirror.example",
+		" https://mirror.example/ ": "https://mirror.example",
+	}
+	for input, want := range cases {
+		if got := effectiveReleaseBaseURL(input); got != want {
+			t.Fatalf("effectiveReleaseBaseURL(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestReleaseCheckStateDirPrefersTheSameDirectoryAsTheLock(t *testing.T) {
+	env := func(values map[string]string) func(string) string {
+		return func(key string) string { return values[key] }
+	}
+	if got := releaseCheckStateDir(env(map[string]string{
+		"TOKENBOARD_STATE_DIR":  "/state",
+		"TOKENBOARD_CONFIG_DIR": "/config",
+	})); got != "/state" {
+		t.Fatalf("STATE_DIR lost to CONFIG_DIR: %q", got)
+	}
+	if got := releaseCheckStateDir(env(map[string]string{"TOKENBOARD_CONFIG_DIR": "/config"})); got != "/config" {
+		t.Fatalf("CONFIG_DIR not used: %q", got)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory to compare against")
+	}
+	if got := releaseCheckStateDir(env(nil)); got != filepath.Join(home, ".tokenboard") {
+		t.Fatalf("home fallback = %q", got)
+	}
+}
+
+// The downgrade guard is a finished run: the feed resolved its latest tag, and
+// the decision not to install it leaves that lookup just as valid as a no-op.
+func TestDowngradeGuardRecordsTheLookup(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("2.0.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("2.0.0")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	fake := fakeRelease{tag: "v1.9.0", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.9.0"))}
+	lookups := &atomic.Int32{}
+	fake.lookups = lookups
+	server := fake.server(t)
+	configDir := t.TempDir()
+	result, err := runAgainstWithConfigDir(t, server, target, "", configDir)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Updated {
+		t.Fatal("a downgrade was installed")
+	}
+	raw, err := os.ReadFile(filepath.Join(configDir, releaseCheckFileName))
+	if err != nil {
+		t.Fatalf("the downgrade guard did not record the lookup: %v", err)
+	}
+	var record releaseCheckRecord
+	if json.Unmarshal(raw, &record) != nil || record.Tag != "v1.9.0" {
+		t.Fatalf("recorded lookup %s", raw)
 	}
 }

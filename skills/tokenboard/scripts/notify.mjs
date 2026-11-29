@@ -647,6 +647,9 @@ const expectedDiagnosticPrefixes = [
   /^TokenBoard model pricing[: ]/,
   /^TokenBoard client version (?:not recorded: |\d)/,
   /^TokenBoard (?:self-update|upgrade|binary recovery) skipped: /,
+  // The lookup cache is an optimisation: failing to write or evict it never fails the update,
+  // and the line must not displace a real failure in the terminal slot.
+  /^TokenBoard release check could not be (?:recorded|discarded) \(/,
   // A per-run cloner notice, not a failure: the Codex scope still copies the file it needs.
   // On 2026-11-24 it took the terminal slot and reported a run that had actually failed with a
   // TLS handshake timeout as "copy-on-write clone is unavailable".
