@@ -731,19 +731,25 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   且可短期超限，所以它们保留 D1 的精确全局计数（这些端点低频，D1 成本可忽略；路由层经
   `enforceRequestRateLimit` 同入口，由策略 id 决定后端）。注意 `devicePair` 与
   `modelPricingSyncInvalidIp` 本身是**未鉴权**流量：它们留在 D1 精确计数，强度不低于改造前。
-- 回落：binding 缺失（测试、`wrangler dev` 之外的旧配置部署、私有 CF 未更新）时回落到原 D1
-  计数，行为不变、绝不变成无上限。本地 `vite dev` 读 `wrangler.jsonc`，miniflare 会模拟 binding，
-  所以 dev 走边缘路径，与生产一致。
+- 回落：binding 缺失（测试、旧配置部署、私有 CF 未更新）时回落到原 D1 计数，行为不变、绝不
+  变成无上限。本地 `vite dev` 用 `app/lib/local-dev-adapter.ts` 的 node:sqlite 适配器构造 env，
+  不提供任何 `RATE_LIMIT_*`，所以本地 dev 恒定走 D1 回落——与「未配置 binding」的生产部署行为
+  一致，且 dev 的响应头/429 形状由同一个 `enforceRequestRateLimit` 产出（单测覆盖两条路径）。
+  binding 调用抛错时不回落（公开读直接 5xx）：异常回落会把部署故障伪装成"多花一点 D1"，
+  fail-closed 让问题可见。
 - 语义变化（有意接受，针对匿名读与 IP 盾）：先前是全局精确计数；现在是**每 location、近似**
   计数。这些上限的目的是限制"单个 location 能把多少请求打进 D1"，边缘计数与成本模型更贴合；
   分布式滥用维度依赖 Cloudflare WAF/L7（本仓库不可验证），token/用户级写入上限因此不迁移。
-- 守卫：单测从导出的 `edgeRateLimitedPolicyIds`/`edgeRateLimiterBindings` 推导期望——每个边缘
+- 守卫：单测从导出的 `edgeRateLimitedPolicyIds`/`edgeRateLimiterBindings` 推导期望，并**逐字钉住**
+  边缘集合的 7 个 id（集合自身不能是期望的唯一来源，否则删 id 会静默回 D1）——每个边缘
   策略必须解析到其 (limit, window) 命名的 binding，非边缘策略即使 binding 存在也不得解析到；
   键必须是对 subject 值的 sha256；回落必须真的在 `api_rate_limits` 落一次计数（而不是
   "返回成功但不计数"）；并解析 `wrangler.jsonc`、生产模板与（本机存在时）私有部署配置，断言
   binding 集合、limit、period、`namespace_id` 唯一性与映射逐项一致。本仓库 CI 不跑 web 测试，
-  所以同一组断言在**部署前**由 `scripts/check-production-config.mjs` 再执行一遍（缺 binding、
-  limit 漂移、多余 binding 都会让 `pnpm run deploy` fail-fast），而不是声称 CI 会红。
+  所以其中的绑定集合断言在**部署前**由 `scripts/check-production-config.mjs` 再执行一遍
+  （缺 binding、limit/period 漂移、多余 binding、重复 `namespace_id`、非法 namespace 都会让
+  `pnpm run deploy` fail-fast）；策略→后端的映射只能由单测守护——部署检查看不到代码里的集合。
+  注意运行时无法校验 binding 的 limit（binding 只暴露 `limit()`），所以 drift 防线只有这两道。
 - 验证：web 全量 137 文件 1229 测试、`tsc --noEmit` 绿；变异（去掉回落、回落成假成功、忽略
   binding、映射指向错 binding、Retry-After 窗口、键 hash 错值、配置 limit 漂移、删除 binding）
   全部 KILLED。
@@ -753,6 +759,10 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   一致（并行突发可暂超发后收敛，窗口滚动即重置）。40 次无效凭据 POST
   `/api/v1/model-pricing/sync` → 恰好 30×401 后 10×429（D1 精确的 15 分钟 invalid-IP shield）。
   审查收敛后的窄口径（两个 binding）部署与复测记录见 §4.15。
+- 运维注意：`namespace_id` 在 Cloudflare 账户内唯一；同一账户部署第二份本仓库（staging 等）必须
+  换 namespace id，否则同 key 的计数会在两份 Worker 间共享。陈旧的 gitignored 私有配置
+  （如 `wrangler.production.private.jsonc`）没有 `ratelimits`，现在会在部署前检查处被拒绝
+  ——这是有意的 fail-fast，补两行 binding 即可。
 - 已知未覆盖：Chaosyn 生产未部署本侧，生产生效需上游发布流水线；`rowsRead` 曲线的下降幅度需
   D1 Observability 权限，本侧未观测。
 
@@ -764,7 +774,7 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   `notificationsForm` 是防滥用闸门而非成本闸门；按 location 近似会稀释成"每 colo × 多 colo"
   且可短时超限。改为只迁匿名成本上限（五个公开读 + 两个 IP 盾），上述三个回到 D1 精确计数；
   绑定集合同步收窄为 `RATE_LIMIT_120`/`RATE_LIMIT_300`（`RATE_LIMIT_60`/`RATE_LIMIT_240`
-  删除，含本地私有部署配置）。全部 12 个路由（含 15 分钟与写入策略）改走
+  删除，含本地私有部署配置）。全部 14 个路由模块与 `server.ts` 入口（含 15 分钟与写入策略）改走
   `enforceRequestRateLimit` 单一入口，由策略 id 选择后端——文档里的"唯一入口"因此成立。
 - **P2：守卫没钉住关键属性。** ①配置守卫只断言"能解析到某个 binding"，映射指向错 binding
   （如 120 跑 300）仍绿 → 改为从导出的映射推导（期望 binding 名 = 映射值、配置 limit = 策略

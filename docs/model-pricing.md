@@ -112,8 +112,10 @@ routes sit behind the same 120-request-per-minute IP ceiling, counted by a Worke
 binding (`RATE_LIMIT_120`): the count is per Cloudflare location and approximate, which is what
 the ceiling is for — bounding the D1 reads one location can be driven to make. A refused request
 is HTTP 429 with `Retry-After: 60` (the binding reports no reset instant, so the whole window is
-advertised, matching the collector's bare-429 assumption). Deployments without the binding, and
-every 15-minute-window policy, keep the exact `api_rate_limits` D1 counter.
+advertised, matching the collector's bare-429 assumption). Deployments without the binding keep
+the exact `api_rate_limits` D1 counter, and so do every 15-minute-window policy and the write-side
+ceilings (per-upload-token ingest and ingest check, the per-user notifications form) — those are
+abuse guards whose exact, global counts matter more than the D1 round trips they cost.
 An invalid, expired, or filter-mismatched cursor or limit returns HTTP 400 with an explicit API
 error; discard that cursor and restart from the first page. Keep the same `provider`,
 `includeInactive`, and active generation (implicitly carried by the cursor) when following a

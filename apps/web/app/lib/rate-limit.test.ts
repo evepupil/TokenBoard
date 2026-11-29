@@ -279,14 +279,6 @@ describe('edge rate limiter', () => {
     maxRequests: 300,
     windowSeconds: 60
   }
-  // A 60-second ceiling that is NOT in edgeRateLimitedPolicyIds: the token-scoped write
-  // ceilings are first-line abuse guards, not cost ceilings, and must keep the exact D1 count.
-  const d1Write: RateLimitPolicy = {
-    id: 'notifications-form',
-    maxRequests: 2,
-    windowSeconds: 60
-  }
-
   function fakeLimiter(success: boolean) {
     const calls: string[] = []
     return {
@@ -348,16 +340,19 @@ describe('edge rate limiter', () => {
     try {
       const db = createRateLimitDb(tempDirs)
       const limiter = fakeLimiter(true)
-      // Even a binding for this (limit, window) pair must not be consulted: the policy id is
-      // what excludes it.
+      // The real ingest policy shares its (120, 60) pair with the read ceilings, so a binding
+      // for it exists — only the policy id may keep it on the D1 counter. Removing that gate
+      // would call the limiter here and skip the row below.
       const env = { DB: db, RATE_LIMIT_120: limiter } as never
-      const now = new Date('2026-11-29T10:00:00.000Z')
-      await expect(enforceRequestRateLimit(env, { policy: d1Write, subject: { kind: 'user', value: 'u1' }, now })).resolves.toBeDefined()
-      await expect(enforceRequestRateLimit(env, { policy: d1Write, subject: { kind: 'user', value: 'u1' }, now })).resolves.toBeDefined()
       await expect(
-        enforceRequestRateLimit(env, { policy: d1Write, subject: { kind: 'user', value: 'u1' }, now })
-      ).rejects.toMatchObject({ code: 'RATE_LIMITED', status: 429 })
+        enforceRequestRateLimit(env, { policy: writeRateLimitPolicies.ingest, subject: { kind: 'upload-token', value: 'hash' } })
+      ).resolves.toBeDefined()
       expect(limiter.calls).toHaveLength(0)
+      const row = await db
+        .prepare('SELECT count FROM api_rate_limits WHERE key LIKE ?')
+        .bind('rl:v1:ingest:upload-token:%')
+        .first<{ count: number }>()
+      expect(Number(row?.count)).toBe(1)
     } finally {
       for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     }
@@ -384,6 +379,24 @@ describe('edge rate limiter', () => {
     }
   })
 
+  test('a binding that throws fails the request instead of silently returning to D1', async () => {
+    // Falling back on an error would hide a broken deployment behind pre-migration costs;
+    // the failure has to be loud.
+    await expect(
+      enforceRequestRateLimit(
+        {
+          DB: unusableDb(),
+          RATE_LIMIT_120: {
+            limit: async () => {
+              throw new Error('binding exploded')
+            }
+          }
+        },
+        { policy: edgeRead, subject: { kind: 'ip', value: '203.0.113.10' } }
+      )
+    ).rejects.toThrow('binding exploded')
+  })
+
   test('the binding map, the policy list and the wrangler configs stay in step', () => {
     // Derive the expectation from the exported map instead of restating it: every edge policy
     // must resolve to the binding its (limit, window) pair names, and no non-edge policy may.
@@ -400,6 +413,20 @@ describe('edge rate limiter', () => {
         expect(edgeRateLimiter(env, policy)).toBeUndefined()
       }
     }
+    // Pin the membership itself: the loop above derives its expectation from this very set, so
+    // without a literal, removing an id (or adding a write policy) would keep every assertion
+    // green while the policy silently changed backend. A change here is a decision, not a drift.
+    expect([...edgeRateLimitedPolicyIds].sort()).toEqual(
+      [
+        'ingest-check-ip',
+        'ingest-ip',
+        'model-pricing-read',
+        'public-card-read',
+        'public-leaderboard-read',
+        'public-model-pricing-read',
+        'public-report-read'
+      ].sort()
+    )
     // The binding name must not be a catch-all: a policy whose ceiling has no declared
     // binding falls back rather than borrowing another ceiling's binding.
     expect(edgeRateLimiter(env, { id: 'public-card-read', maxRequests: 77, windowSeconds: 60 })).toBeUndefined()
@@ -471,6 +498,38 @@ function stripJsonc(value: string): string {
       inBlockComment = true
       index += 1
       continue
+    }
+    result += char
+  }
+  return stripTrailingCommas(result)
+}
+
+function stripTrailingCommas(value: string): string {
+  let result = ''
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index]
+    if (inString) {
+      result += char
+      if (escaped) {
+        escaped = false
+      } else if (char === '\\') {
+        escaped = true
+      } else if (char === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      result += char
+      continue
+    }
+    if (char === ',') {
+      let nextIndex = index + 1
+      while (/\s/.test(value[nextIndex] ?? '')) nextIndex += 1
+      if (value[nextIndex] === '}' || value[nextIndex] === ']') continue
     }
     result += char
   }

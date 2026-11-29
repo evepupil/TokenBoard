@@ -1276,6 +1276,57 @@ describe('Wrangler deploy config', () => {
     }
   })
 
+  test('production config checker rejects an extra rate limit binding', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-extra-ratelimit-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.extra-ratelimit.jsonc')
+
+    try {
+      const content = filledProductionExample().replace(
+        '    { "name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 } }',
+        '    { "name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 } },\n    { "name": "RATE_LIMIT_999", "namespace_id": "910999", "simple": { "limit": 999, "period": 60 } }'
+      )
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('unexpected rate limit binding RATE_LIMIT_999')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config checker rejects a reused rate limit namespace', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-shared-namespace-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.shared-namespace.jsonc')
+
+    try {
+      const content = filledProductionExample().replace('"namespace_id": "910300"', '"namespace_id": "910120"')
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('reuses ratelimits namespace_id 910120')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('production config checker rejects production config without cron triggers', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-no-cron-config-'))
     const outputFile = join(tempDir, 'wrangler.production.no-cron.jsonc')

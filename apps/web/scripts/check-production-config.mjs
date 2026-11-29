@@ -101,6 +101,7 @@ validateNoInlineGithubClientSecret(config)
 function validateRateLimitBindings(config) {
   const entries = Array.isArray(config.ratelimits) ? config.ratelimits : []
   const seen = new Map()
+  const namespaceIds = new Set()
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') {
       fail(`${CONFIG_FILE} ratelimits entries must be objects.`)
@@ -109,6 +110,15 @@ function validateRateLimitBindings(config) {
     const namespaceId = readRequiredString(entry.namespace_id, 'ratelimits[].namespace_id')
     if (!/^[1-9]\d*$/.test(namespaceId)) {
       fail(`${CONFIG_FILE} ratelimits[${name}].namespace_id must be a positive integer string.`)
+    }
+    // A shared namespace makes two bindings count into one bucket per key; within one Worker
+    // that is never intended, so the duplicate is a config error rather than shared capacity.
+    if (namespaceIds.has(namespaceId)) {
+      fail(`${CONFIG_FILE} reuses ratelimits namespace_id ${namespaceId}.`)
+    }
+    namespaceIds.add(namespaceId)
+    if (!entry.simple || typeof entry.simple !== 'object') {
+      fail(`${CONFIG_FILE} ratelimits[${name}] must declare a simple limit.`)
     }
     if (seen.has(name)) {
       fail(`${CONFIG_FILE} declares ratelimits[${name}] twice.`)
