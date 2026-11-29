@@ -345,7 +345,10 @@ describe('edge rate limiter', () => {
       // would call the limiter here and skip the row below.
       const env = { DB: db, RATE_LIMIT_120: limiter } as never
       await expect(
-        enforceRequestRateLimit(env, { policy: writeRateLimitPolicies.ingest, subject: { kind: 'upload-token', value: 'hash' } })
+        enforceRequestRateLimit(env, {
+          policy: writeRateLimitPolicies.ingest,
+          subject: { kind: 'upload-token', value: 'hash' }
+        })
       ).resolves.toBeDefined()
       expect(limiter.calls).toHaveLength(0)
       const row = await db
@@ -437,7 +440,11 @@ describe('edge rate limiter', () => {
       expect(expectedBindings.has(name)).toBe(false)
       expectedBindings.set(name, { limit, period })
     }
-    for (const file of ['../../wrangler.jsonc', '../../wrangler.production.example.jsonc', '../../wrangler.production.jsonc']) {
+    for (const file of [
+      '../../wrangler.jsonc',
+      '../../wrangler.production.example.jsonc',
+      '../../wrangler.production.jsonc'
+    ]) {
       const url = new URL(file, import.meta.url)
       if (!existsSync(url)) continue
       const config = JSON.parse(stripJsonc(readFileSync(url, 'utf8'))) as {

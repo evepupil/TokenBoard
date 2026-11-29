@@ -191,7 +191,11 @@ describe('worker server', () => {
       }
     }
 
-    const response = await worker.fetch(workerRequest('https://tokenboard.example/api/public/model-pricing?limit=2'), env, createExecutionContext())
+    const response = await worker.fetch(
+      workerRequest('https://tokenboard.example/api/public/model-pricing?limit=2'),
+      env,
+      createExecutionContext()
+    )
 
     expect(response.status).toBe(200)
     expect(calls).toHaveLength(1)
