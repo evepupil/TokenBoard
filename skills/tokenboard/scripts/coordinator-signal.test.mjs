@@ -573,7 +573,8 @@ test('a request that replaces the entry during the claim survives', () => {
       fs.rename(from, to)
       // The hook lands its update between our claim and its disposition — the classic
       // window a read-then-unlink acknowledgement deleted.
-      if (!replaced && String(to).startsWith('/state/notify.signal.d/1234-')) {
+      // `join` yields backslashes on a Windows host; the claim paths are judged in POSIX form.
+      if (!replaced && String(to).replaceAll('\\', '/').startsWith('/state/notify.signal.d/1234-')) {
         replaced = true
         fs.writeFile('/state/notify.signal.d/.hook-tmp', newer)
         fs.rename('/state/notify.signal.d/.hook-tmp', '/state/notify.signal.d/codex.json')

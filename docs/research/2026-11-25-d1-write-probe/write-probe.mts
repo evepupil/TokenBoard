@@ -13,7 +13,9 @@ import { findExistingSnapshotHashes } from '/Users/mison/.tokenboard/TokenBoard/
 import { markIngestSynced } from '/Users/mison/.tokenboard/TokenBoard/apps/web/app/features/ingest/repository/sync.ts'
 
 const migrationsDir = '/Users/mison/.tokenboard/TokenBoard/apps/web/db/migrations'
-const files = readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()
+const files = readdirSync(migrationsDir)
+  .filter((f) => f.endsWith('.sql'))
+  .sort()
 const dir = mkdtempSync(join(tmpdir(), 'write-probe-'))
 const dbPath = join(dir, 'probe.db')
 runSql(dbPath, files.map((f) => `.read ${join(migrationsDir, f)}`).join('\n'))
@@ -125,10 +127,18 @@ await findExistingSnapshotHashes(db, {
 show('check endpoint: 30 keys')
 
 console.log('\nIndex inventory on daily_usage:')
-for (const name of String(runSql(dbPath, "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='daily_usage' ORDER BY name;")).split('\n').filter(Boolean)) {
+for (const name of String(
+  runSql(dbPath, "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='daily_usage' ORDER BY name;")
+)
+  .split('\n')
+  .filter(Boolean)) {
   console.log('  ', name)
 }
 console.log('Index inventory on daily_usage_summary:')
-for (const name of String(runSql(dbPath, "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='daily_usage_summary' ORDER BY name;")).split('\n').filter(Boolean)) {
+for (const name of String(
+  runSql(dbPath, "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='daily_usage_summary' ORDER BY name;")
+)
+  .split('\n')
+  .filter(Boolean)) {
   console.log('  ', name)
 }

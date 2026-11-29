@@ -416,7 +416,9 @@ test('a signal that arrives while the gate runs is scanned instead of being stra
         fs.rename(from, to)
         // The claim rename is the hook's cue: it lands a claude-code request right after
         // the covered codex entry has been taken out of the queue.
-        if (!injected && /\/notify\.signal\.d\/\d+-904-[0-9a-f]+\.json$/.test(to)) {
+        // Normalise separators: `join` produces backslash paths on a Windows host even though
+        // the memory runtime keys are spelled with forward slashes.
+        if (!injected && /\/notify\.signal\.d\/\d+-904-[0-9a-f]+\.json$/.test(String(to).replaceAll('\\', '/'))) {
           injected = true
           queueSignal(fs, 'claude-code', utcForLocal(13, 59))
         }

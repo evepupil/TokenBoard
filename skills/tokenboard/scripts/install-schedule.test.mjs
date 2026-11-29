@@ -219,7 +219,10 @@ test('a re-install records the schedule times it installed', () => {
 // The scheduler must call the stable launcher, not this skill tree's sync.mjs:
 // a tick during a skill-directory swap has to find an entry that outlives it.
 test('without an explicit scriptPath the scheduler invokes the installed launcher', () => {
-  const launcherPath = join(tmpdir(), 'unused', 'bin', 'tokenboard-launcher.mjs')
+  // The generated schedules target darwin/linux, so the path is spelled in POSIX form even
+  // when this suite runs on Windows; systemd escaping doubles backslashes, which is correct
+  // for the unit but would make a host-native `join()` path never match the written file.
+  const launcherPath = '/opt/tokenboard/bin/tokenboard-launcher.mjs'
   for (const platform of ['darwin', 'linux']) {
     const harness = createHarness(platform)
     try {
