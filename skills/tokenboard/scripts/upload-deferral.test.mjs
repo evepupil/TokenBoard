@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { join } from 'node:path'
 import { normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 import {
   clearServerDeferral,
@@ -131,9 +132,14 @@ test('the chain wait cap is a documented constant', () => {
   assert.equal(maxServerDeferralWaitMs, 300_000)
 })
 
+// The implementation keys files through path.join, so on Windows-hosted CI the paths are
+// `\state\...`; the fixture must join the same way or the reader sees "no such file".
+const deferralPath = () => join('/state', uploadDeferralFileName)
+
 function writerFor(content) {
   const files = new Map()
-  if (content !== undefined) files.set(`/state/${uploadDeferralFileName}`, content)
+  const target = deferralPath()
+  if (content !== undefined) files.set(target, content)
   const calls = []
   const writer = {
     readFile: (path) => {
@@ -179,7 +185,7 @@ test('clearing a per-source floor keeps the other sources and writes atomically'
   )
   const cleared = clearServerDeferral({ stateDir: '/state', source: 'codex', now, ...writer })
   assert.equal(cleared, true)
-  const remaining = JSON.parse(files.get(`/state/${uploadDeferralFileName}`))
+  const remaining = JSON.parse(files.get(deferralPath()))
   assert.deepEqual(Object.keys(remaining.sources), ['all'])
   assert.deepEqual(
     calls.map(([kind]) => kind),
@@ -200,7 +206,7 @@ test('an all-source success removes every recorded floor and the file', () => {
     })
   )
   assert.equal(clearServerDeferral({ stateDir: '/state', source: 'all', now, ...writer }), true)
-  assert.equal(files.has(`/state/${uploadDeferralFileName}`), false)
+  assert.equal(files.has(deferralPath()), false)
 })
 
 test('clearing a per-source floor leaves an all-source floor in place', () => {
@@ -208,7 +214,7 @@ test('clearing a per-source floor leaves an all-source floor in place', () => {
     deferredFile({ all: { resumeNotBefore: '2026-11-29T10:20:00.000Z', reason: '429' } })
   )
   assert.equal(clearServerDeferral({ stateDir: '/state', source: 'codex', now, ...writer }), false)
-  assert.ok(files.has(`/state/${uploadDeferralFileName}`))
+  assert.ok(files.has(deferralPath()))
 })
 
 test('clearing reports nothing to do for a missing or malformed file', () => {
@@ -224,5 +230,5 @@ test('clearing reports nothing to do when the source has no floor', () => {
   )
   assert.equal(clearServerDeferral({ stateDir: '/state', source: 'codex', now, ...writer }), false)
   assert.deepEqual(calls, [])
-  assert.ok(files.has(`/state/${uploadDeferralFileName}`))
+  assert.ok(files.has(deferralPath()))
 })
