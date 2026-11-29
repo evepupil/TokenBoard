@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -199,7 +200,9 @@ func TestRecordPreservesOtherSourcesAndRepairsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows synthesizes 0666 for any writable file, so the POSIX mode is not a
+	// meaningful assertion there; the CI matrix runs this package on windows-latest.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o want 600", info.Mode().Perm())
 	}
 }
