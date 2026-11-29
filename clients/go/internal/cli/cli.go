@@ -321,7 +321,22 @@ func syncLocked(
 	timings["upload"] = elapsedMillis(phaseStarted)
 	if uploadErr == nil {
 		upload.RecordSuccess(stateDir, options.Source)
+		// The recorded server floor covers this source no more: a delivered upload is
+		// the recovery signal, and leaving the entry would keep the retry chain waiting
+		// for a window that has already reopened.
+		if err := upload.ClearDeferral(stateDir, options.Source); err != nil {
+			fmt.Fprintf(stderr, "TokenBoard upload deferral could not be cleared: %s\n", upload.Summarize(err))
+		}
 	} else {
+		// The server's own floor outlives this run: the in-process retry only slept five
+		// seconds of it. Recording is best-effort and never replaces the upload error.
+		if retryAfter, ok := upload.ReadRetryAfter(uploadErr); ok {
+			if recorded, deferralErr := upload.RecordDeferral(stateDir, options.Source, retryAfter, upload.Summarize(uploadErr), time.Now()); deferralErr != nil {
+				fmt.Fprintf(stderr, "TokenBoard upload deferral could not be recorded: %s\n", upload.Summarize(deferralErr))
+			} else {
+				fmt.Fprintf(stderr, "TokenBoard upload: server asked for a retry no earlier than %s\n", recorded.ResumeNotBefore)
+			}
+		}
 		if !collect.IsTransientNetworkError(uploadErr) {
 			// The backoff bookkeeping must not replace the original upload error:
 			// if recording the failure itself fails (disk full, permissions), say

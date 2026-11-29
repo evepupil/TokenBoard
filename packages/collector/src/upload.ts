@@ -35,6 +35,15 @@ const defaultRetryDelayMs = 250
 const maxRetryDelayMs = 5_000
 const defaultRequestTimeoutMs = 30_000
 const maxRequestTimeoutMs = 120_000
+// The server's `Retry-After` is honoured in-process only up to maxRetryDelayMs; the rest
+// travels on the thrown error (see uploadRetryAfterSymbol) so the scheduled runner can
+// wait it out across runs. A rate-limited response with no header still names a rate
+// window, so it defaults to one minute instead of none.
+const defaultRateLimitDeferralMs = 60_000
+// Sanity cap on the carried floor. The value rides in a state file and the scheduler
+// honours it up to a few minutes; anything past a day is a broken server clock, not an
+// instruction, and must not keep the retry chain deferring forever.
+export const maxDeferralRetryAfterMs = 24 * 60 * 60 * 1000
 const usageDatePattern = /^\d{4}-\d{2}-\d{2}$/
 const snapshotHashPattern = /^[a-f0-9]{64}$/
 const positiveIntegerPattern = /^[1-9]\d*$/
@@ -103,6 +112,29 @@ export function readUploadWithheld(value: unknown): WithheldUploadSnapshot[] | u
   if (typeof value !== 'object' || value === null) return undefined
   const withheld = (value as { [uploadWithheldSymbol]?: WithheldUploadSnapshot[] })[uploadWithheldSymbol]
   return Array.isArray(withheld) ? withheld : undefined
+}
+
+// The server's own floor between attempts, carried on the thrown error when a run ends on
+// a retryable response. The in-process retry cap (5s) is far below the rate-limit windows
+// the server advertises, so without this the scheduled runner would keep re-collecting on
+// its own 60s cadence regardless of what the server asked for.
+export const uploadRetryAfterSymbol = Symbol('tokenboard.uploadRetryAfter')
+
+export function attachUploadRetryAfter<T extends Error>(error: T, retryAfterMs: number | undefined): T {
+  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs < 0) return error
+  Object.defineProperty(error, uploadRetryAfterSymbol, {
+    configurable: false,
+    enumerable: false,
+    value: retryAfterMs,
+    writable: false
+  })
+  return error
+}
+
+export function readUploadRetryAfter(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const value = (error as { [uploadRetryAfterSymbol]?: unknown })[uploadRetryAfterSymbol]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 function withDelivered<T extends object>(
@@ -457,7 +489,7 @@ async function fetchExistingSnapshotHashes(config: CollectorConfig, keys: UsageS
     return { existing: [] }
   }
 
-  const { response, value } = await fetchWithRetries(
+  const { response, value, retryAfterMs } = await fetchWithRetries(
     fetcher,
     `${config.endpoint}/check`,
     {
@@ -483,7 +515,7 @@ async function fetchExistingSnapshotHashes(config: CollectorConfig, keys: UsageS
   }
 
   if (!response.ok) {
-    throw new Error(`Snapshot check failed with status ${response.status}`)
+    throw attachUploadRetryAfter(new Error(`Snapshot check failed with status ${response.status}`), retryAfterMs)
   }
 
   return value as { existing: ExistingSnapshotHash[] }
@@ -494,7 +526,7 @@ function isUnsupportedSnapshotCheckResponse(response: Response) {
 }
 
 async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnapshot[], fetcher: Fetcher) {
-  const { response, value } = await fetchWithRetries(
+  const { response, value, retryAfterMs } = await fetchWithRetries(
     fetcher,
     config.endpoint,
     {
@@ -516,7 +548,7 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
   )
 
   if (!response.ok) {
-    throw new Error(`Upload failed with status ${response.status}`)
+    throw attachUploadRetryAfter(new Error(`Upload failed with status ${response.status}`), retryAfterMs)
   }
 
   const parsed = value as ParsedUploadResponse
@@ -604,6 +636,7 @@ async function fetchWithRetries<T>(
   parseResponse: (response: Response) => Promise<T>
 ) {
   let lastError: unknown
+  let retryAfterFloorMs: number | undefined
   for (let attempt = 0; attempt < transientFetchAttempts; attempt += 1) {
     try {
       const result = await runWithinRequestDeadline(fetcher, url, init, async (response) => {
@@ -621,8 +654,14 @@ async function fetchWithRetries<T>(
           throw new ResponseParsingError(error)
         }
       })
+      if (!result.parsed) {
+        // Across attempts the latest report wins: the server's recovery instant can move
+        // forward but must not be pulled back by an earlier, smaller header.
+        const floor = readRetryAfterFloorMs(result.response)
+        if (floor !== undefined) retryAfterFloorMs = Math.max(floor, retryAfterFloorMs ?? 0)
+      }
       if (result.parsed || attempt === transientFetchAttempts - 1) {
-        return result
+        return { ...result, retryAfterMs: result.parsed ? undefined : retryAfterFloorMs }
       }
       await wait(readRetryDelayMs(result.response, attempt))
     } catch (error) {
@@ -840,6 +879,27 @@ function readRetryAfterMs(response: Response | undefined) {
     return Math.min(maxRetryDelayMs, Math.max(0, dateMs - Date.now()))
   }
   return null
+}
+
+// The same header, uncapped (within the sanity cap): what the server asked for, not what
+// the in-process retry is willing to sleep.
+function readRetryAfterFloorMs(response: Response | undefined) {
+  const header = response?.headers?.get?.('retry-after')
+  if (header) {
+    const seconds = Number.parseFloat(header)
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(maxDeferralRetryAfterMs, seconds * 1000)
+    }
+    const dateMs = Date.parse(header)
+    if (!Number.isNaN(dateMs)) {
+      return Math.min(maxDeferralRetryAfterMs, Math.max(0, dateMs - Date.now()))
+    }
+  }
+  // A rate-limit response without the header still names a window: the server's own
+  // ingest limiter advertises one, so a bare 429 is the quota case the retry chain has
+  // to back off from, not retry at once.
+  if (response?.status === 429) return defaultRateLimitDeferralMs
+  return undefined
 }
 
 function readDefaultRetryDelayMs(attempt: number) {

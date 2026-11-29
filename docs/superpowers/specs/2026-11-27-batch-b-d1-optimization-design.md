@@ -518,3 +518,30 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
 - 边界：`protected` 不计入 `skipped`（/check 的语义只按哈希跳过；protected 行是
   Codex 全零上报被更富存量挡住，服务端写入路径未发生但也不属于「已存在同 hash」）；
   观察期内的真实启用由用户/上游决定，本分支只提供开关。
+
+### 4.7 批次 D · D5：429/配额类 5xx 的重试语义（保留服务端最早重试时间）
+
+- 问题（计划原句）：服务端 `Retry-After`（ingest 限流 429 会带该头，窗口最长 60s）在单次
+  上传内被截到 5s、3 次尝试耗尽后，调度器固定 60s × 5 轮，完全不知道服务端要求的最早
+  重试时刻；单个持续失败点约 15 次 HTTP、5 分钟硬顶。24h 暂停只累计非瞬态失败，兜不住。
+- 采集端（TS `upload.ts` / Go `upload.go`）：最终失败的 retryable 响应把**未截断**的最早
+  重试时刻随错误带出（TS `uploadRetryAfterSymbol`，Go `*upload.StatusError.RetryAfter`）；
+  多次尝试取最晚值；429 无头部时取 60s 配额默认（服务端限流窗口）；> 1 天视为坏时钟截断。
+  运行内睡眠仍保留 5s 上限——同步进程内睡几分钟是错的。
+- 持久化：cli 层把 floor 写入 `<state>/upload-deferral.json`（TS `upload-deferral.ts`、Go
+  `internal/upload/deferral.go`，同名同形），按 source 记录 `resumeNotBefore`（绝对时刻）与
+  `reason`；并发写入取更晚者；上传成功即清除该 source（最后一个清除时删文件）。写失败只
+  报一行，不替换上传错误本身。文件是**咨询性**的：采集端从不因它拒绝上传，格式坏掉等同
+  没有。
+- 调度器（skill `scheduled-retry.mjs`）：每轮触发前读 floor——≤ 5 分钟则睡到该时刻（替代
+  固定 60s），> 5 分钟不再空转整条链，直接记 `deferred`（`nextRetryAt` = 服务端时刻，
+  `deferredByServer: true`）交下一次自然触发；待交付数据在 cursor 里，不丢。`sync.mjs` 把
+  该结果记为 `deferred` 状态、不泄露内部 75；`status.mjs` 新增 `uploadDeferral` 块。
+- 互操作：per-source 链在自身记录缺失时回落到 `all` 记录（取更晚者）。
+- 验证：TS upload-deferral 5 例 + upload-resilience 4 例 + cli 2 例；Go deferral 4 例 +
+  upload 4 例 + cli 2 例；skill upload-deferral 7 例 + scheduled-retry 5 例 + sync 1 例 +
+  status 1 例。变异核验 10 项（TS floor 截断/429 默认/最晚值/记录/清除/保留更晚，Go 携带
+  floor/CLI 记录，skill 读 floor/长 floor 提前退出）全部按预期变红。
+- 边界：hook 路径的上传失败不进调度链（collector 已记录 floor，但 hook 的 trailing retry
+  由 coordinator 排期，本项未改 coordinator 的 hook 重试时序）；服务端只对 429 自动补默认
+  窗口，配额类 5xx 的识别以 `Retry-After` 头为准，未引入错误码白名单。

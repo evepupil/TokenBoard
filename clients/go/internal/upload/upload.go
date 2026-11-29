@@ -39,6 +39,14 @@ const (
 	maxRetryDelayMs         = 5_000
 	defaultRequestTimeoutMs = 30_000
 	maxRequestTimeoutMs     = 120_000
+	// defaultRateLimitDeferral is the floor a rate-limited response without a
+	// Retry-After still implies: the server's own ingest limiter advertises a
+	// window, so this is the quota case the retry chain must back off from.
+	defaultRateLimitDeferral = time.Minute
+	// maxDeferralRetryAfter caps the carried floor. The value rides in a state
+	// file the scheduler honours; anything past a day is a broken server clock,
+	// not an instruction. Mirrors maxDeferralRetryAfterMs in the TS collector.
+	maxDeferralRetryAfter = 24 * time.Hour
 )
 
 // Config carries what upload needs from the collector configuration.
@@ -836,6 +844,9 @@ var snapshotHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 // too, matching the TS deadline around fetch plus consumeResponse.
 func postWithRetries(ctx context.Context, config Config, url string, body []byte, client *http.Client, parse responseParser) (parsedResponse, error) {
 	var lastErr error
+	// The server's own floor, kept across attempts (the latest report wins) and
+	// carried out on the final status failure so the CLI can persist it.
+	var resumeAfter time.Duration
 	for attempt := 0; attempt < transientFetchAttempts; attempt++ {
 		response, cancel, err := postOnce(ctx, config, url, body, client)
 		if err != nil {
@@ -846,10 +857,13 @@ func postWithRetries(ctx context.Context, config Config, url string, body []byte
 			continue
 		}
 		if isRetryableStatus(response.StatusCode) {
+			if floor := retryAfterFloor(response, time.Now()); floor > resumeAfter {
+				resumeAfter = floor
+			}
 			drainAndClose(response)
 			cancel()
 			if attempt == transientFetchAttempts-1 {
-				return parsedResponse{}, statusError(url, response.StatusCode)
+				return parsedResponse{}, statusError(url, response.StatusCode, resumeAfter)
 			}
 			sleepWithContext(ctx, retryDelay(response, attempt, config.RetryDelayMs))
 			continue
@@ -965,11 +979,59 @@ func isRetryableStatus(status int) bool {
 	return false
 }
 
-func statusError(url string, status int) error {
-	if strings.HasSuffix(url, "/check") {
-		return fmt.Errorf("Snapshot check failed with status %d", status)
+// StatusError is the transient status failure ("Upload failed with status 429"). It
+// carries the server's own retry floor: the in-process retry only sleeps up to
+// maxRetryDelayMs of it, so the CLI persists the rest for the scheduled runner.
+type StatusError struct {
+	message    string
+	RetryAfter time.Duration
+}
+
+func (e *StatusError) Error() string { return e.message }
+
+// ReadRetryAfter reports the server floor carried by a retryable-status failure.
+func ReadRetryAfter(err error) (time.Duration, bool) {
+	var status *StatusError
+	if errors.As(err, &status) && status.RetryAfter > 0 {
+		return status.RetryAfter, true
 	}
-	return fmt.Errorf("Upload failed with status %d", status)
+	return 0, false
+}
+
+func statusError(url string, status int, retryAfter time.Duration) error {
+	message := fmt.Sprintf("Upload failed with status %d", status)
+	if strings.HasSuffix(url, "/check") {
+		message = fmt.Sprintf("Snapshot check failed with status %d", status)
+	}
+	return &StatusError{message: message, RetryAfter: retryAfter}
+}
+
+// retryAfterFloor parses Retry-After uncapped (within the one-day sanity cap): what the
+// server asked for, not what the in-process retry is willing to sleep. A bare 429 gets
+// the rate-window default; other retryable statuses without the header get no floor.
+func retryAfterFloor(response *http.Response, now time.Time) time.Duration {
+	if response != nil {
+		header := strings.TrimSpace(response.Header.Get("Retry-After"))
+		if header != "" {
+			if seconds, err := strconv.ParseFloat(header, 64); err == nil && seconds >= 0 && !math.IsInf(seconds, 0) {
+				if maxSeconds := float64(maxDeferralRetryAfter) / float64(time.Second); seconds >= maxSeconds {
+					return maxDeferralRetryAfter
+				}
+				return time.Duration(seconds * float64(time.Second))
+			}
+			if until, err := http.ParseTime(header); err == nil {
+				delay := until.Sub(now)
+				if delay < 0 {
+					delay = 0
+				}
+				return min(delay, maxDeferralRetryAfter)
+			}
+		}
+		if response.StatusCode == http.StatusTooManyRequests {
+			return defaultRateLimitDeferral
+		}
+	}
+	return 0
 }
 
 func retryDelay(response *http.Response, attempt, configuredMs int) time.Duration {

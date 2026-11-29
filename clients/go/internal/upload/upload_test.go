@@ -167,6 +167,89 @@ func TestUploadRetriesTransientStatusThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestRetryableFailureCarriesTheServerRetryAfterFloor(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 429 failure")
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != time.Second {
+		t.Fatalf("retry-after %v ok=%v, want 1s", retryAfter, ok)
+	}
+}
+
+func TestRateLimitWithoutHeaderDefaultsToOneMinute(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 429 failure")
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != time.Minute {
+		t.Fatalf("retry-after %v ok=%v, want 1m", retryAfter, ok)
+	}
+}
+
+func TestReadRetryAfterIgnoresNonRetryableFailures(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 401 failure")
+	}
+	if retryAfter, ok := ReadRetryAfter(err); ok {
+		t.Fatalf("non-retryable failure carried %v", retryAfter)
+	}
+}
+
+func TestRetryAfterFloorCapsAbsurdValuesAndReadsBothFormats(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	response := func(header string, status int) *http.Response {
+		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{header}}}
+	}
+	if got := retryAfterFloor(response("999999999", http.StatusServiceUnavailable), now); got != maxDeferralRetryAfter {
+		t.Errorf("absurd seconds %v, want the one-day cap", got)
+	}
+	if got := retryAfterFloor(response("120", http.StatusTooManyRequests), now); got != 120*time.Second {
+		t.Errorf("seconds %v, want 2m uncapped", got)
+	}
+	if got := retryAfterFloor(response("Sun, 29 Nov 2026 10:05:00 GMT", http.StatusServiceUnavailable), now); got != 5*time.Minute {
+		t.Errorf("http date %v, want 5m", got)
+	}
+	if got := retryAfterFloor(response("", http.StatusTooManyRequests), now); got != defaultRateLimitDeferral {
+		t.Errorf("bare 429 %v, want the one-minute default", got)
+	}
+	if got := retryAfterFloor(response("", http.StatusServiceUnavailable), now); got != 0 {
+		t.Errorf("bare 503 %v, want no floor", got)
+	}
+}
+
 func TestUploadFailsAfterExhaustingRetries(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/check") {

@@ -32,12 +32,14 @@ import {
   readUploadBlocked,
   readUploadDelivered,
   readUploadRejected,
+  readUploadRetryAfter,
   readUploadWithheld,
   uploadSnapshots,
   type BlockedUploadSnapshot,
   type RejectedUploadSnapshot,
   type WithheldUploadSnapshot
 } from './upload'
+import { clearUploadDeferral, recordUploadDeferral } from './upload-deferral'
 import { assertValidTimeZone } from './timezone'
 import { isAllDateFilter } from './iso-calendar-date'
 import { effectiveSince, recordDeliveredWatermark, tokenFingerprint } from './delivered-watermark'
@@ -246,6 +248,24 @@ export async function runCollectorCli(
       uploadSucceeded = true
     } catch (error) {
       uploadError = error
+      // The server's own floor outlives this run: the in-process retry only slept five
+      // seconds of it. The scheduled runner reads the record before re-collecting, so a
+      // rate-limited server is not hit again on the 60s retry cadence. Recording is
+      // best-effort — a failed write must not replace the upload error itself.
+      const retryAfterMs = readUploadRetryAfter(error)
+      if (retryAfterMs !== undefined) {
+        try {
+          const deferral = await recordUploadDeferral(uploadStateDir, options.source, {
+            retryAfterMs,
+            reason: summarize(error)
+          })
+          collectorDeps.stderr(
+            `TokenBoard upload: server asked for a retry no earlier than ${deferral.resumeNotBefore}`
+          )
+        } catch (deferralError) {
+          collectorDeps.stderr(`TokenBoard upload deferral could not be recorded: ${summarize(deferralError)}`)
+        }
+      }
       if (!isTransientNetworkError(error)) {
         // The backoff bookkeeping must not replace the original upload error: if
         // recording the failure itself throws (disk full, permissions), swallow that
@@ -262,7 +282,14 @@ export async function runCollectorCli(
       }
       throw error
     }
-    if (uploadSucceeded) await recordUploadSuccess(uploadStateDir, options.source)
+    if (uploadSucceeded) {
+      await recordUploadSuccess(uploadStateDir, options.source)
+      try {
+        await clearUploadDeferral(uploadStateDir, options.source)
+      } catch (error) {
+        collectorDeps.stderr(`TokenBoard upload deferral could not be cleared: ${summarize(error)}`)
+      }
+    }
 
     // Rows we may acknowledge away: the delivered set plus any row dropped for a
     // reason that can never change (an invalid or before-window usageDate). Those

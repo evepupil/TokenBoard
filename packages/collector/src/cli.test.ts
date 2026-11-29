@@ -9,7 +9,8 @@ import { usageSources, type UsageSnapshot } from '@tokenboard/usage-core'
 import { runCollectorCli, transientSyncExitCode } from './cli'
 import { attachCodexHookAcknowledgement } from './providers/codex-hook-profiles'
 import { cursorSnapshotGroupKey } from './providers/session-cursor'
-import { uploadDeliveredSymbol, uploadRejectedSymbol, uploadWithheldSymbol } from './upload'
+import { attachUploadRetryAfter, uploadDeliveredSymbol, uploadRejectedSymbol, uploadWithheldSymbol } from './upload'
+import { loadUploadDeferral, recordUploadDeferral } from './upload-deferral'
 
 const claudeSnapshot: UsageSnapshot = {
   source: 'claude-code',
@@ -794,6 +795,71 @@ describe('runCollectorCli', () => {
     )
 
     expect(result).toBe(1)
+  })
+
+  test('records the server retry floor when an upload is rate limited', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'collector-deferral-'))
+    try {
+      const stderr: string[] = []
+      const result = await runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_STATE_DIR: stateDir,
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai'
+        },
+        {
+          stdout: () => undefined,
+          stderr: (line) => stderr.push(line),
+          collectClaudeCodeUsage: async () => [],
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async () => {
+            throw attachUploadRetryAfter(new Error('Upload failed with status 429'), 120_000)
+          }
+        }
+      )
+
+      expect(result).toBe(transientSyncExitCode)
+      const deferral = await loadUploadDeferral(stateDir)
+      const resumeNotBefore = Date.parse(deferral?.sources?.codex?.resumeNotBefore ?? '')
+      expect(Number.isFinite(resumeNotBefore)).toBe(true)
+      const remaining = resumeNotBefore - Date.now()
+      expect(remaining).toBeGreaterThan(110_000)
+      expect(remaining).toBeLessThanOrEqual(120_000)
+      expect(deferral?.sources?.codex?.reason).toBe('Upload failed with status 429')
+      expect(stderr).toContainEqual(expect.stringMatching(/server asked for a retry no earlier than/))
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a successful upload clears the recorded retry floor', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'collector-deferral-clear-'))
+    try {
+      await recordUploadDeferral(stateDir, 'codex', { retryAfterMs: 60_000, reason: 'Upload failed with status 429' })
+      const result = await runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_STATE_DIR: stateDir,
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai'
+        },
+        {
+          stdout: () => undefined,
+          stderr: () => undefined,
+          collectClaudeCodeUsage: async () => [],
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async () => undefined
+        }
+      )
+
+      expect(result).toBe(0)
+      expect(await loadUploadDeferral(stateDir)).toBeNull()
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
   })
 
   test('hook sync never reports the deferrable exit code', async () => {

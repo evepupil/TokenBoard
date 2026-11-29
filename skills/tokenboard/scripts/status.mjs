@@ -15,6 +15,7 @@ import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './schedu
 import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { readClientVersionState } from './client-version-state.mjs'
 import { dualRunLogPath, readRecentRecords, summarizeDualRunTrend } from './shadow-dual-run.mjs'
+import { listServerDeferrals } from './upload-deferral.mjs'
 
 // The window mirrors `shadow-dual-run.mjs --summary`'s default so the daily
 // check and the on-demand summary describe the same slice of the log.
@@ -32,6 +33,7 @@ export function buildStatus({
   scheduledSync,
   recentRuns,
   uploadBackoff,
+  uploadDeferral,
   client,
   clientVersion,
   shadowDualRun,
@@ -60,6 +62,10 @@ export function buildStatus({
     ...(scheduledSync ? { scheduledSync: publicScheduledSync(scheduledSync) } : {}),
     ...(recentRuns ? { recentRuns } : {}),
     ...(uploadBackoff ? { uploadBackoff } : {}),
+    // The server's own retry floor (Retry-After) recorded by the collector, keyed by
+    // source. A scheduled sync deferred for it is not a fault; this is what makes the
+    // wait visible instead of looking like a stalled sync.
+    ...(uploadDeferral ? { uploadDeferral } : {}),
     // Fatal diagnostics from the detached notify worker. The worker's stdio is
     // ignored, so without this the only sign that a hook stopped dispatching
     // is the absence of runs.
@@ -268,6 +274,7 @@ function runCli() {
         scheduledSync: readScheduledSync(source, stateDir),
         recentRuns: collectRecentRunSummary(join(stateDir, 'runs')),
         uploadBackoff: readUploadBackoff(stateDir),
+        uploadDeferral: listServerDeferrals({ stateDir }),
         notifyWorkerErrors: readNotifyWorkerErrors(stateDir),
         client:
           config.clientType === 'binary'

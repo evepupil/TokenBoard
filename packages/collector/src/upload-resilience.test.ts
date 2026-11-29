@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
-import { uploadSnapshots } from './upload'
+import { readUploadRetryAfter, uploadSnapshots } from './upload'
 import { unchangedSnapshot } from './upload-test-helpers'
 
 const config = {
@@ -278,6 +278,75 @@ describe('uploadSnapshots resilience', () => {
       timeoutSpy.mockRestore()
       vi.unstubAllEnvs()
     }
+  })
+
+  // The retry loop sleeps at most five seconds, but the server's own floor is kept on the
+  // thrown error so the scheduled runner can honour it across runs. These pin the carry,
+  // the uncapped read, the rate-limit default, the latest-across-attempts rule and the
+  // sanity cap.
+  test('carries the server Retry-After floor, uncapped, on a rate-limited failure', async () => {
+    vi.stubEnv('TOKENBOARD_FETCH_RETRY_DELAY_MS', '')
+    const timeoutSpy = spyOnShortTimers()
+    const fetcher = async (url: string) => retryAfterResponse(url.endsWith('/check') ? 429 : 429, '120')
+
+    try {
+      const error = await uploadSnapshots(config, [unchangedSnapshot], fetcher).catch((caught) => caught)
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('Snapshot check failed with status 429')
+      expect(readUploadRetryAfter(error)).toBe(120_000)
+      expect(retryDelays(timeoutSpy)).toEqual([5_000, 5_000])
+    } finally {
+      timeoutSpy.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  test('defaults a rate-limited response without Retry-After to a one-minute floor', async () => {
+    vi.stubEnv('TOKENBOARD_FETCH_RETRY_DELAY_MS', '0')
+    const fetcher = async () => retryableResponseWithoutRetryAfter(429)
+
+    try {
+      const error = await uploadSnapshots(config, [unchangedSnapshot], fetcher).catch((caught) => caught)
+      expect((error as Error).message).toBe('Snapshot check failed with status 429')
+      expect(readUploadRetryAfter(error)).toBe(60_000)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  test('keeps the latest server floor across attempts and caps absurd values at a day', async () => {
+    vi.stubEnv('TOKENBOARD_FETCH_RETRY_DELAY_MS', '0')
+    const attempts = new Map<string, number>()
+    const fetcher = async (url: string) => {
+      const count = attempts.get(url) ?? 0
+      attempts.set(url, count + 1)
+      if (count === 0) return retryAfterResponse(429, '30')
+      if (count === 1) return retryAfterResponse(429, '90')
+      return retryAfterResponse(429, '999999999')
+    }
+
+    try {
+      const error = await uploadSnapshots(config, [unchangedSnapshot], fetcher).catch((caught) => caught)
+      expect(readUploadRetryAfter(error)).toBe(24 * 60 * 60 * 1000)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  test('does not carry a floor on non-retryable or non-rate-limit failures', async () => {
+    const fetcher = async () =>
+      ({
+        ok: false,
+        status: 401,
+        headers: new Headers({ 'retry-after': '30' }),
+        async json() {
+          return {}
+        }
+      }) as Response
+
+    const error = await uploadSnapshots(config, [unchangedSnapshot], fetcher).catch((caught) => caught)
+    expect((error as Error).message).toBe('Snapshot check failed with status 401')
+    expect(readUploadRetryAfter(error)).toBeUndefined()
   })
 
   test.each([408, 429, 500, 502, 503, 504])('retries retryable status %s once before succeeding', async (status) => {

@@ -1,0 +1,115 @@
+package upload
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestRecordDeferralWritesTheSharedFileShape(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	entry, err := RecordDeferral(dir, "all", 60*time.Second, "Upload failed with status 429", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.ResumeNotBefore != "2026-11-29T10:01:00Z" {
+		t.Errorf("resumeNotBefore %q", entry.ResumeNotBefore)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, deferralFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{
+  "version": 1,
+  "sources": {
+    "all": {
+      "resumeNotBefore": "2026-11-29T10:01:00Z",
+      "reason": "Upload failed with status 429"
+    }
+  }
+}`
+	if string(raw) != want {
+		t.Errorf("file %s, want %s", raw, want)
+	}
+	info, err := os.Stat(filepath.Join(dir, deferralFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode %o", info.Mode().Perm())
+	}
+}
+
+func TestRecordDeferralKeepsTheLaterFloorAndOtherSources(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	if _, err := RecordDeferral(dir, "all", 120*time.Second, "first", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordDeferral(dir, "codex", 30*time.Second, "codex", now); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := RecordDeferral(dir, "all", 30*time.Second, "second", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.ResumeNotBefore != "2026-11-29T10:02:00Z" || entry.Reason != "first" {
+		t.Errorf("kept %+v, want the 120s floor", entry)
+	}
+	if got, ok := LoadDeferral(dir, "codex"); !ok || got.ResumeNotBefore != "2026-11-29T10:00:30Z" {
+		t.Errorf("codex entry %+v ok=%v", got, ok)
+	}
+}
+
+func TestClearDeferralRemovesTheFileOnceTheLastSourceIsGone(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	if _, err := RecordDeferral(dir, "all", time.Minute, "rate limited", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordDeferral(dir, "codex", time.Minute, "rate limited", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearDeferral(dir, "all"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadDeferral(dir, "all"); ok {
+		t.Error("all still present")
+	}
+	if _, ok := LoadDeferral(dir, "codex"); !ok {
+		t.Error("codex dropped")
+	}
+	if err := ClearDeferral(dir, "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, deferralFileName)); !os.IsNotExist(err) {
+		t.Errorf("file still present: %v", err)
+	}
+	// Clearing an absent entry is a no-op.
+	if err := ClearDeferral(dir, "all"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadDeferralParsesTheCollectorSpellingAndIgnoresGarbage(t *testing.T) {
+	dir := t.TempDir()
+	if _, ok := LoadDeferral(dir, "all"); ok {
+		t.Error("missing file must load as absent")
+	}
+	payload := `{"version":1,"sources":{"all":{"resumeNotBefore":"not-a-date","reason":"x"},"codex":{"resumeNotBefore":"2026-11-29T10:01:00.000Z"}}}`
+	if err := os.WriteFile(filepath.Join(dir, deferralFileName), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadDeferral(dir, "all"); ok {
+		t.Error("unparseable entry must be ignored")
+	}
+	entry, ok := LoadDeferral(dir, "codex")
+	if !ok {
+		t.Fatal("codex entry missing")
+	}
+	if entry.ResumeNotBefore != "2026-11-29T10:01:00.000Z" || entry.Reason != "" {
+		t.Errorf("entry %+v", entry)
+	}
+}

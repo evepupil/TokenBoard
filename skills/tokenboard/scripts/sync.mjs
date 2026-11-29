@@ -290,6 +290,13 @@ export async function runSyncInvocation({
     console.error('TokenBoard scheduled sync deferred because another scheduled retry is active.')
   } else if (result.exhausted) {
     console.error(`TokenBoard scheduled sync retry exhausted after ${result.attempts} attempts.`)
+  } else if (result.deferredByServer) {
+    // The collector recorded the server's own floor (Retry-After) on the failed upload and
+    // the chain will not hold the process for it: the next natural trigger retries, with
+    // the snapshots still queued in the cursor.
+    console.error(
+      `TokenBoard scheduled sync deferred: the server asked for uploads to resume no earlier than ${result.nextRetryAt ?? 'its next window'}.`
+    )
   }
   const exitCode = Number.isSafeInteger(result.exitCode) ? result.exitCode : 1
   // `skipped` means another scheduled retry already holds the lock: this run handed the
@@ -299,21 +306,27 @@ export async function runSyncInvocation({
   // above and the `deferred` row the retry loop itself had written. A skip has no exit
   // code to report, so none is recorded.
   const skipped = result.skipped === true
-  const status = skipped ? 'deferred' : result.exhausted || exitCode !== 0 ? 'failed' : 'success'
-  // 75 is an internal contract with the retry loop, not something the state file — which
-  // `status.mjs` prints verbatim — should carry: a reader has no way to know it means
-  // "the collector was busy". An exhausted budget is a recorded failure, with the cause
-  // kept in the error text so the distinction is not lost.
-  const recordedExitCode = result.exhausted ? 1 : exitCode
+  const deferredByServer = result.deferredByServer === true
+  const status = skipped || deferredByServer ? 'deferred' : result.exhausted || exitCode !== 0 ? 'failed' : 'success'
+  // A server-deferred run is like a skip: the chain handed the work off and nothing was
+  // uploaded, so it reports a (deferred) failure without leaking the internal code.
+  const recordedExitCode = result.exhausted || deferredByServer ? 1 : exitCode
   const recordedError =
     result.error ??
     (result.exhausted && exitCode === transientSyncExitCode
       ? `sync exited with transient code ${transientSyncExitCode} through ${result.attempts} attempts; snapshots remain queued`
       : undefined)
   recordState(status, {
-    ...(skipped ? {} : { exitCode: recordedExitCode }),
-    ...(recordedError ? { error: recordedError } : {})
+    ...(skipped || deferredByServer ? {} : { exitCode: recordedExitCode }),
+    ...(recordedError ? { error: recordedError } : {}),
+    ...(deferredByServer && !recordedError && result.nextRetryAt
+      ? { error: `server asked for uploads to resume no earlier than ${result.nextRetryAt}` }
+      : {})
   })
+  // 75 is an internal contract with the retry loop, not something the state file — which
+  // `status.mjs` prints verbatim — should carry: a reader has no way to know it means
+  // "the collector was busy". An exhausted budget is a recorded failure, with the cause
+  // kept in the error text so the distinction is not lost.
   return recordedExitCode
 }
 
