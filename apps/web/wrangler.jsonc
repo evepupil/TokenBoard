@@ -12,6 +12,17 @@
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
+  "ratelimits": [
+    // Back the 60-second-window ceilings in app/lib/rate-limit.ts (edgeRateLimiterBindings) with the
+    // Workers Rate Limiting API. Counts are per Cloudflare location and approximate - that is
+    // what these ceilings are: a bound on what one location can drive into D1. The
+    // (limit, period) pair is the binding's identity: a policy whose ceiling changes stops
+    // matching and falls back to the exact D1 counter until a binding for it is added here.
+    { "name": "RATE_LIMIT_60", "namespace_id": "910060", "simple": { "limit": 60, "period": 60 } },
+    { "name": "RATE_LIMIT_120", "namespace_id": "910120", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RATE_LIMIT_240", "namespace_id": "910240", "simple": { "limit": 240, "period": 60 } },
+    { "name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 } }
+  ],
   "workers_dev": false,
   "routes": [
     {

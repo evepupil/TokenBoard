@@ -12,11 +12,11 @@ vi.mock('../../../features/model-pricing/service', () => ({
 // The route charges the per-IP ceiling before it reads the catalogue. These tests use a bare
 // `{ DB: {} }` stub to keep the parsing and response assertions independent of D1, so the
 // ceiling is replaced here; the pass-through of a 429 is covered separately below.
-const { mockedEnforceRateLimit } = vi.hoisted(() => ({ mockedEnforceRateLimit: vi.fn() }))
+const { mockedEnforceRequestRateLimit } = vi.hoisted(() => ({ mockedEnforceRequestRateLimit: vi.fn() }))
 
 vi.mock('../../../lib/rate-limit', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/rate-limit')>()
-  return { ...actual, enforceRateLimit: mockedEnforceRateLimit }
+  return { ...actual, enforceRequestRateLimit: mockedEnforceRequestRateLimit }
 })
 
 const mockedGetModelPricing = vi.mocked(getModelPricing)
@@ -25,8 +25,8 @@ const originalCaches = globalThis.caches
 describe('public model pricing route', () => {
   beforeEach(() => {
     mockedGetModelPricing.mockReset()
-    mockedEnforceRateLimit.mockReset()
-    mockedEnforceRateLimit.mockResolvedValue({ count: 1, resetAt: '2099-01-01T00:00:00.000Z' })
+    mockedEnforceRequestRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockResolvedValue({ count: 1, resetAt: '2099-01-01T00:00:00.000Z' })
   })
 
   afterEach(() => {
@@ -356,16 +356,16 @@ describe('public model pricing route', () => {
     const response = (await GET[0](context as never, async () => undefined)) as Response
 
     expect(response.status).toBe(200)
-    expect(mockedEnforceRateLimit).toHaveBeenCalledTimes(1)
-    expect(mockedEnforceRateLimit.mock.calls[0][1].policy).toEqual(readRateLimitPolicies.publicModelPricingRead)
-    expect(mockedEnforceRateLimit.mock.calls[0][1].subject).toEqual({ kind: 'ip', value: 'unknown' })
-    expect(mockedEnforceRateLimit.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalledTimes(1)
+    expect(mockedEnforceRequestRateLimit.mock.calls[0][1].policy).toEqual(readRateLimitPolicies.publicModelPricingRead)
+    expect(mockedEnforceRequestRateLimit.mock.calls[0][1].subject).toEqual({ kind: 'ip', value: 'unknown' })
+    expect(mockedEnforceRequestRateLimit.mock.invocationCallOrder[0]).toBeLessThan(
       mockedGetModelPricing.mock.invocationCallOrder[0]
     )
   })
 
   test('answers the ceiling rejection without reading the catalogue', async () => {
-    mockedEnforceRateLimit.mockRejectedValue(
+    mockedEnforceRequestRateLimit.mockRejectedValue(
       new ApiError('RATE_LIMITED', 'Too many requests', 429, { 'Retry-After': '30' })
     )
     const url = 'https://tokenboard.example/api/public/model-pricing'

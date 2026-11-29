@@ -6,8 +6,12 @@ import { createSqliteD1, runSql } from '../test/sqlite-d1'
 import {
   assertRateLimitAvailable,
   clientIpRateLimitSubject,
+  edgeRateLimiter,
   enforceRateLimit,
+  enforceRequestRateLimit,
   pruneExpiredRateLimits,
+  readRateLimitPolicies,
+  writeRateLimitPolicies,
   type RateLimitPolicy
 } from './rate-limit'
 
@@ -260,3 +264,122 @@ function applyRateLimitMigrations(dbPath: string) {
   }
   return dbPath
 }
+
+describe('edge rate limiter', () => {
+  const policies = {
+    read: { id: 'public-card-read', maxRequests: 120, windowSeconds: 60 },
+    notifications: { id: 'notifications-form', maxRequests: 60, windowSeconds: 60 },
+    devicePair: { id: 'device-pair', maxRequests: 20, windowSeconds: 15 * 60 }
+  } satisfies Record<string, RateLimitPolicy>
+
+  function fakeLimiter(success: boolean) {
+    const calls: string[] = []
+    return {
+      calls,
+      limit: async ({ key }: { key: string }) => {
+        calls.push(key)
+        return { success }
+      }
+    }
+  }
+
+  function unusableDb(): D1Database {
+    return {
+      prepare: () => {
+        throw new Error('the D1 counter must not be touched when a binding answers')
+      }
+    } as unknown as D1Database
+  }
+
+  test('a 60-second policy is counted by the binding, keyed per policy and subject', async () => {
+    const limiter = fakeLimiter(true)
+    const now = new Date('2026-11-29T10:00:00.000Z')
+    const result = await enforceRequestRateLimit(
+      { DB: unusableDb(), RATE_LIMIT_120: limiter },
+      { policy: policies.read, subject: { kind: 'ip', value: '203.0.113.10' }, now }
+    )
+    expect(result).toEqual({ limit: 120, remaining: 0, resetAt: '2026-11-29T10:01:00.000Z' })
+    expect(limiter.calls).toHaveLength(1)
+    expect(limiter.calls[0]).toMatch(/^rl:v1:public-card-read:ip:[0-9a-f]{64}$/)
+  })
+
+  test('a refusal is a 429 carrying the full window as Retry-After', async () => {
+    const now = new Date('2026-11-29T10:00:00.000Z')
+    await expect(
+      enforceRequestRateLimit(
+        { DB: unusableDb(), RATE_LIMIT_120: fakeLimiter(false) },
+        { policy: policies.read, subject: { kind: 'ip', value: '203.0.113.10' }, now }
+      )
+    ).rejects.toMatchObject({
+      code: 'RATE_LIMITED',
+      status: 429,
+      headers: { 'Retry-After': '60' }
+    })
+  })
+
+  test('a 15-minute policy keeps the D1 counter even when bindings exist', async () => {
+    // The fallback is what the binding cannot express; with a real D1 this call succeeds.
+    const tempDirs: string[] = []
+    try {
+      const db = createRateLimitDb(tempDirs)
+      const limiter = fakeLimiter(true)
+      const result = await enforceRequestRateLimit(
+        { DB: db, RATE_LIMIT_120: limiter },
+        { policy: policies.devicePair, subject: { kind: 'user', value: 'user_1' } }
+      )
+      expect(result.limit).toBe(20)
+      expect(limiter.calls).toHaveLength(0)
+    } finally {
+      for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a deployment without the binding falls back to the D1 counter', async () => {
+    const tempDirs: string[] = []
+    try {
+      const db = createRateLimitDb(tempDirs)
+      const result = await enforceRequestRateLimit(
+        { DB: db },
+        { policy: policies.notifications, subject: { kind: 'user', value: 'user_1' } }
+      )
+      expect(result.limit).toBe(60)
+    } finally {
+      for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('the binding map and the wrangler configs stay in step', () => {
+    const bindings: Record<string, number> = {
+      RATE_LIMIT_60: 60,
+      RATE_LIMIT_120: 120,
+      RATE_LIMIT_240: 240,
+      RATE_LIMIT_300: 300
+    }
+    // Every 60-second policy must resolve to a declared binding — a new policy whose ceiling
+    // has no binding would silently fall back to the D1 counter — and no sub-minute binding
+    // may exist without a policy that selects it.
+    const env = Object.fromEntries(Object.keys(bindings).map((name) => [name, fakeLimiter(true)])) as never
+    for (const policy of [...Object.values(writeRateLimitPolicies), ...Object.values(readRateLimitPolicies)]) {
+      if (policy.windowSeconds !== 60) {
+        expect(edgeRateLimiter(env, policy)).toBeUndefined()
+        continue
+      }
+      expect(edgeRateLimiter(env, policy)).toBeDefined()
+    }
+    expect(edgeRateLimiter(env, { id: 'odd', maxRequests: 77, windowSeconds: 60 })).toBeUndefined()
+    for (const file of ['wrangler.jsonc', 'wrangler.production.example.jsonc']) {
+      const raw = readFileSync(file, 'utf8')
+        .split('\n')
+        .filter((line) => !line.trim().startsWith('//'))
+        .join('\n')
+      const config = JSON.parse(raw) as {
+        ratelimits: { name: string; simple: { limit: number; period: number } }[]
+      }
+      for (const entry of config.ratelimits) {
+        expect(entry.simple.period).toBe(60)
+        expect(entry.simple.limit).toBe(bindings[entry.name])
+      }
+      expect(config.ratelimits.map((entry) => entry.name).sort()).toEqual(Object.keys(bindings).sort())
+    }
+  })
+})

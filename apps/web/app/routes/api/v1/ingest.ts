@@ -5,7 +5,7 @@ import { ingestRequestSchema, maxIngestSnapshotBatchSize } from '../../../featur
 import { ingestSnapshots } from '../../../features/ingest/service'
 import { ApiError } from '../../../lib/errors'
 import { jsonError } from '../../../lib/http'
-import { clientIpRateLimitSubject, enforceRateLimit, writeRateLimitPolicies } from '../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, writeRateLimitPolicies } from '../../../lib/rate-limit'
 
 // A full batch is 500 snapshots at a few hundred bytes each. The ceiling leaves an order of
 // magnitude of headroom while keeping a request that is not a collector batch from being
@@ -14,12 +14,12 @@ export const maxIngestBodyBytes = maxIngestSnapshotBatchSize * 4096
 
 export const POST = createRoute(async (c) => {
   try {
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.ingestIp,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })
     const user = await verifyUploadToken(c.env, c.req.header('authorization') ?? null)
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.ingest,
       subject: { kind: 'upload-token', value: user.uploadTokenHash }
     })

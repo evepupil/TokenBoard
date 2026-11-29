@@ -710,3 +710,26 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   （权限、文件被并发占用），只打一行 `could not be discarded` 诊断并保留条目，下一轮仍可命中该
   tag 直到 TTL 过期。删除与写入共用同一目录权限，写"已过期记录"的兜底也会同样失败；缓存本身
   只是优化，不为这条病理路径增加复杂度。
+
+### 4.14 批次 D · D1：60 秒限流迁 Workers Rate Limiting binding（2026-11-29）
+
+- 问题：所有限流都读改写 D1 的 `api_rate_limits`。每次公开 GET（卡片、定价、排行榜、日报）即使
+  被限流也要先做一次 SELECT（被拒请求每次付一次读）；公开流量峰值直接抬升 D1 rowsRead。
+- 约束（官方文档核实）：Workers Rate Limiting binding 只支持 10/60 秒窗口；计数**按 Cloudflare
+  location 近似**、最终一致；`limit({ key })` 只返回 `{ success }`，没有计数和 reset 时刻。
+- 方案：`app/lib/rate-limit.ts` 新增 `enforceRequestRateLimit(env, …)` 作为唯一入口。60 秒窗口的
+  策略按 `(limit, window)` 映射到 binding（`RATE_LIMIT_60/120/240/300`，`wrangler.jsonc` 与
+  `wrangler.production.example.jsonc` 同步声明，私有部署配置同步）；命中 binding 只做一次 edge
+  调用，拒绝即 429（`Retry-After` 取整窗口=60s，与采集端对裸 429 的默认一致）。15 分钟窗口的
+  策略（device 配对、定价 sync 的 5/30 次）**继续走 D1**——binding 无法表达该窗口，且这些端点是
+  低频、带鉴权，不构成读配额风险。binding 缺失（本地 dev、测试、旧配置部署）时回落到原 D1 计数，
+  行为不变、绝不变成无上限。键格式沿用 `rl:v1:<policy>:<kind>:<sha256(value)>`。
+- 语义变化（有意接受）：先前是全局精确计数；现在是**每 location、近似**计数。这些上限的目的
+  是限制"单个 location 能把多少请求打进 D1"，边缘计数与成本模型更贴合；抗滥用维度由 Cloudflare
+  WAF/L7 承担，文档（`docs/model-pricing.md`、AGENTS.md 不变量）已注明。
+- 守卫：单测断言全部 60 秒策略都能解析到 binding、15 分钟策略解析不到、未声明的 (limit,60) 回落；
+  并解析两份 wrangler 配置，断言 binding 名称集合、limit、period 与映射逐项一致（改策略上限忘了
+  加 binding 会在 CI 变红，而不是静默回 D1）。
+- 验证：web 全量 137 文件 1229 测试、`tsc --noEmit` 绿；变异 6 项（去掉回落、忽略 binding、
+  Retry-After 窗口、键丢策略 id、映射缺项、配置 limit 漂移）全部 KILLED。线上验证（私人 CF）：
+  见部署后的实测记录。

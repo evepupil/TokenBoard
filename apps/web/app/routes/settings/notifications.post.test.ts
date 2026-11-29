@@ -10,7 +10,7 @@ import {
   updateDailyReportShareSettings
 } from '../../features/notifications/service'
 import { ApiError } from '../../lib/errors'
-import { enforceRateLimit } from '../../lib/rate-limit'
+import { enforceRequestRateLimit } from '../../lib/rate-limit'
 import { POST, notificationFormErrorMessage } from './notifications'
 
 vi.mock('../../features/auth/middleware', () => ({
@@ -22,7 +22,7 @@ vi.mock('../../features/auth/middleware', () => ({
 // turn this page into a webhook-test amplifier.
 vi.mock('../../lib/rate-limit', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/rate-limit')>()),
-  enforceRateLimit: vi.fn()
+  enforceRequestRateLimit: vi.fn()
 }))
 
 vi.mock('../../features/settings/service', () => ({
@@ -56,7 +56,7 @@ const mockedParseWebhookCreateForm = vi.mocked(parseWebhookCreateForm)
 const mockedRevokeDailyReportShare = vi.mocked(revokeDailyReportShare)
 const mockedSendWebhookTest = vi.mocked(sendWebhookTest)
 const mockedUpdateDailyReportShareSettings = vi.mocked(updateDailyReportShareSettings)
-const mockedEnforceRateLimit = vi.mocked(enforceRateLimit)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('notifications POST route', () => {
   beforeEach(() => {
@@ -66,19 +66,19 @@ describe('notifications POST route', () => {
     mockedRevokeDailyReportShare.mockReset()
     mockedSendWebhookTest.mockReset()
     mockedUpdateDailyReportShareSettings.mockReset()
-    mockedEnforceRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
   })
 
   test('rate-limits the form per user before any action runs', async () => {
     const context = postContext({ action: 'test', subscriptionId: 'sub_1' })
     mockedRequireUser.mockResolvedValue({ id: 'user_1', email: 'user@example.com' } as never)
-    mockedEnforceRateLimit.mockRejectedValue(new ApiError('RATE_LIMITED', 'Too many requests', 429))
+    mockedEnforceRequestRateLimit.mockRejectedValue(new ApiError('RATE_LIMITED', 'Too many requests', 429))
 
     const response = (await POST[0](context as never, async () => undefined)) as Response
 
     expect(response.status).toBe(429)
     expect(mockedSendWebhookTest).not.toHaveBeenCalled()
-    expect(mockedEnforceRateLimit).toHaveBeenCalledWith(context.env.DB, {
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalledWith(context.env, {
       policy: expect.objectContaining({ id: 'notifications-form' }),
       subject: { kind: 'user', value: 'user_1' }
     })

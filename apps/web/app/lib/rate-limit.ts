@@ -1,4 +1,5 @@
 import { sha256Hex } from './crypto'
+import type { Bindings, RateLimiterBinding } from './db'
 import { ApiError } from './errors'
 
 export type RateLimitPolicy = {
@@ -59,6 +60,58 @@ export const readRateLimitPolicies = {
   // anonymous read paths.
   publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
+
+// Which binding backs which policy. The Workers Rate Limiting binding only offers 10- and
+// 60-second windows, so it can serve exactly the policies whose window is 60 seconds; the
+// 15-minute device/pricing ceilings keep the exact D1 counter. The key names the (limit,
+// period) pair, so a policy whose ceiling changes stops matching a binding and falls back to
+// D1 instead of silently running under someone else's limit.
+const edgeRateLimiterBindings: Record<string, keyof Bindings> = {
+  '60/60': 'RATE_LIMIT_60',
+  '120/60': 'RATE_LIMIT_120',
+  '240/60': 'RATE_LIMIT_240',
+  '300/60': 'RATE_LIMIT_300'
+}
+
+export function edgeRateLimiter(env: Bindings, policy: RateLimitPolicy): RateLimiterBinding | undefined {
+  if (policy.windowSeconds !== 60) return undefined
+  const name = edgeRateLimiterBindings[`${policy.maxRequests}/${policy.windowSeconds}`]
+  if (name === undefined) return undefined
+  const candidate = env[name] as RateLimiterBinding | undefined
+  return candidate !== undefined && typeof candidate.limit === 'function' ? candidate : undefined
+}
+
+// The request-facing entry point. A policy with a binding is counted at the edge: the count
+// is per Cloudflare location and approximate, but a burst reaches one location, and the
+// ceiling exists to bound what that location can drive into D1 — the reads the counter
+// itself used to cost are gone. A policy without one (the 15-minute windows, or a
+// deployment whose config predates its binding) keeps the exact D1 counter, so behaviour
+// never degrades to uncapped.
+export async function enforceRequestRateLimit(
+  env: Bindings,
+  input: {
+    policy: RateLimitPolicy
+    subject: RateLimitSubject
+    now?: Date
+  }
+): Promise<RateLimitResult> {
+  const now = input.now ?? new Date()
+  const limiter = edgeRateLimiter(env, input.policy)
+  if (!limiter) {
+    return enforceRateLimit(env.DB, { ...input, now })
+  }
+  validatePolicy(input.policy)
+  const key = await rateLimitKey(input.policy.id, input.subject)
+  const { success } = await limiter.limit({ key })
+  // The binding does not report counts or a reset instant. A refusal is near the end of the
+  // current window, so Retry-After advertises the whole window — the same figure the
+  // collector assumes for a bare 429 (60 seconds).
+  const resetAt = new Date(now.getTime() + input.policy.windowSeconds * 1000).toISOString()
+  if (!success) {
+    throw rateLimitExceeded(resetAt, now, input.policy.windowSeconds)
+  }
+  return { limit: input.policy.maxRequests, remaining: 0, resetAt }
+}
 
 export async function assertRateLimitAvailable(
   db: D1Database,

@@ -107,7 +107,13 @@ to the four-hour Browser Cache TTL, so the public route cannot express its polic
 relies on the ETag to turn each revalidation into a `304`. Its Worker cache entry is written
 separately under `public, max-age=300` so an edge hit does not reach D1; `server.ts` splits the
 two the same way for the usage cards. The collector is unaffected either way: it reads
-`/api/v1/model-pricing`, which is not matched by the rule and keeps `max-age=60`.
+`/api/v1/model-pricing`, which is not matched by the rule and keeps `max-age=60`. Both catalogue
+routes sit behind the same 120-request-per-minute IP ceiling, counted by a Workers Rate Limiting
+binding (`RATE_LIMIT_120`): the count is per Cloudflare location and approximate, which is what
+the ceiling is for — bounding the D1 reads one location can be driven to make. A refused request
+is HTTP 429 with `Retry-After: 60` (the binding reports no reset instant, so the whole window is
+advertised, matching the collector's bare-429 assumption). Deployments without the binding, and
+every 15-minute-window policy, keep the exact `api_rate_limits` D1 counter.
 An invalid, expired, or filter-mismatched cursor or limit returns HTTP 400 with an explicit API
 error; discard that cursor and restart from the first page. Keep the same `provider`,
 `includeInactive`, and active generation (implicitly carried by the cursor) when following a

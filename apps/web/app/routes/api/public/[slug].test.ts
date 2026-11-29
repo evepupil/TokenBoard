@@ -15,7 +15,7 @@ vi.mock('../../../features/public-card/service', async (importOriginal) => {
 vi.mock('../../../lib/rate-limit', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../lib/rate-limit')>()),
   clientIpRateLimitSubject: vi.fn(() => ({ kind: 'ip', value: '203.0.113.10' })),
-  enforceRateLimit: vi.fn()
+  enforceRequestRateLimit: vi.fn()
 }))
 
 const mockedGetPublicUsageCard = vi.mocked(getPublicUsageCard)

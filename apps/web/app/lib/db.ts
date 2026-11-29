@@ -1,8 +1,20 @@
+// The Workers Rate Limiting binding (wrangler `ratelimits`). Counters are per Cloudflare
+// location and approximate; the binding reports only whether the call is allowed.
+export type RateLimiterBinding = {
+  limit(options: { key: string }): Promise<{ success: boolean }>
+}
+
 export type Bindings = {
   ASSETS?: {
     fetch: typeof fetch
   }
   DB: D1Database
+  // Edge rate limiters for the 60-second-window policies. Optional so local dev and tests
+  // without the binding keep the exact D1 counter (app/lib/rate-limit.ts decides).
+  RATE_LIMIT_60?: RateLimiterBinding
+  RATE_LIMIT_120?: RateLimiterBinding
+  RATE_LIMIT_240?: RateLimiterBinding
+  RATE_LIMIT_300?: RateLimiterBinding
   BETTER_AUTH_SECRET?: string
   BETTER_AUTH_URL?: string
   TOKENBOARD_COLLECTOR_REPO_URL?: string
