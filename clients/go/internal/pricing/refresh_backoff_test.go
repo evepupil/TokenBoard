@@ -163,6 +163,84 @@ func TestMalformedBackoffMarkerIsIgnoredAndOverwritten(t *testing.T) {
 	}
 }
 
+func TestBackoffIsTimedFromTheFailureNotTheRequestStart(t *testing.T) {
+	stateDir := t.TempDir()
+	start := time.Now()
+	slowFailure := func(*http.Request) (*http.Response, error) {
+		time.Sleep(60 * time.Millisecond)
+		return rawResponse(nil, http.StatusBadGateway, nil), nil
+	}
+	// No injected clock: the marker must carry the wall time at failure, which is after
+	// the request start by at least the fetch's own latency.
+	mustLoadCatalogue(t, LoadInput{Endpoint: backoffEndpoint, StateDir: stateDir, Fetcher: slowFailure})
+	marker := readJSONFile(t, filepath.Join(stateDir, RefreshMarkerFileName))
+	failedAt, err := time.Parse(time.RFC3339, marker["failedAt"].(string))
+	if err != nil {
+		t.Fatalf("failedAt %v: %v", marker["failedAt"], err)
+	}
+	if failedAt.Before(start.Add(50 * time.Millisecond)) {
+		t.Fatalf("failedAt %s was taken at request start, not at the failure", failedAt)
+	}
+}
+
+func TestInWindowMarkerWithStaleCacheServesTheCacheWithoutNetwork(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	// A stale cache: written 2 days ago, so the TTL alone would trigger a refresh.
+	writeJSONFile(t, filepath.Join(stateDir, CacheFileName), map[string]any{
+		"schemaVersion":  CacheSchemaVersion,
+		"endpointOrigin": backoffEndpoint,
+		"fetchedAt":      now.Add(-48 * time.Hour).Format("2006-01-02T15:04:05.000Z"),
+		"etag":           nil,
+		"models": []any{map[string]any{
+			"provider": "openai", "modelId": "gpt-5",
+			"inputCostPerMillion": 5, "outputCostPerMillion": 30,
+			"cacheReadCostPerMillion": nil, "cacheWriteCostPerMillion": nil,
+			"contextWindow": 1_050_000, "maxInputTokens": 1_050_000,
+			"pricing": map[string]any{},
+		}},
+	})
+	writeJSONFile(t, filepath.Join(stateDir, RefreshMarkerFileName), map[string]any{
+		"version":        1,
+		"endpointOrigin": backoffEndpoint,
+		"failedAt":       now.Add(-time.Minute).Format(time.RFC3339),
+	})
+	calls := 0
+	loaded := mustLoadCatalogue(t, LoadInput{
+		Endpoint: backoffEndpoint,
+		StateDir: stateDir,
+		Now:      now,
+		Fetcher:  failingFetcher(&calls),
+	})
+	if loaded.Source != "cache" || calls != 0 {
+		t.Fatalf("source %q calls %d, want the stale cache with no network", loaded.Source, calls)
+	}
+	if len(loaded.Models) != 1 || loaded.Models[0].ModelID != "gpt-5" {
+		t.Fatalf("cache models %+v", loaded.Models)
+	}
+}
+
+func TestWrongMarkerVersionAndFutureInstantsAreIgnored(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	for name, marker := range map[string]map[string]any{
+		"wrong version":  {"version": 2, "endpointOrigin": backoffEndpoint, "failedAt": now.Format(time.RFC3339)},
+		"future instant": {"version": 1, "endpointOrigin": backoffEndpoint, "failedAt": now.Add(time.Hour).Format(time.RFC3339)},
+	} {
+		stateDir := t.TempDir()
+		writeJSONFile(t, filepath.Join(stateDir, RefreshMarkerFileName), marker)
+		calls := 0
+		loaded := mustLoadCatalogue(t, LoadInput{
+			Endpoint: backoffEndpoint,
+			StateDir: stateDir,
+			Now:      now,
+			Fetcher:  succeedingFetcher(t, &calls),
+		})
+		if loaded.Source != "network" || calls != 1 {
+			t.Fatalf("%s: source %q calls %d, want the marker ignored", name, loaded.Source, calls)
+		}
+	}
+}
+
 func TestHookModeNeverRecordsABackoffMarker(t *testing.T) {
 	stateDir := t.TempDir()
 	loaded := mustLoadCatalogue(t, LoadInput{

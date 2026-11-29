@@ -234,7 +234,14 @@ func LoadCatalogue(input LoadInput) (Catalogue, error) {
 	fetched, err := FetchCatalogue(endpointOrigin, cached, hasCached, now, input.Fetcher)
 	if err != nil {
 		detail := err.Error()
-		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin, now); markerErr != nil {
+		// Time the window from the failure, not the request start: a refresh that spent
+		// minutes paging before failing must not record a marker that is already expired.
+		// An injected clock (tests) stays authoritative.
+		failureTime := time.Now()
+		if !input.Now.IsZero() {
+			failureTime = input.Now
+		}
+		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin, failureTime); markerErr != nil {
 			stderr(fmt.Sprintf(
 				"TokenBoard model pricing: refresh backoff could not be recorded (%s)", markerErr.Error()))
 		}
@@ -304,7 +311,7 @@ func writeRefreshFailure(path, endpointOrigin string, now time.Time) error {
 	marker := refreshMarker{
 		Version:        CacheSchemaVersion,
 		EndpointOrigin: endpointOrigin,
-		FailedAt:       now.UTC().Format(time.RFC3339),
+		FailedAt:       now.UTC().Format(time.RFC3339Nano),
 	}
 	return writeJSONAtomically(path, marker, 0o600)
 }
