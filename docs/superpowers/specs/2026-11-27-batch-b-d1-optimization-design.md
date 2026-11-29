@@ -762,7 +762,8 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
 - 运维注意：`namespace_id` 在 Cloudflare 账户内唯一；同一账户部署第二份本仓库（staging 等）必须
   换 namespace id，否则同 key 的计数会在两份 Worker 间共享。陈旧的 gitignored 私有配置
   （如 `wrangler.production.private.jsonc`）没有 `ratelimits`，现在会在部署前检查处被拒绝
-  ——这是有意的 fail-fast，补两行 binding 即可。
+  ——这是有意的 fail-fast，补两行 binding 即可。合并到上游后、首次部署之前需要一个配置动作
+  （给部署配置补上两个 binding），发布说明必须写明。
 - 已知未覆盖：Chaosyn 生产未部署本侧，生产生效需上游发布流水线；`rowsRead` 曲线的下降幅度需
   D1 Observability 权限，本侧未观测。
 
@@ -802,3 +803,41 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   15 分钟 invalid-IP shield 不受改造影响）；`/api/v1/health` 200。token 级 ingest 写入上限
   没有指向 431695 的有效上传凭据，线上未直接触发——其代码路径与改造前逐字相同（D1 精确计数），
   由既有单测覆盖。
+
+### 4.16 批次 D · 整合复核与收尾（2026-11-29）
+
+四项各自收敛后再做一轮整合级复核（2 agent + codex，范围 `cd2a2756~1..HEAD`，15 提交/74 文件），
+聚焦跨项交互与混版本时序：**0 个 P0/P1/P2**。已核实：新客户端+旧服务端、旧客户端+新服务端、
+新代码+旧配置（回落 D1）、旧代码+新配置四种组合都不丢数据、不放大重试；D3 缓存身份含
+repo/baseURL/TTL、pin 不读写、回滚往返不会错误 pin；D2 标记不被 TS 读取且新鲜缓存分支在其之前，
+共存期只有 ≤10 分钟的一轮新鲜度分叉；D5 的 TS/Go 写与 skill 读在字段、取更晚、1 天上限、时间
+格式上逐项一致，正常路径被 `collector-run.lock` 序列化。修复的 P3：
+
+- **D5 诊断行占用 notify 终端行**：`TokenBoard upload: server asked for a retry no earlier than `
+  与 `TokenBoard upload deferral could not be (recorded|cleared): ` 加入
+  `expectedDiagnosticPrefixes` 并挂进既有 noise 用例（与 D3 同类诊断一致）。
+- **绑定缺失时回落完全静默**：`/api/v1/health` 增加 `rateLimitEdge` 布尔字段
+  （`edgeRateLimitersConfigured`），让绕过 `deploy.mjs` 的部署能被外部区分出「边缘路径未生效」；
+  不改变现有字段。
+- **D2 文档措辞**：`docs/model-pricing.md` 把「故障期目录一致」改为「持续故障期间一致；窗口内
+  恢复时 Go 侧最多滞后一个窗口（TS 会先取到）」。
+- **deferral 读-改-写无锁契约**：TS 与 Go 两份实现的文件头注释写明「调用方必须持
+  collector-run 锁」，把当前事实固化为契约。
+- **第二份部署的 namespace**：生产配置模板注释写明 `namespace_id` 账户内唯一且跨 Worker 共享，
+  同账户第二份部署必须换 id；设计文档 §4.14 运维注意亦注明，并补充「合并→首次部署之间需给
+  上游部署配置补绑定的配置动作，发布说明应写明」。
+- 其余 P3 记录为已接受边界：D1 边缘 429 触发 D2 的 10 分钟退避（缓存回落正确、单机基本不可达）、
+  同 stateDir 多 feed 下缓存抖动退化为每轮联网、Go deferral 加载器对单条坏类型整文件丢弃（仅手改
+  可达、方向 fail-safe）、>5 分钟长 floor 交下一次自然触发（TokenBoard 自身窗口 ≤60s）。
+- **混版本下残留 floor 可反复跳过（codex 复核 P2）**：旧客户端成功上传后不会清除新版写入的
+  `upload-deferral.json`，调度链每次自然触发读到剩余 >5 分钟的 floor 就 `deferred` exit 0，
+  直到 24h 上限，违背「每次自然触发仍做一轮尝试」。修复：调度链在一次成功尝试（exit 0）后
+  自行清除 floor（`upload-deferral.mjs` 的 `clearServerDeferral`，temp+rename 原子写；
+  `all` 运行清全部条目，单源只清自身），清除失败只打诊断不改退出码；SKILL.md 同步。
+  不改 collectors 与调度链的读取语义——「成功即清除」是把承诺收口到实际发生上传的那一侧。
+- **Go 写入截断小数秒（codex 复核 P3）**：`RecordDeferral` 用 `time.RFC3339` 写
+  （`deferral.go`），而 TS 写毫秒 ISO 字符串、skill 按写入值判断到期，Go 写的 floor 会提前
+  近 1 秒解除。改为 `time.RFC3339Nano`（与 `pausedUntil` 一致），补子秒精度往返测试。
+- 验证：`go test ./internal/{upload,pricing,selfupdate}`、`node --test
+skills/tokenboard/scripts/{upload-deferral,scheduled-retry,notify,sync}.test.mjs`、`vitest
+app/lib/rate-limit.test.ts` 与 health 路由测试全绿；推送后 fork CI 重跑通过。

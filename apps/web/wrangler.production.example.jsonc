@@ -18,6 +18,9 @@
     // is what these ceilings are: a bound on what one location can drive into D1. The
     // (limit, period) pair is the binding's identity: a policy whose ceiling changes stops
     // matching and falls back to the exact D1 counter until a binding for it is added here.
+    // namespace_id is unique per Cloudflare account and shared across Workers: a second
+    // deployment of this repo in the same account (staging, a second domain) must pick its own
+    // ids, or the two checkouts consume each other's counters.
     { "name": "RATE_LIMIT_120", "namespace_id": "910120", "simple": { "limit": 120, "period": 60 } },
     { "name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 } }
   ],

@@ -19,7 +19,7 @@ import {
   prepareLegacyRetryFenceForAll,
   releaseLegacyRetryFence
 } from './scheduled-retry-legacy-fence.mjs'
-import { maxServerDeferralWaitMs, readServerDeferral } from './upload-deferral.mjs'
+import { clearServerDeferral, maxServerDeferralWaitMs, readServerDeferral } from './upload-deferral.mjs'
 import { usageSources } from './usage-sources.mjs'
 
 export const scheduledRetryStateFileName = 'scheduled-sync-retry.json'
@@ -64,6 +64,22 @@ export async function runScheduledRetry(options = {}) {
         now: runtime.now,
         readFile: runtime.readFile
       }))
+  // A successful attempt clears the floor the collectors normally clear themselves: a
+  // client that does not know the file (an older binary during a mixed-version upgrade)
+  // would otherwise leave a stale floor that keeps deferring every natural trigger.
+  // Injected by tests; otherwise writes through the same runtime primitives.
+  const clearDeferral =
+    options.clearDeferral ||
+    (() =>
+      clearServerDeferral({
+        stateDir: runtime.stateDir,
+        source,
+        readFile: runtime.readFile,
+        writeFile: runtime.writeFile,
+        rename: runtime.rename,
+        unlink: runtime.unlink,
+        now: runtime.now
+      }))
   const lockPath = scheduledRetryLockPath(runtime.stateDir, source)
   runtime.mkdir(runtime.stateDir, { recursive: true })
   const prepared = prepareRetryLocks({ source, runtime, lockPath })
@@ -82,6 +98,7 @@ export async function runScheduledRetry(options = {}) {
       delayMs,
       maxServerWaitMs,
       readDeferral,
+      clearDeferral,
       runAttempt: options.runAttempt,
       runtime,
       progress
@@ -159,6 +176,7 @@ async function executeScheduledRetry({
   delayMs,
   maxServerWaitMs,
   readDeferral,
+  clearDeferral,
   runAttempt,
   runtime,
   progress
@@ -232,6 +250,16 @@ async function executeScheduledRetry({
     try {
       const exitCode = readExitCode(await runAttempt({ attempt }))
       if (exitCode !== transientSyncExitCode) {
+        if (exitCode === 0) {
+          try {
+            clearDeferral()
+          } catch (error) {
+            // The upload succeeded; a floor that could not be cleared only makes the
+            // next trigger defer to an instant the server already withdrew. That is a
+            // diagnostic, not a failure of the run that just went through.
+            console.error(`TokenBoard upload deferral could not be cleared: ${errorMessage(error)}`)
+          }
+        }
         writeRetryState(
           retryState({
             source,

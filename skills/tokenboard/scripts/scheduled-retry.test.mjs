@@ -14,6 +14,7 @@ import {
   scheduledRetryTransitionLockPath
 } from './scheduled-retry.mjs'
 import { runSyncInvocation } from './sync.mjs'
+import { readServerDeferral } from './upload-deferral.mjs'
 import {
   memoryFileMap,
   memoryPathSet,
@@ -938,6 +939,98 @@ test('scheduled retry leaves a long server floor to the next trigger', async () 
   assert.match(state.error, /no earlier than/)
   assert.equal(fs.files.has(scheduledRetryLockPath('/state')), false)
   assert.equal(fs.files.has(scheduledRetryTransitionLockPath('/state')), false)
+})
+
+test('a successful attempt clears a stale floor the collector already served', async () => {
+  // Mixed-version upgrade: an older client uploads past the recorded floor but does not
+  // know the file exists, so the floor outlives the failure that wrote it. Each natural
+  // trigger would read it again and defer again; the successful attempt must drop the
+  // codex entry, while the unrelated pi floor (not part of this success) stays.
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: {
+        codex: { resumeNotBefore: '2026-07-29T02:00:00.000Z', reason: 'Upload failed with status 429' },
+        pi: { resumeNotBefore: '2026-07-29T02:00:00.000Z', reason: 'Upload failed with status 429' }
+      }
+    })
+  })
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'codex',
+    runtime: fs.runtime,
+    maxAttempts: 2,
+    delayMs: 60_000,
+    // A floor inside the chain's wait cap, so the chain sleeps it out and still makes
+    // its attempt. The clock moves with the sleep: the instant is two hours out.
+    readDeferral: () => ({ remainingMs: 2 * 60 * 60_000, resumeNotBefore: '2026-07-29T02:00:00.000Z' }),
+    maxServerWaitMs: 3 * 60 * 60_000,
+    runAttempt: () => 0
+  })
+
+  assert.deepEqual(result, { exitCode: 0, skipped: false, attempts: 1 })
+  const remaining = JSON.parse(fs.files.get('/state/upload-deferral.json'))
+  assert.deepEqual(Object.keys(remaining.sources), ['pi'])
+  // No floor left: a later trigger reads nothing and runs its attempt.
+  assert.equal(
+    readServerDeferral({ stateDir: '/state', source: 'codex', now: fs.runtime.now, readFile: fs.runtime.readFile }),
+    null
+  )
+})
+
+test('a failing attempt leaves the recorded floor in place', async () => {
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: { codex: { resumeNotBefore: '2026-07-29T00:00:10.000Z', reason: '429' } }
+    })
+  })
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'codex',
+    runtime: fs.runtime,
+    maxAttempts: 1,
+    delayMs: 100,
+    // A floor inside the chain's wait cap is slept out before the attempt runs.
+    runAttempt: () => transientSyncExitCode
+  })
+
+  assert.equal(result.exitCode, transientSyncExitCode)
+  const remaining = JSON.parse(fs.files.get('/state/upload-deferral.json'))
+  assert.deepEqual(Object.keys(remaining.sources), ['codex'])
+})
+
+test('a floor that cannot be cleared after success is a diagnostic, not a failure', async () => {
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: { codex: { resumeNotBefore: '2026-07-29T00:00:10.000Z', reason: '429' } }
+    })
+  })
+  const errors = []
+  const originalError = console.error
+  console.error = (line) => errors.push(String(line))
+  let result
+  try {
+    result = await runScheduledRetry({
+      stateDir: '/state',
+      source: 'codex',
+      runtime: fs.runtime,
+      maxAttempts: 1,
+      delayMs: 100,
+      clearDeferral: () => {
+        throw new Error('disk full')
+      },
+      runAttempt: () => 0
+    })
+  } finally {
+    console.error = originalError
+  }
+
+  assert.deepEqual(result, { exitCode: 0, skipped: false, attempts: 1 })
+  assert.ok(errors.some((line) => line.startsWith('TokenBoard upload deferral could not be cleared: ')))
 })
 
 test('scheduled retry honours an injected wait cap', async () => {

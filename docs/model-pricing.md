@@ -223,7 +223,10 @@ again by every later run that day. A successful refresh clears the marker; a mal
 for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The file
 is Go-only state — the TypeScript collector keeps its behaviour, and both clients still share the
 cache file. The two clients therefore print a different number of "refresh failed" lines during an
-outage; the resolved catalogue is identical. A model with no TokenBoard override is not by itself a problem —
+outage; the resolved catalogue is identical while the failure persists. The one visible
+divergence is a recovery inside the ten-minute backoff: the Go side keeps serving the cached
+catalogue for up to one more window where the TypeScript collector would already fetch. A model
+with no TokenBoard override is not by itself a problem —
 `ccusage` prices it from its own builtin catalogue — so the warning is emitted only for a model
 that came back with real usage and zero cost, which is what an unpriced model actually looks like.
 

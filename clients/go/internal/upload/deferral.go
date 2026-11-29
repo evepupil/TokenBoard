@@ -18,6 +18,9 @@ import (
 //
 // The record is advisory: the collector never refuses to upload because of it (that
 // would let one malformed header stall a machine). A successful upload clears it.
+//
+// The read-modify-write has no lock of its own: every writer runs under the collector-run
+// lock, or two writers could each keep their own snapshot's floor and lose the later one.
 const deferralFileName = "upload-deferral.json"
 
 // DeferralEntry is one source's record: the earliest instant the server named, plus a
@@ -70,7 +73,10 @@ func RecordDeferral(stateDir string, source string, retryAfter time.Duration, re
 			return previous, nil
 		}
 	}
-	entry := DeferralEntry{ResumeNotBefore: resume.Format(time.RFC3339), Reason: reason}
+	// RFC3339Nano, like the pausedUntil record: the TS collector writes millisecond
+	// ISO strings, and truncating the fraction here would end a Go-written floor up to
+	// a second before the instant the server named.
+	entry := DeferralEntry{ResumeNotBefore: resume.Format(time.RFC3339Nano), Reason: reason}
 	file.Sources[source] = entry
 	file.Version = 1
 	return entry, writeDeferralFile(stateDir, file)

@@ -118,3 +118,29 @@ func TestLoadDeferralParsesTheCollectorSpellingAndIgnoresGarbage(t *testing.T) {
 		t.Errorf("entry %+v", entry)
 	}
 }
+
+// The floor must keep sub-second precision: the TS collector writes millisecond ISO
+// strings, and a Go write truncated to whole seconds would end the floor up to a second
+// before the instant the server named.
+func TestRecordDeferralKeepsSubSecondPrecision(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 250*int(time.Millisecond), time.UTC)
+	entry, err := RecordDeferral(dir, "codex", 1500*time.Millisecond, "rate limited", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.ResumeNotBefore != "2026-11-29T10:00:01.75Z" {
+		t.Errorf("resumeNotBefore %q, want the fractional instant", entry.ResumeNotBefore)
+	}
+	loaded, ok := LoadDeferral(dir, "codex")
+	if !ok {
+		t.Fatal("entry missing after write")
+	}
+	at, err := time.Parse(time.RFC3339Nano, loaded.ResumeNotBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !at.Equal(now.Add(1500 * time.Millisecond)) {
+		t.Errorf("round trip %v, want %v", at, now.Add(1500*time.Millisecond))
+	}
+}

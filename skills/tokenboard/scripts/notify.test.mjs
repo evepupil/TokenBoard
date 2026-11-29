@@ -1632,7 +1632,10 @@ test('pre-collect warnings never own the terminal failure line', () => {
     'TokenBoard self-update skipped: fetch failed',
     'TokenBoard upgrade skipped: Refusing to upgrade a collector checkout with uncommitted changes',
     'TokenBoard release check could not be recorded (permission denied)',
-    'TokenBoard release check could not be discarded (permission denied)'
+    'TokenBoard release check could not be discarded (permission denied)',
+    'TokenBoard upload: server asked for a retry no earlier than 2026-11-29T10:01:00.000Z',
+    'TokenBoard upload deferral could not be recorded: EACCES',
+    'TokenBoard upload deferral could not be cleared: EACCES'
   ]
   for (const warning of warnings) {
     assert.throws(

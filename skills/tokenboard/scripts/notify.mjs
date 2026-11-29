@@ -650,6 +650,11 @@ const expectedDiagnosticPrefixes = [
   // The lookup cache is an optimisation: failing to write or evict it never fails the update,
   // and the line must not displace a real failure in the terminal slot.
   /^TokenBoard release check could not be (?:recorded|discarded) \(/,
+  // The upload deferral bookkeeping prints before the upload error it describes. The hint line
+  // and the record/clear failures are diagnostics; the terminal slot belongs to the upload
+  // failure itself.
+  /^TokenBoard upload: server asked for a retry no earlier than /,
+  /^TokenBoard upload deferral could not be (?:recorded|cleared): /,
   // A per-run cloner notice, not a failure: the Codex scope still copies the file it needs.
   // On 2026-11-24 it took the terminal slot and reported a run that had actually failed with a
   // TLS handshake timeout as "copy-on-write clone is unavailable".

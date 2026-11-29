@@ -13,6 +13,9 @@ import { renameAtomic } from './rename-atomic'
 // The file is advisory: the collector never refuses to upload because of it (that would
 // let one malformed header stall a machine), it only tells the retry chain when the
 // server asked it back. Uploads succeeding clear the entry.
+//
+// The read-modify-write has no lock of its own: every writer runs under the collector-run
+// lock, or two writers could each keep their own snapshot's floor and lose the later one.
 export const uploadDeferralFileName = 'upload-deferral.json'
 
 export type UploadDeferralEntry = {

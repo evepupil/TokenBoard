@@ -85,6 +85,17 @@ export const edgeRateLimiterBindings: Record<string, keyof Bindings> = {
   '300/60': 'RATE_LIMIT_300'
 }
 
+// Whether every binding the edge policies resolve to is configured. Health surfaces this:
+// the D1 fallback is silent by design, so an operator otherwise has no way to see whether a
+// deployment is running the edge path or the pre-migration counter it was meant to replace.
+export function edgeRateLimitersConfigured(env: Bindings): boolean {
+  for (const name of new Set(Object.values(edgeRateLimiterBindings))) {
+    const candidate = env[name] as RateLimiterBinding | null | undefined
+    if (candidate == null || typeof candidate.limit !== 'function') return false
+  }
+  return true
+}
+
 export function edgeRateLimiter(env: Bindings, policy: RateLimitPolicy): RateLimiterBinding | undefined {
   if (!edgeRateLimitedPolicyIds.has(policy.id) || policy.windowSeconds !== 60) return undefined
   const name = edgeRateLimiterBindings[`${policy.maxRequests}/${policy.windowSeconds}`]
