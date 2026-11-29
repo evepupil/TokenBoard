@@ -115,21 +115,30 @@ export function readUploadWithheld(value: unknown): WithheldUploadSnapshot[] | u
 }
 
 // The server's own floor between attempts, carried on the thrown error when a run ends on
-// a retryable response. The in-process retry cap (5s) is far below the rate-limit windows
-// the server advertises, so without this the scheduled runner would keep re-collecting on
-// its own 60s cadence regardless of what the server asked for.
+// a retryable response — or on a transport error that ended a run which saw one earlier.
+// The in-process retry cap (5s) is far below the rate-limit windows the server advertises,
+// so without this the scheduled runner would keep re-collecting on its own 60s cadence
+// regardless of what the server asked for.
 export const uploadRetryAfterSymbol = Symbol('tokenboard.uploadRetryAfter')
 
 export function attachUploadRetryAfter<T extends Error>(error: T, retryAfterMs: number | undefined): T {
   // A zero floor means "retry now" and has nothing to defer; the Go client reads it the
   // same way, so neither side records a useless immediate-expiry entry.
   if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return error
-  Object.defineProperty(error, uploadRetryAfterSymbol, {
-    configurable: false,
-    enumerable: false,
-    value: retryAfterMs,
-    writable: false
-  })
+  // The terminal-error path attaches to an error this module did not construct, so the
+  // property write must never be able to replace that error: a frozen object or a second
+  // attach leaves it unmarked, which only loses the deferral hint, not the failure.
+  if (Object.prototype.hasOwnProperty.call(error, uploadRetryAfterSymbol)) return error
+  try {
+    Object.defineProperty(error, uploadRetryAfterSymbol, {
+      configurable: false,
+      enumerable: false,
+      value: retryAfterMs,
+      writable: false
+    })
+  } catch {
+    // Keep the original error as thrown.
+  }
   return error
 }
 
@@ -657,8 +666,8 @@ async function fetchWithRetries<T>(
         }
       })
       if (!result.parsed) {
-        // Across attempts the latest report wins: the server's recovery instant can move
-        // forward but must not be pulled back by an earlier, smaller header.
+        // Across attempts the strictest report wins (the maximum): the server's recovery
+        // instant can move forward but must not be pulled back by a smaller header.
         const floor = readRetryAfterFloorMs(result.response)
         if (floor !== undefined) retryAfterFloorMs = Math.max(floor, retryAfterFloorMs ?? 0)
       }

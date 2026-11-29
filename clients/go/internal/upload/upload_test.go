@@ -228,7 +228,7 @@ func TestReadRetryAfterIgnoresNonRetryableFailures(t *testing.T) {
 	}
 }
 
-func TestRetryFloorKeepsTheLatestAcrossAttempts(t *testing.T) {
+func TestRetryFloorKeepsTheStrictestAcrossAttempts(t *testing.T) {
 	headers := []string{"3", "2", "1"}
 	var attempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +248,7 @@ func TestRetryFloorKeepsTheLatestAcrossAttempts(t *testing.T) {
 	}
 	retryAfter, ok := ReadRetryAfter(err)
 	if !ok || retryAfter != 3*time.Second {
-		t.Fatalf("retry-after %v ok=%v, want the latest 3s floor", retryAfter, ok)
+		t.Fatalf("retry-after %v ok=%v, want the strictest (3s) floor", retryAfter, ok)
 	}
 }
 

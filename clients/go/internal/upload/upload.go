@@ -844,8 +844,8 @@ var snapshotHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 // too, matching the TS deadline around fetch plus consumeResponse.
 func postWithRetries(ctx context.Context, config Config, url string, body []byte, client *http.Client, parse responseParser) (parsedResponse, error) {
 	var lastErr error
-	// The server's own floor, kept across attempts (the latest report wins) and
-	// carried out on the final status failure so the CLI can persist it.
+	// The server's own floor, kept across attempts (the strictest, i.e. largest,
+	// report wins) and carried out on the final failure so the CLI can persist it.
 	var resumeAfter time.Duration
 	for attempt := 0; attempt < transientFetchAttempts; attempt++ {
 		response, cancel, err := postOnce(ctx, config, url, body, client)

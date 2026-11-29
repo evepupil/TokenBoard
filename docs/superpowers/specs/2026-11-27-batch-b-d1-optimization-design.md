@@ -565,7 +565,7 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
     同一类缺陷存在于 `internal/watermark/watermark_test.go`（ec5531ff 引入），单独一个
     测试-only 提交修复，否则 windows-latest 的 `go test ./... -race` 必红。skill 测试中
     拼接路径的断言改用 `normalizeMemoryPath`（`path.win32.join` 会输出反斜杠）。
-- 测试补强：Go 增加了"跨尝试取最早≥最晚（3/2/1 → 3s）"与"传输错误终局仍携带 floor"
+- 测试补强：Go 增加了"跨尝试取最晚值（3/2/1 → 3s）"与"传输错误终局仍携带 floor"
   用例；TS 增加 Go 无毫秒时间拼写读取、0 floor 不携带、传输终局携带用例。新增守卫变异核验：
   TS 0 floor、TS 传输携带、Go 传输携带、读侧上限、deferred 退出码各删/反转后对应用例变红。
 - 接受边界（有意保留）：

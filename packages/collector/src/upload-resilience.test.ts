@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
-import { readUploadRetryAfter, uploadSnapshots } from './upload'
+import { attachUploadRetryAfter, readUploadRetryAfter, uploadSnapshots } from './upload'
 import { unchangedSnapshot } from './upload-test-helpers'
 
 const config = {
@@ -341,7 +341,9 @@ describe('uploadSnapshots resilience', () => {
   })
 
   test('keeps the floor when a later attempt fails in transport', async () => {
-    vi.stubEnv('TOKENBOARD_FETCH_RETRY_DELAY_MS', '0')
+    // The header path ignores TOKENBOARD_FETCH_RETRY_DELAY_MS (it is capped, not defaulted),
+    // so the waits are fired synchronously rather than slept for real.
+    const timeoutSpy = spyOnShortTimers()
     const attempts = new Map<string, number>()
     const fetcher = async (url: string) => {
       const count = attempts.get(url) ?? 0
@@ -355,8 +357,18 @@ describe('uploadSnapshots resilience', () => {
       expect((error as Error).message).toBe('fetch failed')
       expect(readUploadRetryAfter(error)).toBe(120_000)
     } finally {
-      vi.unstubAllEnvs()
+      timeoutSpy.mockRestore()
     }
+  })
+
+  test('a frozen or already-marked error never replaces the original failure', () => {
+    const frozen = Object.freeze(new TypeError('fetch failed'))
+    expect(attachUploadRetryAfter(frozen, 1_000)).toBe(frozen)
+    expect(readUploadRetryAfter(frozen)).toBeUndefined()
+
+    const marked = attachUploadRetryAfter(new Error('Upload failed with status 429'), 5_000)
+    expect(attachUploadRetryAfter(marked, 9_000)).toBe(marked)
+    expect(readUploadRetryAfter(marked)).toBe(5_000)
   })
 
   test('does not carry a floor on non-retryable or non-rate-limit failures', async () => {
