@@ -720,6 +720,8 @@ describe('Wrangler deploy config', () => {
       expect(generated).toContain('"TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS": "90"')
       expect(generated).toContain('"TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE": "5"')
       expect(generated).toContain('"database_id": "11111111-1111-4111-8111-111111111111"')
+      expect(generated).toContain('"RATE_LIMIT_120"')
+      expect(generated).toContain('"RATE_LIMIT_300"')
       expect(generated).not.toContain('<your-tokenboard-domain>')
       expect(generated).not.toContain('<your-d1-database-id>')
       expect(generated).not.toContain('<tokenboard-daily-report-history-days>')
@@ -1218,6 +1220,57 @@ describe('Wrangler deploy config', () => {
 
       expect(result.status).not.toBe(0)
       expect(result.stderr).toContain(`${localConfig} is missing workers_dev: false`)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config checker rejects a production config without the rate limit bindings', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-no-ratelimits-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.no-ratelimits.jsonc')
+
+    try {
+      const content = filledProductionExample().replace(/\s+"ratelimits":\s*\[[\s\S]*?\],/, '')
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('missing the RATE_LIMIT_120 rate limit binding')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config checker rejects a drifted rate limit binding', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-drifted-ratelimit-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.drifted-ratelimit.jsonc')
+
+    try {
+      const content = filledProductionExample().replace(
+        '"name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 }',
+        '"name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 30, "period": 60 }'
+      )
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('RATE_LIMIT_300 must limit 300 requests per 60s')
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }

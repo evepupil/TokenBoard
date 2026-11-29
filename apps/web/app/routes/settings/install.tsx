@@ -8,7 +8,7 @@ import { requireDeviceStepUp } from '../../features/device/step-up'
 import { getCanonicalPublicOrigin, getProfileTimezoneSettings } from '../../features/settings/service'
 import { ApiError } from '../../lib/errors'
 import { jsonError } from '../../lib/http'
-import { enforceRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 import { normalizeTimezone, parseTimezone } from '../../lib/timezone'
 
 export const GET = createRoute(async (c) => {
@@ -38,7 +38,7 @@ export const POST = createRoute(async (c) => {
     // This form mints the same one-time pairing code as POST /api/v1/device/pairing-codes, so it
     // carries the same per-user ceiling: leaving it out would let the API limit be bypassed by
     // posting the form instead.
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.pairingCode,
       subject: { kind: 'user', value: user.id }
     })

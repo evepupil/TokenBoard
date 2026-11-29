@@ -711,25 +711,84 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   tag 直到 TTL 过期。删除与写入共用同一目录权限，写"已过期记录"的兜底也会同样失败；缓存本身
   只是优化，不为这条病理路径增加复杂度。
 
-### 4.14 批次 D · D1：60 秒限流迁 Workers Rate Limiting binding（2026-11-29）
+### 4.14 批次 D · D1：匿名成本限流迁 Workers Rate Limiting binding（2026-11-29）
 
 - 问题：所有限流都读改写 D1 的 `api_rate_limits`。每次公开 GET（卡片、定价、排行榜、日报）即使
   被限流也要先做一次 SELECT（被拒请求每次付一次读）；公开流量峰值直接抬升 D1 rowsRead。
 - 约束（官方文档核实）：Workers Rate Limiting binding 只支持 10/60 秒窗口；计数**按 Cloudflare
   location 近似**、最终一致；`limit({ key })` 只返回 `{ success }`，没有计数和 reset 时刻。
-- 方案：`app/lib/rate-limit.ts` 新增 `enforceRequestRateLimit(env, …)` 作为唯一入口。60 秒窗口的
-  策略按 `(limit, window)` 映射到 binding（`RATE_LIMIT_60/120/240/300`，`wrangler.jsonc` 与
-  `wrangler.production.example.jsonc` 同步声明，私有部署配置同步）；命中 binding 只做一次 edge
-  调用，拒绝即 429（`Retry-After` 取整窗口=60s，与采集端对裸 429 的默认一致）。15 分钟窗口的
-  策略（device 配对、定价 sync 的 5/30 次）**继续走 D1**——binding 无法表达该窗口，且这些端点是
-  低频、带鉴权，不构成读配额风险。binding 缺失（本地 dev、测试、旧配置部署）时回落到原 D1 计数，
-  行为不变、绝不变成无上限。键格式沿用 `rl:v1:<policy>:<kind>:<sha256(value)>`。
-- 语义变化（有意接受）：先前是全局精确计数；现在是**每 location、近似**计数。这些上限的目的
-  是限制"单个 location 能把多少请求打进 D1"，边缘计数与成本模型更贴合；抗滥用维度由 Cloudflare
-  WAF/L7 承担，文档（`docs/model-pricing.md`、AGENTS.md 不变量）已注明。
-- 守卫：单测断言全部 60 秒策略都能解析到 binding、15 分钟策略解析不到、未声明的 (limit,60) 回落；
-  并解析两份 wrangler 配置，断言 binding 名称集合、limit、period 与映射逐项一致（改策略上限忘了
-  加 binding 会在 CI 变红，而不是静默回 D1）。
-- 验证：web 全量 137 文件 1229 测试、`tsc --noEmit` 绿；变异 6 项（去掉回落、忽略 binding、
-  Retry-After 窗口、键丢策略 id、映射缺项、配置 limit 漂移）全部 KILLED。线上验证（私人 CF）：
-  见部署后的实测记录。
+- 方案：`app/lib/rate-limit.ts` 新增 `enforceRequestRateLimit(env, …)` 并让**所有**路由改走它——
+  它是策略到后端的唯一入口，决定了某个策略走边缘还是 D1，后续新增策略不需要在路由层做选择。
+  只有 `edgeRateLimitedPolicyIds` 里的**匿名成本上限**走边缘：五个公开读策略，加上两个匿名
+  IP 盾（`ingestIp` 300/60、`ingestCheckIp` 300/60）。binding 按 `(limit, window)` 映射
+  （`RATE_LIMIT_120`/`RATE_LIMIT_300`，`wrangler.jsonc`、`wrangler.production.example.jsonc`
+  与私有部署配置同步声明）；命中 binding 只做一次 edge 调用，拒绝即 429（`Retry-After` 取整
+  窗口=60s，与采集端对裸 429 的默认一致）。键格式沿用 `rl:v1:<policy>:<kind>:<sha256(value)>`。
+- 留在 D1 的策略与理由：`devicePair`/`pairingCode`/`modelPricingSyncInvalidIp`/
+  `modelPricingSyncToken` 是 15 分钟窗口（binding 无法表达）；`ingest`/`ingestCheck` 的
+  token 级上限与 `notificationsForm`（用户级 webhook 放大器）是**首道防滥用闸门**，不是成本闸门
+  ——按 location 近似计数会把"每个上传 token 全局 120/60s"稀释成"每个 location 120/60s"，
+  且可短期超限，所以它们保留 D1 的精确全局计数（这些端点低频，D1 成本可忽略；路由层经
+  `enforceRequestRateLimit` 同入口，由策略 id 决定后端）。注意 `devicePair` 与
+  `modelPricingSyncInvalidIp` 本身是**未鉴权**流量：它们留在 D1 精确计数，强度不低于改造前。
+- 回落：binding 缺失（测试、`wrangler dev` 之外的旧配置部署、私有 CF 未更新）时回落到原 D1
+  计数，行为不变、绝不变成无上限。本地 `vite dev` 读 `wrangler.jsonc`，miniflare 会模拟 binding，
+  所以 dev 走边缘路径，与生产一致。
+- 语义变化（有意接受，针对匿名读与 IP 盾）：先前是全局精确计数；现在是**每 location、近似**
+  计数。这些上限的目的是限制"单个 location 能把多少请求打进 D1"，边缘计数与成本模型更贴合；
+  分布式滥用维度依赖 Cloudflare WAF/L7（本仓库不可验证），token/用户级写入上限因此不迁移。
+- 守卫：单测从导出的 `edgeRateLimitedPolicyIds`/`edgeRateLimiterBindings` 推导期望——每个边缘
+  策略必须解析到其 (limit, window) 命名的 binding，非边缘策略即使 binding 存在也不得解析到；
+  键必须是对 subject 值的 sha256；回落必须真的在 `api_rate_limits` 落一次计数（而不是
+  "返回成功但不计数"）；并解析 `wrangler.jsonc`、生产模板与（本机存在时）私有部署配置，断言
+  binding 集合、limit、period、`namespace_id` 唯一性与映射逐项一致。本仓库 CI 不跑 web 测试，
+  所以同一组断言在**部署前**由 `scripts/check-production-config.mjs` 再执行一遍（缺 binding、
+  limit 漂移、多余 binding 都会让 `pnpm run deploy` fail-fast），而不是声称 CI 会红。
+- 验证：web 全量 137 文件 1229 测试、`tsc --noEmit` 绿；变异（去掉回落、回落成假成功、忽略
+  binding、映射指向错 binding、Retry-After 窗口、键 hash 错值、配置 limit 漂移、删除 binding）
+  全部 KILLED。
+- 线上实测（私人 CF `tokenboard-independent`，首轮版本 `ebbc2d7b`，四个 binding 的错误范围
+  版本）：260 并发 GET `/api/v1/model-pricing` → 219×200 + 41×429，429 带 `retry-after: 60`
+  与标准 `RATE_LIMITED` JSON；顺序 130 次（跨 60s 窗口）全 200，与"每 location 近似计数"
+  一致（并行突发可暂超发后收敛，窗口滚动即重置）。40 次无效凭据 POST
+  `/api/v1/model-pricing/sync` → 恰好 30×401 后 10×429（D1 精确的 15 分钟 invalid-IP shield）。
+  审查收敛后的窄口径（两个 binding）部署与复测记录见 §4.15。
+- 已知未覆盖：Chaosyn 生产未部署本侧，生产生效需上游发布流水线；`rowsRead` 曲线的下降幅度需
+  D1 Observability 权限，本侧未观测。
+
+### 4.15 批次 D · D1 审查修复（2026-11-29）
+
+第一轮双轨复核（2 agent + codex）报 0 个 P0/P1、2 个 P2（同一根因的不同侧面），修复如下：
+
+- **P2：写侧上限被一并迁到近似计数。** `ingest`/`ingestCheck` 的 token 上限与
+  `notificationsForm` 是防滥用闸门而非成本闸门；按 location 近似会稀释成"每 colo × 多 colo"
+  且可短时超限。改为只迁匿名成本上限（五个公开读 + 两个 IP 盾），上述三个回到 D1 精确计数；
+  绑定集合同步收窄为 `RATE_LIMIT_120`/`RATE_LIMIT_300`（`RATE_LIMIT_60`/`RATE_LIMIT_240`
+  删除，含本地私有部署配置）。全部 12 个路由（含 15 分钟与写入策略）改走
+  `enforceRequestRateLimit` 单一入口，由策略 id 选择后端——文档里的"唯一入口"因此成立。
+- **P2：守卫没钉住关键属性。** ①配置守卫只断言"能解析到某个 binding"，映射指向错 binding
+  （如 120 跑 300）仍绿 → 改为从导出的映射推导（期望 binding 名 = 映射值、配置 limit = 策略
+  limit），并断言非边缘策略即使 binding 存在也不解析；②回落测试只断言返回值 → 改用真实 sqlite
+  证据（回落后 `api_rate_limits` 行 count=1；非边缘写入策略连打 3 次第 3 次 429、binding 零
+  调用），杀死"返回成功但不计数"的假回落；③键只钉形状 → 断言 key 恰为 subject 值的 sha256；
+  ④配置读取用健壮 JSONC 剥离（行/块注释、字符串内斜杠）并以 `import.meta.url` 锚定，额外校验
+  `namespace_id` 唯一。
+- **P2/信息：CI 不会红。** 本仓库 CI 不跑 web 测试；把同一份期望集合加进
+  `scripts/check-production-config.mjs`（部署前 fail-fast：缺 binding、limit/period 漂移、
+  多余 binding、非法 namespace_id），并补两条 deploy-config 测试；文档措辞改为"本地测试 +
+  部署前检查"。
+- **P3：local dev 措辞**：`vite dev` 读带 `ratelimits` 的 `wrangler.jsonc`，miniflare 模拟
+  binding，dev 不会回落；**P3：「带鉴权」措辞**：`devicePair`/`modelPricingSyncInvalidIp` 是
+  未鉴权流量（已在上文更正）；**P3：`remaining: 0`**：binding 不报告计数，成功分支的
+  `remaining` 恒 0，当前无消费方，保留注释说明；**P3：`null` binding 形状**：`candidate != null`
+  守卫，形状不对一律回落 D1。
+- 验证：新增/收紧的单测 + 部署前检查的测试全绿（web 137 文件 1233 测试、`tsc --noEmit`）；
+  变异 9 项全部 KILLED（含"回落成假成功"与"映射指向错 binding"）。
+- 窄口径线上复测（私人 CF `tokenboard-independent`，版本
+  `2085153f-2457-414c-bc63-37cacb348681`，部署日志只有 `RATE_LIMIT_120`/`RATE_LIMIT_300`
+  两个 binding）：200 并发 GET `/api/v1/model-pricing` → 196×200 + 4×429（同一窗口内早期
+  并行突发叠加，仍与"近似计数"语义一致），429 带 `retry-after: 60` 与标准 `RATE_LIMITED`
+  JSON；34 次无效凭据 POST `/api/v1/model-pricing/sync` → 恰好 30×401 后 4×429（D1 精确的
+  15 分钟 invalid-IP shield 不受改造影响）；`/api/v1/health` 200。token 级 ingest 写入上限
+  没有指向 431695 的有效上传凭据，线上未直接触发——其代码路径与改造前逐字相同（D1 精确计数），
+  由既有单测覆盖。

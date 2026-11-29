@@ -1,12 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createSqliteD1, runSql } from '../test/sqlite-d1'
+import { sha256Hex } from './crypto'
 import {
   assertRateLimitAvailable,
   clientIpRateLimitSubject,
+  edgeRateLimitedPolicyIds,
   edgeRateLimiter,
+  edgeRateLimiterBindings,
   enforceRateLimit,
   enforceRequestRateLimit,
   pruneExpiredRateLimits,
@@ -266,11 +269,23 @@ function applyRateLimitMigrations(dbPath: string) {
 }
 
 describe('edge rate limiter', () => {
-  const policies = {
-    read: { id: 'public-card-read', maxRequests: 120, windowSeconds: 60 },
-    notifications: { id: 'notifications-form', maxRequests: 60, windowSeconds: 60 },
-    devicePair: { id: 'device-pair', maxRequests: 20, windowSeconds: 15 * 60 }
-  } satisfies Record<string, RateLimitPolicy>
+  const edgeRead: RateLimitPolicy = {
+    id: 'public-card-read',
+    maxRequests: 120,
+    windowSeconds: 60
+  }
+  const edgeIngestIp: RateLimitPolicy = {
+    id: 'ingest-ip',
+    maxRequests: 300,
+    windowSeconds: 60
+  }
+  // A 60-second ceiling that is NOT in edgeRateLimitedPolicyIds: the token-scoped write
+  // ceilings are first-line abuse guards, not cost ceilings, and must keep the exact D1 count.
+  const d1Write: RateLimitPolicy = {
+    id: 'notifications-form',
+    maxRequests: 2,
+    windowSeconds: 60
+  }
 
   function fakeLimiter(success: boolean) {
     const calls: string[] = []
@@ -291,16 +306,27 @@ describe('edge rate limiter', () => {
     } as unknown as D1Database
   }
 
-  test('a 60-second policy is counted by the binding, keyed per policy and subject', async () => {
+  test('an edge policy is counted by the binding, keyed by the hashed subject', async () => {
     const limiter = fakeLimiter(true)
     const now = new Date('2026-11-29T10:00:00.000Z')
     const result = await enforceRequestRateLimit(
       { DB: unusableDb(), RATE_LIMIT_120: limiter },
-      { policy: policies.read, subject: { kind: 'ip', value: '203.0.113.10' }, now }
+      { policy: edgeRead, subject: { kind: 'ip', value: '203.0.113.10' }, now }
     )
     expect(result).toEqual({ limit: 120, remaining: 0, resetAt: '2026-11-29T10:01:00.000Z' })
+    // The key must hash the subject value itself: a wrong value would make different clients
+    // share — or dodge — one counter.
+    const expectedHash = await sha256Hex('203.0.113.10')
+    expect(limiter.calls).toEqual([`rl:v1:public-card-read:ip:${expectedHash}`])
+  })
+
+  test('the 300-ceiling IP shield rides the 300 binding', async () => {
+    const limiter = fakeLimiter(true)
+    await enforceRequestRateLimit(
+      { DB: unusableDb(), RATE_LIMIT_300: limiter },
+      { policy: edgeIngestIp, subject: { kind: 'ip', value: '203.0.113.11' } }
+    )
     expect(limiter.calls).toHaveLength(1)
-    expect(limiter.calls[0]).toMatch(/^rl:v1:public-card-read:ip:[0-9a-f]{64}$/)
   })
 
   test('a refusal is a 429 carrying the full window as Retry-After', async () => {
@@ -308,7 +334,7 @@ describe('edge rate limiter', () => {
     await expect(
       enforceRequestRateLimit(
         { DB: unusableDb(), RATE_LIMIT_120: fakeLimiter(false) },
-        { policy: policies.read, subject: { kind: 'ip', value: '203.0.113.10' }, now }
+        { policy: edgeRead, subject: { kind: 'ip', value: '203.0.113.10' }, now }
       )
     ).rejects.toMatchObject({
       code: 'RATE_LIMITED',
@@ -317,69 +343,136 @@ describe('edge rate limiter', () => {
     })
   })
 
-  test('a 15-minute policy keeps the D1 counter even when bindings exist', async () => {
-    // The fallback is what the binding cannot express; with a real D1 this call succeeds.
+  test('a write ceiling keeps the exact D1 count even when bindings are configured', async () => {
     const tempDirs: string[] = []
     try {
       const db = createRateLimitDb(tempDirs)
       const limiter = fakeLimiter(true)
-      const result = await enforceRequestRateLimit(
-        { DB: db, RATE_LIMIT_120: limiter },
-        { policy: policies.devicePair, subject: { kind: 'user', value: 'user_1' } }
-      )
-      expect(result.limit).toBe(20)
+      // Even a binding for this (limit, window) pair must not be consulted: the policy id is
+      // what excludes it.
+      const env = { DB: db, RATE_LIMIT_120: limiter } as never
+      const now = new Date('2026-11-29T10:00:00.000Z')
+      await expect(enforceRequestRateLimit(env, { policy: d1Write, subject: { kind: 'user', value: 'u1' }, now })).resolves.toBeDefined()
+      await expect(enforceRequestRateLimit(env, { policy: d1Write, subject: { kind: 'user', value: 'u1' }, now })).resolves.toBeDefined()
+      await expect(
+        enforceRequestRateLimit(env, { policy: d1Write, subject: { kind: 'user', value: 'u1' }, now })
+      ).rejects.toMatchObject({ code: 'RATE_LIMITED', status: 429 })
       expect(limiter.calls).toHaveLength(0)
     } finally {
       for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test('a deployment without the binding falls back to the D1 counter', async () => {
+  test('an edge policy without a binding falls back to the exact D1 counter, not to uncapped', async () => {
     const tempDirs: string[] = []
     try {
       const db = createRateLimitDb(tempDirs)
       const result = await enforceRequestRateLimit(
         { DB: db },
-        { policy: policies.notifications, subject: { kind: 'user', value: 'user_1' } }
+        { policy: edgeRead, subject: { kind: 'ip', value: '203.0.113.12' } }
       )
-      expect(result.limit).toBe(60)
+      expect(result.limit).toBe(120)
+      // The fallback must really count: the row exists with one charge, which a
+      // return-the-result-without-enforcing implementation would not produce.
+      const row = await db
+        .prepare('SELECT count FROM api_rate_limits WHERE key LIKE ?')
+        .bind('rl:v1:public-card-read:ip:%')
+        .first<{ count: number }>()
+      expect(Number(row?.count)).toBe(1)
     } finally {
       for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test('the binding map and the wrangler configs stay in step', () => {
-    const bindings: Record<string, number> = {
-      RATE_LIMIT_60: 60,
-      RATE_LIMIT_120: 120,
-      RATE_LIMIT_240: 240,
-      RATE_LIMIT_300: 300
-    }
-    // Every 60-second policy must resolve to a declared binding — a new policy whose ceiling
-    // has no binding would silently fall back to the D1 counter — and no sub-minute binding
-    // may exist without a policy that selects it.
-    const env = Object.fromEntries(Object.keys(bindings).map((name) => [name, fakeLimiter(true)])) as never
-    for (const policy of [...Object.values(writeRateLimitPolicies), ...Object.values(readRateLimitPolicies)]) {
-      if (policy.windowSeconds !== 60) {
+  test('the binding map, the policy list and the wrangler configs stay in step', () => {
+    // Derive the expectation from the exported map instead of restating it: every edge policy
+    // must resolve to the binding its (limit, window) pair names, and no non-edge policy may.
+    const env = Object.fromEntries(
+      [...new Set(Object.values(edgeRateLimiterBindings))].map((name) => [name, fakeLimiter(true)])
+    ) as never
+    const allPolicies = [...Object.values(writeRateLimitPolicies), ...Object.values(readRateLimitPolicies)]
+    for (const policy of allPolicies) {
+      const mapping = edgeRateLimiterBindings[`${policy.maxRequests}/${policy.windowSeconds}`]
+      if (edgeRateLimitedPolicyIds.has(policy.id)) {
+        expect(mapping).toBeDefined()
+        expect(edgeRateLimiter(env, policy)).toBeDefined()
+      } else {
         expect(edgeRateLimiter(env, policy)).toBeUndefined()
-        continue
       }
-      expect(edgeRateLimiter(env, policy)).toBeDefined()
     }
-    expect(edgeRateLimiter(env, { id: 'odd', maxRequests: 77, windowSeconds: 60 })).toBeUndefined()
-    for (const file of ['wrangler.jsonc', 'wrangler.production.example.jsonc']) {
-      const raw = readFileSync(file, 'utf8')
-        .split('\n')
-        .filter((line) => !line.trim().startsWith('//'))
-        .join('\n')
-      const config = JSON.parse(raw) as {
-        ratelimits: { name: string; simple: { limit: number; period: number } }[]
+    // The binding name must not be a catch-all: a policy whose ceiling has no declared
+    // binding falls back rather than borrowing another ceiling's binding.
+    expect(edgeRateLimiter(env, { id: 'public-card-read', maxRequests: 77, windowSeconds: 60 })).toBeUndefined()
+
+    const expectedBindings = new Map<string, { limit: number; period: number }>()
+    for (const [pair, name] of Object.entries(edgeRateLimiterBindings)) {
+      const [limit, period] = pair.split('/').map(Number)
+      expect(expectedBindings.has(name)).toBe(false)
+      expectedBindings.set(name, { limit, period })
+    }
+    for (const file of ['../../wrangler.jsonc', '../../wrangler.production.example.jsonc', '../../wrangler.production.jsonc']) {
+      const url = new URL(file, import.meta.url)
+      if (!existsSync(url)) continue
+      const config = JSON.parse(stripJsonc(readFileSync(url, 'utf8'))) as {
+        ratelimits?: { name: string; namespace_id: string; simple: { limit: number; period: number } }[]
       }
-      for (const entry of config.ratelimits) {
-        expect(entry.simple.period).toBe(60)
-        expect(entry.simple.limit).toBe(bindings[entry.name])
-      }
-      expect(config.ratelimits.map((entry) => entry.name).sort()).toEqual(Object.keys(bindings).sort())
+      const entries = config.ratelimits ?? []
+      expect(new Map(entries.map((entry) => [entry.name, entry.simple]))).toEqual(expectedBindings)
+      expect(new Set(entries.map((entry) => entry.namespace_id)).size).toBe(entries.length)
     }
   })
 })
+
+// JSONC support for reading the wrangler configs from a test: line and block comments outside
+// strings are dropped so JSON.parse can read them.
+function stripJsonc(value: string): string {
+  let result = ''
+  let inString = false
+  let inLineComment = false
+  let inBlockComment = false
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index]
+    const next = value[index + 1]
+    if (inLineComment) {
+      if (char === '\n') {
+        inLineComment = false
+        result += char
+      }
+      continue
+    }
+    if (inBlockComment) {
+      if (char === '*' && next === '/') {
+        inBlockComment = false
+        index += 1
+      }
+      continue
+    }
+    if (inString) {
+      result += char
+      if (char === '\\') {
+        result += next ?? ''
+        index += 1
+      } else if (char === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      result += char
+      continue
+    }
+    if (char === '/' && next === '/') {
+      inLineComment = true
+      index += 1
+      continue
+    }
+    if (char === '/' && next === '*') {
+      inBlockComment = true
+      index += 1
+      continue
+    }
+    result += char
+  }
+  return result
+}

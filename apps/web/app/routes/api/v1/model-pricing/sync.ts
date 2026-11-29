@@ -12,7 +12,7 @@ import { jsonError } from '../../../../lib/http'
 import {
   assertRateLimitAvailable,
   clientIpRateLimitSubject,
-  enforceRateLimit,
+  enforceRequestRateLimit,
   writeRateLimitPolicies
 } from '../../../../lib/rate-limit'
 
@@ -34,13 +34,13 @@ export const POST = createRoute(async (c) => {
     const pricingSyncToken = parsePricingSyncToken(authorization)
     const verified = await verifyPricingSyncToken(c.env, authorization)
     if (!verified || !pricingSyncToken) {
-      await enforceRateLimit(c.env.DB, {
+      await enforceRequestRateLimit(c.env, {
         policy: writeRateLimitPolicies.modelPricingSyncInvalidIp,
         subject: clientIp
       })
       throw new ApiError('UNAUTHORIZED', 'Invalid model pricing sync token', 401)
     }
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.modelPricingSyncToken,
       subject: { kind: 'sync-token', value: pricingSyncToken }
     })

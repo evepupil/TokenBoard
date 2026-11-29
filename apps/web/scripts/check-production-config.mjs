@@ -16,6 +16,10 @@ const WEBHOOK_LOG_RETENTION_DAYS_MAX = 365
 const WEBHOOK_CRON_BATCH_SIZE_MAX = 50
 const MODEL_PRICING_SYNC_INTERVAL_HOURS_MAX = 168
 const DEFAULT_MODEL_PRICING_SOURCE_URL = 'https://models.dev/api.json'
+const REQUIRED_RATE_LIMIT_BINDINGS = new Map([
+  ['RATE_LIMIT_120', { limit: 120, period: 60 }],
+  ['RATE_LIMIT_300', { limit: 300, period: 60 }]
+])
 
 const configPath = resolve(CONFIG_FILE)
 
@@ -82,11 +86,51 @@ validateOptionalIntegerString(
   MODEL_PRICING_SYNC_INTERVAL_HOURS_MAX
 )
 validateModelPricingSourceUrl(config.vars?.TOKENBOARD_MODEL_PRICING_SOURCE_URL ?? DEFAULT_MODEL_PRICING_SOURCE_URL)
+validateRateLimitBindings(config)
 validateRequiredCronTrigger(config)
 validateWorkerFirstAssetRoutes(config)
 validateNoInlineAuthSecret(config)
 validateNoInlineWebhookEncryptionKey(config)
 validateNoInlineGithubClientSecret(config)
+
+// The anonymous cost ceilings in app/lib/rate-limit.ts resolve a policy to a binding named by
+// its (limit, period) pair. A production config without the bindings does not fail — the
+// runtime falls back to the D1 counter — so a config that predates this feature would ship a
+// Worker silently paying the D1 round trips the bindings exist to remove. Demand the exact set
+// instead, and let drift fail the deploy rather than the fallback absorb it.
+function validateRateLimitBindings(config) {
+  const entries = Array.isArray(config.ratelimits) ? config.ratelimits : []
+  const seen = new Map()
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') {
+      fail(`${CONFIG_FILE} ratelimits entries must be objects.`)
+    }
+    const name = readRequiredString(entry.name, 'ratelimits[].name')
+    const namespaceId = readRequiredString(entry.namespace_id, 'ratelimits[].namespace_id')
+    if (!/^[1-9]\d*$/.test(namespaceId)) {
+      fail(`${CONFIG_FILE} ratelimits[${name}].namespace_id must be a positive integer string.`)
+    }
+    if (seen.has(name)) {
+      fail(`${CONFIG_FILE} declares ratelimits[${name}] twice.`)
+    }
+    seen.set(name, entry.simple)
+  }
+  for (const [name, expected] of REQUIRED_RATE_LIMIT_BINDINGS) {
+    const simple = seen.get(name)
+    if (!simple) {
+      fail(`${CONFIG_FILE} is missing the ${name} rate limit binding (app/lib/rate-limit.ts).`)
+    }
+    if (simple.limit !== expected.limit || simple.period !== expected.period) {
+      fail(
+        `${CONFIG_FILE} ${name} must limit ${expected.limit} requests per ${expected.period}s, found ${simple.limit}/${simple.period}.`
+      )
+    }
+    seen.delete(name)
+  }
+  for (const name of seen.keys()) {
+    fail(`${CONFIG_FILE} declares unexpected rate limit binding ${name}.`)
+  }
+}
 
 // `BETTER_AUTH_SECRET` must come from `wrangler secret put`, never from `vars`, which is
 // committed to the repository in plain text. The runtime refuses to sign sessions without

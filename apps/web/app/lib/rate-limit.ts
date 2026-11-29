@@ -61,24 +61,36 @@ export const readRateLimitPolicies = {
   publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
 
-// Which binding backs which policy. The Workers Rate Limiting binding only offers 10- and
-// 60-second windows, so it can serve exactly the policies whose window is 60 seconds; the
-// 15-minute device/pricing ceilings keep the exact D1 counter. The key names the (limit,
-// period) pair, so a policy whose ceiling changes stops matching a binding and falls back to
-// D1 instead of silently running under someone else's limit.
-const edgeRateLimiterBindings: Record<string, keyof Bindings> = {
-  '60/60': 'RATE_LIMIT_60',
+// Policies that may be counted at the edge. The binding counts per Cloudflare location and
+// approximately, so only the ceilings whose purpose is cost — bounding what one location can
+// drive into D1 — live there: the anonymous read paths and the two anonymous IP shields.
+// The token/user-scoped write ceilings (ingest, ingest check, the notifications webhook
+// amplifier) are first-line abuse guards, not read-quota guards, and keep the exact, global
+// D1 counter. The 15-minute windows cannot be expressed by the binding at all.
+export const edgeRateLimitedPolicyIds = new Set([
+  readRateLimitPolicies.modelPricingRead.id,
+  readRateLimitPolicies.publicModelPricingRead.id,
+  readRateLimitPolicies.publicCardRead.id,
+  readRateLimitPolicies.publicReportRead.id,
+  readRateLimitPolicies.publicLeaderboardRead.id,
+  writeRateLimitPolicies.ingestIp.id,
+  writeRateLimitPolicies.ingestCheckIp.id
+])
+
+// The Workers Rate Limiting binding only offers 10- and 60-second windows. The key names the
+// (limit, period) pair: a policy whose ceiling changes stops matching a binding and falls
+// back to the D1 counter instead of silently running under someone else's limit.
+export const edgeRateLimiterBindings: Record<string, keyof Bindings> = {
   '120/60': 'RATE_LIMIT_120',
-  '240/60': 'RATE_LIMIT_240',
   '300/60': 'RATE_LIMIT_300'
 }
 
 export function edgeRateLimiter(env: Bindings, policy: RateLimitPolicy): RateLimiterBinding | undefined {
-  if (policy.windowSeconds !== 60) return undefined
+  if (!edgeRateLimitedPolicyIds.has(policy.id) || policy.windowSeconds !== 60) return undefined
   const name = edgeRateLimiterBindings[`${policy.maxRequests}/${policy.windowSeconds}`]
   if (name === undefined) return undefined
-  const candidate = env[name] as RateLimiterBinding | undefined
-  return candidate !== undefined && typeof candidate.limit === 'function' ? candidate : undefined
+  const candidate = env[name] as RateLimiterBinding | null | undefined
+  return candidate != null && typeof candidate.limit === 'function' ? candidate : undefined
 }
 
 // The request-facing entry point. A policy with a binding is counted at the edge: the count

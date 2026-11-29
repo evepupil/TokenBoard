@@ -158,10 +158,11 @@ describe('worker server', () => {
     }
   )
 
-  // The two ceilings must not stack. Each `enforceRateLimit` call issues exactly one counter
-  // read and one counter increment, so counting the `api_rate_limits` statements in one request
-  // is a direct measurement of how many times the request was charged: two means a single
-  // request spent two of the 120, which would silently halve the advertised ceiling.
+  // The two ceilings must not stack. Without an edge binding the 120/60s ceiling falls back to
+  // the D1 counter, where each charge is exactly one read and one increment; counting the
+  // `api_rate_limits` statements in one request is a direct measurement of how many times the
+  // request was charged: more than two means a single request spent two of the 120, which would
+  // silently halve the advertised ceiling.
   test.each([
     ['the canonical spelling', '/api/public/model-pricing'],
     ['an encoded spelling', '/%61pi/public/model-pricing']
@@ -173,6 +174,29 @@ describe('worker server', () => {
 
     const rateLimitStatements = env.sqlStatements.filter((sql) => sql.includes('api_rate_limits'))
     expect(rateLimitStatements).toHaveLength(2)
+  })
+
+  // With the binding configured the same request must charge the edge limiter and touch no
+  // counter table at all — the point of the binding is that the ceiling stops costing D1.
+  test('charges the edge limiter instead of the D1 counter when the binding is configured', async () => {
+    mockedGetModelPricing.mockResolvedValue({ state: null, models: [], nextCursor: null })
+    const calls: string[] = []
+    const env = {
+      ...createEnv(),
+      RATE_LIMIT_120: {
+        limit: async ({ key }: { key: string }) => {
+          calls.push(key)
+          return { success: true }
+        }
+      }
+    }
+
+    const response = await worker.fetch(workerRequest('https://tokenboard.example/api/public/model-pricing?limit=2'), env, createExecutionContext())
+
+    expect(response.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatch(/^rl:v1:public-model-pricing-read:ip:/)
+    expect(env.sqlStatements.filter((sql) => sql.includes('api_rate_limits'))).toHaveLength(0)
   })
 
   // A HEAD that passes the ceiling still answers without a body — the status and headers

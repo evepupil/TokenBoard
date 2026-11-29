@@ -26,7 +26,7 @@ describe('public model pricing route', () => {
   beforeEach(() => {
     mockedGetModelPricing.mockReset()
     mockedEnforceRequestRateLimit.mockReset()
-    mockedEnforceRequestRateLimit.mockResolvedValue({ count: 1, resetAt: '2099-01-01T00:00:00.000Z' })
+    mockedEnforceRequestRateLimit.mockResolvedValue({ limit: 120, remaining: 119, resetAt: '2099-01-01T00:00:00.000Z' })
   })
 
   afterEach(() => {
