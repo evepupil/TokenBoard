@@ -706,3 +706,7 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   的失败删条目、成功不刷新时间戳」三条规则。
 - 验证：新增 4 项变异全部 KILLED；`go test ./internal/selfupdate/`、`go vet`、
   `GOOS=windows go build/vet`、`notify.test.mjs` 全绿（文件累计 13 个测试函数）。
+- 接受边界（R2 codex 复核 P3）：缓存命中后的失败由 `drop` 删除条目；若 `os.Remove` 本身失败
+  （权限、文件被并发占用），只打一行 `could not be discarded` 诊断并保留条目，下一轮仍可命中该
+  tag 直到 TTL 过期。删除与写入共用同一目录权限，写"已过期记录"的兜底也会同样失败；缓存本身
+  只是优化，不为这条病理路径增加复杂度。
