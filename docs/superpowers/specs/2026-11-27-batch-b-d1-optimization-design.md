@@ -624,3 +624,24 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   错误 version/不可解析 instant/空 origin 忽略、同秒两次失败窗口语义不变；`TZ=Asia/Shanghai` 下
   时区无关；`GOOS=windows` vet/build 通过。变异新增 4 项（失败时刻、version、回拨、hasCached 分支）
   全部变红。
+
+### 4.11 批次 D · D3：发布源检查缓存 6h（2026-11-29）
+
+- 问题：binary 客户端的每次非 hook 同步（定时每天数轮 + 手动）都先跑 `tokenboard self-update`，
+  其中除非 pin 了 tag，否则每次都走 `/releases/latest` 的 302 链——已是最新版本的机器也每 tick
+  查一次发布源。
+- 方案（Go only，`clients/go/internal/selfupdate/release_check_cache.go`）：把解析到的 tag 写入
+  `stateDir/self-update-check.json`（`{version,repo,baseUrl,tag,checkedAt}`，0600 原子写），6 小时
+  内且 `repo`+有效 base URL（去尾斜杠，空=github）一致时直接以缓存 tag 构造资产 URL（`Resolve`
+  pin tag 时本就不联网），随后照常走等值/回退/下载分支；缓存只影响"解析 tag"这一步，不跳过下载
+  与校验。解析成功才写缓存（失败不缓存）；cache 写失败只报一行、不影响更新；过期、损坏、异
+  repo/base URL、未来 `checkedAt`（时钟回拨）一律视为无缓存落回联网，即原行为。pin tag 的调用
+  既不读也不写缓存——缓存一次 pinned 选择会把下一次无 pin 的运行冻在那个一次性选择上。
+- stateDir 取 `TOKENBOARD_STATE_DIR || TOKENBOARD_CONFIG_DIR || ~/.tokenboard`（镜像
+  `state.ResolveDir`，与 self-update 锁同目录）。
+- 验证：新增 6 个用例（窗口内命中缓存零联网、过期/未来/异 feed/异 repo/空 tag 各回落联网、
+  pin 绕过缓存、失败不缓存、损坏缓存回落）；变异 5 项（TTL、读缓存、pin 绕过、身份比对、写缓存）
+  全部按预期变红；`go vet`、`GOOS=windows` build/vet、Go 全量测试绿。
+- 边界：缓存只省"是否已到最新"的查询，新版本发布后最迟 6 小时被发现（定时同步的下一轮）；
+  `dev` 未打戳构建不参与等值判断，行为与缓存前一致（仍会尝试下载）；skill 的首次安装
+  （install-collector 解析一次 latest）不经此缓存。

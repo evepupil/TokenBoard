@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,6 +89,8 @@ type fakeRelease struct {
 	omitChecksums bool
 	// badChecksum publishes a manifest that does not match the tarball.
 	badChecksum bool
+	// lookups counts the /releases/latest requests; nil means uncounted.
+	lookups *atomic.Int32
 }
 
 // server serves the two web endpoints an update uses: the releases-latest
@@ -102,6 +105,9 @@ func (f fakeRelease) server(t *testing.T) *httptest.Server {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/evepupil/TokenBoard/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		if f.lookups != nil {
+			f.lookups.Add(1)
+		}
 		http.Redirect(w, r, "/evepupil/TokenBoard/releases/tag/"+f.tag, http.StatusFound)
 	})
 	mux.HandleFunc("/evepupil/TokenBoard/releases/tag/"+f.tag, func(w http.ResponseWriter, r *http.Request) {

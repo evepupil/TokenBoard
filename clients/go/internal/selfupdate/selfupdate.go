@@ -134,14 +134,7 @@ func Run(input Input) (Result, error) {
 	// default; a caller-supplied one (tests, an operator's proxy client) is
 	// used as-is for both.
 	client := input.HTTPClient
-	assets, err := release.Resolve(release.Options{
-		Repo:       repo,
-		Tag:        input.Tag,
-		Platform:   goos,
-		Arch:       goarch,
-		HTTPClient: client,
-		BaseURL:    envValue(input.Env, "TOKENBOARD_RELEASE_BASE_URL"),
-	})
+	assets, err := resolveAssets(input, repo, goos, goarch, client, stderr)
 	if err != nil {
 		return Result{}, err
 	}
