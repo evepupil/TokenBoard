@@ -195,10 +195,7 @@ minutes, waits until that instant instead of the fixed delay; a longer floor end
 `deferred` (`nextRetryAt` names the instant, exit 0) and the next natural trigger retries, with the
 snapshots still queued in the cursor. The collectors themselves never refuse to upload because of
 the file — each natural trigger still makes one attempt, so recovery is immediate once the window
-passes — and a successful attempt through the retry chain clears the floor it carried (an `all` run
-clears every entry). That keeps a stale floor from outliving a client that does not know the file,
-such as an older binary during a mixed-version upgrade, which otherwise would leave every trigger
-deferring until the day-long cap.
+passes.
 
 `notify.cjs` coalesces pending work by source and starts at most one detached dispatcher while an
 existing dispatcher or cooldown trailing process is alive. The legacy signal file is used only when

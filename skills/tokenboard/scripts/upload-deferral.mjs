@@ -1,5 +1,4 @@
-import { randomBytes } from 'node:crypto'
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 // The collector-recorded server floor between upload attempts (`Retry-After`), kept across
@@ -49,63 +48,6 @@ export function readServerDeferral({ stateDir, source, now = Date.now, readFile 
   }
 }
 
-// clearServerDeferral drops the floor a successful upload has made stale. The collectors
-// clear their own entry on success, but the file outlives a client that does not know it —
-// an older binary during a mixed-version upgrade, or one restored from a backup — and
-// then every natural trigger would keep deferring to an instant no failing upload still
-// backs, up to the one-day horizon. A successful attempt proves the server accepts
-// uploads again, so the chain clears the entry itself: for a per-source run its own entry,
-// and for an `all` run every entry (it touched every source). Returns whether anything
-// was removed; a missing or unreadable file is nothing to clear.
-export function clearServerDeferral({
-  stateDir,
-  source,
-  readFile = defaultReadFile,
-  writeFile = defaultWriteFile,
-  rename = defaultRename,
-  unlink = defaultUnlink,
-  now = Date.now
-}) {
-  const sources = readDeferralSources({ stateDir, readFile })
-  if (!sources) return false
-  const remaining = {}
-  for (const [key, entry] of Object.entries(sources)) {
-    if (source === 'all' || key === source) continue
-    remaining[key] = entry
-  }
-  const target = join(stateDir, uploadDeferralFileName)
-  if (Object.keys(remaining).length === 0) {
-    try {
-      unlink(target)
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
-    return true
-  }
-  if (Object.keys(remaining).length === Object.keys(sources).length) return false
-  // Same temp-and-rename as the other skill state writes: a hook collector may be
-  // rewriting the file under the collector-run lock at this instant, and a torn write
-  // would read as "no floor" — the safe failure, but avoidable.
-  const tempPath = `${target}.tmp-${process.pid}-${now()}-${randomBytes(4).toString('hex')}`
-  try {
-    writeFile(tempPath, `${JSON.stringify({ version: 1, sources: remaining })}\n`, { flag: 'wx', mode: 0o600 })
-    rename(tempPath, target)
-  } catch (error) {
-    try {
-      unlink(tempPath)
-    } catch (cleanupError) {
-      if (cleanupError.code !== 'ENOENT') {
-        throw new AggregateError(
-          [error, cleanupError],
-          `TokenBoard upload deferral could not be cleared: ${error.message}; cleanup failed: ${cleanupError.message}`
-        )
-      }
-    }
-    throw error
-  }
-  return true
-}
-
 // listServerDeferrals reports every active floor, keyed by source, for status.mjs. Only
 // future instants are reported; an expired entry has nothing left to say.
 export function listServerDeferrals({ stateDir, now = Date.now, readFile = defaultReadFile }) {
@@ -145,18 +87,6 @@ function readDeferralSources({ stateDir, readFile }) {
 
 function defaultReadFile(path) {
   return readFileSync(path, 'utf8')
-}
-
-function defaultWriteFile(path, value, options) {
-  return writeFileSync(path, value, options)
-}
-
-function defaultRename(from, to) {
-  return renameSync(from, to)
-}
-
-function defaultUnlink(path) {
-  return unlinkSync(path)
 }
 
 function isRecord(value) {

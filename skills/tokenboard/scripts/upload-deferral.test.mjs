@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { join } from 'node:path'
 import { normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 import {
-  clearServerDeferral,
   listServerDeferrals,
   maxServerDeferralWaitMs,
   readServerDeferral,
@@ -130,105 +128,4 @@ test('a floor beyond the read horizon is treated as absent', () => {
 
 test('the chain wait cap is a documented constant', () => {
   assert.equal(maxServerDeferralWaitMs, 300_000)
-})
-
-// The implementation keys files through path.join, so on Windows-hosted CI the paths are
-// `\state\...`; the fixture must join the same way or the reader sees "no such file".
-const deferralPath = () => join('/state', uploadDeferralFileName)
-
-function writerFor(content) {
-  const files = new Map()
-  const target = deferralPath()
-  if (content !== undefined) files.set(target, content)
-  const calls = []
-  const writer = {
-    readFile: (path) => {
-      if (!files.has(path)) {
-        const error = new Error('no such file')
-        error.code = 'ENOENT'
-        throw error
-      }
-      return files.get(path)
-    },
-    writeFile: (path, value, options) => {
-      calls.push(['write', path, options])
-      files.set(path, String(value))
-    },
-    rename: (from, to) => {
-      calls.push(['rename', from, to])
-      files.set(to, files.get(from))
-      files.delete(from)
-    },
-    unlink: (path) => {
-      calls.push(['unlink', path])
-      if (!files.has(path)) {
-        const error = new Error('no such file')
-        error.code = 'ENOENT'
-        throw error
-      }
-      files.delete(path)
-    }
-  }
-  return { files, calls, writer }
-}
-
-function deferredFile(sources) {
-  return JSON.stringify({ version: 1, sources })
-}
-
-test('clearing a per-source floor keeps the other sources and writes atomically', () => {
-  const { files, calls, writer } = writerFor(
-    deferredFile({
-      codex: { resumeNotBefore: '2026-11-29T10:30:00.000Z', reason: '429' },
-      all: { resumeNotBefore: '2026-11-29T10:20:00.000Z', reason: '429' }
-    })
-  )
-  const cleared = clearServerDeferral({ stateDir: '/state', source: 'codex', now, ...writer })
-  assert.equal(cleared, true)
-  const remaining = JSON.parse(files.get(deferralPath()))
-  assert.deepEqual(Object.keys(remaining.sources), ['all'])
-  assert.deepEqual(
-    calls.map(([kind]) => kind),
-    ['write', 'rename']
-  )
-  // The temp file was renamed away, not left behind.
-  assert.deepEqual(
-    [...files.keys()].filter((path) => path.includes('.tmp-')),
-    []
-  )
-})
-
-test('an all-source success removes every recorded floor and the file', () => {
-  const { files, writer } = writerFor(
-    deferredFile({
-      codex: { resumeNotBefore: '2026-11-29T10:30:00.000Z', reason: '429' },
-      all: { resumeNotBefore: '2026-11-29T10:20:00.000Z', reason: '429' }
-    })
-  )
-  assert.equal(clearServerDeferral({ stateDir: '/state', source: 'all', now, ...writer }), true)
-  assert.equal(files.has(deferralPath()), false)
-})
-
-test('clearing a per-source floor leaves an all-source floor in place', () => {
-  const { files, writer } = writerFor(
-    deferredFile({ all: { resumeNotBefore: '2026-11-29T10:20:00.000Z', reason: '429' } })
-  )
-  assert.equal(clearServerDeferral({ stateDir: '/state', source: 'codex', now, ...writer }), false)
-  assert.ok(files.has(deferralPath()))
-})
-
-test('clearing reports nothing to do for a missing or malformed file', () => {
-  for (const content of [undefined, '{"version":1,"sources":']) {
-    const { writer } = writerFor(content)
-    assert.equal(clearServerDeferral({ stateDir: '/state', source: 'all', now, ...writer }), false)
-  }
-})
-
-test('clearing reports nothing to do when the source has no floor', () => {
-  const { files, calls, writer } = writerFor(
-    deferredFile({ all: { resumeNotBefore: '2026-11-29T10:20:00.000Z', reason: '429' } })
-  )
-  assert.equal(clearServerDeferral({ stateDir: '/state', source: 'codex', now, ...writer }), false)
-  assert.deepEqual(calls, [])
-  assert.ok(files.has(deferralPath()))
 })

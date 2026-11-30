@@ -829,12 +829,14 @@ repo/baseURL/TTL、pin 不读写、回滚往返不会错误 pin；D2 标记不�
 - 其余 P3 记录为已接受边界：D1 边缘 429 触发 D2 的 10 分钟退避（缓存回落正确、单机基本不可达）、
   同 stateDir 多 feed 下缓存抖动退化为每轮联网、Go deferral 加载器对单条坏类型整文件丢弃（仅手改
   可达、方向 fail-safe）、>5 分钟长 floor 交下一次自然触发（TokenBoard 自身窗口 ≤60s）。
-- **混版本下残留 floor 可反复跳过（codex 复核 P2）**：旧客户端成功上传后不会清除新版写入的
-  `upload-deferral.json`，调度链每次自然触发读到剩余 >5 分钟的 floor 就 `deferred` exit 0，
-  直到 24h 上限，违背「每次自然触发仍做一轮尝试」。修复：调度链在一次成功尝试（exit 0）后
-  自行清除 floor（`upload-deferral.mjs` 的 `clearServerDeferral`，temp+rename 原子写；
-  `all` 运行清全部条目，单源只清自身），清除失败只打诊断不改退出码；SKILL.md 同步。
-  不改 collectors 与调度链的读取语义——「成功即清除」是把承诺收口到实际发生上传的那一侧。
+- **残留 floor 场景（codex 复核 P2，已证伪并回滚加固）**：复核报告称旧客户端成功上传后
+  不清新版写入的 `upload-deferral.json`，调度链会在每次自然触发时提前 `deferred` exit 0，
+  最长 24h 跳过整轮。核查 `sync.mjs:242-262,280`：调度链仅在**直连尝试已经返回瞬时失败 75
+  或锁超时之后**才进入，每个自然触发都会先无条件尝试一次；残留 floor 只能抑制链路内重试，
+  不违背文档承诺。曾短暂加入「exit 0 后由调度链清除 floor」的加固，终审发现三处更重的反例
+  （`cli.ts:210-215` 的 upload pause 不上传也返回 0；`all` 成功清全会越过 collector 自身
+  只清调用源的语义；读改写无锁会吞掉 hook 并发写入的新 floor），已全部回滚。结论为「有意
+  不改」：保留 collector 成功后自清、调度链只读 floor 的现有协议。
 - **Go 写入截断小数秒（codex 复核 P3）**：`RecordDeferral` 用 `time.RFC3339` 写
   （`deferral.go`），而 TS 写毫秒 ISO 字符串、skill 按写入值判断到期，Go 写的 floor 会提前
   近 1 秒解除。改为 `time.RFC3339Nano`（与 `pausedUntil` 一致），补子秒精度往返测试。
