@@ -844,6 +844,24 @@ repo/baseURL/TTL、pin 不读写、回滚往返不会错误 pin；D2 标记不�
 - **Go 写入截断小数秒（codex 复核 P3）**：`RecordDeferral` 用 `time.RFC3339` 写
   （`deferral.go`），而 TS 写毫秒 ISO 字符串、skill 按写入值判断到期，Go 写的 floor 会提前
   近 1 秒解除。改为 `time.RFC3339Nano`（与 `pausedUntil` 一致），补子秒精度往返测试。
+
+### 4.17 批次 D 收尾后的私人 CF 部署验收（2026-11-30）
+
+最终 tip 部署私人 CF（`tokenboard-independent` / tokenboard.431695.xyz，Version ID `0481927f`），
+acceptance 结果：
+
+- `/api/v1/health` 返回 `{"ok":true,"version":"0.1.1","rateLimitEdge":true}`——新增字段在真实部署
+  为 true，两个 binding 均被识别。
+- 边缘限流真实验证：串行 ~1.2 次/秒的探测永远不触发（60s 内不到 120 次），曾被误判为「限流没
+  生效」；改用并发突发后契约成立——`/api/public/<slug>.json` 600 并发 → 530×404 + 70×429；
+  `/api/public/model-pricing?cursor=…` 600 并发 → 549×400（cursor 非法）+ 51×429，429 响应带
+  `Retry-After: 60`。
+- binding 语义与文档一致：按 location、近似、后台同步；600 并发期间大部分请求漏过、约 12%
+  被拒，属设计写明的「按 location 近似」接受边界，不是缺陷。
+- `api_rate_limits` 中 `%public%` 行数为 0：公开读走边缘 binding，未回落 D1 计数，D1 写配额
+  未被动用。
+- 验收口径同前：私人 CF 只验代码，生产 chaosyn 生效仍待上游发布流水线。
+
 - 验证：`go test ./internal/{upload,pricing,selfupdate}`、`node --test
 skills/tokenboard/scripts/{upload-deferral,scheduled-retry,notify,sync}.test.mjs`、`vitest
 app/lib/rate-limit.test.ts` 与 health 路由测试全绿；推送后 fork CI 重跑通过。
