@@ -216,8 +216,8 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 
 三条升级期规则，违反后果都是「新旧代码并存时静默出错」：
 
-- **服务端先宽化、后收紧**：新语义先在服务端接受旧请求（可选字段的默认口径必须让旧端忽略该字段后仍能正确交付），再按已知客户端版本或显式能力启用收紧；禁止以「强制最低客户端版本」代替这条（它会与 Go 客户端的升级循环同构地制造故障，见方案 §三）。新 usage 来源同样先部署服务端接受、再发布发送它的客户端。
-- **cursor 字段演进**：给 `*-cursor.json` 加字段不改 `version`，但 TS 与 Go 两侧的扫描都会**重建** cursor 对象（TS `session-cursor.ts` 的 `next: CursorState = { version: 1, source, files: {} }`，Go `sessioncursor/scan.go` 解码进结构体后重新序列化）——只保留已知字段，未知字段在第一次扫描后即被丢弃。因此加字段必须同时改两侧的重建携带逻辑，并覆盖扫描路径的往返测试；影响投递的字段还要验证旧写者扫描后仍能恢复。升 `version` 时先两端交付「双读」，继续写 v1，待旧写者退出再切写版本。
+- **服务端先宽化、后收紧**：新语义先在服务端接受旧请求（可选字段的默认口径必须让旧端忽略该字段后仍能正确交付），再按已知客户端版本或显式能力启用收紧；禁止以「强制最低客户端版本」代替这条（方案 §三将它与 G1「非日期类 400 让整批失败并计入 24h 暂停」并列为会制造死循环的同类做法：升级前的旧客户端会一直失败且无法自愈）。新 usage 来源同样先部署服务端接受、再发布发送它的客户端。
+- **cursor 字段演进**：给 `*-cursor.json` 加字段不改 `version`。两侧行为**不对称**，所以加字段必须两侧分别处理：(1) TS `session-cursor.ts:77` 每次扫描重建 `next: CursorState`（只带 `version`/`source`/`codexHookProfileHash`/`files`），任何它不认识的顶层字段在第一次扫描写回时即被丢弃——新字段必须加进重新构造的语句里；(2) Go `sessioncursor/cursor.go` 把未知**顶层**字段原样保留（`extra` 合并回写），但**条目与快照内部**的未建模字段会丢（`cursor.go:54-58` 自述的已知边界），加 entry 级字段必须同时给 `Entry`/`Snapshot` 结构体加字段。影响投递的字段要覆盖两侧扫描路径的往返测试，并验证「旧写者扫描后字段仍可恢复」。升 `version` 时先两端交付「双读」，继续写 v1，待旧写者退出再切写版本。
 - **迁移 expand-contract**：`wrangler d1 migrations apply` 与 Worker publish 之间存在「旧 Worker 跑新 schema」的窗口（部署脚本顺序见 `apps/web/scripts/deploy.mjs`），migration 必须向后兼容；验收方式为迁移后同时运行当前 Worker 与拟回滚版本的关键 SQL。部署脚本**没有自动数据库回滚**，回滚 Worker 不撤销 schema。
 
 ### 新增 usage 来源的检查单
