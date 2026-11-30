@@ -278,7 +278,9 @@ func TestRetryFloorSurvivesATransportFailureThatEndsTheRun(t *testing.T) {
 	if err == nil {
 		t.Fatal("want a transport failure")
 	}
-	if strings.Contains(err.Error(), "429") {
+	// Match the status phrase, not a bare number: the httptest server listens on a
+	// random port, and "127.0.0.1:42931" contains "429" — a real flake seen in CI.
+	if strings.Contains(err.Error(), "failed with status 429") {
 		t.Fatalf("the terminal error must stay the transport error's: %v", err)
 	}
 	retryAfter, ok := ReadRetryAfter(err)
@@ -320,7 +322,7 @@ func TestUploadFailsAfterExhaustingRetries(t *testing.T) {
 	defer server.Close()
 
 	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
-	if err == nil || !strings.Contains(err.Error(), "502") {
+	if err == nil || !strings.Contains(err.Error(), "failed with status 502") {
 		t.Fatalf("want 502 failure, got %v", err)
 	}
 }
@@ -338,7 +340,7 @@ func TestUploadDoesNotRetryNonTransient4xx(t *testing.T) {
 	defer server.Close()
 
 	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
-	if err == nil || !strings.Contains(err.Error(), "401") {
+	if err == nil || !strings.Contains(err.Error(), "failed with status 401") {
 		t.Fatalf("want 401 failure, got %v", err)
 	}
 	if attempts.Load() != 1 {
@@ -1014,7 +1016,7 @@ func TestUploadRefusesRedirectsRatherThanForwardingTheToken(t *testing.T) {
 	if err == nil {
 		t.Fatal("a redirect must be reported, not followed")
 	}
-	if !strings.Contains(err.Error(), "307") && !strings.Contains(err.Error(), "308") {
+	if !strings.Contains(err.Error(), "failed with status 307") && !strings.Contains(err.Error(), "failed with status 308") {
 		t.Fatalf("err = %v, want the redirect status named", err)
 	}
 	if leaked != "" {
