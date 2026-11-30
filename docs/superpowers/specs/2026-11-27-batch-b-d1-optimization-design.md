@@ -836,8 +836,11 @@ repo/baseURL/TTL、pin 不读写、回滚往返不会错误 pin；D2 标记不�
   或锁超时之后**才进入，每个自然触发都会先无条件尝试一次；残留 floor 只能抑制链路内重试，
   不违背文档承诺。曾短暂加入「exit 0 后由调度链清除 floor」的加固，终审发现三处更重的反例
   （`cli.ts:210-215` 的 upload pause 不上传也返回 0；`all` 成功清全会越过 collector 自身
-  只清调用源的语义；读改写无锁会吞掉 hook 并发写入的新 floor），已全部回滚。结论为「有意
-  不改」：保留 collector 成功后自清、调度链只读 floor 的现有协议。
+  只清调用源的语义；读改写无锁会吞掉 hook 并发写入的新 floor），已全部回滚。复核还查出
+  两个支持回滚的事实：`cd2a2756` 的同一提交里就同时引入了写 floor 与成功后自清，从未发布过
+  「会写但不自清」的客户端，混合升级场景没有对应的发布版；且 pause 期间 collector 不上传也
+  返回 0，链删掉 floor 会让仍在限流的源下一轮直连重试。结论为「有意不改」：保留 collector
+  成功后自清、调度链只读 floor 的现有协议。
 - **Go 写入截断小数秒（codex 复核 P3）**：`RecordDeferral` 用 `time.RFC3339` 写
   （`deferral.go`），而 TS 写毫秒 ISO 字符串、skill 按写入值判断到期，Go 写的 floor 会提前
   近 1 秒解除。改为 `time.RFC3339Nano`（与 `pausedUntil` 一致），补子秒精度往返测试。
