@@ -212,6 +212,14 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 - **cursor 条目在「所有根都解析成功且未见于本次扫描」时回收**（TS `preserveMissingCursorEntries` 的 `allRootsResolved`，Go 同名参数）。pending 条目永不回收；根解析失败时全部保留。
 - **ccusage 折叠语义是双向后缀剥离**，比 `foldToBaseModelId` 宽得多；两端实现必须保持同序同次数（见 `docs/model-pricing.md` 的「Known limitation」一节）。
 
+### 版本兼容与迁移规则（2026-11-30 自 D1 优化方案 §四补录）
+
+三条升级期规则，违反后果都是「新旧代码并存时静默出错」：
+
+- **服务端先宽化、后收紧**：新语义先在服务端接受旧请求（可选字段的默认口径必须让旧端忽略该字段后仍能正确交付），再按已知客户端版本或显式能力启用收紧；禁止以「强制最低客户端版本」代替这条（它会与 Go 客户端的升级循环同构地制造故障，见方案 §三）。新 usage 来源同样先部署服务端接受、再发布发送它的客户端。
+- **cursor 字段演进**：给 `*-cursor.json` 加字段不改 `version`，但 TS 与 Go 两侧的扫描都会**重建** cursor 对象（TS `session-cursor.ts` 的 `next: CursorState = { version: 1, source, files: {} }`，Go `sessioncursor/scan.go` 解码进结构体后重新序列化）——只保留已知字段，未知字段在第一次扫描后即被丢弃。因此加字段必须同时改两侧的重建携带逻辑，并覆盖扫描路径的往返测试；影响投递的字段还要验证旧写者扫描后仍能恢复。升 `version` 时先两端交付「双读」，继续写 v1，待旧写者退出再切写版本。
+- **迁移 expand-contract**：`wrangler d1 migrations apply` 与 Worker publish 之间存在「旧 Worker 跑新 schema」的窗口（部署脚本顺序见 `apps/web/scripts/deploy.mjs`），migration 必须向后兼容；验收方式为迁移后同时运行当前 Worker 与拟回滚版本的关键 SQL。部署脚本**没有自动数据库回滚**，回滚 Worker 不撤销 schema。
+
 ### 新增 usage 来源的检查单
 
 来源枚举有四处独立副本，任何一处漏改都是静默漂移（新来源能采集但漏比较、漏互斥或前端显示原始 slug）：
