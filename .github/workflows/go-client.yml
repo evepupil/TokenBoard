@@ -141,9 +141,8 @@ jobs:
   # otherwise land silently and move the shadow baseline underneath it.
   #
   # Scoped to the packages this workflow triggers on, plus the skill scripts that
-  # drive the client. `apps/web` has no CI of its own either, but it is not part
-  # of this baseline and adding it here would make a job that claims more than
-  # its paths cover.
+  # drive the client. `apps/web` has its own workflow (web.yml); keeping it out
+  # of this baseline leaves each job claiming exactly the paths it covers.
   baseline-test:
     name: collector, usage-core and skill script test
     runs-on: ubuntu-latest

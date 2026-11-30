@@ -745,8 +745,9 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   策略必须解析到其 (limit, window) 命名的 binding，非边缘策略即使 binding 存在也不得解析到；
   键必须是对 subject 值的 sha256；回落必须真的在 `api_rate_limits` 落一次计数（而不是
   "返回成功但不计数"）；并解析 `wrangler.jsonc`、生产模板与（本机存在时）私有部署配置，断言
-  binding 集合、limit、period、`namespace_id` 唯一性与映射逐项一致。本仓库 CI 不跑 web 测试，
-  所以其中的绑定集合断言在**部署前**由 `scripts/check-production-config.mjs` 再执行一遍
+  binding 集合、limit、period、`namespace_id` 唯一性与映射逐项一致。web 测试自 2026-11-30 起
+  由 `.github/workflows/web.yml` 在 CI 跑；部署前还有第二道闸由
+  `scripts/check-production-config.mjs` 再执行一遍
   （缺 binding、limit/period 漂移、多余 binding、重复 `namespace_id`、非法 namespace 都会让
   `pnpm run deploy` fail-fast）；策略→后端的映射只能由单测守护——部署检查看不到代码里的集合。
   注意运行时无法校验 binding 的 limit（binding 只暴露 `limit()`），所以 drift 防线只有这两道。
@@ -784,7 +785,8 @@ upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 
   调用），杀死"返回成功但不计数"的假回落；③键只钉形状 → 断言 key 恰为 subject 值的 sha256；
   ④配置读取用健壮 JSONC 剥离（行/块注释、字符串内斜杠）并以 `import.meta.url` 锚定，额外校验
   `namespace_id` 唯一。
-- **P2/信息：CI 不会红。** 本仓库 CI 不跑 web 测试；把同一份期望集合加进
+- **P2/信息：CI 不会红。**（历史记录：当时 CI 不跑 web 测试；2026-11-30 起
+  `.github/workflows/web.yml` 已覆盖。）把同一份期望集合加进
   `scripts/check-production-config.mjs`（部署前 fail-fast：缺 binding、limit/period 漂移、
   多余 binding、非法 namespace_id），并补两条 deploy-config 测试；文档措辞改为"本地测试 +
   部署前检查"。

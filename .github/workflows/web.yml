@@ -1,0 +1,49 @@
+name: Web
+
+# The suite that guards every D1 query, rate-limit policy and ingest rule the
+# web app ships. go-client.yml deliberately scopes itself to the client side,
+# so without this workflow an apps/web-only change reaches master with nothing
+# but its own author's local run behind it (128 test files, including the
+# sqlite integration suites that exercise the upsert/self-heal paths).
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'apps/web/**'
+      # The web app compiles usage-core into its bundle; a change there can
+      # break the web build (and its tests) without touching apps/web.
+      - 'packages/usage-core/**'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/web.yml'
+  pull_request:
+    paths:
+      - 'apps/web/**'
+      - 'packages/usage-core/**'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/web.yml'
+
+jobs:
+  web-test:
+    name: web tests and typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Typecheck first: vitest does not typecheck, and a web-only branch never
+      # reaches go-client.yml's workspace job.
+      - run: pnpm --filter @tokenboard/web typecheck
+
+      # The vitest suites include sqlite integration tests (node:sqlite) that
+      # rebuild the migration chain into a real database; they carry their own
+      # timeouts, so a failure here is real rather than the default being hit.
+      - run: pnpm --filter @tokenboard/web test

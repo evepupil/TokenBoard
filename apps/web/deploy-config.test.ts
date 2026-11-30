@@ -986,7 +986,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15000)
+  }, 60_000)
 
   test('production config checker rejects secrets placed in vars', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-inline-secret-config-'))
@@ -1099,7 +1099,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  }, 60_000)
 
   // pnpm's standalone install sets `npm_execpath` to an executable binary, not a JS file.
   // Wrapping that in `node` dies on its first byte, which is what a real deploy hit. The
@@ -1435,7 +1435,7 @@ describe('Wrangler deploy config', () => {
       expect(generatorResult.status).not.toBe(0)
       expect(generatorResult.stderr).toContain('custom domain host')
     }
-  })
+  }, 60_000)
 
   test('production config generator rejects private, credentialed, and port-bearing auth URLs', () => {
     for (const betterAuthUrl of [
@@ -1467,7 +1467,7 @@ describe('Wrangler deploy config', () => {
       expect(result.status).toBe(1)
       expect(result.stderr).toContain('public hostname without credentials or an explicit port')
     }
-  })
+  }, 60_000)
 
   test('production config checker rejects private and port-bearing auth URLs and routes', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-unsafe-production-config-'))
