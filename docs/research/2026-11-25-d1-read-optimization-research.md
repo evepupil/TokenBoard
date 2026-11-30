@@ -106,6 +106,26 @@
 
 - 匿名读的令牌桶限流（平滑固定窗口突刺）；公开卡片的短 TTL 缓存（需解决隐私失效）；`model_pricing` 的 `pricing_json` 拆列以减少行宽（对行读计费无影响，仅存储/传输）。
 
+#### 三期探针执行记录（2026-11-30，读量判据侧）
+
+「公开卡片/排行榜进一步缓存」的判据是读量，按 2026-11-25 的探针口径实测后结论如下：
+
+- **公开卡片**：已按 300s Worker 缓存，命中在限流之前；每请求只剩 `assertPublicUsageVisible`
+  一次 1 行的 MAX 可见性读（0039 索引）。缓存层不是缺口，无须三期动作。
+- **排行榜**（`routes/leaderboards/{index,fragment}.tsx`，`Cache-Control: no-store`）：每请求都跑
+  `getLeaderboard`，读量结构与历史无关——三个 CTE（主查询、`user_primary_model`、
+  `user_source_tokens`）都只扫当前窗口（daily = 当天、monthly = 当月，`service.ts:63,90-94`）；
+  行数随「公榜用户数 × 窗口内 summary 行密度」增长。非 strict 模式还会经
+  `fallback_daily_usage_summary` 回退扫 `daily_usage` 原始行，所以 **C1 的 strict 切换是
+  排行榜读量的必要条件**，缓存与 strict 是两个独立杠杆。
+- **私人 CF 实测（`tokenboard-independent`，2026-11-30 版本 `0481927f`）**：
+  `wrangler d1 insights` 的查询画像里没有任何 `listLeaderboard` 运行记录；库里
+  `profiles WHERE is_public=1 AND participates_in_leaderboards=1` 为 **0 行**——这台部署
+  没有公榜用户，匿名流量全部来自探测，排行榜真实读量在此**无法测量**。
+- **归属**：判据数据只能来自 chaosyn 生产（以用户/上游身份取 `d1 insights` 或读量曲线），
+  且需在 C1 落地后测量，否则读量里混着回退路径的原始行扫描。chaosyn 部署这批改动前，
+  三期缓存继续挂起。
+
 ## 五、写量优化（2026-11-25 追加，实测）
 
 issue #29 只报了读，写量目前没有接近额度；但一期的 totals 增量会吃掉一部分写余量，所以写侧要做配套的三件（并在同一批改动里完成，保持「读大降、写不涨」）。

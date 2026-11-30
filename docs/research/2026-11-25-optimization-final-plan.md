@@ -64,7 +64,7 @@
 
 ### 批次 D（P3 按需）
 
-- 限流迁 Workers Rate Limiting binding（注意 token 校验读仍存在）；Go 侧定价 Prepare 同轮共享 + 失败短退避（联网路径只有 Claude Code / Codex 两个来源，工具族不传 Endpoint）；发布源检查缓存 6h；公开卡片/排行榜进一步缓存（三期探针后再议）。
+- 限流迁 Workers Rate Limiting binding（注意 token 校验读仍存在）；Go 侧定价 Prepare 同轮共享 + 失败短退避（联网路径只有 Claude Code / Codex 两个来源，工具族不传 Endpoint）；发布源检查缓存 6h；公开卡片/排行榜进一步缓存（三期探针后再议；2026-11-30 执行记录见 D1 读量研究文档「三期探针执行记录」：私人 CF 无公榜用户、判据须来自 chaosyn 且以 C1 落地为前提）。
 - 429/配额类 5xx：`Retry-After` 被截到 5 秒，耗尽后交给调度器再跑最多 5 轮 → 单个持续失败点可达 18 次 HTTP 尝试，且 24h 暂停只累计非瞬态失败兜不住；应保留服务端给出的最早重试时间、调度器在重采前检查，配额类错误单独延后，两类都保留待交付数据。
 
 ## 三、明确不做（已论证）
