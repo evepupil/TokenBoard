@@ -95,6 +95,14 @@ func TestSelfUpdateAcceptsBareScheduledAndRejectsOtherBareFlags(t *testing.T) {
 	if code, _, stderr := run(t, env, "self-update", "--tag"); code != ExitUsage {
 		t.Errorf("bare --tag exit = %d, want %d; stderr: %s", code, ExitUsage, stderr)
 	}
+	// An unrecognized --scheduled value used to read as "not scheduled", which
+	// silently changes the exit code the scheduler records. It is a usage error.
+	if code, _, stderr := run(t, env, "self-update", "--scheduled=flase"); code != ExitUsage {
+		t.Errorf("--scheduled=flase exit = %d, want %d; stderr: %s", code, ExitUsage, stderr)
+	}
+	if code, _, _ := run(t, env, "self-update", "--scheduled=false"); code != ExitFailure {
+		t.Errorf("--scheduled=false exit = %d, want %d (a manual failure is not swallowed)", code, ExitFailure)
+	}
 }
 
 // A successful run prints exactly the two fields a caller reads.

@@ -431,11 +431,131 @@ func TestNamesVersionRequiresAWholeToken(t *testing.T) {
 		{"1.2.3", "1.2.3", true},
 		{"tokenboard (go) 1.2.4", "1.2.3", false},
 		{"no version here", "1.2.3", false},
+		// A pre-release or build suffix is part of the version's identity: a
+		// v1.2.3 tag whose asset self-reports 1.2.3-rc1 must be refused.
+		{"tokenboard (go) 1.2.3-rc1", "1.2.3", false},
+		{"tokenboard (go) 1.2.3+build.7", "1.2.3", false},
 	}
 	for _, testCase := range cases {
 		if got := namesVersion(testCase.output, testCase.version); got != testCase.want {
 			t.Errorf("namesVersion(%q, %q) = %v, want %v", testCase.output, testCase.version, got, testCase.want)
 		}
+	}
+}
+
+// A feed whose "latest" points at the same core's pre-release must not satisfy
+// the downgrade guard: otherwise a stable 1.2.3 install is replaced by
+// 1.2.3-rc.1. The plain release outranks its own pre-release/build suffix.
+func TestCompareReleaseVersionsPrecedence(t *testing.T) {
+	cases := []struct {
+		left  string
+		right string
+		want  int
+	}{
+		{"1.2.4", "1.2.3", 1},
+		{"1.2.3", "1.2.4", -1},
+		{"1.10.0", "1.9.9", 1},
+		{"1.2.3", "1.2.3", 0},
+		{"1.2.3", "1.2.3-rc1", 1},
+		{"1.2.3-rc1", "1.2.3", -1},
+		{"1.2.3+build.7", "1.2.3", -1},
+		// Two suffixed builds of one core are not ordered; 0 keeps the guard
+		// from guessing, like an unparseable version.
+		{"1.2.3-rc1", "1.2.3-rc2", 0},
+		{"dev", "1.2.3", 0},
+		// A dotted suffix must not eat the last numeric component: with the
+		// core read as [1 2], "1.2.3-rc.1" sorted below "1.2.2" and an
+		// installed 1.2.3-rc.1 refused every later 1.2.x pre-release.
+		{"1.2.3-rc.1", "1.2.2", 1},
+		{"1.2.3-rc.1", "1.2.4-rc.1", -1},
+		{"1.2.3-rc.1", "1.2.3", -1},
+		{"1.2.3-rc.1", "1.2.3-rc.2", 0},
+		{"1.3.0-rc.1", "1.3.0", -1},
+		{"1.2.3+build.7", "1.2.2", 1},
+	}
+	for _, testCase := range cases {
+		if got := compareReleaseVersions(testCase.left, testCase.right); got != testCase.want {
+			t.Errorf("compareReleaseVersions(%q, %q) = %d, want %d", testCase.left, testCase.right, got, testCase.want)
+		}
+	}
+}
+
+// An archive stuffed with filler members must not be walked indefinitely: the
+// cap refuses it before the binary has to appear.
+func TestExtractBinaryRefusesTooManyEntries(t *testing.T) {
+	files := map[string][]byte{}
+	for index := 0; index < 8; index++ {
+		files[fmt.Sprintf("filler-%d", index)] = []byte("x")
+	}
+	tarball := buildTarballWithFiles(t, files)
+
+	original := maxTarballEntries
+	maxTarballEntries = 4
+	t.Cleanup(func() { maxTarballEntries = original })
+
+	if _, err := extractBinary(tarball, "tokenboard"); err == nil {
+		t.Fatal("an archive with more entries than the cap must be refused")
+	}
+}
+
+// Two differently-suffixed pre-releases of one core cannot be ordered, so an
+// unpinned update must leave the installed binary alone rather than let the
+// feed walk it back and forth (1.2.3-rc2 → 1.2.3-rc1).
+func TestRunRefusesAmbiguousSameCoreRelease(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("1.2.3-rc2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("1.2.3-rc2")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	var downloads int
+	fake := fakeRelease{tag: "v1.2.3-rc1", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3-rc1"))}
+	server := fake.server(t)
+	server.Config.Handler = countingDownloads(server.Config.Handler, &downloads)
+
+	var lines []string
+	result, err := Run(Input{
+		Repo:       "evepupil/TokenBoard",
+		Target:     target,
+		Platform:   "darwin",
+		Arch:       "arm64",
+		HTTPClient: server.Client(),
+		Env: func(key string) string {
+			if key == "TOKENBOARD_RELEASE_BASE_URL" {
+				return server.URL
+			}
+			return ""
+		},
+		Stderr: func(line string) { lines = append(lines, line) },
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Updated {
+		t.Fatal("an unorderable same-core release must not be installed")
+	}
+	if downloads != 0 {
+		t.Fatalf("downloads = %d, want 0 (the archive must not be fetched)", downloads)
+	}
+	if len(lines) == 0 {
+		t.Fatal("the refusal must be explained on stderr")
+	}
+}
+
+// The probe output has a cap: the staged binary is untrusted until it passes,
+// and an endless writer must not grow the updater's memory without bound.
+func TestBoundedOutputRefusesBeyondTheCap(t *testing.T) {
+	out := &boundedOutput{max: 8}
+	if _, err := out.Write([]byte("12345678")); err != nil {
+		t.Fatalf("Write within the cap: %v", err)
+	}
+	if _, err := out.Write([]byte("9")); !errors.Is(err, errVersionProbeOutputTooLarge) {
+		t.Fatalf("Write beyond the cap = %v, want errVersionProbeOutputTooLarge", err)
+	}
+	if !out.overflowed {
+		t.Fatal("overflow was not recorded on the buffer")
 	}
 }
 

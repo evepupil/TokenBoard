@@ -28,3 +28,24 @@ func TestCredentialEnvKeysAreTheDocumentedSet(t *testing.T) {
 		t.Fatalf("credentialEnvKeys = %v, want %v (the key set must match the TS and skill lists)", got, want)
 	}
 }
+
+// TestScrubCredentialEnvMatchesAnyCasing covers the Windows spelling gap: the
+// OS resolves environment names case-insensitively, so a token exported as
+// `Tokenboard_Upload_Token` is still read by the process. An exact-name scrub
+// would hand that spelling to a downloaded child.
+func TestScrubCredentialEnvMatchesAnyCasing(t *testing.T) {
+	env := []string{
+		"PATH=/usr/bin",
+		"Tokenboard_Upload_Token=tb_upload_secret",
+		"tokenboard_pairing_code=PAIR1",
+		"TOKENBOARD_release_base_url=https://example.test",
+		"TokenBoard_Repo_Url=https://github.com/x/y",
+		"tokenboard_archive_url=https://example.test/a.tgz?sig=x",
+		"HOME=/home/u",
+	}
+	got := ScrubCredentialEnv(env)
+	want := []string{"PATH=/usr/bin", "HOME=/home/u"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("ScrubCredentialEnv = %q, want %q (mixed-case credentials must be scrubbed too)", got, want)
+	}
+}
