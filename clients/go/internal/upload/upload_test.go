@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -655,6 +656,27 @@ func TestBackoffSuccessClearsState(t *testing.T) {
 	}
 	if _, paused := IsPaused(dir, "codex", now); paused {
 		t.Error("cleared state must not pause")
+	}
+}
+
+// A clear that fails must be reported: the leftover count would pause the
+// source on its next non-transient failure even though this upload succeeded.
+// A read-only state directory is the portable way to make the removal fail;
+// Windows does not express permissions that way, so the test stays on POSIX.
+func TestRecordSuccessReportsAClearFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("read-only directory permissions are POSIX-specific")
+	}
+	dir := t.TempDir()
+	if _, err := RecordFailure(dir, "codex", os.ErrPermission, time.Now().UTC()); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := RecordSuccess(dir, "codex"); err == nil {
+		t.Fatal("expected the removal failure to be reported")
 	}
 }
 

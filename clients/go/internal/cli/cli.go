@@ -320,7 +320,9 @@ func syncLocked(
 	result, uploadErr := upload.UploadSnapshots(ctx, config, outcome.snapshots, nil)
 	timings["upload"] = elapsedMillis(phaseStarted)
 	if uploadErr == nil {
-		upload.RecordSuccess(stateDir, options.Source)
+		if err := upload.RecordSuccess(stateDir, options.Source); err != nil {
+			fmt.Fprintf(stderr, "TokenBoard upload backoff could not be cleared: %s\n", upload.Summarize(err))
+		}
 		// The recorded server floor covers this source no more: a delivered upload is
 		// the recovery signal, and leaving the entry would keep the retry chain waiting
 		// for a window that has already reopened.

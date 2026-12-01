@@ -1309,19 +1309,27 @@ func RecordFailure(stateDir string, source string, uploadErr error, now time.Tim
 // RecordSuccess clears the source's entry. The legacy flat fields go only once
 // their pause has expired; while it is active they still pause every source,
 // and dropping them early would lift a machine-wide pause nobody asked to lift.
-func RecordSuccess(stateDir string, source string) {
+//
+// The removal goes through renameatomic.Remove, whose bounded retry covers a
+// transient Windows sharing violation. A failure that survives the retries is
+// returned rather than swallowed: the stale count would otherwise trip the
+// 24-hour pause on the next non-transient failure even though this upload
+// succeeded, and nothing would have said so.
+func RecordSuccess(stateDir string, source string) error {
 	file := loadBackoffFile(stateDir)
 	if file == nil {
-		return
+		return nil
 	}
 	delete(file.Sources, source)
 	dropExpiredLegacy(file, time.Now())
 	if len(file.Sources) == 0 && file.LegacyFailures == nil && file.LegacySummary == nil {
-		_ = os.Remove(filepath.Join(stateDir, backoffFileName))
-		return
+		if err := renameatomic.Remove(filepath.Join(stateDir, backoffFileName)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
 	}
 	file.Version = 2
-	_ = writeBackoffFile(stateDir, file)
+	return writeBackoffFile(stateDir, file)
 }
 
 func dropExpiredLegacy(file *backoffFile, now time.Time) {
