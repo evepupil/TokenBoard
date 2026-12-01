@@ -1,6 +1,6 @@
 # TokenBoard Go 客户端（clients/go）实施规格
 
-状态：**已实现，待上游合并与发版**（2026-10-15 用户确认方向；M0–M7 全部落地在 `feat/native-usage-sources`，S1–S5 原生采集取代 ccusage，收拢为上游 PR #28；发版暂停状态与解除条件见 §11）。上游依据：`docs/research/client-binary-zig-gui-research.md`（调研终稿）。
+状态：**已实现，已上游合并并发布**（2026-12-01 核对：上游 `evepupil/TokenBoard` 已合并 PR #28；首个 release **v0.3.0** 于 2026-11-24 发布，客户端默认 feed 即上游仓库；M0–M7 全部落地，S1–S5 原生采集取代 ccusage。发版暂停已于 2026-11-24 解除，历史决策见 §11）。上游依据：`docs/research/client-binary-zig-gui-research.md`（调研终稿）。
 本 spec 是实施契约：实施过程中偏离此处必须先更新本文件。
 
 ## 0. 已批准的决策（用户拍板，不重开）

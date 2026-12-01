@@ -34,6 +34,11 @@ on:
       # The skill scripts drive this client and run their own suite below.
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
+      # A dependency bump changes what those suites run against even when no
+      # source file moves.
+      - 'pnpm-lock.yaml'
+      - 'package.json'
+      - '.node-version'
       - '.github/workflows/go-client.yml'
   pull_request:
     paths:
@@ -51,6 +56,9 @@ on:
       - '.goreleaser.yaml'
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
+      - 'pnpm-lock.yaml'
+      - 'package.json'
+      - '.node-version'
       - '.github/workflows/go-client.yml'
 
 permissions:
@@ -141,9 +149,8 @@ jobs:
   # otherwise land silently and move the shadow baseline underneath it.
   #
   # Scoped to the packages this workflow triggers on, plus the skill scripts that
-  # drive the client. `apps/web` has no CI of its own either, but it is not part
-  # of this baseline and adding it here would make a job that claims more than
-  # its paths cover.
+  # drive the client. `apps/web` runs its own suite in web.yml; folding it in here
+  # would make a job that claims more than its paths cover.
   baseline-test:
     name: collector, usage-core and skill script test
     runs-on: ubuntu-latest

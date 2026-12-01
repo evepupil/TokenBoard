@@ -14,12 +14,17 @@ describe('version constants', () => {
     expect(value).toMatch(/^\d+\.\d+\.\d+$/)
   })
 
-  // The README badge is the other public surface that names the client version, and it
-  // cannot import this constant. Pin the two together so a release bump that forgets the
-  // badge — or a hand-edited badge that forgets the constant — fails here instead of
-  // shipping two different answers.
+  // The README badges are the other public surfaces that name these versions,
+  // and they cannot import these constants. Pin each pair together so a bump
+  // that forgets its badge — or a hand-edited badge that forgets the constant —
+  // fails here instead of shipping two different answers.
   test('the README client badge matches clientVersion', () => {
     const readme = readFileSync(fileURLToPath(new URL('../../../../README.md', import.meta.url)), 'utf8')
     expect(readme).toContain(`badge/Client-v${clientVersion}-`)
+  })
+
+  test('the README server badge matches serverVersion', () => {
+    const readme = readFileSync(fileURLToPath(new URL('../../../../README.md', import.meta.url)), 'utf8')
+    expect(readme).toContain(`badge/Server-v${serverVersion}-`)
   })
 })
