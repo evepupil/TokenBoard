@@ -71,6 +71,10 @@ export type TotalsRow = {
   sourceSplit: unknown
   topModels: unknown
   modelCount?: number | null
+  cardAllTimeModels?: unknown
+  cardMonthModels?: unknown
+  allTimeModelCount?: number | null
+  monthModelCount?: number | null
 }
 
 export type PublicUsageProfileCore = Omit<PublicUsageProfile, 'sourceSplit' | 'topModels'>

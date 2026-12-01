@@ -44,9 +44,10 @@ export async function getPublicUsageCard(
   publicUrl = 'TokenBoard',
   summaryStrict = false
 ) {
-  // The SVG renderer draws configured metrics plus the heatmap-style Model Unit Matrix from
-  // `topModels` + `modelCount`. Do not compute the JSON-only `sourceSplit` CTE on this path.
-  const profile = await getPublicUsageProfileCore(db, slug, now, summaryStrict, true, false)
+  // The SVG renderer draws configured metrics plus the split all-time / monthly Model Unit Matrix
+  // from `cardAllTimeModels` and `cardMonthModels`. Do not compute the JSON-only `sourceSplit` or
+  // `topModels` projections on this path.
+  const profile = await getPublicUsageProfileCore(db, slug, now, summaryStrict, false, false, true)
   return renderUsageCardSvg(
     {
       displayName: profile.displayName,
@@ -66,8 +67,10 @@ export async function getPublicUsageCard(
       todayCacheReadRate: profile.todayCacheReadRate,
       todayCostUsd: profile.todayCostUsd,
       todayCostAvailable: profile.todayCostAvailable,
-      models: profile.topModels,
-      totalModelCount: profile.modelCount > 0 ? profile.modelCount : profile.topModels.length,
+      allTimeModels: profile.cardAllTimeModels,
+      allTimeModelCount: profile.allTimeModelCount > 0 ? profile.allTimeModelCount : profile.cardAllTimeModels.length,
+      monthModels: profile.cardMonthModels,
+      monthModelCount: profile.monthModelCount > 0 ? profile.monthModelCount : profile.cardMonthModels.length,
       // `sourceSplit` is deliberately not passed: `renderUsageCardSvg` never reads it, and the
       // JSON path (`getPublicUsageJson`) is where that data is actually consumed.
       // The card is read from anywhere, so it has to say which day its "今日" covers. Read at

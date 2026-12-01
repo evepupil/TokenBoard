@@ -32,7 +32,8 @@ describe('getPublicTotals integer overflow', () => {
       monthStart: '2026-05-01',
       summaryStrict: false,
       includeBreakdown: true,
-      includeSourceSplit: true
+      includeSourceSplit: true,
+      includeCardModels: true
     })
 
     expect(totals).not.toBeNull()
@@ -42,6 +43,8 @@ describe('getPublicTotals integer overflow', () => {
     // The month window and its per-source breakdown sum the same rows and must survive too.
     expect(Number(totals?.monthTokens)).toBeGreaterThan(9e18)
     expect(String(totals?.sourceSplit)).toContain('claude-code')
+    expect(String(totals?.cardAllTimeModels)).toContain('model-a')
+    expect(String(totals?.cardMonthModels)).toContain('model-b')
   })
 })
 
@@ -145,6 +148,90 @@ describe('getPublicTotals dataUpdatedAt', () => {
     const totals = await totalsFor(db)
     expect(Number(totals?.totalTokens)).toBe(0)
     expect(totals?.dataUpdatedAt ?? null).toBeNull()
+  })
+})
+
+describe('getPublicTotals split card model breakdowns', () => {
+  const tempDirs: string[] = []
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('returns separate all-time and monthly model totals ordered by total_tokens DESC', async () => {
+    const { db } = seed(
+      tempDirs,
+      `
+      INSERT INTO daily_usage_summary (
+        user_id, usage_date, source, model, timezone, total_tokens, total_tokens_without_cache_read, cost_usd, updated_at
+      ) VALUES
+        ('seed-user', '2026-04-10', 'claude-code', 'claude-sonnet-4-6', 'UTC', 9000, 1000, 1.0, '2026-04-10T10:00:00.000Z'),
+        ('seed-user', '2026-04-15', 'codex', 'gpt-5.4-codex', 'UTC', 4000, 3000, 0.8, '2026-04-15T10:00:00.000Z'),
+        ('seed-user', '2026-05-05', 'antigravity', 'gemini-4-hydrogen', 'UTC', 2000, 200, 0, '2026-05-05T10:00:00.000Z'),
+        ('seed-user', '2026-05-06', 'codex', 'gpt-5.4-codex', 'UTC', 500, 450, 0.2, '2026-05-06T10:00:00.000Z');
+      `
+    )
+
+    const totals = await getPublicTotals({
+      db,
+      userId: 'seed-user',
+      today: '2026-05-15',
+      monthStart: '2026-05-01',
+      summaryStrict: false,
+      includeBreakdown: false,
+      includeSourceSplit: false,
+      includeCardModels: true
+    })
+
+    const allTime = JSON.parse(String(totals?.cardAllTimeModels ?? '[]')) as Array<{
+      model: string
+      totalTokens: number
+    }>
+    const month = JSON.parse(String(totals?.cardMonthModels ?? '[]')) as Array<{
+      model: string
+      totalTokens: number
+    }>
+
+    expect(allTime).toEqual([
+      { model: 'claude-sonnet-4-6', totalTokens: 9000 },
+      { model: 'gpt-5.4-codex', totalTokens: 4500 },
+      { model: 'gemini-4-hydrogen', totalTokens: 2000 }
+    ])
+    expect(month).toEqual([
+      { model: 'gemini-4-hydrogen', totalTokens: 2000 },
+      { model: 'gpt-5.4-codex', totalTokens: 500 }
+    ])
+    expect(Number(totals?.allTimeModelCount)).toBe(3)
+    expect(Number(totals?.monthModelCount)).toBe(2)
+  })
+
+  test('returns empty cardMonthModels while preserving historical cardAllTimeModels when current month has no rows', async () => {
+    const { db } = seed(
+      tempDirs,
+      `
+      INSERT INTO daily_usage_summary (
+        user_id, usage_date, source, model, timezone, total_tokens, total_tokens_without_cache_read, cost_usd, updated_at
+      ) VALUES
+        ('seed-user', '2026-03-20', 'claude-code', 'claude-sonnet-4-6', 'UTC', 5000, 500, 0.5, '2026-03-20T10:00:00.000Z');
+      `
+    )
+
+    const totals = await getPublicTotals({
+      db,
+      userId: 'seed-user',
+      today: '2026-05-15',
+      monthStart: '2026-05-01',
+      summaryStrict: false,
+      includeBreakdown: false,
+      includeSourceSplit: false,
+      includeCardModels: true
+    })
+
+    expect(JSON.parse(String(totals?.cardAllTimeModels ?? '[]'))).toEqual([
+      { model: 'claude-sonnet-4-6', totalTokens: 5000 }
+    ])
+    expect(JSON.parse(String(totals?.cardMonthModels ?? '[]'))).toEqual([])
+    expect(Number(totals?.allTimeModelCount)).toBe(1)
+    expect(Number(totals?.monthModelCount)).toBe(0)
   })
 })
 

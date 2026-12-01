@@ -24,16 +24,22 @@ const specimenPreviewInput = {
   todayTokensWithoutCacheRead: 1940000,
   todayCacheReadRate: 0.849,
   todayCostUsd: 4.86,
-  models: [
-    { model: 'claude-sonnet-4-6', totalTokens: 578_200_000 },
-    { model: 'gemini-4-hydrogen', totalTokens: 398_500_000 },
-    { model: 'gpt-5.4-codex', totalTokens: 322_400_000 },
-    { model: 'gemini-2.5-pro', totalTokens: 82_200_000 },
-    { model: 'claude-opus-4-6', totalTokens: 66_700_000 },
-    { model: 'deepseek-r1', totalTokens: 57_300_000 },
-    { model: 'o3-mini', totalTokens: 45_120_000 }
+  allTimeModels: [
+    { model: 'claude-sonnet-4-6', totalTokens: 640_000_000 },
+    { model: 'gemini-4-hydrogen', totalTokens: 430_000_000 },
+    { model: 'gpt-5.4-codex', totalTokens: 340_000_000 },
+    { model: 'gemini-2.5-pro', totalTokens: 128_000_000 },
+    { model: 'deepseek-r1', totalTokens: 7_420_000 },
+    { model: 'o3-mini', totalTokens: 5_000_000 }
   ],
-  totalModelCount: 7,
+  allTimeModelCount: 6,
+  monthModels: [
+    { model: 'gemini-4-hydrogen', totalTokens: 268_000_000 },
+    { model: 'claude-sonnet-4-6', totalTokens: 145_000_000 },
+    { model: 'gpt-5.4-codex', totalTokens: 66_000_000 },
+    { model: 'o3-mini', totalTokens: 3_910_000 }
+  ],
+  monthModelCount: 4,
   timezoneLabel: 'UTC+8',
   updatedAtLabel: '11-23 13:29'
 }
@@ -341,8 +347,7 @@ export default createRoute(async (c) => {
                 <div class="mt-5 border-t border-[var(--app-border-strong)] pt-5">
                   <p class="text-[15px] leading-7 text-[var(--app-muted)]">
                     固定 520×220 矢量规格，与全站同一套档案纸细线书册排版：上方采用大字数字 +
-                    细线描述的指标带，下方嵌入热力图式模型单元矩阵，低占比长尾模型自动归并为「其他 N
-                    个模型」，支持浅深双主题与三种版式。
+                    细线描述的指标带，下方左右分栏呈现「全部」与「本月」模型用量矩阵并共用色块，份额不足一格的模型自动归为「其他模型」，支持浅深双主题与三种版式。
                   </p>
                 </div>
               </div>

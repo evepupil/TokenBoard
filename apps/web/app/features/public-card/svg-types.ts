@@ -20,12 +20,30 @@ export type UsageCardInput = {
   todayCostUsd?: number
   todayCostAvailable?: boolean
   /**
-   * Optional per-model token breakdown used to render the heatmap-style Model Unit Matrix.
-   * Models below the share threshold are automatically aggregated into "其他 N 个模型" / "Other N models".
+   * Optional all-time per-model token breakdown used for the left half of the Model Unit Matrix.
+   * Models whose share is smaller than 1 square are folded into "其他模型" / "Other".
+   */
+  allTimeModels?: ReadonlyArray<UsageCardModelSlice>
+  /**
+   * Optional total distinct all-time model count behind `allTimeModels` when truncated by SQL LIMIT.
+   */
+  allTimeModelCount?: number
+  /**
+   * Optional current-month per-model token breakdown used for the right half of the Model Unit Matrix.
+   * Models whose share is smaller than 1 square are folded into "其他模型" / "Other".
+   */
+  monthModels?: ReadonlyArray<UsageCardModelSlice>
+  /**
+   * Optional total distinct current-month model count behind `monthModels` when truncated by SQL LIMIT.
+   */
+  monthModelCount?: number
+  /**
+   * Optional legacy single-list per-model breakdown. Used as fallback for `allTimeModels`
+   * when neither `allTimeModels` nor `monthModels` is provided.
    */
   models?: ReadonlyArray<UsageCardModelSlice>
   /**
-   * Optional total distinct model count behind `models` when `models` only carries a top-K slice.
+   * Optional total distinct model count behind legacy `models` when `models` only carries a top-K slice.
    */
   totalModelCount?: number
   /**
@@ -55,6 +73,8 @@ export type Palette = {
   viz1: string
   viz2: string
   viz3: string
+  viz4: string
+  viz5: string
   vizInk: string
   vizOther: string
   neutralData: string
@@ -82,6 +102,8 @@ export const palettes = {
     viz1: '#ff7a59',
     viz2: '#8fa2ff',
     viz3: '#e58af0',
+    viz4: '#4fd1a5',
+    viz5: '#f0c451',
     vizInk: '#e8e6f0',
     vizOther: '#4a4d5e',
     neutralData: '#3a3c47',
@@ -107,6 +129,8 @@ export const palettes = {
     viz1: '#e2492c',
     viz2: '#7c63ff',
     viz3: '#c04bd9',
+    viz4: '#0f9674',
+    viz5: '#c8840a',
     vizInk: '#18171d',
     vizOther: '#b5b1c3',
     neutralData: '#cfcbd9',

@@ -36,6 +36,13 @@ export function parseTopModels(value: unknown) {
   })
 }
 
+export function parseCardModels(value: unknown, column = 'cardModels') {
+  return parseJsonRows(value, column).map((row) => ({
+    model: readString(row, `${column}.model`),
+    totalTokens: readNumber(row, `${column}.totalTokens`)
+  }))
+}
+
 function parseJsonRows(value: unknown, column: string) {
   if (!value) return []
   let parsed = value

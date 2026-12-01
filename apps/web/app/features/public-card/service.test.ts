@@ -486,16 +486,20 @@ describe('public card service', () => {
     expect(svg).toContain('<svg')
     expect(sqlStatements).toHaveLength(2)
     // The bare `FROM source_usage` read (and its JSON builder) stays excluded on the SVG path;
-    // `model_usage` is computed to feed the card's heatmap-style Model Unit Matrix.
+    // `all_time_model_usage` and `model_usage` feed the split all-time / monthly Model Unit Matrix.
     expect(sqlStatements[1]).not.toContain('FROM source_usage')
+    expect(sqlStatements[1]).toContain('FROM all_time_model_usage')
     expect(sqlStatements[1]).toContain('FROM model_usage')
     expect(sqlStatements[1]).not.toContain("'source', ordered_sources.source")
-    expect(sqlStatements[1]).toContain("'model', ordered_models.model")
+    expect(sqlStatements[1]).toContain('cardAllTimeModels')
+    expect(sqlStatements[1]).toContain('cardMonthModels')
     expect(sqlStatements[1]).toContain("'[]' as sourceSplit")
-    expect(sqlStatements[1]).toContain('modelCount')
+    expect(sqlStatements[1]).toContain("'[]' as topModels")
+    expect(sqlStatements[1]).toContain('allTimeModelCount')
+    expect(sqlStatements[1]).toContain('monthModelCount')
   })
 
-  test('the JSON path still computes the source split', async () => {
+  test('the JSON path still computes the source split without all-time card model aggregates', async () => {
     const sqlStatements: string[] = []
     const db = {
       prepare(sql: string) {
@@ -544,6 +548,7 @@ describe('public card service', () => {
     expect(sqlStatements).toHaveLength(2)
     expect(sqlStatements[1]).toContain('source_usage AS')
     expect(sqlStatements[1]).toContain('model_usage AS')
+    expect(sqlStatements[1]).not.toContain('all_time_model_usage AS')
   })
 
   // The profile object is the last step before the id-bearing core becomes public-facing, and
@@ -721,5 +726,69 @@ describe('public card service', () => {
 
     const svg = await getPublicUsageCard(db, 'eve', new Date('2026-11-23T10:00:00.000Z'))
     expect(svg).not.toContain('data-card-updated')
+  })
+
+  test('renders both all-time and monthly model halves from getPublicUsageCard', async () => {
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('FROM profiles')) {
+                  return {
+                    userId: 'user_1',
+                    slug: 'eve',
+                    displayName: 'Eve',
+                    timezone: 'UTC',
+                    publicCardConfig: null,
+                    isPublic: 1
+                  }
+                }
+                return {
+                  totalTokens: 1_000_000,
+                  totalTokensWithoutCacheRead: 400_000,
+                  totalCostUsd: 12.34,
+                  totalCostAvailable: 1,
+                  todayTokens: 50_000,
+                  todayTokensWithoutCacheRead: 20_000,
+                  todayCostUsd: 0.5,
+                  todayCostAvailable: 1,
+                  monthTokens: 200_000,
+                  monthTokensWithoutCacheRead: 80_000,
+                  monthCostUsd: 2.5,
+                  monthCostAvailable: 1,
+                  sourceSplit: '[]',
+                  topModels: '[]',
+                  cardAllTimeModels: JSON.stringify([
+                    { model: 'claude-sonnet-4-6', totalTokens: 700_000 },
+                    { model: 'gemini-4-hydrogen', totalTokens: 300_000 }
+                  ]),
+                  cardMonthModels: JSON.stringify([
+                    { model: 'gemini-4-hydrogen', totalTokens: 193_400 },
+                    { model: 'gpt-5.4-codex', totalTokens: 6_600 }
+                  ]),
+                  allTimeModelCount: 2,
+                  monthModelCount: 2
+                }
+              },
+              async all() {
+                throw new Error('Public card should not query extra rows')
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const svg = await getPublicUsageCard(db, 'eve', new Date('2026-11-23T10:00:00.000Z'))
+    expect(svg).toContain('data-card-model-matrix="true"')
+    expect(svg).toContain('模型用量 · 全部')
+    expect(svg).toContain('模型用量 · 本月')
+    expect(svg).toContain('claude-sonnet-4-6')
+    expect(svg).toContain('gemini-4-hydrogen')
+    expect(svg).toContain('gpt-5.4-codex')
+    expect(svg).not.toContain('其他模型')
+    expect(svg).not.toContain('每格 ≈')
   })
 })
