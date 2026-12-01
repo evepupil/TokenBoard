@@ -1149,3 +1149,30 @@ func TestPruneBackupsRemovesTheLinkNotItsTarget(t *testing.T) {
 		t.Errorf("pruning reached through the link: %q, %v", data, err)
 	}
 }
+
+// The skill's bootstrap install numbers its backups from 1 in the same
+// directory and second. backupPath must not hand its rename a name that is
+// already taken: rename replaces the target, which would destroy the backup
+// the install just wrote.
+func TestBackupPathSkipsANameThatAlreadyExists(t *testing.T) {
+	dir := t.TempDir()
+	current := filepath.Join(dir, "tokenboard")
+	fixed := func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }
+	taken := filepath.Join(dir, "tokenboard.backup-20260102T030405Z-000001")
+	if err := os.WriteFile(taken, []byte("existing backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sequence := uint64(0)
+	next := func() uint64 {
+		sequence++
+		return sequence
+	}
+	fresh := backupPathWith(current, fixed, next)
+	if fresh == taken {
+		t.Fatalf("backupPath reused an existing name: %s", fresh)
+	}
+	if fresh != filepath.Join(dir, "tokenboard.backup-20260102T030405Z-000002") {
+		t.Fatalf("backupPath = %s, want the next free sequence", fresh)
+	}
+}

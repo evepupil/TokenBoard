@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -317,5 +318,26 @@ func TestResolveDirWithNilEnvUsesTheProcessEnvironment(t *testing.T) {
 	t.Setenv("TOKENBOARD_STATE_DIR", "/tmp/explicit-state")
 	if dir := ResolveDir(nil, "/home/example"); dir != "/tmp/explicit-state" {
 		t.Fatalf("dir = %q, want the process environment's override", dir)
+	}
+}
+
+// A state directory reached through a symlink is not private: the link target
+// can belong to another account or a removable volume while the path looks
+// locked down. The skill's ensurePrivateStateDir refuses the same shape.
+func TestEnsurePrivateDirRefusesASymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks on Windows needs a privilege the test does not carry")
+	}
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("a symlinked state directory must be refused")
 	}
 }

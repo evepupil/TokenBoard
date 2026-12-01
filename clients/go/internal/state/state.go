@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,20 @@ func ResolveDir(env func(string) string, homeDir string) string {
 // world access (a filesystem that cannot express POSIX bits, a failed chmod),
 // the caller is refused rather than silently run against a loose directory.
 func EnsurePrivateDir(dir string) error {
+	// A state directory reached through a symlink is not this user's private
+	// directory: the link target (another account's directory, a removable
+	// volume) can be swapped or read by someone else while the path stays
+	// private-looking. The skill's ensurePrivateStateDir refuses the same
+	// shape; MkdirAll would otherwise follow the link silently. os.Lstat
+	// reports a Windows junction as a directory, so that shape is left to the
+	// skill side, which sees a reparse point as a link.
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("state directory %s must not be a symbolic link", dir)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}

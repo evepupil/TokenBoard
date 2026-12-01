@@ -462,11 +462,28 @@ func targetPath(explicit string) (string, error) {
 // last — `recoverOrphanedBinary` in the skill picks the newest by sorting
 // names.
 func backupPath(current string, now func() time.Time) string {
+	return backupPathWith(current, now, nextBackupSequence)
+}
+
+// backupPathWith exposes the sequence source so the exists-check can be tested
+// with a fixed sequence: with the process-wide counter every call already
+// gets a fresh name, which would make the check untestable.
+func backupPathWith(current string, now func() time.Time, next func() uint64) string {
 	stamp := time.Now().UTC()
 	if now != nil {
 		stamp = now().UTC()
 	}
-	return fmt.Sprintf("%s.backup-%s-%06d", current, stamp.Format("20060102T150405Z"), nextBackupSequence())
+	formatted := stamp.Format("20060102T150405Z")
+	// The sequence only orders names made by this process; it says nothing
+	// about a backup the skill's bootstrap install wrote in the same second.
+	// The rename that follows replaces its target, so a name that already
+	// exists must be skipped rather than overwritten.
+	for {
+		candidate := fmt.Sprintf("%s.backup-%s-%06d", current, formatted, next())
+		if _, err := os.Lstat(candidate); err != nil {
+			return candidate
+		}
+	}
 }
 
 // backupSequence orders backups made by this process. Its first value is 1 so
@@ -511,6 +528,10 @@ func swapWith(staged, current, backup string, rename func(from, to string) error
 		}
 		return fmt.Errorf("cannot install the new TokenBoard binary: %w", err)
 	}
+	// Make the two renames durable. Failure here means only that a power loss
+	// could undo the swap (the files are already in place), so it is not
+	// reported as an install failure; the Go client prints nothing extra.
+	_ = syncDir(filepath.Dir(current))
 	return nil
 }
 
@@ -518,13 +539,30 @@ func writeExecutable(path string, data []byte) error {
 	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o755); err != nil {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
 		return err
 	}
 	// The umask may have stripped the execute bit; without it the new binary
 	// cannot run at all, and the verification below would fail for a reason
-	// that has nothing to do with the download.
+	// that has nothing to do with the download. The chmod happens before the
+	// sync so the durable copy carries the final mode, not the umask's.
 	if err := os.Chmod(path, 0o755); err != nil {
+		file.Close()
+		return err
+	}
+	// The staged copy is renamed over the running binary, and on a power loss
+	// the rename can be durable while the file contents are not. Syncing the
+	// file first means the swap can never publish a truncated executable.
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
 		return err
 	}
 	return nil
