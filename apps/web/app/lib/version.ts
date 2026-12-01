@@ -7,17 +7,17 @@
 //   because the web app never had a version before this file existed.
 // - `clientVersion` is the newest **published** TokenBoard client (collector) release —
 //   the build a user can actually download today. It tracks the release channel's
-//   `gh release list`, not a local or unreleased build: the footer says "客户端 v0.2.0"
-//   only while v0.2.0 is the newest non-draft release. It is bumped when a client release
-//   is published, never when the Worker deploys. Today the published releases live on the
-//   fork channel (`MisonL/TokenBoard`); upstream `evepupil/TokenBoard` has none yet, and
-//   once it publishes its first release this constant moves with that channel instead.
-//   (A locally built client newer than the published one is a per-user state; it shows on
-//   the devices page, not here.)
+//   `gh release list`, not a local or unreleased build: the footer says "客户端 v0.3.0"
+//   only while v0.3.0 is the newest non-draft release. It is bumped when a client release
+//   is published, never when the Worker deploys. The default release channel is upstream
+//   `evepupil/TokenBoard`, whose first release (v0.3.0, 2026-11-24) superseded the fork
+//   channel's v0.2.0; the constant follows whichever channel the skill's default feed
+//   points at. (A locally built client newer than the published one is a per-user state;
+//   it shows on the devices page, not here.)
 //
 // Both are displayed to users and served over HTTP, so treat them as public: never put a
 // deployment identifier, commit hash or anything environment-specific here. A per-device
 // client version (what a user actually has installed) comes from `device_installations`,
 // not from this constant.
-export const serverVersion = '0.1.1'
-export const clientVersion = '0.2.0'
+export const serverVersion = '0.1.2'
+export const clientVersion = '0.3.0'
