@@ -4,12 +4,13 @@ package state
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // platformSignalZero probes existence via tasklist: signal 0 is unreliable
@@ -26,22 +27,42 @@ func platformSignalZero(pid int) error {
 	return nil
 }
 
-// platformProcessStartIdentity is unavailable on Windows. The verbose CSV has no
-// creation-time column, and the TS side reads it by spawning PowerShell
-// (`cursor-process-liveness.ts` → `Get-Process … StartTime.ToUniversalTime().Ticks`),
-// which costs a process launch on every liveness probe. Go deliberately does not
-// pay that: a lock written here carries no identity, and the TS reader falls back
-// to liveness alone when a record has none (its documented degradation).
+// dotNetEpochOffset is the tick distance between 0001-01-01 and 1601-01-01 in
+// 100ns units: what turns a FILETIME into the DateTime.Ticks value the TS
+// probe prints.
+const dotNetEpochOffset = 116444736000000000
+
+// platformProcessStartIdentity returns "windows:<ticks>" — byte-identical to
+// cursor-process-liveness.ts, which reads
+// `(Get-Process -Id $pid).StartTime.ToUniversalTime().Ticks` from PowerShell.
+// GetProcessTimes reports the same creation time as a FILETIME (100ns units
+// since 1601-01-01 UTC); shifting it onto the .NET epoch yields the identical
+// decimal, without spawning a process per probe.
 //
-// The consequence is a deliberate trade, not a correctness hole: a lock written
-// by TS carries an identity Go cannot recompute, so Go treats it as
-// indeterminate — i.e. alive — and a Windows lock whose PID was reused is not
-// reclaimed while that PID lives. Each Acquire times out and the run is
-// skipped, so a crashed lock stays in the way until the reusing process exits
-// (or the file is removed by hand). Erring toward "alive" can never steal a
-// live lock, which is the failure this side is willing to pay for.
-func platformProcessStartIdentity(int) (string, error) {
-	return "", errors.New("identity unsupported on windows")
+// The formats must match exactly: the TS reader compares its own probe against
+// the recorded value and treats a mismatch as a dead owner, so a formatting
+// drift here would mark live Go locks stale. TestPlatformProcessStartIdentity
+// MatchesDotNetTicks pins the two together on a real Windows host.
+//
+// With the identity recorded, a lock whose pid was reused by another process
+// now probes dead and is reclaimed; a pid the probe cannot open (elevated or
+// system process) errors, which the caller treats as indeterminate — alive —
+// the same conservative outcome as before.
+func platformProcessStartIdentity(pid int) (string, error) {
+	if pid <= 0 {
+		return "", fmt.Errorf("invalid pid %d", pid)
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(handle, &creation, &exit, &kernel, &user); err != nil {
+		return "", err
+	}
+	ticks := uint64(creation.HighDateTime)<<32 | uint64(creation.LowDateTime)
+	return fmt.Sprintf("windows:%d", ticks+dotNetEpochOffset), nil
 }
 
 // tasklistTimeout bounds the probe. Without it a `tasklist` that blocks — EDR
