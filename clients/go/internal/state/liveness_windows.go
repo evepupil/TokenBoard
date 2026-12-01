@@ -33,10 +33,13 @@ func platformSignalZero(pid int) error {
 // pay that: a lock written here carries no identity, and the TS reader falls back
 // to liveness alone when a record has none (its documented degradation).
 //
-// The consequence is bounded, not a correctness hole: a lock written by TS carries
-// an identity Go cannot recompute, so Go treats it as indeterminate — i.e. alive —
-// and a Windows lock whose PID was reused is reclaimed by the lock's own timeout
-// rather than immediately. Erring toward "alive" can never steal a live lock.
+// The consequence is a deliberate trade, not a correctness hole: a lock written
+// by TS carries an identity Go cannot recompute, so Go treats it as
+// indeterminate — i.e. alive — and a Windows lock whose PID was reused is not
+// reclaimed while that PID lives. Each Acquire times out and the run is
+// skipped, so a crashed lock stays in the way until the reusing process exits
+// (or the file is removed by hand). Erring toward "alive" can never steal a
+// live lock, which is the failure this side is willing to pay for.
 func platformProcessStartIdentity(int) (string, error) {
 	return "", errors.New("identity unsupported on windows")
 }
