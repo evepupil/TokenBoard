@@ -27,6 +27,18 @@ function chmodConfigDirPrivate(dir) {
   }
 }
 
+// resolveStateDir mirrors Go's state.ResolveDir (TOKENBOARD_STATE_DIR, then
+// TOKENBOARD_CONFIG_DIR, then ~/.tokenboard) including its trim: the skill and the Go
+// client must resolve the same directory, or each side holds its own lock and the
+// upgrade/recovery locks stop excluding each other.
+export function resolveStateDir(env = process.env) {
+  const stateDir = String(env.TOKENBOARD_STATE_DIR ?? '').trim()
+  if (stateDir) return stateDir
+  const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
+  if (configDir) return configDir
+  return join(homedir(), '.tokenboard')
+}
+
 export function configPath() {
   return join(configDir(), 'config.json')
 }
@@ -420,6 +432,22 @@ const profileScopedRootKeys = new Set([
   'updatedAt'
 ])
 
+// Boolean flags whose readers compare with `=== true`. The inline spelling
+// (`--hook=true`) is what a user or wrapper copying a flag might write; left
+// as a string it would silently open the gate instead of closing it — a hook
+// run would upgrade and reach the network, `--skip-upgrade=false` would skip,
+// and `--scheduled=false` would read as scheduled. Normalizing here keeps the
+// `=== true` checks honest without touching every reader.
+const inlineBooleanFlags = new Set(['hook', 'skip-upgrade', 'scheduled'])
+
+function readInlineValue(key, value) {
+  if (!inlineBooleanFlags.has(key)) return value
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'true' || normalized === '1') return true
+  if (normalized === 'false' || normalized === '0') return false
+  throw new Error(`--${key} expects true or false, got ${JSON.stringify(value)}`)
+}
+
 // Flags may be written as `--key value` or `--key=value`. The inline form is
 // what this project writes into its own hook commands (`--source=codex`), so a
 // user copying that spelling into sync.mjs must get the same result instead of
@@ -431,12 +459,21 @@ export function parseArgs(args) {
     if (!arg.startsWith('--')) continue
     const [key, inlineValue] = arg.slice(2).split(/=(.*)/s, 2)
     if (inlineValue !== undefined) {
-      flags[key] = inlineValue
+      flags[key] = readInlineValue(key, inlineValue)
       continue
     }
     const next = args[index + 1]
     if (!next || next.startsWith('--')) {
       flags[key] = true
+      continue
+    }
+    // `--hook true` is how a shell answers "the flag, please"; normalizing it
+    // keeps it from becoming the flag's value string, which readers comparing
+    // with `=== true` would miss (a hook run would upgrade, --skip-upgrade=false
+    // would skip).
+    if (inlineBooleanFlags.has(key)) {
+      flags[key] = readInlineValue(key, next)
+      index += 1
       continue
     }
     flags[key] = next

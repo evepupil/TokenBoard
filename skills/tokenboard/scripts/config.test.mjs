@@ -46,6 +46,24 @@ test('parseArgs keeps the space-separated and boolean forms', () => {
   assert.deepEqual(parseArgs(['preview']), {})
 })
 
+test('parseArgs normalizes inline boolean flags instead of leaving them strings', () => {
+  // Readers compare with `=== true`, so a string here would fail open:
+  // `--hook=true` would upgrade and reach the network, `--skip-upgrade=false`
+  // would skip. Boolean flags accept the inline true/false spelling too.
+  assert.deepEqual(parseArgs(['--hook=true']), { hook: true })
+  assert.deepEqual(parseArgs(['--skip-upgrade=1']), { 'skip-upgrade': true })
+  assert.deepEqual(parseArgs(['--scheduled=false']), { scheduled: false })
+  assert.throws(() => parseArgs(['--hook=yes']), /--hook expects true or false/)
+})
+
+test('parseArgs normalizes the spaced boolean spelling too', () => {
+  // `--hook true` is what a shell user types; a string value would fail the
+  // same `=== true` readers the inline form protects.
+  assert.deepEqual(parseArgs(['--hook', 'true']), { hook: true })
+  assert.deepEqual(parseArgs(['--skip-upgrade', 'false']), { 'skip-upgrade': false })
+  assert.throws(() => parseArgs(['--scheduled', 'sometimes']), /--scheduled expects true or false/)
+})
+
 test('readClientType defaults to git so an existing install is untouched', () => {
   assert.equal(readClientType({ flags: {}, env: {}, config: {} }), 'git')
   assert.equal(readClientType({ flags: {}, env: {}, config: { clientType: 'binary' } }), 'binary')

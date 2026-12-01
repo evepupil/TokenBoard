@@ -13,7 +13,7 @@ import {
   readConfig,
   readPackageManager
 } from './config.mjs'
-import { defaultReleaseRepo, installClientBinary } from './client-binary.mjs'
+import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { assertSupportedNodeVersion } from './node-version.mjs'
 import {
@@ -47,16 +47,24 @@ function run(command, args, options = {}) {
   }
 }
 
-export function buildBinaryInstallConfig({ repo, baseUrl, updatedAt }) {
-  // Every later `self-update` resolves the feed on its own, so a non-default
-  // source has to outlive this install — the same rule `migrateToBinaryClient`
+export function buildBinaryInstallConfig({ repo, baseUrl, explicitRepo = false, explicitBase = false, updatedAt }) {
+  // Every later `self-update` resolves the feed on its own, so the recorded
+  // feed has to outlive this install — the same rule `migrateToBinaryClient`
   // follows. The tag is deliberately not recorded: it pins one install, and
   // persisting it would freeze the client on that version.
+  //
+  // `null` is the tombstone for "back to the default": the merge keeps it, and
+  // every reader treats a falsy feed as absent. An explicit default must clear
+  // the previous override, or it would win again on the next self-update.
   return {
     clientType: 'binary',
     updatedAt,
-    ...(repo && repo !== defaultReleaseRepo ? { releaseRepo: repo } : {}),
-    ...(baseUrl ? { releaseBaseUrl: baseUrl } : {})
+    ...(explicitRepo
+      ? { releaseRepo: repo && repo !== defaultReleaseRepo ? repo : null }
+      : repo && repo !== defaultReleaseRepo
+        ? { releaseRepo: repo }
+        : {}),
+    ...(explicitBase ? { releaseBaseUrl: baseUrl || null } : baseUrl ? { releaseBaseUrl: baseUrl } : {})
   }
 }
 
@@ -158,14 +166,14 @@ function runCli() {
     // A binary install has no checkout to clone or pull: the release tarball
     // carries everything the client needs. The config directory is the binary's
     // home, so this is the only install step. A non-default feed recorded at
-    // install time is reused, for the same reason as the git settings below.
-    const repo = flags['release-repo'] || process.env.TOKENBOARD_RELEASE_REPO || saved.releaseRepo || defaultReleaseRepo
-    const baseUrl =
-      flags['release-base-url'] || process.env.TOKENBOARD_RELEASE_BASE_URL || saved.releaseBaseUrl || undefined
+    // install time is reused unless the caller asked for a feed explicitly —
+    // passing the default repository explicitly means "switch back to the
+    // default", which must clear the stored override rather than keep it.
+    const feed = resolveReleaseFeedForInstall({ flags, env: process.env, saved })
     installClientBinary({
-      repo,
+      repo: feed.repo,
       tag: flags['release-tag'] || process.env.TOKENBOARD_RELEASE_TAG || undefined,
-      baseUrl,
+      baseUrl: feed.baseUrl,
       configDir: configDir(),
       // The installer's notices (including "a ccusage from an earlier release
       // is left in place") go out through this channel. Without it the default
@@ -173,7 +181,15 @@ function runCli() {
       log: (line) => console.log(line)
     })
       .then((installed) => {
-        mergeConfig(buildBinaryInstallConfig({ repo, baseUrl, updatedAt: new Date().toISOString() }))
+        mergeConfig(
+          buildBinaryInstallConfig({
+            repo: feed.repo,
+            baseUrl: feed.baseUrl,
+            explicitRepo: feed.explicitRepo,
+            explicitBase: feed.explicitBase,
+            updatedAt: new Date().toISOString()
+          })
+        )
         console.log(`TokenBoard client ${installed.version} ready at ${installed.path}`)
       })
       .catch((error) => {

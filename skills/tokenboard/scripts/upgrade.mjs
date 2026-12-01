@@ -13,7 +13,7 @@ import {
   readPackageManager
 } from './config.mjs'
 import { hasHelpFlag, printHelpIfRequested } from './cli-help.mjs'
-import { defaultReleaseRepo, installClientBinary } from './client-binary.mjs'
+import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { scrubbedChildEnv } from './child-env.mjs'
 import { assertSupportedNodeVersion } from './node-version.mjs'
@@ -45,27 +45,36 @@ export async function migrateToBinaryClient({
   flags = {},
   env = process.env,
   configDirectory = defaultConfigDir(),
+  saved = {},
   install = installClientBinary,
   mergeConfigFile = mergeConfig,
   log = console.log
 } = {}) {
-  const repo = trimmedString(flags['release-repo'] || env.TOKENBOARD_RELEASE_REPO) || defaultReleaseRepo
+  // A re-run with no feed flags keeps the recorded feed — the same rule
+  // install-collector follows. An explicit feed is recorded; an explicit
+  // default is recorded as a `null` tombstone so the next self-update stops
+  // following the previous override. The tag is deliberately not recorded: it
+  // pins this one install, and persisting it would freeze the client on that
+  // version.
+  const feed = resolveReleaseFeedForInstall({ flags, env, saved })
   const tag = trimmedString(flags['release-tag'] || env.TOKENBOARD_RELEASE_TAG) || undefined
-  const baseUrl = trimmedString(flags['release-base-url'] || env.TOKENBOARD_RELEASE_BASE_URL) || undefined
-  const installed = await install({ repo, tag, baseUrl, configDir: configDirectory, log })
-  // The switch is recorded so the next sync knows which client to run. A
-  // release source that came from a flag or the environment is recorded too:
-  // every later `self-update` resolves the feed on its own, and forgetting it
-  // would silently move the machine back to the default repository. The tag
-  // is deliberately not recorded — it pins this one install, and persisting it
-  // would freeze the client on that version.
+  const installed = await install({ repo: feed.repo, tag, baseUrl: feed.baseUrl, configDir: configDirectory, log })
+  // The switch is recorded so the next sync knows which client to run.
   //
   // The install location is still derived from the config directory, so a
   // config copied to another machine cannot point at this one's binary.
   const next = mergeConfigFile({
     clientType: 'binary',
-    ...(repo !== defaultReleaseRepo ? { releaseRepo: repo } : {}),
-    ...(baseUrl ? { releaseBaseUrl: baseUrl } : {})
+    ...(feed.explicitRepo
+      ? { releaseRepo: feed.repo !== defaultReleaseRepo ? feed.repo : null }
+      : feed.repo !== defaultReleaseRepo
+        ? { releaseRepo: feed.repo }
+        : {}),
+    ...(feed.explicitBase
+      ? { releaseBaseUrl: feed.baseUrl || null }
+      : feed.baseUrl
+        ? { releaseBaseUrl: feed.baseUrl }
+        : {})
   })
   log(
     `TokenBoard will run the released Go client (${installed.version}) from now on. ` +
@@ -99,7 +108,9 @@ export function buildUpgradePlan({
     collectorExists && collectorIsGitRepo
       ? [
           { command: 'git', args: ['remote', 'set-url', 'origin', repoUrl], options: { cwd: collectorDir } },
-          ...buildFetchAndCheckoutRefSteps({ dir: collectorDir, repoRef }),
+          // An existing checkout can carry local commits even with a clean
+          // worktree; anchor its tip before checkout -B moves the branch.
+          ...buildFetchAndCheckoutRefSteps({ dir: collectorDir, repoRef, pinLocalHead: collectorExists }),
           ...(repoRef ? [] : buildDefaultBranchPullSteps({ dir: collectorDir }))
         ]
       : collectorExists
@@ -493,14 +504,22 @@ function runCli() {
   if (
     printHelpIfRequested(
       process.argv.slice(2),
-      'Usage: upgrade.mjs [--repo-url URL] [--repo-ref REF] [--skill-dir DIR] [--archive-url URL] [--package-manager pnpm|bun|npm] [--to-binary]'
+      'Usage: upgrade.mjs [--repo-url URL] [--repo-ref REF] [--skill-dir DIR] [--archive-url URL] [--package-manager pnpm|bun|npm] [--to-binary] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
     )
   ) {
     return
   }
   const flags = parseArgs(process.argv.slice(2))
   if (flags['to-binary']) {
-    migrateToBinaryClient({ flags, configDirectory: defaultConfigDir() }).catch((error) => {
+    // No config yet is not an error here: the defaults apply, and the merged
+    // record is created by the switch itself.
+    let saved = {}
+    try {
+      saved = readConfig()
+    } catch {
+      // A missing or unreadable config leaves the default feed in force.
+    }
+    migrateToBinaryClient({ flags, saved, configDirectory: defaultConfigDir() }).catch((error) => {
       console.error(redactUrlCredentials(errorMessage(error)))
       process.exit(1)
     })

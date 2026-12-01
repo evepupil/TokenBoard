@@ -16,7 +16,14 @@ import {
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { isMainModule } from './is-main.mjs'
-import { readConfig, parseArgs, collectorDir, readPackageManager, resolveClientForSource } from './config.mjs'
+import {
+  readConfig,
+  parseArgs,
+  collectorDir,
+  readPackageManager,
+  resolveClientForSource,
+  resolveStateDir
+} from './config.mjs'
 import {
   clientBinaryPath,
   readVersion,
@@ -131,7 +138,7 @@ async function runCli() {
       flags,
       invocation,
       logs,
-      stateDir: configDirFromInvocation(invocation, homeDir)
+      stateDir: configDirFromInvocation(invocation)
     })
   } catch (error) {
     console.error(`TokenBoard sync failed: ${redactUrlCredentials(errorMessage(error))}`)
@@ -343,8 +350,8 @@ export function runPreCollectUpgrade({
     if (!binaryPresent(invocation.command)) {
       recoverUnderUpdateLock({
         binaryPath: invocation.command,
-        stateDir: env.TOKENBOARD_STATE_DIR,
-        configDir: env.TOKENBOARD_CONFIG_DIR,
+        env: invocation.env || env,
+        stateDir: configDirFromInvocation(invocation),
         recover,
         log,
         warn,
@@ -388,10 +395,16 @@ export function runPreCollectUpgrade({
 // takes the same self-update.lock the Go swap holds, so a hook run (which can
 // reach here without sync.lock) cannot move an in-flight update's backup away.
 // The lock logic lives with the recovery it guards, in client-binary.mjs.
-function recoverUnderUpdateLock({ binaryPath, stateDir, configDir, recover, log, warn, redact }) {
-  const env = { TOKENBOARD_STATE_DIR: stateDir ?? '', TOKENBOARD_CONFIG_DIR: configDir ?? '' }
+//
+// The invocation env is handed over unchanged when it names a state directory:
+// the Go client resolves TOKENBOARD_STATE_DIR itself, and resolving it here
+// first would make the skill lock a different path than the Go side for a
+// value with surrounding spaces. Only a missing TOKENBOARD_STATE_DIR is
+// filled from the directory this run already resolved.
+function recoverUnderUpdateLock({ binaryPath, env = {}, stateDir, recover, log, warn, redact }) {
+  const lockEnv = env.TOKENBOARD_STATE_DIR === undefined && stateDir ? { ...env, TOKENBOARD_STATE_DIR: stateDir } : env
   try {
-    recoverUnderInstallLock({ binaryPath, env, log, recover })
+    recoverUnderInstallLock({ binaryPath, env: lockEnv, log, recover })
   } catch (error) {
     warn(`TokenBoard binary recovery skipped: ${redact(errorMessage(error))}`)
   }
@@ -425,8 +438,7 @@ export function recordClientVersionForInvocation({
     // Same resolution as the sync lock and the Go side: an explicit state dir,
     // then the config dir, then ~/.tokenboard. Without the last step a manual
     // sync (which sets neither variable) recorded nothing at all.
-    const stateDir =
-      invocation.env?.TOKENBOARD_STATE_DIR || invocation.env?.TOKENBOARD_CONFIG_DIR || join(homedir(), '.tokenboard')
+    const stateDir = configDirFromInvocation(invocation)
     return record({ stateDir, version, now })
   } catch (error) {
     // A diagnostic must never fail the sync, but it must not vanish either: a
@@ -448,9 +460,9 @@ export function upgradeThenRecordVersion({
   upgrade = runPreCollectUpgrade,
   record = recordClientVersionForInvocation,
   write = writeSync,
-  warn = (message) => console.error(message)
+  warn = createUpgradeWarn(logs)
 } = {}) {
-  upgrade({ flags, invocation, logs })
+  upgrade({ flags, invocation, logs, warn })
   const changed = record({ invocation, warn })
   if (!changed?.changed) return changed
   const from = changed.previous ? ` (was ${changed.previous})` : ''
@@ -685,6 +697,43 @@ export function createUpgradeLogger(logs, { write = writeSync, log = console.log
       write(logs.stdoutFd, `${message}\n`)
     } catch {
       // A diagnostic sink must never change the upgrade or sync result.
+    }
+  }
+}
+
+// createUpgradeWarn routes upgrade warnings to the scheduled error log.
+//
+// The scheduled log runtime captures what this process writes to its fds (plus
+// child pipes); a plain `console.error` goes nowhere on Windows, where a Task
+// Scheduler run has no console and the wrapper batch does not redirect. Upgrade
+// failures never fail the sync by design, so a swallowed warning would leave no
+// trace anywhere at all. Writing the redacted line into `daily-sync.err.log`
+// gives Windows the record macOS (launchd) and Linux (journal) already get.
+// Without a log runtime this is the previous `console.error` behaviour.
+export function createUpgradeWarn(logs, { write = writeSync, warn = (message) => console.error(message) } = {}) {
+  return (message) => {
+    const text = String(message ?? '')
+    if (!text) return
+    const redacted = redactUrlCredentials(text.endsWith('\n') ? text.slice(0, -1) : text)
+    if (!logs) {
+      try {
+        warn(redacted)
+      } catch {
+        // A diagnostic must never change the sync result.
+      }
+      return
+    }
+    try {
+      write(logs.stderrFd, `${redacted}\n`)
+    } catch {
+      // A full disk made one scheduled run's log entry unusable; the warning
+      // still has to land somewhere (a scheduled run has no console on Windows,
+      // so this is the terminal fallback, not a duplicate).
+      try {
+        warn(redacted)
+      } catch {
+        // A diagnostic sink must never change the upgrade or sync result.
+      }
     }
   }
 }
@@ -975,8 +1024,8 @@ function isCoordinatorLockHeld({ flags, env, lockPath, runtime }) {
   )
 }
 
-function configDirFromInvocation(invocation, homeDir) {
-  return invocation.env.TOKENBOARD_STATE_DIR || invocation.env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard')
+function configDirFromInvocation(invocation) {
+  return resolveStateDir(invocation.env)
 }
 
 function syncLockRuntime() {

@@ -210,6 +210,30 @@ describe('runJsonCommand', () => {
     })
   })
 
+  // Windows resolves environment names case-insensitively, so a token exported as
+  // `Tokenboard_Upload_Token` is still readable by the child even though the canonical
+  // spelling never appears. An exact-name delete would leave that spelling in place.
+  test('strips credential variables regardless of case', async () => {
+    const result = await runJsonCommand(
+      process.execPath,
+      [
+        '-e',
+        'console.log(JSON.stringify({ token: process.env.Tokenboard_Upload_Token ?? null, ' +
+          'pairing: process.env.tokenboard_pairing_code ?? null, ' +
+          'kept: process.env.PATH ? "path" : null }))'
+      ],
+      {
+        env: {
+          ...process.env,
+          Tokenboard_Upload_Token: 'tb_upload_must_not_leak',
+          tokenboard_pairing_code: 'tb_pair_must_not_leak'
+        }
+      }
+    )
+
+    expect(result).toEqual({ token: null, pairing: null, kept: 'path' })
+  })
+
   test.skipIf(process.platform !== 'win32')('runs a Windows shim with quoted parenthesized arguments', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'tokenboard-command-windows-'))
     const shim = join(dir, 'capture shim.cmd')

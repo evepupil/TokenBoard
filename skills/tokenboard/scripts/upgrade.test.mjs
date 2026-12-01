@@ -27,7 +27,7 @@ import {
   runUpgrade
 } from './upgrade.mjs'
 import { runArchiveFallback } from './upgrade-archive.mjs'
-import { errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
+import { buildFetchAndCheckoutRefSteps, errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
 
@@ -1132,6 +1132,7 @@ test('short repo ref uses a tracking branch when the branch exists', () => {
     },
     {
       platform: 'linux',
+      now: () => new Date('2026-12-01T05:00:00Z'),
       spawn: (command, args, options) => {
         calls.push({ command, args, options })
         return { status: 0 }
@@ -1143,6 +1144,9 @@ test('short repo ref uses a tracking branch when the branch exists', () => {
     calls.map((call) => call.args),
     [
       ['fetch', '--depth', '1', 'origin', 'refs/heads/research/agy-token-support-plan'],
+      // Before checkout -B moves the branch, the current tip is anchored.
+      ['rev-parse', '--verify', '--quiet', 'HEAD'],
+      ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
       ['checkout', '-B', 'research/agy-token-support-plan', 'FETCH_HEAD'],
       ['config', 'branch.research/agy-token-support-plan.remote', 'origin'],
       ['config', 'branch.research/agy-token-support-plan.merge', 'refs/heads/research/agy-token-support-plan']
@@ -1160,6 +1164,7 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
     },
     {
       platform: 'linux',
+      now: () => new Date('2026-12-01T05:00:00Z'),
       spawn: (command, args, options) => {
         calls.push({ command, args, options })
         return { status: 0 }
@@ -1171,11 +1176,83 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
     calls.map((call) => call.args),
     [
       ['fetch', '--depth', '1', 'origin', 'refs/heads/deadbeef'],
+      ['rev-parse', '--verify', '--quiet', 'HEAD'],
+      ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
       ['checkout', '-B', 'deadbeef', 'FETCH_HEAD'],
       ['config', 'branch.deadbeef.remote', 'origin'],
       ['config', 'branch.deadbeef.merge', 'refs/heads/deadbeef']
     ]
   )
+})
+
+test('anchors the current tip before checkout -B', () => {
+  const calls = []
+  runStep(
+    { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+    {
+      platform: 'linux',
+      now: () => new Date('2026-12-01T05:00:00Z'),
+      spawn: (command, args) => {
+        calls.push(args)
+        return { status: 0 }
+      }
+    }
+  )
+
+  assert.deepEqual(calls, [
+    ['rev-parse', '--verify', '--quiet', 'HEAD'],
+    ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD']
+  ])
+})
+
+test('leaves an unborn HEAD alone when anchoring', () => {
+  const calls = []
+  runStep(
+    { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+    {
+      platform: 'linux',
+      spawn: (command, args) => {
+        calls.push(args)
+        return { status: args[0] === 'rev-parse' ? 1 : 0 }
+      }
+    }
+  )
+
+  // A fresh `clone --no-checkout` has no commit yet; update-ref would fail.
+  assert.deepEqual(calls, [['rev-parse', '--verify', '--quiet', 'HEAD']])
+})
+
+test('a failed anchor stops the upgrade instead of moving the branch', () => {
+  // checkout -B discards the local-only tip; if the anchor ref cannot be
+  // written, proceeding would lose exactly the commits the anchor preserves.
+  assert.throws(
+    () =>
+      runStep(
+        { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+        {
+          platform: 'linux',
+          now: () => new Date('2026-12-01T05:00:00Z'),
+          spawn: (command, args) => ({ status: args[0] === 'update-ref' ? 128 : 0 })
+        }
+      ),
+    /update-ref refs\/tokenboard\/pre-upgrade\/20261201T050000Z failed/
+  )
+})
+
+test('anchors only an existing checkout, and only for a branch ref', () => {
+  const branch = buildFetchAndCheckoutRefSteps({
+    dir: '/repo',
+    repoRef: 'refs/heads/main',
+    pinLocalHead: true
+  })
+  assert.equal(branch[0].command, 'git')
+  assert.equal(branch[1].command, 'git-anchor-head')
+
+  const fresh = buildFetchAndCheckoutRefSteps({ dir: '/repo', repoRef: 'refs/heads/main' })
+  assert.ok(!fresh.some((step) => step.command === 'git-anchor-head'))
+
+  const tag = buildFetchAndCheckoutRefSteps({ dir: '/repo', repoRef: 'refs/tags/v1.0.0', pinLocalHead: true })
+  assert.ok(!tag.some((step) => step.command === 'git-anchor-head'))
 })
 
 test('short repo ref falls back to detached checkout when only a tag exists', () => {
@@ -2619,6 +2696,62 @@ test('migrateToBinaryClient records a non-default release source', async () => {
 
   assert.deepEqual(merged, [
     { clientType: 'binary', releaseRepo: 'other/TokenBoard', releaseBaseUrl: 'https://github.example' }
+  ])
+})
+
+// The escape hatch for a machine stuck on a retired feed: passing the default
+// repository explicitly must clear the recorded override, or the next
+// self-update keeps following the old feed and refuses to move.
+test('migrateToBinaryClient clears a recorded feed when the default is passed explicitly', async () => {
+  const merged = []
+  const installed = []
+  await migrateToBinaryClient({
+    flags: { 'release-repo': defaultReleaseRepo, 'release-base-url': '' },
+    env: {},
+    configDirectory: '/home/user/.tokenboard',
+    saved: { releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' },
+    install: async (options) => {
+      installed.push(options)
+      return { version: '0.3.0', path: '/x/tokenboard', tag: 'v0.3.0' }
+    },
+    mergeConfigFile: (patch) => {
+      merged.push(patch)
+      return { ...patch }
+    },
+    log: () => {}
+  })
+
+  assert.equal(installed[0].repo, defaultReleaseRepo)
+  assert.equal(installed[0].baseUrl, undefined)
+  assert.deepEqual(merged, [{ clientType: 'binary', releaseRepo: null, releaseBaseUrl: null }])
+})
+
+// With no feed flags the recorded feed is reused, the same rule
+// install-collector follows; otherwise a mirror-backed machine would silently
+// move onto the public feed.
+test('migrateToBinaryClient reuses the recorded feed when no flags are given', async () => {
+  const merged = []
+  const installed = []
+  await migrateToBinaryClient({
+    flags: {},
+    env: {},
+    configDirectory: '/home/user/.tokenboard',
+    saved: { releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' },
+    install: async (options) => {
+      installed.push(options)
+      return { version: '0.2.0', path: '/x/tokenboard', tag: 'v0.2.0' }
+    },
+    mergeConfigFile: (patch) => {
+      merged.push(patch)
+      return { ...patch }
+    },
+    log: () => {}
+  })
+
+  assert.equal(installed[0].repo, 'MisonL/TokenBoard')
+  assert.equal(installed[0].baseUrl, 'https://mirror.example')
+  assert.deepEqual(merged, [
+    { clientType: 'binary', releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' }
   ])
 })
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -11,6 +11,7 @@ import test from 'node:test'
 import {
   buildSyncInvocation,
   createUpgradeLogger,
+  createUpgradeWarn,
   readHookSyncTimeoutMs,
   refreshBundledCcusageConfig,
   runCollectorProcess,
@@ -2092,6 +2093,34 @@ test('the version is recorded after the upgrade step, not before', async () => {
   assert.equal(result.version, '0.2.1')
 })
 
+// The scheduled upgrade path passes no explicit warn sink. With a log open,
+// its warnings must reach that log rather than the console, which Windows Task
+// Scheduler discards. This pins the default wiring, not just createUpgradeWarn.
+test('upgradeThenRecordVersion routes its default warning sink to the scheduled log', async () => {
+  const { upgradeThenRecordVersion } = await import('./sync.mjs')
+  // A real descriptor, so the default sink (which writes synchronously) is
+  // the code under test; `write` is captured only for the version line.
+  const fdPath = join(mkdtempSync(join(tmpdir(), 'tokenboard-warn-default-')), 'err.log')
+  const stderrFd = openSync(fdPath, 'w')
+  try {
+    let warning
+    upgradeThenRecordVersion({
+      flags: {},
+      invocation: { clientType: 'binary', command: '/x/tokenboard', env: {} },
+      logs: { stdoutFd: 7, stderrFd },
+      upgrade: ({ warn }) => {
+        warning = warn
+      },
+      record: () => ({ changed: false, version: '0.2.0' }),
+      write: () => {}
+    })
+    warning('TokenBoard upgrade skipped: offline')
+    assert.equal(readFileSync(fdPath, 'utf8'), 'TokenBoard upgrade skipped: offline\n')
+  } finally {
+    closeSync(stderrFd)
+  }
+})
+
 // With no log file (an interactive run) the change still surfaces, on stderr.
 test('a version change without a log file goes to the warning sink', async () => {
   const { upgradeThenRecordVersion } = await import('./sync.mjs')
@@ -2106,6 +2135,42 @@ test('a version change without a log file goes to the warning sink', async () =>
   })
 
   assert.deepEqual(warnings, ['TokenBoard client version 0.2.1'])
+})
+
+// The scheduled log runtime only captures what this process writes to its fds
+// (plus child pipes). A Task Scheduler run on Windows has no console and the
+// wrapper batch does not redirect, so a plain console.error warning is lost.
+// Upgrade failures never fail the sync by design, so the error log is the only
+// place an operator can see them.
+test('upgrade warnings land in the scheduled error log, redacted', () => {
+  const seen = []
+  const warn = createUpgradeWarn({ stdoutFd: 7, stderrFd: 9 }, { write: (fd, text) => seen.push({ fd, text }) })
+  warn('TokenBoard self-update skipped: failed to reach https://user:token@feed.example/releases')
+  assert.deepEqual(seen, [
+    { fd: 9, text: 'TokenBoard self-update skipped: failed to reach https://feed.example/releases\n' }
+  ])
+})
+
+test('upgrade warnings fall back to console when no scheduled log is open', () => {
+  const seen = []
+  const warn = createUpgradeWarn(null, { warn: (line) => seen.push(line) })
+  warn('TokenBoard upgrade skipped: offline')
+  assert.deepEqual(seen, ['TokenBoard upgrade skipped: offline'])
+})
+
+test('upgrade warnings fall back to stderr when the scheduled log write fails', () => {
+  const seen = []
+  const warn = createUpgradeWarn(
+    { stdoutFd: 7, stderrFd: 9 },
+    {
+      write: () => {
+        throw new Error('ENOSPC: no space left on device')
+      },
+      warn: (line) => seen.push(line)
+    }
+  )
+  warn('TokenBoard upgrade skipped: offline')
+  assert.deepEqual(seen, ['TokenBoard upgrade skipped: offline'])
 })
 
 // An unchanged version writes nothing: the scheduled log is long-lived.

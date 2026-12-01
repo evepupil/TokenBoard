@@ -8,6 +8,7 @@ import { binaryFileName, readVersion } from './client-binary.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactPath } from './redact-path.mjs'
+import { redactUrlCredentials } from './redact-credentials.mjs'
 import { deviceLinkStatus } from './device-link.mjs'
 import { hookStatus } from './hooks.mjs'
 import { readNotifyWorkerErrors } from './notify.mjs'
@@ -76,7 +77,19 @@ export function buildStatus({
     // When the installed version last changed. `self-update` verifies only that
     // the new binary runs, so this is what lets an operator correlate a
     // collection problem with the version it started under.
-    ...(clientVersion ? { clientVersion } : {})
+    ...(clientVersion ? { clientVersion } : {}),
+    // A recorded non-default feed can leave a binary install pinned to a
+    // retired "latest", and nothing else in status explains why it does not
+    // move. Reported for binary installs only; a private mirror's base URL may
+    // carry userinfo, so it goes through the same redaction as every log line.
+    ...(config.clientType === 'binary' && (hasValue(config.releaseRepo) || hasValue(config.releaseBaseUrl))
+      ? {
+          releaseFeed: {
+            ...(hasValue(config.releaseRepo) ? { repo: config.releaseRepo } : {}),
+            ...(hasValue(config.releaseBaseUrl) ? { baseUrl: redactUrlCredentials(String(config.releaseBaseUrl)) } : {})
+          }
+        }
+      : {})
   }
 }
 

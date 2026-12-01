@@ -1,6 +1,10 @@
 export function buildInitialSyncArgs({ flags = {}, packageManager } = {}) {
   const requestedSince = typeof flags.since === 'string' && flags.since.trim() === 'all' ? 'all' : flags.since
-  const args = ['--mode', 'sync', '--source', 'all', '--since', requestedSince || 'all']
+  // The install that just ran is this machine's upgrade: re-running it here
+  // would immediately re-fetch the release (binary) or re-pull the checkout
+  // (git), and a --repo-ref install would log a spurious "Refusing automatic
+  // upgrade". Hook cursor warming already skips for the same reason.
+  const args = ['--mode', 'sync', '--source', 'all', '--since', requestedSince || 'all', '--skip-upgrade']
   if (typeof packageManager === 'string' && packageManager.trim()) {
     args.push('--package-manager', packageManager)
   }
@@ -132,7 +136,15 @@ export function buildInstallCollectorArgs({
   // the recorded release source could honour it.
   for (const name of ['release-repo', 'release-tag', 'release-base-url']) {
     const value = flags[name]
-    if (typeof value === 'string' && value.trim()) {
+    if (typeof value !== 'string') continue
+    if (value === '') {
+      // The inline empty form is meaningful for the feed flags: it clears a
+      // recorded repository or base URL. Forward it as presence — a bare
+      // `--name ''` pair would parse as a missing value instead.
+      args.push(`--${name}=`)
+      continue
+    }
+    if (value.trim()) {
       args.push(`--${name}`, value)
     }
   }

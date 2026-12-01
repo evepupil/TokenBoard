@@ -10,6 +10,7 @@ import {
 import { renameSync, statSync } from 'node:fs'
 import { basename, dirname, win32 as windowsPath } from 'node:path'
 import { redactUrlCredentials } from './redact-credentials.mjs'
+import { scrubbedChildEnv } from './child-env.mjs'
 
 export function runArchiveFallback({
   archiveUrl,
@@ -294,7 +295,11 @@ function runExternal(command, args, { spawn, platform, log = () => {} }) {
     shell: platform === 'win32' && command.endsWith('.cmd'),
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024
+    maxBuffer: 64 * 1024 * 1024,
+    // curl / powershell / unzip fetch and unpack an archive whose URL itself
+    // may carry a token. None of them needs the device's credentials, so the
+    // same scrub every other upgrade child gets applies here too.
+    env: scrubbedChildEnv()
   })
   const stdout = String(result.stdout ?? '')
   const stderr = String(result.stderr ?? '')

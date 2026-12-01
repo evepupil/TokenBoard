@@ -25,6 +25,13 @@ export const credentialEnvKeys = [
   'TOKENBOARD_ARCHIVE_URL'
 ] as const
 
+// Windows environment names are case-insensitive: a credential exported as
+// `Tokenboard_Upload_Token` still reads back through `process.env`, but an
+// exact-name delete would leave that spelling in the child. Matching
+// case-insensitively everywhere is deliberate — the five names are distinctive
+// enough that an unrelated POSIX variable would not collide.
+const credentialEnvKeySet: ReadonlySet<string> = new Set(credentialEnvKeys.map((key) => key.toLowerCase()))
+
 /**
  * Returns a copy of `env` with credential-bearing variables removed.
  *
@@ -34,6 +41,8 @@ export const credentialEnvKeys = [
  */
 export function childProcessEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = { ...env }
-  for (const key of credentialEnvKeys) delete result[key]
+  for (const key of Object.keys(result)) {
+    if (credentialEnvKeySet.has(key.toLowerCase())) delete result[key]
+  }
   return result
 }

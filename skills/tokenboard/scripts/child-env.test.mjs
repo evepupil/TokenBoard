@@ -37,6 +37,24 @@ test('scrubbedChildEnv drops credentials and leaves everything else alone', () =
   assert.equal(env.TOKENBOARD_UPLOAD_TOKEN, 'tb_upload_secret')
 })
 
+// Windows resolves environment names case-insensitively, so the OS still
+// reads a token exported as `Tokenboard_Upload_Token` even though the
+// canonical spelling never appears in the environment block. An exact-name
+// delete would leave that spelling in a downloaded child.
+test('scrubbedChildEnv matches credential names case-insensitively', () => {
+  const env = {
+    PATH: '/usr/bin:/bin',
+    HOME: '/home/user',
+    Tokenboard_Upload_Token: 'tb_upload_secret',
+    tokenboard_pairing_code: 'PAIR1',
+    TOKENBOARD_release_base_url: 'https://user:token@feed.example',
+    TokenBoard_Repo_Url: 'https://user:token@git.example/mirror.git'
+  }
+  assert.deepEqual(scrubbedChildEnv(env), { PATH: '/usr/bin:/bin', HOME: '/home/user' })
+  // The original is untouched, same as the exact-case test above.
+  assert.equal(env.Tokenboard_Upload_Token, 'tb_upload_secret')
+})
+
 // The install chain runs `git clone` and `pnpm install --frozen-lockfile`, and
 // the latter executes dependency lifecycle scripts — third-party code. A
 // pairing code exported as an environment variable (a documented usage) must

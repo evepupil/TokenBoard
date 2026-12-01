@@ -89,6 +89,11 @@ export function runStep(step, runtime) {
     return
   }
 
+  if (step.command === 'git-anchor-head') {
+    anchorHead(step, runtime)
+    return
+  }
+
   const result = spawnRedacted(runtime, step.command, step.args, {
     shell: runtime.platform === 'win32' && step.command.endsWith('.cmd'),
     ...step.options
@@ -221,7 +226,7 @@ export function buildCloneSteps({ repoUrl, repoRef, dir }) {
   ]
 }
 
-export function buildFetchAndCheckoutRefSteps({ dir, repoRef }) {
+export function buildFetchAndCheckoutRefSteps({ dir, repoRef, pinLocalHead = false }) {
   if (!repoRef) return []
 
   const normalizedRef = normalizeRepoRef(repoRef)
@@ -232,6 +237,12 @@ export function buildFetchAndCheckoutRefSteps({ dir, repoRef }) {
         args: ['fetch', '--depth', '1', 'origin', `refs/heads/${normalizedRef.name}`],
         options: { cwd: dir }
       },
+      // `checkout -B` force-moves the current branch to FETCH_HEAD. A clean
+      // worktree can still hold local commits that are not on the remote;
+      // without an anchor they would lose their branch reference and be
+      // reachable only through the reflog. The anchor step is a no-op when
+      // HEAD is unborn (a fresh clone).
+      ...(pinLocalHead ? [{ command: 'git-anchor-head', args: [normalizedRef.name], options: { cwd: dir } }] : []),
       { command: 'git', args: ['checkout', '-B', normalizedRef.name, 'FETCH_HEAD'], options: { cwd: dir } },
       { command: 'git', args: ['config', `branch.${normalizedRef.name}.remote`, 'origin'], options: { cwd: dir } },
       {
@@ -318,6 +329,7 @@ function fetchBranchOrRef(step, runtime) {
     ...step.options
   })
   if (branchFetch.status === 0) {
+    anchorHead({ args: [ref], options: step.options }, runtime)
     runGit(runtime, ['checkout', '-B', ref, 'FETCH_HEAD'], step.options)
     configureBranchTracking(runtime, ref, step.options)
     return
@@ -325,6 +337,47 @@ function fetchBranchOrRef(step, runtime) {
 
   runGit(runtime, ['fetch', '--depth', '1', 'origin', ref], step.options)
   runGit(runtime, ['checkout', 'FETCH_HEAD'], step.options)
+}
+
+// anchorHead keeps the current tip under a dedicated ref before a
+// `checkout -B` moves the branch to the fetched commit. The upgrade still
+// follows the feed (the fetch is shallow, so ahead/behind cannot be computed
+// reliably), but local commits in a clean checkout — a fork with unpushed
+// work, a development clone — stay reachable by name instead of only through
+// the reflog. An unborn HEAD (a fresh clone) has nothing to anchor and is left
+// alone; failures to anchor never block the upgrade itself.
+function anchorHead(step, runtime) {
+  const head = spawnRedacted(runtime, 'git', ['rev-parse', '--verify', '--quiet', 'HEAD'], {
+    forwardStdout: false,
+    stdio: ['ignore', 'ignore', 'ignore'],
+    shell: false,
+    ...step.options
+  })
+  if (head.status !== 0) {
+    return
+  }
+  const now = typeof runtime.now === 'function' ? runtime.now() : new Date()
+  const stamp = now
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z')
+  const ref = `refs/tokenboard/pre-upgrade/${stamp}`
+  const anchored = spawnRedacted(runtime, 'git', ['update-ref', ref, 'HEAD'], {
+    forwardStdout: false,
+    stdio: ['ignore', 'ignore', 'ignore'],
+    shell: false,
+    ...step.options
+  })
+  // The anchor exists so a clean-but-unpushed local tip survives the
+  // checkout -B. If it could not be written (a held ref lock, a read-only
+  // object store), moving the branch would lose the very commits this step
+  // preserves, so the upgrade stops here instead.
+  if (anchored.status !== 0) {
+    throw new Error(`git update-ref ${ref} failed with exit code ${anchored.status ?? 1}`)
+  }
+  if (typeof runtime.log === 'function') {
+    runtime.log(`TokenBoard anchored the pre-upgrade tip at ${ref}`)
+  }
 }
 
 function configureBranchTracking(runtime, branchName, options) {
