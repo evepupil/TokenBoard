@@ -277,7 +277,10 @@ export function runUpgrade({
 // on `git status`), and those are code from the checkout, not from this skill:
 // none of them gets the upload token or a pairing code the parent may hold.
 function runGitProbe(spawn, args, options) {
-  return spawn('git', args, { ...options, env: scrubbedChildEnv() })
+  // The same wall-clock bound the upgrade steps use: a hook or credential
+  // helper that hangs must not hold sync.lock through `assertCleanGitWorktree`
+  // or the post-upgrade commit probe.
+  return spawn('git', args, { timeout: 10 * 60 * 1000, ...options, env: scrubbedChildEnv() })
 }
 
 // Archive fallbacks and checkoutless installs have no HEAD to name; record null rather than

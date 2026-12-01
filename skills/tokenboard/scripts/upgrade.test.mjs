@@ -117,6 +117,35 @@ test('reports a spawn that failed or was stopped instead of a bare exit code', (
   )
 })
 
+test('upgrade children carry a wall-clock timeout and report ETIMEDOUT clearly', () => {
+  let seen
+  const step = { command: 'git', args: ['fetch', 'origin'], options: { cwd: '/repo' } }
+  runStep(step, {
+    platform: 'linux',
+    log: () => {},
+    spawn: (command, args, options) => {
+      seen = options
+      return { status: 0, stdout: '', stderr: '' }
+    }
+  })
+  assert.equal(seen.timeout, 10 * 60 * 1000)
+
+  assert.throws(
+    () =>
+      runStep(step, {
+        platform: 'linux',
+        log: () => {},
+        spawn: () => ({
+          status: null,
+          stdout: '',
+          stderr: '',
+          error: Object.assign(new Error('spawn git ETIMEDOUT'), { code: 'ETIMEDOUT' })
+        })
+      }),
+    /did not finish within 600000ms and was stopped/
+  )
+})
+
 test('redaction covers signed-token query parameters as well as URL userinfo', () => {
   assert.equal(
     redactUrlCredentials('https://example.invalid/repo?token=ci-token&page=2'),
@@ -212,6 +241,39 @@ test('the archive fallback error redacts a credentialed repo URL', () => {
       return true
     }
   )
+})
+
+test('archive fallback downloads carry a wall-clock timeout', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-archive-timeout-'))
+  const seen = []
+  try {
+    assert.throws(
+      () =>
+        runArchiveFallback({
+          archiveUrls: ['https://example.test/tokenboard.zip'],
+          collectorDir: join(root, 'TokenBoard'),
+          configDir: join(root, 'config'),
+          skillDir: join(root, 'skill'),
+          workDir: join(root, 'config', 'upgrade-work'),
+          platform: 'linux',
+          spawn: (command, args, options) => {
+            seen.push({ command, timeout: options?.timeout })
+            return { status: 17 }
+          },
+          copy: cpSync,
+          mkdir: mkdirSync,
+          readDir: readdirSync,
+          remove: rmSync,
+          rename: renameSync
+        }),
+      /curl failed with exit code 17/
+    )
+    // A wedged curl must not hold sync.lock indefinitely.
+    assert.equal(seen[0].command, 'curl')
+    assert.equal(seen[0].timeout, 10 * 60 * 1000)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('normalizes empty error diagnostics', () => {

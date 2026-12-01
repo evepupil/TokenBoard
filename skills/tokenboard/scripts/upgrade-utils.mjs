@@ -13,8 +13,16 @@ export { errorMessage }
 // callers (`git-ensure-default-branch`) keep using that output as data.
 const childOutputMaxBuffer = 64 * 1024 * 1024
 
+// A scheduled upgrade runs while sync.lock is held. git hooks and credential
+// helpers can hang, and pnpm/curl can stall on a network that never times out;
+// without a wall-clock bound the lock would stay wedged until the process is
+// killed. Ten minutes is far beyond any local fetch or install step, and the
+// Go self-update gives its own children the same class of bound.
+const childProcessTimeoutMs = 10 * 60 * 1000
+
 function spawnRedacted(runtime, command, args, { forwardStdout = true, stdio, ...options } = {}) {
   const result = runtime.spawn(command, args, {
+    timeout: childProcessTimeoutMs,
     ...options,
     // These children are third-party code paths: `git clone`/`fetch` runs
     // credential helpers and hooks, and `pnpm install` runs dependency
@@ -43,6 +51,9 @@ function spawnRedacted(runtime, command, args, { forwardStdout = true, stdio, ..
 function spawnFailure(command, result) {
   if (result.error?.code === 'ENOBUFS') {
     return new Error(`${command} produced more than ${childOutputMaxBuffer} bytes of output and was stopped`)
+  }
+  if (result.error?.code === 'ETIMEDOUT') {
+    return new Error(`${command} did not finish within ${childProcessTimeoutMs}ms and was stopped`)
   }
   if (result.error) {
     return new Error(`${command} failed to start: ${errorMessage(result.error)}`)

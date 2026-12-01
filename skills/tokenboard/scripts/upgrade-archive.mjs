@@ -296,6 +296,9 @@ function runExternal(command, args, { spawn, platform, log = () => {} }) {
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
+    // A stalled curl/powershell/unzip must not hold sync.lock for the rest of
+    // the day; the git steps in upgrade-utils carry the same budget.
+    timeout: 10 * 60 * 1000,
     // curl / powershell / unzip fetch and unpack an archive whose URL itself
     // may carry a token. None of them needs the device's credentials, so the
     // same scrub every other upgrade child gets applies here too.
@@ -309,6 +312,9 @@ function runExternal(command, args, { spawn, platform, log = () => {} }) {
   // reporting a bare "exit code 1" there would hide the actual cause from the operator.
   if (result.error?.code === 'ENOBUFS') {
     throw new Error(`${command} produced more than 64 MiB of output and was stopped`)
+  }
+  if (result.error?.code === 'ETIMEDOUT') {
+    throw new Error(`${command} did not finish within 10 minutes and was stopped`)
   }
   if (result.error) throw new Error(`${command} failed to start: ${errorMessage(result.error)}`)
   if (result.signal) throw new Error(`${command} was terminated by ${result.signal}`)
