@@ -5,6 +5,11 @@ name: Web
 # so without this workflow an apps/web-only change reaches master with nothing
 # but its own author's local run behind it (136 test files, including the
 # sqlite integration suites that exercise the upsert/self-heal paths).
+# Rapid pushes to one branch do not need several concurrent sqlite suites.
+concurrency:
+  group: web-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
   push:
