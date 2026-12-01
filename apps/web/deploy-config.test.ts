@@ -1014,9 +1014,7 @@ describe('Wrangler deploy config', () => {
         })
 
         expect(result.status).not.toBe(0)
-        expect(result.stderr).toContain(
-          'vars.TOKENBOARD_USAGE_SELFHEAL_LIMIT must be an integer from 1 to 2000'
-        )
+        expect(result.stderr).toContain('vars.TOKENBOARD_USAGE_SELFHEAL_LIMIT must be an integer from 1 to 2000')
       }
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
