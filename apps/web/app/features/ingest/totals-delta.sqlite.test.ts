@@ -84,7 +84,9 @@ describe('incremental totals maintenance', () => {
     await upsertUsageSnapshots(db, second)
 
     expect(await totals(db, 'multi-user')).toEqual(await fullRecompute(db, 'multi-user'))
-    expect((await totals(db, 'multi-user')).totalTokens).toBe(second.reduce((sum, record) => sum + record.totalTokens, 0))
+    expect((await totals(db, 'multi-user')).totalTokens).toBe(
+      second.reduce((sum, record) => sum + record.totalTokens, 0)
+    )
   })
 
   test('applies deltas to the right user when a batch carries two users', async () => {
