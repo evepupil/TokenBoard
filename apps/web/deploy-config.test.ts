@@ -988,6 +988,41 @@ describe('Wrangler deploy config', () => {
     }
   }, 60_000)
 
+  // The self-heal limit has no placeholder in the example config, so it is injected the same
+  // way an operator would add it. The runtime (selfheal.ts) already throws on an out-of-range
+  // value, but only when the daily maintenance window first runs; a deploy-time rejection is
+  // what keeps a typo from shipping.
+  test('production config checker rejects an out-of-range self-heal limit', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-bad-selfheal-config-'))
+
+    try {
+      for (const value of ['0', '2001']) {
+        const outputFile = join(tempDir, `wrangler.production.selfheal-${value}.jsonc`)
+        const content = filledProductionExample().replace(
+          '"BETTER_AUTH_URL": "https://tokenboard.example.com",',
+          `"BETTER_AUTH_URL": "https://tokenboard.example.com",\n    "TOKENBOARD_USAGE_SELFHEAL_LIMIT": "${value}",`
+        )
+        writeFileSync(outputFile, content)
+
+        const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+          cwd: packageDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            TOKENBOARD_WRANGLER_CONFIG: outputFile
+          }
+        })
+
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toContain(
+          'vars.TOKENBOARD_USAGE_SELFHEAL_LIMIT must be an integer from 1 to 2000'
+        )
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
   test('production config checker rejects secrets placed in vars', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-inline-secret-config-'))
 
