@@ -31,6 +31,28 @@ import { buildFetchAndCheckoutRefSteps, errorMessage, movePath, runStep, samePat
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
 
+// Scratch directories for this file, removed when the test process exits so a
+// full-suite run does not accumulate them in the system tmp directory.
+const scratchDirs = []
+function scratchDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  scratchDirs.push(dir)
+  return dir
+}
+process.on('exit', () => {
+  for (const dir of scratchDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // A leftover temp directory must not fail the run.
+    }
+  }
+})
+
+// Where the upgrade takes self-update.lock: a scratch directory, so the tests
+// never compete with a real update on the machine running them.
+const upgradeStateDir = scratchDir('tokenboard-upgrade-state-')
+
 test('upgrade child output is captured and scrubbed of credentials', () => {
   const out = []
   const err = []
@@ -427,6 +449,7 @@ test('refreshes installed notifier handlers from the upgraded collector checkout
       'skill-dir': `${collectorDir}/skills/tokenboard`
     },
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: configDirectory,
       PATH: '/usr/bin:/bin',
       TOKENBOARD_UPLOAD_TOKEN: 'tb_upload_secret',
@@ -479,7 +502,7 @@ test('fails visibly when the upgraded notifier handler refresh fails', () => {
           'repo-ref': 'feature/reliability',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -516,7 +539,7 @@ test('skips notifier refresh when the upgraded ref predates the refresh script',
       'repo-ref': 'legacy/v1',
       'skill-dir': `${collectorDir}/skills/tokenboard`
     },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -556,7 +579,7 @@ test('automatic upgrade refuses to switch a clean development branch', () => {
           'repo-ref': 'master',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -593,7 +616,7 @@ test('automatic upgrade continues when the checked out branch matches the config
       'repo-ref': 'master',
       'skill-dir': `${collectorDir}/skills/tokenboard`
     },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -631,7 +654,7 @@ test('automatic upgrade refuses a detached checkout before mutating it', () => {
           'repo-ref': 'master',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -670,7 +693,7 @@ test('automatic upgrade refuses a configured tag before mutating the checkout', 
           'repo-ref': 'refs/tags/v1.2.3',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -948,6 +971,7 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
         flags: {},
         platform: 'linux',
         env: {
+          TOKENBOARD_STATE_DIR: upgradeStateDir,
           TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
           TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
         },
@@ -1002,12 +1026,15 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
 
 test('refuses to upgrade a dirty collector checkout before changing repository state', () => {
   const calls = []
+  // The upgrade takes self-update.lock in the resolved state directory; point
+  // it at a scratch directory so the test never competes with a real update.
+  const stateDir = scratchDir('tokenboard-upgrade-state-')
 
   assert.throws(
     () =>
       runUpgrade({
         flags: {},
-        env: {},
+        env: { TOKENBOARD_STATE_DIR: stateDir },
         readConfigFile: () => ({
           collectorDir: '/home/user/.tokenboard/TokenBoard',
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -1037,12 +1064,13 @@ test('refuses to upgrade a dirty collector checkout before changing repository s
 
 test('refuses to upgrade when the collector worktree cannot be inspected', () => {
   const calls = []
+  const stateDir = scratchDir('tokenboard-upgrade-state-')
 
   assert.throws(
     () =>
       runUpgrade({
         flags: {},
-        env: {},
+        env: { TOKENBOARD_STATE_DIR: stateDir },
         readConfigFile: () => ({
           collectorDir: '/home/user/.tokenboard/TokenBoard',
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -1245,6 +1273,49 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
       ['config', 'branch.deadbeef.merge', 'refs/heads/deadbeef']
     ]
   )
+})
+
+// A manual upgrade used to run unlocked and could rewrite the checkout while
+// a scheduled sync or the Go self-update was mid-flight. It now takes the same
+// self-update.lock; an automatic run yields with a message instead of failing.
+test('upgrade refuses to start while another update holds the lock', async () => {
+  const { acquireLock, releaseLock } = await import('./coordinator-lock.mjs')
+  const { selfUpdateLockFileName, stateLockRuntime } = await import('./state-lock-runtime.mjs')
+  const dir = scratchDir('tokenboard-upgrade-lock-')
+  const runtime = stateLockRuntime({ lockTimeoutMs: 0 })
+  const owner = acquireLock(join(dir, selfUpdateLockFileName), runtime)
+  try {
+    // Fakes for everything past the lock: if the lock ever lets a run through,
+    // the test fails on these instead of touching the real config or spawning
+    // a real upgrade on the machine running the suite.
+    const neverReached = () => {
+      throw new Error('the lock must stop the upgrade before it reads the config')
+    }
+    assert.throws(
+      () =>
+        runUpgrade({
+          flags: {},
+          env: { TOKENBOARD_STATE_DIR: dir },
+          readConfigFile: neverReached,
+          spawn: neverReached
+        }),
+      /another TokenBoard update is running/
+    )
+
+    const logs = []
+    const skipped = runUpgrade({
+      flags: {},
+      automatic: true,
+      env: { TOKENBOARD_STATE_DIR: dir },
+      readConfigFile: neverReached,
+      spawn: neverReached,
+      log: (line) => logs.push(line)
+    })
+    assert.deepEqual(skipped, { skipped: true })
+    assert.match(logs.join('\n'), /upgrade skipped: another update holds/)
+  } finally {
+    releaseLock(join(dir, selfUpdateLockFileName), runtime, owner)
+  }
 })
 
 test('anchors the current tip before checkout -B', () => {
@@ -1675,6 +1746,7 @@ test('archive fallback also refuses to install the skill into the config directo
       runUpgrade({
         flags: { 'skill-dir': '/home/user/.tokenboard' },
         env: {
+          TOKENBOARD_STATE_DIR: upgradeStateDir,
           TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
           TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
         },
@@ -2241,6 +2313,7 @@ test('archive fallback also refuses to replace the config directory as collector
     () =>
       runUpgrade({
         env: {
+          TOKENBOARD_STATE_DIR: upgradeStateDir,
           TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
           TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard'
         },
@@ -2483,6 +2556,7 @@ test('archive fallback retries a short tag ref after branch archive download fai
     flags: { 'repo-ref': 'v1.2.3' },
     platform: 'linux',
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
       TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
     },
@@ -2523,6 +2597,7 @@ test('archive fallback skips copying the installed skill onto itself', () => {
   runUpgrade({
     flags: { 'skill-dir': '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
       TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
     },
@@ -2564,6 +2639,7 @@ test('windows archive fallback retries a short tag ref after branch archive down
   runUpgrade({
     flags: { 'repo-ref': 'v1.2.3' },
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: 'C:\\Users\\example\\.tokenboard',
       TOKENBOARD_COLLECTOR_DIR: 'C:\\Users\\example\\.tokenboard\\TokenBoard'
     },
@@ -2616,7 +2692,7 @@ test('upgrade records the resolved commit and shows the from/to pair in the log'
 
   runUpgrade({
     flags: { 'repo-ref': 'master', 'skill-dir': `${collectorDir}/skills/tokenboard` },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -2652,7 +2728,7 @@ test('archive-style upgrades leave upgradedCommit null when rev-parse fails', ()
 
   runUpgrade({
     flags: { 'repo-ref': 'master', 'skill-dir': `${collectorDir}/skills/tokenboard` },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',

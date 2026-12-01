@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { scrubbedChildEnv } from './child-env.mjs'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -667,6 +668,7 @@ export async function installClientBinary({
   spawn = spawnSync,
   workDir,
   rename = renameSync,
+  readDir = readdirSync,
   log = () => {}
 }) {
   const target = clientBinaryPath({ configDir, platform })
@@ -705,6 +707,7 @@ export async function installClientBinary({
       workDir: work,
       target,
       rename,
+      readDir,
       log
     })
   } finally {
@@ -724,6 +727,7 @@ async function installClientBinaryLocked({
   workDir: work,
   target,
   rename,
+  readDir = readdirSync,
   log
 }) {
   const release = await resolveRelease({ repo, tag, baseUrl, platform, arch, fetcher })
@@ -771,13 +775,41 @@ async function installClientBinaryLocked({
     // The umask may have stripped the execute bit; without it the verification
     // below would fail for a reason unrelated to the download.
     chmodSync(staged, 0o755)
+    // Keep the binary this install replaces, exactly as the Go self-update
+    // does: the bootstrap overwrites the client the machine is about to run,
+    // and a download that answers `version` can still be broken in ways only
+    // the next start reveals. The backup is the documented rollback path and
+    // is what recoverOrphanedBinary restores after an interrupted swap.
+    let backup = null
     try {
       verifyExecutable(staged, release.version, { spawn })
+      if (existsSync(target)) {
+        // Copy rather than rename aside: moving the target away leaves a
+        // window in which the path is missing, and a concurrent sync that
+        // sees the lock held skips recovery and reports "client is not
+        // installed". With a copy the old binary stays in place until the
+        // verified staged file atomically replaces it.
+        backup = nextBackupPath(target)
+        copyFileSync(target, backup)
+      }
       // The bootstrap replaces a file a running collector may be holding, and
       // Windows answers that with EPERM/EBUSY for a moment. Recovery and the
       // Go swap already retry those; a plain rename made the first install on
       // such a machine fail where a second attempt would have worked.
-      renameWithRetry(staged, target, rename)
+      try {
+        renameWithRetry(staged, target, rename)
+      } catch (error) {
+        // The target was never moved, so the previous binary is still in
+        // place; the copy is not a rollback of anything.
+        if (backup) {
+          try {
+            rmSync(backup, { force: true })
+          } catch {
+            // The original error is the actionable one.
+          }
+        }
+        throw error
+      }
     } catch (error) {
       try {
         rmSync(staged, { force: true })
@@ -787,13 +819,15 @@ async function installClientBinaryLocked({
       }
       throw error
     }
+    if (backup) pruneInstallBackups(target, backup, readDir)
     const staleCcusage = join(configDir, 'bin', ccusageName)
+    const kept = backup ? ` (previous binary kept at ${backup})` : ''
     if (existsSync(staleCcusage)) {
       log(
-        `TokenBoard client ${release.version} installed at ${target}; the client no longer bundles or uses ccusage, so the existing ${staleCcusage} is left in place`
+        `TokenBoard client ${release.version} installed at ${target}${kept}; the client no longer bundles or uses ccusage, so the existing ${staleCcusage} is left in place`
       )
     } else {
-      log(`TokenBoard client ${release.version} installed at ${target}`)
+      log(`TokenBoard client ${release.version} installed at ${target}${kept}`)
     }
     return { version: release.version, path: target, tag: release.tag }
   } finally {
@@ -943,6 +977,50 @@ export function recoverOrphanedBinary({
   renameWithRetry(join(directory, newestBackup), binaryPath, rename)
   log(`TokenBoard client was missing; restored ${binaryPath} from ${newestBackup}`)
   return join(directory, newestBackup)
+}
+
+// nextBackupPath names the rollback copy an install makes before it replaces
+// the target. The shape matches the Go side (`<current>.backup-<UTC
+// stamp>[-<seq>]`), so recoverOrphanedBinary can find it; a same-second second
+// install adds a sequence suffix instead of overwriting the first backup.
+function nextBackupPath(target) {
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z')
+  // Always carry the sequence, starting at 1 like the Go side's backups. Two
+  // backups in one second must still sort in creation order: a plain
+  // `<stamp>` name sorts before Go's `<stamp>-000001`, so recovery would pick
+  // the older binary as the newest.
+  for (let sequence = 1; ; sequence += 1) {
+    const candidate = `${target}.backup-${stamp}-${String(sequence).padStart(6, '0')}`
+    if (!existsSync(candidate)) return candidate
+  }
+}
+
+// pruneInstallBackups keeps the backup this install just made and removes the
+// older ones. Each is a full copy of the binary, and a machine that reinstalls
+// often would otherwise accumulate one per install.
+function pruneInstallBackups(target, keep, readDir) {
+  const directory = dirname(target)
+  const prefix = `${basename(target)}.backup-`
+  let names
+  try {
+    names = readDir(directory)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (name === basename(keep) || !name.startsWith(prefix)) continue
+    // Only names recovery understands (`…backup-<stamp>[-seq]`) are backups:
+    // a sibling the operator keeps beside the binary may share the prefix.
+    if (!backupStamp(name)) continue
+    try {
+      rmSync(join(directory, name), { force: true })
+    } catch {
+      // Cleanup never fails an install: the new binary is already in place.
+    }
+  }
 }
 
 // listBackups returns this binary's backup file names, oldest first.

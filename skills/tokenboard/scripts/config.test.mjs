@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import test from 'node:test'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   mergeConfig,
@@ -12,6 +13,7 @@ import {
   readClientType,
   readPerSource,
   resolveClientForSource,
+  resolveStateDir,
   readConfig,
   serverOriginFromEndpoint,
   stripUtf8Bom,
@@ -62,6 +64,19 @@ test('parseArgs normalizes the spaced boolean spelling too', () => {
   assert.deepEqual(parseArgs(['--hook', 'true']), { hook: true })
   assert.deepEqual(parseArgs(['--skip-upgrade', 'false']), { 'skip-upgrade': false })
   assert.throws(() => parseArgs(['--scheduled', 'sometimes']), /--scheduled expects true or false/)
+})
+
+test('resolveStateDir mirrors the Go precedence and trims the value', () => {
+  // state.ResolveDir trims before deciding; a value with surrounding spaces
+  // otherwise made the skill and the Go client lock different directories.
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: ' /state ' }), '/state')
+  assert.equal(
+    resolveStateDir({ TOKENBOARD_STATE_DIR: '   ', TOKENBOARD_CONFIG_DIR: '/config' }),
+    '/config',
+    'a blank state dir must fall through to the config dir, as Go does'
+  )
+  assert.equal(resolveStateDir({ TOKENBOARD_CONFIG_DIR: ' /config ' }), '/config')
+  assert.equal(resolveStateDir({}), join(homedir(), '.tokenboard'), 'neither variable set falls back to ~/.tokenboard')
 })
 
 test('readClientType defaults to git so an existing install is untouched', () => {

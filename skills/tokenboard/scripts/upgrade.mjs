@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from './is-main.mjs'
 import {
@@ -10,8 +10,11 @@ import {
   mergeConfig,
   parseArgs,
   readConfig,
-  readPackageManager
+  readPackageManager,
+  resolveStateDir
 } from './config.mjs'
+import { acquireLock, releaseLock } from './coordinator-lock.mjs'
+import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
 import { hasHelpFlag, printHelpIfRequested } from './cli-help.mjs'
 import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
@@ -152,7 +155,47 @@ export function buildUpgradePlan({
   return steps
 }
 
-export function runUpgrade({
+// runUpgrade serializes every checkout upgrade behind the same self-update
+// lock the Go binary and the bootstrap install take. A manual upgrade used to
+// run with no lock at all: it could rewrite the checkout while a scheduled
+// sync was running `pnpm install` in it, or while the Go self-update swapped
+// the binary the sync was about to spawn. The automatic path also reaches
+// here, already holding sync.lock; this second lock only excludes the other
+// update entrypoints, so it is taken after that and released first.
+export function runUpgrade(options = {}) {
+  const { env = process.env, automatic = false, log = (line) => console.log(redactUrlCredentials(line)) } = options
+  const lockDir = resolveStateDir(env)
+  const lockPath = join(lockDir, selfUpdateLockFileName)
+  const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
+  // The directory may not exist on a first run. Creating it before locking is
+  // what makes the lock meaningful: an unlocked first upgrade could otherwise
+  // overlap a scheduled sync that creates the directory and takes the lock.
+  // A directory that cannot be created is reported — this run could not record
+  // the state an upgrade depends on anyway.
+  try {
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+  } catch (error) {
+    if (error?.code === 'ENOTDIR') {
+      throw new Error(`TokenBoard state directory is not a directory: ${lockDir}`)
+    }
+    throw error
+  }
+  const lock = acquireLock(lockPath, lockRuntime)
+  if (!lock) {
+    if (automatic) {
+      log(`TokenBoard upgrade skipped: another update holds ${lockPath}`)
+      return { skipped: true }
+    }
+    throw new Error(`another TokenBoard update is running (${lockPath}); try again when it finishes`)
+  }
+  try {
+    return runUpgradeUnlocked(options)
+  } finally {
+    releaseLock(lockPath, lockRuntime, lock)
+  }
+}
+
+function runUpgradeUnlocked({
   flags = {},
   env = process.env,
   platform = process.platform,

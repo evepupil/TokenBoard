@@ -2,9 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
@@ -331,6 +331,90 @@ test('installClientBinary installs a verified binary and leaves no staged file',
   assert.match(readFileSync(result.path, 'utf8'), /tokenboard \(go\) 1\.2\.3/)
   assert.equal(existsSync(`${result.path}.new`), false)
   assert.equal(existsSync(join(configDir, 'client-install')), false)
+})
+
+// A bootstrap install overwrites the client the machine runs next. The
+// previous binary is kept (and older backups pruned), the same rollback the Go
+// self-update leaves behind and recoverOrphanedBinary restores.
+test('installClientBinary keeps one rollback copy of the binary it replaces', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  const first = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  await installClientBinary({
+    baseUrl: first.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.3' }),
+    log: () => {}
+  })
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+
+  // An older backup and an operator file that merely shares the prefix: the
+  // install must prune the first and leave the second alone.
+  const staleBackup = join(dirname(target), 'tokenboard.backup-20200101T000000Z-000001')
+  writeFileSync(staleBackup, 'ancient')
+  const operatorNote = join(dirname(target), 'tokenboard.backup-notes.txt')
+  writeFileSync(operatorNote, 'keep me')
+
+  const second = await withServer(t, { platform: 'darwin_amd64', version: '1.2.4', tag: 'v1.2.4' })
+  await installClientBinary({
+    baseUrl: second.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.4' }),
+    log: () => {}
+  })
+
+  assert.match(readFileSync(target, 'utf8'), /1\.2\.4/)
+  const backups = readdirSync(dirname(target)).filter((name) => /^tokenboard\.backup-\d{8}T\d{6}Z-\d+$/.test(name))
+  assert.equal(backups.length, 1, `expected exactly one backup, saw ${JSON.stringify(backups)}`)
+  assert.match(readFileSync(join(dirname(target), backups[0]), 'utf8'), /1\.2\.3/)
+  assert.equal(existsSync(staleBackup), false, 'older backups must be pruned')
+  assert.equal(existsSync(operatorNote), true, 'a file sharing the prefix is not a backup')
+})
+
+// The install copies the old binary before the atomic rename. A rename that
+// fails must leave the old binary in place (it was never moved) and must not
+// leave an unused backup behind.
+test('a failed install leaves the previous binary in place and no backup', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  const first = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  await installClientBinary({
+    baseUrl: first.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.3' }),
+    log: () => {}
+  })
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+
+  const second = await withServer(t, { platform: 'darwin_amd64', version: '1.2.4', tag: 'v1.2.4' })
+  await assert.rejects(
+    () =>
+      installClientBinary({
+        baseUrl: second.baseUrl,
+        configDir,
+        platform: 'darwin',
+        arch: 'x64',
+        spawn: fixtureSpawn({ tokenboard: '1.2.4' }),
+        rename: (from, to) => {
+          if (from.endsWith('.new')) {
+            const error = new Error('EIO: i/o error')
+            error.code = 'EIO'
+            throw error
+          }
+          renameSync(from, to)
+        },
+        log: () => {}
+      }),
+    /EIO/
+  )
+
+  assert.match(readFileSync(target, 'utf8'), /1\.2\.3/, 'the previous binary must stay in place')
+  const leftovers = readdirSync(dirname(target)).filter((name) => name.startsWith('tokenboard.backup-'))
+  assert.deepEqual(leftovers, [], 'a failed install must not leave an unused backup behind')
 })
 
 // A running collector can hold the target on Windows for a moment, and
