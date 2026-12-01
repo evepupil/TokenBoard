@@ -28,9 +28,10 @@ func platformSignalZero(pid int) error {
 }
 
 // dotNetEpochOffset is the tick distance between 0001-01-01 and 1601-01-01 in
-// 100ns units: what turns a FILETIME into the DateTime.Ticks value the TS
-// probe prints.
-const dotNetEpochOffset = 116444736000000000
+// 100ns units — DateTime(1601, 1, 1).Ticks — which turns a FILETIME into the
+// DateTime.Ticks value the TS probe prints. (Not the FILETIME-to-Unix offset,
+// 116444736000000000: that lands on 1970, 369 years short.)
+const dotNetEpochOffset = 504911232000000000
 
 // platformProcessStartIdentity returns "windows:<ticks>" — byte-identical to
 // cursor-process-liveness.ts, which reads
