@@ -41,25 +41,35 @@ func ResolveDir(env func(string) string, homeDir string) string {
 // world access (a filesystem that cannot express POSIX bits, a failed chmod),
 // the caller is refused rather than silently run against a loose directory.
 func EnsurePrivateDir(dir string) error {
+	// A trailing separator makes lstat follow the final symlink (POSIX resolves
+	// `link/` to its target), and a trailing `/.` resolves through the link
+	// while surviving separator trimming, so either shape would miss exactly
+	// the check below. filepath.Clean collapses both; the skill's
+	// cleanStateDirPath normalizes the same way.
+	cleaned := filepath.Clean(dir)
 	// A state directory reached through a symlink is not this user's private
 	// directory: the link target (another account's directory, a removable
 	// volume) can be swapped or read by someone else while the path stays
 	// private-looking. The skill's ensurePrivateStateDir refuses the same
-	// shape; MkdirAll would otherwise follow the link silently. os.Lstat
-	// reports a Windows junction as a directory, so that shape is left to the
-	// skill side, which sees a reparse point as a link.
-	if info, err := os.Lstat(dir); err == nil {
+	// shape; MkdirAll would otherwise follow the link silently.
+	if info, err := os.Lstat(cleaned); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("state directory %s must not be a symbolic link", dir)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// os.Lstat does not classify a Windows junction as a symlink; the reparse
+	// attribute does. The skill side sees a reparse point as a link, so both
+	// sides refuse the same shape.
+	if err := refuseReparsePoint(cleaned); err != nil {
 		return err
 	}
-	_ = os.Chmod(dir, 0o700)
-	info, err := os.Stat(dir)
+	if err := os.MkdirAll(cleaned, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(cleaned, 0o700)
+	info, err := os.Stat(cleaned)
 	if err != nil {
 		return err
 	}

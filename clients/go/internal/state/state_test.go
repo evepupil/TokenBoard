@@ -340,4 +340,14 @@ func TestEnsurePrivateDirRefusesASymlink(t *testing.T) {
 	if err := EnsurePrivateDir(link); err == nil {
 		t.Fatal("a symlinked state directory must be refused")
 	}
+	// POSIX resolves `link/` to the target, so the separator must not let the
+	// check miss the link.
+	if err := EnsurePrivateDir(link + string(filepath.Separator)); err == nil {
+		t.Fatal("a symlinked state directory written with a trailing separator must be refused")
+	}
+	// A trailing `/.` resolves through the link too and survives a check that
+	// only trims separators; filepath.Clean has to collapse it first.
+	if err := EnsurePrivateDir(link + string(filepath.Separator) + "."); err == nil {
+		t.Fatal("a symlinked state directory written with a trailing dot segment must be refused")
+	}
 }
