@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
+  cleanStateDirPath,
   mergeConfig,
   normalizeActiveServerConfig,
   packageManagerCommand,
@@ -77,6 +78,39 @@ test('resolveStateDir mirrors the Go precedence and trims the value', () => {
   )
   assert.equal(resolveStateDir({ TOKENBOARD_CONFIG_DIR: ' /config ' }), '/config')
   assert.equal(resolveStateDir({}), join(homedir(), '.tokenboard'), 'neither variable set falls back to ~/.tokenboard')
+  // The returned value is cleaned like Go's filepath.Clean: a trailing separator or a
+  // trailing `.` segment would let a symlinked directory slip past the lstat check that
+  // exists to refuse it, in whichever module writes into the directory first.
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: '/state/' }), '/state')
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: '/state/.' }), '/state')
+  if (process.platform !== 'win32') {
+    assert.equal(
+      resolveStateDir({ TOKENBOARD_STATE_DIR: '/state/./nested//' }),
+      '/state/nested',
+      'interior `.` and doubled separators collapse the way filepath.Clean does'
+    )
+  }
+})
+
+test('cleanStateDirPath matches Go filepath.Clean without touching legal POSIX names', () => {
+  assert.equal(cleanStateDirPath('/state'), '/state')
+  assert.equal(cleanStateDirPath('/state/'), '/state')
+  assert.equal(cleanStateDirPath('/state//'), '/state')
+  assert.equal(cleanStateDirPath('/state/.'), '/state')
+  assert.equal(cleanStateDirPath('/state/./'), '/state')
+  assert.equal(cleanStateDirPath('/'), '/', 'the filesystem root keeps its separator')
+  assert.equal(cleanStateDirPath('.'), '.')
+  assert.equal(cleanStateDirPath('state/../other'), 'other', 'a `..` segment collapses like filepath.Clean')
+  assert.equal(cleanStateDirPath(''), '')
+  if (process.platform !== 'win32') {
+    // POSIX treats a backslash as an ordinary filename character; trimming it would lstat a
+    // different path than Go's filepath.Clean inspects.
+    assert.equal(cleanStateDirPath('/tmp/state\\'), '/tmp/state\\')
+  } else {
+    assert.equal(cleanStateDirPath('C:\\state\\'), 'C:\\state')
+    assert.equal(cleanStateDirPath('C:\\state\\.'), 'C:\\state')
+    assert.equal(cleanStateDirPath('C:\\'), 'C:\\')
+  }
 })
 
 test('readClientType defaults to git so an existing install is untouched', () => {

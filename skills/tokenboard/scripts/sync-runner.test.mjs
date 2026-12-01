@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -157,6 +157,72 @@ test('direct sync refuses a symbolic-link state directory before changing permis
     /state directory must not be a symbolic link/
   )
   assert.deepEqual(directoryOps, [])
+})
+
+// POSIX resolves `link/` to the link target, so a trailing separator made
+// lstat report a plain directory and the symlink check above never fired.
+test('direct sync refuses a symlinked state directory written with a trailing separator', async () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-state-link-'))
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  const seen = []
+  try {
+    await assert.rejects(
+      runWithSyncLock({
+        flags: { mode: 'sync' },
+        stateDir: `${link}/`,
+        runtime: {
+          ...memoryLockRuntime().runtime,
+          lstat: (target) => {
+            seen.push(target)
+            return lstatSync(target)
+          }
+        },
+        run: () => 'unreachable'
+      }),
+      /state directory must not be a symbolic link/
+    )
+    // The probe must have been the path with the separator removed.
+    assert.equal(seen[0], link)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// `link/.` resolves through the final link too, and it survived a check that only trimmed
+// trailing separators, so the guard never saw the symlink. The path is now cleaned the way
+// Go's filepath.Clean cleans it before the inspection.
+test('direct sync refuses a symlinked state directory written with a trailing dot segment', async () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-state-link-'))
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  const seen = []
+  try {
+    await assert.rejects(
+      runWithSyncLock({
+        flags: { mode: 'sync' },
+        stateDir: `${link}/.`,
+        runtime: {
+          ...memoryLockRuntime().runtime,
+          lstat: (target) => {
+            seen.push(target)
+            return lstatSync(target)
+          }
+        },
+        run: () => 'unreachable'
+      }),
+      /state directory must not be a symbolic link/
+    )
+    assert.equal(seen[0], link)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('direct sync binds the production lock to the current process identity', async () => {

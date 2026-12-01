@@ -18,6 +18,7 @@ import { acknowledgeSignalSource, appendSignal, drainSignalSources, readSignalSo
 import { errorMessage } from './error-message.mjs'
 import { currentProcessStartIdentity, probeProcessStartIdentity } from './process-liveness.mjs'
 import { isWithinScheduleWindow } from './schedule.mjs'
+import { cleanStateDirPath } from './config.mjs'
 
 const defaultLockTimeoutMs = 60_000
 const defaultLockTimeoutRetryDelayMs = 60_000
@@ -549,7 +550,11 @@ function safeLstat(inspect, path) {
 
 function readStateDir(options) {
   if (typeof options.stateDir === 'string' && options.stateDir.trim()) {
-    return options.stateDir
+    // Every path this coordinator builds (`sync.lock`, `last-run.json`, `runs/`) is joined onto
+    // this value, and the symlink guard below inspects it. Cleaning once here keeps the guard
+    // and the writes on the same path: `link/` would make lstat follow the link, and `link/.`
+    // would survive a check that only trims separators.
+    return cleanStateDirPath(options.stateDir)
   }
   throw new Error('coordinatedSync stateDir is required')
 }

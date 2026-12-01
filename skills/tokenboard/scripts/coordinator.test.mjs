@@ -1473,6 +1473,45 @@ test('coordinator refuses a symlinked state directory', () => {
   }
 })
 
+// `stateDir` can arrive with a trailing separator or a trailing dot segment, and both shapes
+// resolve through the final symlink: lstat(`link/`) reports the target, and a separator-only
+// trim leaves `link/.` intact. Either one let this coordinator mkdir/chmod through the link
+// before the same directory was refused, so the path is cleaned (like Go's filepath.Clean)
+// before anything inspects or writes it.
+test('coordinator refuses a symlinked state directory written with a trailing separator or dot', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'tokenboard-symlinked-state-suffix-'))
+  const realTarget = join(parent, 'real-target')
+  const link = join(parent, 'state')
+  const previousUmask = process.umask(0o022)
+
+  try {
+    mkdirSync(realTarget, { recursive: true })
+    symlinkSync(realTarget, link)
+
+    for (const suffix of ['/', '/.']) {
+      assert.throws(
+        () =>
+          coordinatedSync(
+            { kind: 'notify', source: 'codex' },
+            {
+              stateDir: `${link}${suffix}`,
+              cooldownMs: 0,
+              executeSync: () => ({ ok: true })
+            }
+          ),
+        /must not be a symbolic link/,
+        `stateDir suffix ${suffix} must not slip past the symlink check`
+      )
+    }
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(realTarget).mode & 0o777, 0o755, "the link's target is left untouched")
+    }
+  } finally {
+    process.umask(previousUmask)
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
 // Only a missing directory is an expected inspection outcome (the first run, before the
 // mkdir). Any other lstat failure — EACCES, ELOOP — means the symlink check could not run
 // at all, and skipping it would chmod a path this run never verified. `sync.mjs` rethrows

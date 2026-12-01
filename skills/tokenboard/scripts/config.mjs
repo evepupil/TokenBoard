@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, normalize, parse, sep } from 'node:path'
 import { assertCredentialsLockOwnership, withCredentialsLock } from './credentials-lock.mjs'
 import { usageSources } from './usage-sources.mjs'
 
@@ -33,10 +33,30 @@ function chmodConfigDirPrivate(dir) {
 // upgrade/recovery locks stop excluding each other.
 export function resolveStateDir(env = process.env) {
   const stateDir = String(env.TOKENBOARD_STATE_DIR ?? '').trim()
-  if (stateDir) return stateDir
+  if (stateDir) return cleanStateDirPath(stateDir)
   const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
-  if (configDir) return configDir
+  if (configDir) return cleanStateDirPath(configDir)
   return join(homedir(), '.tokenboard')
+}
+
+// Normalizes a state directory the way Go's `filepath.Clean` does, because both clients must
+// inspect and write the same directory: `lstat("link/")` follows the final symlink and reports
+// its target, so a trailing separator lets a symlinked state directory slip past the check that
+// exists to refuse it; `link/.` survives a check that only trims separators. Collapsing `.`
+// segments and trailing separators (while preserving the filesystem root) closes both. Only the
+// platform's own separator is a separator — on POSIX a trailing backslash is a legal filename
+// character, and trimming it would lstat a different path than Go's Clean would.
+export function cleanStateDirPath(value) {
+  if (typeof value !== 'string' || value.length === 0) return value
+  const normalized = normalize(value)
+  const root = parse(normalized).root
+  let end = normalized.length
+  while (end > root.length && isPathSeparator(normalized[end - 1])) end -= 1
+  return normalized.slice(0, end)
+}
+
+function isPathSeparator(character) {
+  return character === '/' || (sep === '\\' && character === '\\')
 }
 
 export function configPath() {

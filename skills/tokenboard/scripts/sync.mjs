@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { isMainModule } from './is-main.mjs'
 import {
+  cleanStateDirPath,
   readConfig,
   parseArgs,
   collectorDir,
@@ -988,13 +989,19 @@ function ensurePrivateStateDir(runtime, stateDir) {
   if (typeof runtime.mkdir !== 'function' || typeof runtime.chmod !== 'function') {
     throw new Error('TokenBoard sync state directory setup requires mkdir and chmod operations')
   }
-  const inspect = typeof runtime.lstat === 'function' ? () => runtime.lstat(stateDir) : null
+  // A trailing separator makes lstat follow the final symlink (POSIX resolves
+  // `link/` to its target), and a trailing `/.` survives separator trimming, so
+  // the check would miss exactly the shape it exists to refuse. Clean the path
+  // once and inspect and create that same cleaned path, never the raw one —
+  // this mirrors Go's `filepath.Clean` in state.EnsurePrivateDir.
+  const probe = cleanStateDirPath(stateDir)
+  const inspect = typeof runtime.lstat === 'function' ? () => runtime.lstat(probe) : null
   const before = inspectDirectory(inspect)
   if (before?.isSymbolicLink?.()) {
     throw new Error(`TokenBoard sync state directory must not be a symbolic link: ${stateDir}`)
   }
 
-  runtime.mkdir(stateDir, { recursive: true, mode: 0o700 })
+  runtime.mkdir(probe, { recursive: true, mode: 0o700 })
 
   const after = inspectDirectory(inspect)
   if (after?.isSymbolicLink?.()) {
@@ -1003,7 +1010,7 @@ function ensurePrivateStateDir(runtime, stateDir) {
   if (after && typeof after.isDirectory === 'function' && !after.isDirectory()) {
     throw new Error(`TokenBoard sync state path is not a directory: ${stateDir}`)
   }
-  runtime.chmod(stateDir, 0o700)
+  runtime.chmod(probe, 0o700)
 }
 
 function inspectDirectory(inspect) {

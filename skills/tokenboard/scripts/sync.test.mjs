@@ -2,7 +2,18 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -951,6 +962,35 @@ test('scheduled sync records running and failed state without affecting manual s
   )
   assert.equal(states.at(-1).exitCode, 1)
   assert.equal(states.at(-1).source, 'all')
+})
+
+// A scheduled run writes its `running` row before the sync lock is taken, so the state writer
+// is the first thing that touches the state directory. With `link/` the writer's lstat followed
+// the final symlink and wrote the state file (and chmodded) into the target before the sync
+// refused the directory; `link/.` survived a separator-only trim the same way.
+test('scheduled sync refuses a symlinked state directory before writing any state', async () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-link-'))
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  const stateErrors = []
+  try {
+    await assert.rejects(
+      runSyncInvocation({
+        flags: { scheduled: true },
+        invocation: { source: 'all' },
+        stateDir: `${link}/`,
+        onStateError: (message) => stateErrors.push(message)
+      }),
+      /must not be a symbolic link/
+    )
+    assert.deepEqual(readdirSync(real), [], 'no state file may be written through the link')
+    assert.match(stateErrors.join('\n'), /must not be a symbolic link/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 // Windows reports the untruncated 32-bit process status, so a crashed child arrives as
