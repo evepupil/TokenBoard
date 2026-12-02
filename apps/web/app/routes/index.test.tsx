@@ -1,11 +1,21 @@
 import { renderToString } from 'hono/jsx/dom/server'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { getOptionalUser } from '../features/auth/middleware'
+import { renderUsageCardSvg } from '../features/public-card/svg'
 import handler from './index'
 
 vi.mock('../features/auth/middleware', () => ({
   getOptionalUser: vi.fn()
 }))
+
+// The real renderer, counted: the specimen cards are built on the first landing render and
+// reused, not rebuilt per request.
+vi.mock('../features/public-card/svg', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../features/public-card/svg')>()
+  return { renderUsageCardSvg: vi.fn(actual.renderUsageCardSvg) }
+})
+
+const mockedRenderUsageCardSvg = vi.mocked(renderUsageCardSvg)
 
 const mockedGetOptionalUser = vi.mocked(getOptionalUser)
 
@@ -31,6 +41,23 @@ describe('home route', () => {
     const response = (await handler[0](homeContext() as never, async () => undefined)) as Response
 
     expect(response.headers.get('Cache-Control')).toBe('no-store')
+  })
+
+  // The specimens render from a fixed input and the page is no-store, so building them per
+  // request wasted CPU; building them at module scope would charge every isolate's startup.
+  // They are built on the first landing render and reused, not rebuilt per request.
+  test('builds the specimen cards once and reuses them', async () => {
+    mockedGetOptionalUser.mockResolvedValue(null)
+
+    const response = (await handler[0](homeContext() as never, async () => undefined)) as Response
+    const callsAfterFirstRender = mockedRenderUsageCardSvg.mock.calls.length
+    expect(callsAfterFirstRender).toBe(3)
+
+    const html = await response.text()
+    expect(html).toContain('data:image/svg+xml')
+
+    await handler[0](homeContext() as never, async () => undefined)
+    expect(mockedRenderUsageCardSvg.mock.calls.length).toBe(callsAfterFirstRender)
   })
 
   test('keeps hero copy wrapped inside narrow mobile viewports', async () => {
