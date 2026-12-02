@@ -6,6 +6,7 @@ import test from 'node:test'
 import {
   isScheduledSyncState,
   readScheduledSyncState,
+  scheduledSyncStateFileName,
   scheduledSyncStatePath,
   writeScheduledSyncState
 } from './scheduled-sync-state.mjs'
@@ -152,4 +153,11 @@ test('scheduled sync state refuses a symlinked state directory written with a tr
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// notify passes TOKENBOARD_STATE_DIR through verbatim, while Go's state.ResolveDir and the
+// skill's resolveStateDir both trim it. Without the trim here, a value with surrounding spaces
+// put the state file in a directory the sync that reads it never used.
+test('scheduled sync state path trims and cleans its directory like ResolveDir', () => {
+  assert.equal(scheduledSyncStatePath(' /tmp/state/ '), join('/tmp/state', scheduledSyncStateFileName))
 })

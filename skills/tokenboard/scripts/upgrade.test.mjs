@@ -2935,3 +2935,30 @@ test('migrateToBinaryClient leaves clientType alone when the install fails', asy
   // binary that does not exist and every sync would fail.
   assert.deepEqual(merged, [])
 })
+
+// runUpgrade takes self-update.lock before any sync guard runs, so it has to refuse a
+// symlinked state directory itself: `link/` used to be followed here, writing the lock (and,
+// in a real run, cursors and tokens) into the link's target.
+test('runUpgrade refuses a symlinked state directory before writing its lock', () => {
+  if (process.platform === 'win32') return
+  const root = scratchDir('tokenboard-upgrade-link-')
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  assert.throws(
+    () =>
+      runUpgrade({
+        env: { TOKENBOARD_STATE_DIR: `${link}/.` },
+        readConfigFile: () => {
+          throw new Error('the guard must run before the config is read')
+        },
+        spawn: () => {
+          throw new Error('the guard must run before any child process')
+        },
+        log: () => {}
+      }),
+    /must not be a symbolic link/
+  )
+  assert.deepEqual(readdirSync(real), [], 'no lock file may be written through the link')
+})

@@ -45,7 +45,11 @@ export function resolveStateDir(env = process.env) {
 // exists to refuse it; `link/.` survives a check that only trims separators. Collapsing `.`
 // segments and trailing separators (while preserving the filesystem root) closes both. Only the
 // platform's own separator is a separator — on POSIX a trailing backslash is a legal filename
-// character, and trimming it would lstat a different path than Go's Clean would.
+// character, and trimming it would lstat a different path than Go's Clean would. A
+// drive-relative value (`C:`) is outside the supported contract: filepath.Clean turns it into
+// `C:.`, and Go's Join cleans after concatenation while join() here cleans the directory before
+// it, so that value names different directories on the two clients. Every usable state dir is
+// absolute, where both orders agree.
 export function cleanStateDirPath(value) {
   if (typeof value !== 'string' || value.length === 0) return value
   const normalized = normalize(value)

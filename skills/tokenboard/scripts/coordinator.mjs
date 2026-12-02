@@ -553,8 +553,11 @@ function readStateDir(options) {
     // Every path this coordinator builds (`sync.lock`, `last-run.json`, `runs/`) is joined onto
     // this value, and the symlink guard below inspects it. Cleaning once here keeps the guard
     // and the writes on the same path: `link/` would make lstat follow the link, and `link/.`
-    // would survive a check that only trims separators.
-    return cleanStateDirPath(options.stateDir)
+    // would survive a check that only trims separators. The trim matches Go's state.ResolveDir
+    // and resolveStateDir — notify passes the environment value through verbatim, and an
+    // untrimmed value would put this coordinator's lock in a directory the sync it spawns
+    // never uses.
+    return cleanStateDirPath(options.stateDir.trim())
   }
   throw new Error('coordinatedSync stateDir is required')
 }

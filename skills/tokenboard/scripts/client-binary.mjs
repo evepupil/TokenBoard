@@ -29,6 +29,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { errorMessage } from './error-message.mjs'
 import { resolveStateDir } from './config.mjs'
+import { assertStateDirNotSymlink } from './state-dir.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { acquireLock, releaseLock } from './coordinator-lock.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
@@ -687,6 +688,9 @@ export async function installClientBinary({
   })
   const lockPath = join(lockDir, selfUpdateLockFileName)
   const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
+  // This bootstrap writes the same lock before any sync guard runs; refuse a
+  // symlinked state directory itself, as Go's state.EnsurePrivateDir does.
+  assertStateDirNotSymlink(lockDir)
   mkdirSync(lockDir, { recursive: true, mode: 0o700 })
   const lock = acquireLock(lockPath, lockRuntime)
   if (!lock) {

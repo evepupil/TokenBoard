@@ -4,7 +4,7 @@ import test from 'node:test'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, parse } from 'node:path'
 import {
   cleanStateDirPath,
   mergeConfig,
@@ -68,37 +68,44 @@ test('parseArgs normalizes the spaced boolean spelling too', () => {
 })
 
 test('resolveStateDir mirrors the Go precedence and trims the value', () => {
+  // `node:path` is the platform's implementation, and so is Go's filepath.Clean: on Windows a
+  // `/state` value normalizes to `\state` on both sides. Build the expected values the same
+  // way instead of hardcoding the POSIX spelling, which would fail the Windows CI job.
+  const stateDir = join('/', 'state')
+  const configDir = join('/', 'config')
   // state.ResolveDir trims before deciding; a value with surrounding spaces
   // otherwise made the skill and the Go client lock different directories.
-  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: ' /state ' }), '/state')
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: ' /state ' }), stateDir)
   assert.equal(
     resolveStateDir({ TOKENBOARD_STATE_DIR: '   ', TOKENBOARD_CONFIG_DIR: '/config' }),
-    '/config',
+    configDir,
     'a blank state dir must fall through to the config dir, as Go does'
   )
-  assert.equal(resolveStateDir({ TOKENBOARD_CONFIG_DIR: ' /config ' }), '/config')
+  assert.equal(resolveStateDir({ TOKENBOARD_CONFIG_DIR: ' /config ' }), configDir)
   assert.equal(resolveStateDir({}), join(homedir(), '.tokenboard'), 'neither variable set falls back to ~/.tokenboard')
   // The returned value is cleaned like Go's filepath.Clean: a trailing separator or a
   // trailing `.` segment would let a symlinked directory slip past the lstat check that
   // exists to refuse it, in whichever module writes into the directory first.
-  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: '/state/' }), '/state')
-  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: '/state/.' }), '/state')
-  if (process.platform !== 'win32') {
-    assert.equal(
-      resolveStateDir({ TOKENBOARD_STATE_DIR: '/state/./nested//' }),
-      '/state/nested',
-      'interior `.` and doubled separators collapse the way filepath.Clean does'
-    )
-  }
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: `${stateDir}/` }), stateDir)
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: `${stateDir}/.` }), stateDir)
+  assert.equal(
+    resolveStateDir({ TOKENBOARD_STATE_DIR: `${stateDir}/./nested//` }),
+    join(stateDir, 'nested'),
+    'interior `.` and doubled separators collapse the way filepath.Clean does'
+  )
 })
 
 test('cleanStateDirPath matches Go filepath.Clean without touching legal POSIX names', () => {
-  assert.equal(cleanStateDirPath('/state'), '/state')
-  assert.equal(cleanStateDirPath('/state/'), '/state')
-  assert.equal(cleanStateDirPath('/state//'), '/state')
-  assert.equal(cleanStateDirPath('/state/.'), '/state')
-  assert.equal(cleanStateDirPath('/state/./'), '/state')
-  assert.equal(cleanStateDirPath('/'), '/', 'the filesystem root keeps its separator')
+  // Platform-built expectations: on Windows normalize('/state') is `\state`, exactly what
+  // filepath.Clean('/state') returns there.
+  const state = join('/', 'state')
+  const root = parse(state).root
+  assert.equal(cleanStateDirPath(state), state)
+  assert.equal(cleanStateDirPath(`${state}/`), state)
+  assert.equal(cleanStateDirPath(`${state}//`), state)
+  assert.equal(cleanStateDirPath(`${state}/.`), state)
+  assert.equal(cleanStateDirPath(`${state}/./`), state)
+  assert.equal(cleanStateDirPath(root), root, 'the filesystem root keeps its separator')
   assert.equal(cleanStateDirPath('.'), '.')
   assert.equal(cleanStateDirPath('state/../other'), 'other', 'a `..` segment collapses like filepath.Clean')
   assert.equal(cleanStateDirPath(''), '')

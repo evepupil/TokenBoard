@@ -15,7 +15,7 @@ export function scheduledSyncStatePath(stateDir, source = 'all') {
   // Clean before joining so the writer's symlink check and this path name the same directory:
   // `link/` makes lstat follow the link, and `link/.` survives a check that only trims
   // separators. Matches Go's filepath.Clean.
-  const cleanedStateDir = cleanStateDirPath(stateDir)
+  const cleanedStateDir = cleanStateDirPath(stateDir.trim())
   const normalizedSource = readRequiredString(source, 'TokenBoard scheduled sync source is required')
   if (normalizedSource === 'all') return join(cleanedStateDir, scheduledSyncStateFileName)
   return join(cleanedStateDir, `scheduled-sync-state.${encodeURIComponent(normalizedSource)}.json`)

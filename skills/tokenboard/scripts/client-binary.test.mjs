@@ -2,7 +2,16 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { createServer } from 'node:http'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -1625,4 +1634,34 @@ test('releaseFeedOrigin keeps the credential apart from the origin', () => {
   assert.equal(feed.origin, 'https://mirror.example/root')
   assert.equal(feed.authorization, `Basic ${Buffer.from('user:tok@en').toString('base64')}`)
   assert.equal(releaseFeedOrigin('https://mirror.example').authorization, null)
+})
+
+// The bootstrap install takes self-update.lock before any sync guard runs, so it refuses a
+// symlinked state directory itself instead of writing the lock through the link.
+test('installClientBinary refuses a symlinked state directory before taking the lock', async () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-install-link-'))
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  const previousStateDir = process.env.TOKENBOARD_STATE_DIR
+  process.env.TOKENBOARD_STATE_DIR = `${link}/`
+  try {
+    await assert.rejects(
+      installClientBinary({
+        baseUrl: 'http://127.0.0.1:1',
+        configDir: link,
+        platform: 'darwin',
+        arch: 'x64',
+        log: () => {}
+      }),
+      /must not be a symbolic link/
+    )
+    assert.deepEqual(readdirSync(real), [], 'no lock file may be written through the link')
+  } finally {
+    if (previousStateDir === undefined) delete process.env.TOKENBOARD_STATE_DIR
+    else process.env.TOKENBOARD_STATE_DIR = previousStateDir
+    rmSync(root, { recursive: true, force: true })
+  }
 })

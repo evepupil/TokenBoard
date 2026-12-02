@@ -14,6 +14,7 @@ import {
   resolveStateDir
 } from './config.mjs'
 import { acquireLock, releaseLock } from './coordinator-lock.mjs'
+import { assertStateDirNotSymlink } from './state-dir.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
 import { hasHelpFlag, printHelpIfRequested } from './cli-help.mjs'
 import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
@@ -171,8 +172,10 @@ export function runUpgrade(options = {}) {
   // what makes the lock meaningful: an unlocked first upgrade could otherwise
   // overlap a scheduled sync that creates the directory and takes the lock.
   // A directory that cannot be created is reported — this run could not record
-  // the state an upgrade depends on anyway.
+  // the state an upgrade depends on anyway. This entrypoint writes the lock
+  // before any sync guard runs, so it refuses a symlinked directory itself.
   try {
+    assertStateDirNotSymlink(lockDir)
     mkdirSync(lockDir, { recursive: true, mode: 0o700 })
   } catch (error) {
     if (error?.code === 'ENOTDIR') {
