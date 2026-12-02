@@ -97,11 +97,15 @@ describe('D1 rate limit storage', () => {
       // shared window rule, the damaged timestamp would survive, every later request would
       // pass on the count reset, and the limiter would be silently disabled for this key.
       const row = await db
-        .prepare('SELECT reset_at AS resetAt FROM api_rate_limits WHERE key LIKE ?')
+        .prepare('SELECT reset_at AS resetAt, updated_at AS updatedAt FROM api_rate_limits WHERE key LIKE ?')
         .bind('auth:v1:%')
-        .first<{ resetAt: string }>()
+        .first<{ resetAt: string; updatedAt: string }>()
       expect(row?.resetAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
       expect(row?.resetAt).not.toBe(stored)
+      // And it must be the end of the fresh window, not the current moment: a repair that
+      // wrote `updated_at` as `reset_at` would be well-shaped yet already expired, and the
+      // next request would pass straight through.
+      expect(Date.parse(row!.resetAt)).toBeGreaterThan(Date.parse(row!.updatedAt))
     }
   )
 
