@@ -1,4 +1,5 @@
 export { getPublicUsageCard, getPublicUsageJson } from './service/output'
 export { assertPublicUsageVisible, getPublicUsageProfile } from './service/profile'
+export type { PublicUsageVisibility } from './service/profile'
 export { isReservedPublicSlug } from './service/slug'
 export type { PublicUsageProfile } from './service/types'

@@ -17,6 +17,7 @@ import {
   PUBLIC_API_WORKER_CACHE_CONTROL
 } from './features/public-card/http'
 import { assertPublicUsageVisible } from './features/public-card/service'
+import type { PublicUsageVisibility } from './features/public-card/service'
 import { pruneDeviceRetention } from './features/device/retention'
 import { usageSummaryStrictMode } from './features/usage/deduped-daily-usage'
 import type { Bindings } from './lib/db'
@@ -112,7 +113,7 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
 
     const summaryStrict = usageSummaryStrictMode(env)
     const cache = publicApiCache()
-    let subject: PublicApiSubject
+    let subject: PublicUsageVisibility
     try {
       subject = await assertPublicUsageVisible(env.DB, route.slug)
     } catch (error) {
@@ -156,7 +157,10 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
       route,
       configuredOrigin: env.BETTER_AUTH_URL,
       requestOrigin: url.origin,
-      summaryStrict
+      summaryStrict,
+      // The slug lookup above already read this row; handing it down keeps a miss at one
+      // profile read instead of paying the same SELECT twice.
+      visibility: subject
     })
     if (cache && cacheKey && response.ok) {
       ctx.waitUntil(cache.put(cacheKey, publicApiWorkerCacheResponse(response)))
@@ -167,17 +171,10 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
   }
 }
 
-type PublicApiSubject = {
-  userId: string
-  updatedAt: string
-  usageUpdatedAt: string
-  summaryUpdatedAt: string
-}
-
 async function publicApiCacheKey(
   url: URL,
   route: { slug: string; format: 'json' | 'svg' },
-  subject: PublicApiSubject,
+  subject: PublicUsageVisibility,
   summaryStrict: boolean
 ) {
   const cacheUrl = new URL(`${url.origin}/api/public/${encodeURIComponent(route.slug)}.${route.format}`)

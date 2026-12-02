@@ -367,11 +367,11 @@ describe('worker server', () => {
     expect(secondResponse.headers.get('x-cache-test')).toBe('hit')
     expect(secondResponse.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
     expect(await secondResponse.text()).toContain('<svg')
-    // Request 1: profile + two summary reads + the one-statement ceiling. Request 2 answers
-    // from the cache and pays nothing beyond the slug visibility recheck — the ceiling is
-    // charged on misses only, so a popular card behind a shared proxy egress is never 429'd
-    // out of a cache hit.
-    expect(env.DB.prepare).toHaveBeenCalledTimes(5)
+    // Request 1: slug visibility + the one-statement ceiling + the totals read; the renderer
+    // reuses the row the visibility lookup already read. Request 2 answers from the cache and
+    // pays nothing beyond the slug visibility recheck — the ceiling is charged on misses only,
+    // so a popular card behind a shared proxy egress is never 429'd out of a cache hit.
+    expect(env.DB.prepare).toHaveBeenCalledTimes(4)
     expect(cache.match).toHaveBeenCalledTimes(2)
     expect(cache.put).toHaveBeenCalledTimes(1)
     const secondRequestStatements = env.sqlStatements.slice(env.sqlStatements.length - 1)
@@ -477,9 +477,9 @@ describe('worker server', () => {
     expect(secondResponse.status).toBe(200)
     expect(secondResponse.headers.get('x-cache-test')).toBeNull()
     expect(await secondResponse.text()).toContain('<svg')
-    // Request 1: ceiling + profile + two summary reads. Request 2 re-checks after the
-    // ownership change: ceiling + profile + two summary reads again.
-    expect(env.DB.prepare).toHaveBeenCalledTimes(8)
+    // Request 1: visibility + ceiling + totals. Request 2 re-checks after the ownership
+    // change: visibility + ceiling + totals again.
+    expect(env.DB.prepare).toHaveBeenCalledTimes(6)
     expect(cache.put).toHaveBeenCalledTimes(2)
   })
 
