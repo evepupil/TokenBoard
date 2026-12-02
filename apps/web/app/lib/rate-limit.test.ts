@@ -217,11 +217,15 @@ describe('D1 rate limiter', () => {
   // key out until the daily prune, so both sides treat anything else as an expired window and
   // start a fresh one. The inputs cover each way a value can miss: SQLite-only parsing
   // (`2040`), a SQLite-readable date that is not the format (`2040-01-01`), invalid calendar
-  // fields (`julianday` NULL), trailing whitespace/garbage that only SQLite tolerates, and a
-  // space-separated timestamp JavaScript would read in the local zone.
+  // fields (`julianday` NULL), trailing whitespace/garbage that only SQLite tolerates, a
+  // space-separated timestamp JavaScript would read in the local zone, and future values in a
+  // near-miss shape — the case where a looser shape check would let the probe reject a request
+  // the SQL guard repairs.
   test.each([
     '2040',
     '2040-01-01',
+    '2026-06-11T00:01:00Z',
+    '2026-06-11T00:01:00.000Z ',
     '2026-13-45T00:00:00.000Z',
     '2026-06-11T00:00:00.000Z ',
     '2026-06-11T00:00:00.000Zgarbage',

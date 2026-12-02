@@ -375,6 +375,25 @@ describe('ensureProfile', () => {
     expect(profile.timezone).toBe('Asia/Shanghai')
   })
 
+  // A settled row whose display name was cleared (or never set) falls back to the session name
+  // instead of rendering an empty label.
+  test('falls back to the session name when the stored display name is blank', async () => {
+    const { db } = profileDb({
+      timezone: 'Asia/Shanghai',
+      timezoneSource: 'browser',
+      displayName: '   '
+    })
+
+    const profile = await ensureProfile(db, {
+      id: 'USER123456789',
+      email: 'eve@example.com',
+      name: 'Eve',
+      image: null
+    })
+
+    expect(profile.displayName).toBe('Eve')
+  })
+
   // A manual save that lands between the read and the sync update wins the WHERE clause and
   // changes no row. The page must render the zone that actually stored, not the cookie's.
   test('keeps the stored zone when a manual change wins the race', async () => {
@@ -409,11 +428,42 @@ describe('ensureProfile', () => {
     expect(profile).toEqual({ timezone: 'Asia/Tokyo', displayName: 'Evelyn' })
   })
 
+  // The same race when the row cannot be re-read after the skipped update (e.g. it is gone):
+  // the page falls back to this request's own zone instead of failing.
+  test('falls back to the cookie zone when the manual-save race cannot be re-read', async () => {
+    const rows = [{ timezone: 'UTC', timezoneSource: 'default', displayName: 'Eve' }, null]
+    const db = {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async first() {
+                return rows.shift() ?? null
+              },
+              async run() {
+                return { success: true, meta: { changes: 0 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'Asia/Shanghai'
+    )
+
+    expect(profile).toEqual({ timezone: 'Asia/Shanghai', displayName: 'Eve' })
+  })
+
   // Two first requests can both see no profile. The first one's insert wins; the second one's
   // guarded DO UPDATE changes nothing, so RETURNING yields no row. The page must then render
-  // the zone that stored, not the zone its own cookie carried.
+  // the zone that stored, not the zone its own cookie carried — normalized, and with the
+  // display-name fallback when the stored name is blank.
   test('returns the stored zone when a first visit loses the creation race', async () => {
-    const rows = [null, { timezone: 'Asia/Shanghai', timezoneSource: 'browser', displayName: 'Eve' }]
+    const rows = [null, { timezone: ' Asia/Tokyo ', timezoneSource: 'browser', displayName: null }]
     const db = {
       prepare(sql: string) {
         return {
@@ -438,7 +488,7 @@ describe('ensureProfile', () => {
       'America/New_York'
     )
 
-    expect(profile).toEqual({ timezone: 'Asia/Shanghai', displayName: 'Eve' })
+    expect(profile).toEqual({ timezone: 'Asia/Tokyo', displayName: 'Eve' })
   })
 
   // The creating upsert's RETURNING row is the contract: whatever it stored is what the page
@@ -452,7 +502,7 @@ describe('ensureProfile', () => {
             return {
               async first() {
                 if (sql.includes('INSERT INTO profiles')) {
-                  return { timezone: 'Asia/Tokyo', displayName: null }
+                  return { timezone: ' Asia/Tokyo ', displayName: null }
                 }
                 return null
               },

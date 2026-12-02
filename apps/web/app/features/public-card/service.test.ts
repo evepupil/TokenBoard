@@ -194,6 +194,65 @@ describe('public card service', () => {
     ).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 })
   })
 
+  // The response layer drops a mismatched preload before calling the service, but the service is
+  // its own boundary: a preloaded row for another slug must be ignored and the requested slug
+  // read, never rendered in its place.
+  test('ignores a preloaded profile for another slug', async () => {
+    const bindings: unknown[][] = []
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            bindings.push(values)
+            return {
+              async first() {
+                if (sql.includes('FROM profiles')) {
+                  return {
+                    userId: 'user_2',
+                    slug: 'eve',
+                    displayName: 'Eve',
+                    timezone: 'UTC',
+                    publicCardConfig: null,
+                    isPublic: 1
+                  }
+                }
+                return {
+                  totalTokens: 0,
+                  totalTokensWithoutCacheRead: 0,
+                  totalCostUsd: 0,
+                  totalCostAvailable: 1,
+                  todayTokens: 0,
+                  todayTokensWithoutCacheRead: 0,
+                  todayCostUsd: 0,
+                  todayCostAvailable: 1,
+                  monthTokens: 0,
+                  monthTokensWithoutCacheRead: 0,
+                  monthCostUsd: 0,
+                  monthCostAvailable: 1,
+                  sourceSplit: '[]',
+                  topModels: '[]'
+                }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await getPublicUsageJson(db, 'eve', new Date('2026-04-29T10:00:00.000Z'), false, {
+      userId: 'user_1',
+      slug: 'mallory',
+      displayName: 'Mallory',
+      timezone: 'UTC',
+      publicCardConfig: null,
+      isPublic: 1
+    })
+
+    expect(result.slug).toBe('eve')
+    expect(result.displayName).toBe('Eve')
+    expect(bindings[0]).toEqual(['eve'])
+  })
+
   test('renders a GitHub card with total and monthly token statistics', async () => {
     const sqlStatements: string[] = []
     const db = {
