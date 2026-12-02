@@ -132,8 +132,9 @@ function context(cookie: string, rateLimitCount = 1) {
   }
 }
 
-// The route's read ceiling issues a `SELECT count` probe against `api_rate_limits`; reporting a
-// count at or above the ceiling drives a request past it without a real D1.
+// The route's read ceiling charges with one guarded upsert against `api_rate_limits`; reporting
+// a count above the ceiling drives a request past it without a real D1 (the stub models the
+// "over" state only, not the exact-boundary refusal the `WHERE` guard implements).
 function createRateLimitDb(rateLimitCount: number) {
   return {
     prepare: (sql: string) => ({

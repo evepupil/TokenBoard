@@ -9,9 +9,9 @@ vi.mock('../../../features/model-pricing/service', () => ({
   maxModelPricingPageSize: 1_000
 }))
 
-// The route charges the per-IP ceiling before it reads the catalogue. These tests use a bare
-// `{ DB: {} }` stub to keep the parsing and response assertions independent of D1, so the
-// ceiling is replaced here; the pass-through of a 429 is covered separately below.
+// The route charges the per-IP ceiling before it reads the catalogue on a cache miss. These
+// tests use a bare `{ DB: {} }` stub to keep the parsing and response assertions independent of
+// D1, so the ceiling is replaced here; the pass-through of a 429 is covered separately below.
 const { mockedEnforceRateLimit } = vi.hoisted(() => ({ mockedEnforceRateLimit: vi.fn() }))
 
 vi.mock('../../../lib/rate-limit', async (importOriginal) => {
@@ -286,6 +286,27 @@ describe('public model pricing route', () => {
     // Serving the stored header verbatim is exactly how a client ends up being told a
     // lifetime the zone then rewrites.
     expect(response.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
+  })
+
+  // A hit reads no rows, so there is nothing for the ceiling to bound; charging it would spend
+  // a collector revalidation's budget on the response the cache exists to serve for free.
+  test('does not charge the ceiling for an edge-cache hit', async () => {
+    const cached = Response.json(
+      { models: [], nextCursor: null },
+      { headers: { 'cache-control': 'public, max-age=300' } }
+    )
+    globalThis.caches = {
+      default: {
+        match: vi.fn(async () => cached),
+        put: vi.fn(async () => undefined)
+      }
+    } as unknown as CacheStorage
+    const url = 'https://tokenboard.example/api/public/model-pricing'
+    const response = (await GET[0](createContext(url, new Request(url)) as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(200)
+    expect(mockedEnforceRateLimit).not.toHaveBeenCalled()
+    expect(mockedGetModelPricing).not.toHaveBeenCalled()
   })
 
   // An error must not be given the client cache policy. `modelPricingErrorResponse` sets

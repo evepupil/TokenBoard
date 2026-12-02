@@ -73,6 +73,18 @@ export async function createCachedModelPricingResponse(input: {
   url: URL
   requestHeaders?: Headers
   waitUntil?: (promise: Promise<unknown>) => void
+  /**
+   * The anonymous ceiling, run on every cache miss. A Worker cache hit reads no rows and
+   * writes no counter, so charging it would make the cheapest response the one that spends
+   * the caller's budget — and turned each browser or document revalidation of an unchanged
+   * catalogue into counter-statements of latency. Callers pass the limiter here instead of
+   * running it before this function, so hits stay free and misses stay capped (a miss can
+   * still be cheap — a rejected query is a 400 — but it is the path that may reach D1, and
+   * bounding it is the point). A rejection is rendered by the same error policy as a
+   * catalogue failure. The result is discarded here; a policy that needs its `remaining`
+   * counts calls the limiter itself.
+   */
+  rateLimit?: () => Promise<unknown>
 }) {
   const cache = modelPricingCache()
   const cacheKey = modelPricingCacheKey(input.url)
@@ -81,6 +93,14 @@ export async function createCachedModelPricingResponse(input: {
     // A cached entry is a 200 by construction (only 200s are stored below), so the client
     // policy applies.
     return applyModelPricingConditionalResponse(clientCacheResponse(cached), input.requestHeaders)
+  }
+
+  if (input.rateLimit) {
+    try {
+      await input.rateLimit()
+    } catch (error) {
+      return modelPricingErrorResponse(error)
+    }
   }
 
   const response = await createModelPricingResponse({

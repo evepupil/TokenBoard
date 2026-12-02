@@ -86,18 +86,23 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
     if (url.pathname === '/api/public/version') return null
     if (url.pathname === '/api/public/model-pricing') {
       // The Worker cache only stores 200s, so a request that misses it — a novel
-      // `?cursor=`, a rejected limit — reaches D1 every time. Without a ceiling that
-      // is an unbounded anonymous read path; `/api/v1/model-pricing` and the public
-      // card route both cap at 120/60s, and this is the same shape of endpoint.
-      await enforceRateLimit(env.DB, {
-        policy: readRateLimitPolicies.publicModelPricingRead,
-        subject: clientIpRateLimitSubject(request.headers)
-      })
+      // `?cursor=` or any uncached query shape — reaches D1 every time. Without a
+      // ceiling that is an unbounded anonymous read path; `/api/v1/model-pricing` and
+      // the public card route both cap at 120/60s, and this is the same shape of
+      // endpoint. The ceiling charges the miss only, matching the card route: a cache
+      // hit reads no rows, so charging it would spend the caller's budget and counter
+      // statements on a free answer. (Collectors do not use this endpoint — they read
+      // `/api/v1/model-pricing`; the beneficiaries are browsers and docs fetchers.)
       return createCachedModelPricingResponse({
         db: env.DB,
         url,
         requestHeaders: request.headers,
-        waitUntil: ctx.waitUntil.bind(ctx)
+        waitUntil: ctx.waitUntil.bind(ctx),
+        rateLimit: () =>
+          enforceRateLimit(env.DB, {
+            policy: readRateLimitPolicies.publicModelPricingRead,
+            subject: clientIpRateLimitSubject(request.headers)
+          })
       })
     }
     // Paths that fail to parse (a bad extension, malformed encoding) throw before any D1 read,

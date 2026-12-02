@@ -37,14 +37,17 @@ export const writeRateLimitPolicies = {
 // Read-side policies for the unauthenticated GETs. A cached public response costs
 // nothing to serve, but a cache miss — and every 404/private-slug lookup, which is
 // `no-store` by policy and so never cached — reaches D1. Without a ceiling anyone
-// can turn anonymous traffic into D1 reads; past the ceiling the counter read is
-// the only query the request makes.
+// can turn anonymous traffic into D1 reads; past the ceiling the counter statements
+// (a refused upsert plus one read) are the only queries the request makes.
 export const readRateLimitPolicies = {
   modelPricingRead: { id: 'model-pricing-read', maxRequests: 120, windowSeconds: 60 },
   // The public alias of the same catalogue. It answers from the Worker cache when it
-  // can, but only 200s are stored there: a novel `?cursor=` or a rejected limit is a
-  // guaranteed miss that reaches D1, so it needs the same ceiling as the versioned
-  // route. Separate id so the two counters do not spend each other's budget.
+  // can, and a hit is served before the ceiling on purpose — it costs no D1 read, so
+  // there is nothing to bound (the same placement the public card route uses). The
+  // ceiling charges every miss: a novel `?cursor=` is a guaranteed miss that reads D1,
+  // and a rejected query shape is a guaranteed miss that fails before reading — both
+  // are charged, since bounding the path is cheaper than deciding per query.
+  // Separate id so the two counters do not spend each other's budget.
   publicModelPricingRead: { id: 'public-model-pricing-read', maxRequests: 120, windowSeconds: 60 },
   publicCardRead: { id: 'public-card-read', maxRequests: 120, windowSeconds: 60 },
   // The shared daily-report page is anonymous by design (the `drr_` id is the capability) and
@@ -97,11 +100,20 @@ export async function enforceRateLimit(
     now?: Date
   }
 ): Promise<RateLimitResult> {
+  validatePolicy(input.policy)
+
   const now = input.now ?? new Date()
-  await assertRateLimitAvailable(db, { ...input, now })
   const nowIso = now.toISOString()
   const resetAt = new Date(now.getTime() + input.policy.windowSeconds * 1000).toISOString()
   const key = await rateLimitKey(input.policy.id, input.subject)
+  // One statement both charges and decides: the `WHERE` on `DO UPDATE` refuses the write once
+  // the window holds `maxRequests`, and an upsert whose update is skipped returns no row — so
+  // a rejected request costs no write, and an accepted one costs a single round trip. The
+  // statement this replaced read the row first and then upserted: two round trips for every
+  // accepted request, one read for a rejection. The guard keeps rejections read-only and drops
+  // the read from the accepted path; a rejection now pays the refused upsert plus one read,
+  // which is what its accurate `Retry-After` costs. The `CASE` windows reset the budget when
+  // the stored window has expired, and repair a stored timestamp that is not parseable.
   const row = await db
     .prepare(
       `
@@ -111,7 +123,7 @@ export async function enforceRateLimit(
           count = CASE
             WHEN julianday(api_rate_limits.reset_at) IS NULL
               OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN 1
-            ELSE min(api_rate_limits.count + 1, ?)
+            ELSE api_rate_limits.count + 1
           END,
           reset_at = CASE
             WHEN julianday(api_rate_limits.reset_at) IS NULL
@@ -119,22 +131,41 @@ export async function enforceRateLimit(
             ELSE api_rate_limits.reset_at
           END,
           updated_at = excluded.updated_at
+        WHERE julianday(api_rate_limits.reset_at) IS NULL
+          OR julianday(api_rate_limits.reset_at) <= julianday(?)
+          OR api_rate_limits.count < ?
         RETURNING count, reset_at as resetAt
       `
     )
-    .bind(key, resetAt, nowIso, nowIso, input.policy.maxRequests + 1, nowIso)
+    .bind(key, resetAt, nowIso, nowIso, nowIso, nowIso, input.policy.maxRequests)
     .first<{ count: number; resetAt: string }>()
 
-  const count = Number(row?.count ?? input.policy.maxRequests + 1)
-  const effectiveResetAt = row?.resetAt ?? resetAt
-  if (count > input.policy.maxRequests) {
-    throw rateLimitExceeded(effectiveResetAt, now, input.policy.windowSeconds)
+  if (!row) {
+    // The guard refused the write, so the stored window is the truth about when the budget
+    // returns. One follow-up read buys an accurate `Retry-After` and does not write either.
+    const existing = await db
+      .prepare(
+        `SELECT reset_at as resetAt
+         FROM api_rate_limits
+         WHERE key = ?
+         LIMIT 1`
+      )
+      .bind(key)
+      .first<{ resetAt: string }>()
+    throw rateLimitExceeded(existing?.resetAt ?? resetAt, now, input.policy.windowSeconds)
+  }
+
+  const count = Number(row.count)
+  if (!Number.isFinite(count) || count > input.policy.maxRequests) {
+    // Unreachable through the statement above (an accepted upsert writes at most `maxRequests`),
+    // but a driver that answers something unexpected must fail closed, not wave the request on.
+    throw rateLimitExceeded(row.resetAt ?? resetAt, now, input.policy.windowSeconds)
   }
 
   return {
     limit: input.policy.maxRequests,
-    remaining: Math.max(input.policy.maxRequests - count, 0),
-    resetAt: effectiveResetAt
+    remaining: input.policy.maxRequests - count,
+    resetAt: row.resetAt ?? resetAt
   }
 }
 

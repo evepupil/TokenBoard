@@ -91,6 +91,40 @@ describe('D1 rate limiter', () => {
     expect(after).toEqual(before)
   })
 
+  // The single-statement limiter keeps rejections read-only through the `WHERE` guard on its
+  // upsert: once the window holds `maxRequests`, the update is skipped and RETURNING yields no
+  // row, so the counter is not written. The `Retry-After` still has to describe the stored
+  // window, which is why the rejected path reads it back once.
+  test('rejects past the ceiling without writing to the counter row', async () => {
+    const db = createRateLimitDb(tempDirs)
+    const policy: RateLimitPolicy = {
+      id: 'no-write-reject',
+      maxRequests: 1,
+      windowSeconds: 60
+    }
+    const subject = { kind: 'ip' as const, value: 'no-write-reject' }
+    await enforceRateLimit(db, { policy, subject, now: new Date('2026-06-11T00:00:00.000Z') })
+    const before = await db
+      .prepare('SELECT count, reset_at AS resetAt, updated_at AS updatedAt FROM api_rate_limits LIMIT 1')
+      .bind()
+      .first<{ count: number; resetAt: string; updatedAt: string }>()
+
+    await expect(
+      enforceRateLimit(db, { policy, subject, now: new Date('2026-06-11T00:00:30.000Z') })
+    ).rejects.toMatchObject({
+      code: 'RATE_LIMITED',
+      status: 429,
+      // 30s left in the stored window — not the full window the request *would* have started.
+      headers: { 'Retry-After': '30' }
+    })
+
+    const after = await db
+      .prepare('SELECT count, reset_at AS resetAt, updated_at AS updatedAt FROM api_rate_limits LIMIT 1')
+      .bind()
+      .first<{ count: number; resetAt: string; updatedAt: string }>()
+    expect(after).toEqual(before)
+  })
+
   test('resets the budget after the fixed window expires and does not store raw subjects', async () => {
     const db = createRateLimitDb(tempDirs)
     const policy: RateLimitPolicy = {
