@@ -132,8 +132,9 @@ export async function verifyUploadToken(
 // per page load that changed nothing once the row had settled. It now reads the row once and
 // writes only when the profile is missing or a default-sourced zone hears a browser zone for the
 // first time, and it returns the row it found so the page does not re-read the same data. The
-// creating write returns the row it stored, so two first requests racing to create the profile
-// both render the zone that actually won instead of their own cookie's.
+// creating write returns the row it stored, so a request whose guarded update was skipped
+// because another first request created the profile re-reads and renders the zone that won
+// instead of the zone its own cookie carried.
 export async function ensureProfile(
   db: D1Database,
   user: SessionUser,

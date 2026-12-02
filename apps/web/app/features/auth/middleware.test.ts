@@ -441,6 +441,69 @@ describe('ensureProfile', () => {
     expect(profile).toEqual({ timezone: 'Asia/Shanghai', displayName: 'Eve' })
   })
 
+  // The creating upsert's RETURNING row is the contract: whatever it stored is what the page
+  // renders (here a zone the request's cookie did not carry), with the display-name fallback
+  // applied when the stored name is empty.
+  test('renders the row the creating upsert returned', async () => {
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('INSERT INTO profiles')) {
+                  return { timezone: 'Asia/Tokyo', displayName: null }
+                }
+                return null
+              },
+              async run() {
+                return { success: true }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'America/New_York'
+    )
+
+    expect(profile).toEqual({ timezone: 'Asia/Tokyo', displayName: 'Eve' })
+  })
+
+  // Unreachable through the real tables (nothing deletes profiles), but the fallback must not
+  // throw or render nothing if the row cannot be re-read after a skipped update.
+  test('falls back to the computed zone when the create race cannot be re-read', async () => {
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('INSERT INTO profiles')) return null
+                return null
+              },
+              async run() {
+                return { success: true }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'America/New_York'
+    )
+
+    expect(profile).toEqual({ timezone: 'America/New_York', displayName: 'Eve' })
+  })
+
   test('syncs a default-sourced timezone from the browser cookie once', async () => {
     const { db, statements, bindings, writes } = profileDb({
       timezone: 'UTC',

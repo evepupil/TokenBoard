@@ -20,8 +20,9 @@ export default createRoute(async (c) => {
   // anonymous read paths. Placed before the session read so the ceiling covers that request too.
   // Unlike the card and pricing endpoints, the ceiling also charges the Worker-cache hit: the
   // viewer id is part of the cache key, so a hit cannot even be identified without the session
-  // read, and a forged session cookie costs a D1 lookup on every request — charging every
-  // request is what keeps that bounded.
+  // read, and a replayed signed session cookie whose row is gone still costs a D1 lookup on
+  // every request (an invalid signature is rejected before D1) — charging every request is
+  // what keeps that bounded.
   await enforceRateLimit(c.env.DB, {
     policy: readRateLimitPolicies.publicLeaderboardRead,
     subject: clientIpRateLimitSubject(c.req.raw.headers)

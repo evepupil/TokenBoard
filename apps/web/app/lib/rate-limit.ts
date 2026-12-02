@@ -64,14 +64,20 @@ export const readRateLimitPolicies = {
 } satisfies Record<string, RateLimitPolicy>
 
 // A stored `reset_at` has to look like the `toISOString()` values this module writes; anything
-// else is a damaged row and is repaired by starting a fresh window. The shape check is not
-// cosmetic: `julianday('2040')` reads a bare year as the Julian day number 2040 (roughly 4700
-// BC), so a corrupted future-stamped row would otherwise count as long expired and hand out a
-// free reset, while `Date.parse('2040')` reads it as 2040-01-01. The two sides of the limiter
-// (the SQL guard and the read-only probe) share this rule so they cannot disagree on a row.
-const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
+// else is a damaged row and is repaired by starting a fresh window. The check is not cosmetic:
+// `julianday('2040')` reads a bare year as the Julian day number 2040 (roughly 4700 BC), so a
+// corrupted future-stamped row would otherwise count as long expired and hand out a free
+// reset, while `Date.parse('2040')` reads it as 2040-01-01. The shape is matched exactly — the
+// milliseconds and `Z` included — because SQLite's parser tolerates trailing whitespace and
+// garbage while `Date.parse` rejects them, and the two sides must not disagree about the same
+// stored value. A value that passes the shape but fails `julianday`'s calendar validation
+// (month 13, minute 60) yields a NULL comparison, which would skip the guarded update and lock
+// the key out until the daily prune — so NULL is its own repair branch, as it was before the
+// shape check.
+const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 const windowExpiredSql = `api_rate_limits.reset_at IS NULL
-          OR NOT (api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*')
+          OR NOT (api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z')
+          OR julianday(api_rate_limits.reset_at) IS NULL
           OR julianday(api_rate_limits.reset_at) <= julianday(?)`
 
 export async function assertRateLimitAvailable(

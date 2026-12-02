@@ -14,8 +14,10 @@ import type { ProfileRow, PublicUsageProfile, PublicUsageProfileCore } from './t
  * cache key hashes, and the profile fields the JSON/SVG builders would otherwise re-read.
  *
  * Structurally a `ProfileRow` plus the stamps, so the visibility row can be handed to the
- * builders as their preloaded profile without a hand-copied field list — a new `ProfileRow`
- * field forces the lookup here to select it instead of silently reading `undefined`.
+ * builders as their preloaded profile without a hand-copied field list, and a new required
+ * `ProfileRow` field makes the returned literal cover it. The SQL projection is still written
+ * by hand and asserted with `first<…>()`, so a new field also has to be added to the SELECT —
+ * the type alone cannot check that.
  */
 export type PublicUsageVisibility = ProfileRow & {
   updatedAt: string
@@ -59,13 +61,15 @@ export async function getPublicUsageProfileCore(
 > {
   // The entrypoint already read this row to decide visibility and key the cache; passing it
   // here skips a second serial round trip on every cache miss. The visible/private check still
-  // runs on whichever row was read, so a caller that forgets to pre-check cannot render a
-  // private profile.
+  // runs on whichever row was used, so a caller that forgets to pre-check cannot render a
+  // private profile. A row for another slug is ignored — the service is a boundary of its own,
+  // not just the response layer that normally guards this.
   const profile =
-    preloadedProfile ??
-    (await db
-      .prepare(
-        `
+    preloadedProfile && preloadedProfile.slug === slug
+      ? preloadedProfile
+      : await db
+          .prepare(
+            `
         SELECT
           user_id as userId,
           slug,
@@ -77,9 +81,9 @@ export async function getPublicUsageProfileCore(
         WHERE slug = ?
         LIMIT 1
       `
-      )
-      .bind(slug)
-      .first<ProfileRow>())
+          )
+          .bind(slug)
+          .first<ProfileRow>()
 
   if (!profile || !canShowPublicProfile(Boolean(profile.isPublic))) {
     throw new ApiError('NOT_FOUND', 'Public profile not found', 404)

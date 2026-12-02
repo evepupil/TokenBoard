@@ -51,9 +51,10 @@ export async function createPublicUsageResponse(input: {
   summaryStrict?: boolean
   /**
    * The row the entrypoint already read to key its cache. Passing it skips the second profile
-   * lookup a miss would otherwise make; the builders still check visibility on it, so a private
-   * profile cannot be rendered by omission. Omitted on paths that did no pre-lookup (the
-   * percent-encoded fallback route).
+   * lookup a miss would otherwise make; the builders still check visibility on that row, which
+   * is the row this request's visibility decision was made from (a flip that lands between that
+   * read and the render affects only this in-flight response). Omitted on paths that did no
+   * pre-lookup (the percent-encoded fallback route).
    */
   visibility?: PublicUsageVisibility
 }) {

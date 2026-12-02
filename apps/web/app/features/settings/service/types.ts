@@ -45,7 +45,3 @@ export type ProfileTimezoneRow = {
   timezone: string | null
   timezoneSource?: string | null
 }
-
-export type ProfileDisplayNameRow = {
-  displayName: string | null
-}

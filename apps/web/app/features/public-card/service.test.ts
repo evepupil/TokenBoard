@@ -616,6 +616,57 @@ describe('public card service', () => {
     expect(sqlStatements[1]).toContain('modelCount')
   })
 
+  // The card config controls which metrics the SVG draws. It lives only on the profile row, so
+  // a preloaded row that silently dropped it would render the default card — every stub test
+  // would still pass. Pin it on the preloaded path: only the totals query runs.
+  test('draws the preloaded profile card config, not the default', async () => {
+    const db = {
+      prepare(sql: string) {
+        if (sql.includes('FROM profiles')) {
+          throw new Error('The preloaded profile should not be read again')
+        }
+        return {
+          bind() {
+            return {
+              async first() {
+                return {
+                  totalTokens: 10,
+                  totalTokensWithoutCacheRead: 10,
+                  totalCostUsd: 1,
+                  totalCostAvailable: 1,
+                  todayTokens: 5,
+                  todayTokensWithoutCacheRead: 5,
+                  todayCostUsd: 0.5,
+                  todayCostAvailable: 0,
+                  monthTokens: 6,
+                  monthTokensWithoutCacheRead: 6,
+                  monthCostUsd: 0.6,
+                  monthCostAvailable: 1
+                }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const svg = await getPublicUsageCard(db, 'eve', new Date('2026-04-29T10:00:00.000Z'), 'TokenBoard', false, {
+      userId: 'user_1',
+      slug: 'eve',
+      displayName: 'Eve',
+      timezone: 'UTC',
+      publicCardConfig: JSON.stringify({
+        language: 'en',
+        metrics: ['totalCost', 'monthCost', 'todayCost']
+      }),
+      isPublic: 1
+    })
+
+    expect(svg).toContain('Total Cost')
+    expect(svg).toContain('Monthly Cost')
+    expect(svg).toContain('Today Cost*')
+  })
+
   test('the JSON path still computes the source split', async () => {
     const sqlStatements: string[] = []
     const db = {
