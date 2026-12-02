@@ -210,6 +210,7 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 - **上传前过滤 usageDate 越界行**（usage-core `uploadIsoDateIssue`，Go `contract.UploadIsoDateIssue`）。服务端对整批 fail-closed，一行坏日期会把同批 30 行全堵死并触发 24h 上传暂停。
 - **cursor 确认集 = 已送达行 ∪ 永久不可上传行**（TS `cli.ts` 的 `ackSnapshots`，Go `cli.go` 的 `acknowledgeUploadCursors`）。`invalid`/`before-history-window` 的日期永远不会变成可上传，确认掉以免每轮重扫并重复告警；`too-far-future` 必须保留 pending 以便时钟追上后重试。Codex 文件级确认无法辨识被丢行来自哪个文件，因此本轮出现 `too-far-future` 时跳过整文件确认、退回按组确认（组规则不会过度确认）。改 ack 逻辑必须两侧同步并跑 `clients/go` 与 `packages/collector` 的 ack 测试。
 - **cursor 条目在「所有根都解析成功且未见于本次扫描」时回收**（TS `preserveMissingCursorEntries` 的 `allRootsResolved`，Go 同名参数）。pending 条目永不回收；根解析失败时全部保留。
+- **状态目录两侧用同一 Clean 语义并拒绝链接**（TS `skills/tokenboard/scripts/config.mjs` 的 `cleanStateDirPath`，Go `state.EnsurePrivateDir` 的 `filepath.Clean`）。`link/` 与 `link/.` 都会解析到最终链接，检查必须基于清洗后的路径；Go 用 `os.Lstat` 返回的 `Win32FileAttributeData.FileAttributes` 拒绝 junction，TS 用 lstat 的 `isSymbolicLink`（libuv 把 junction 报成链接）。会在任何 sync 守卫之前写 `self-update.lock` 的入口（`upgrade.mjs`、`client-binary.mjs`）必须在 mkdir 前后各自检查。盘符相对路径（`TOKENBOARD_STATE_DIR=C:`）在合同外：两侧 Clean 与 join 的组合会命名不同目录。改任一侧的清洗逻辑必须同步另一侧，并跑 `skills/tokenboard/scripts/state-dir.test.mjs` 与 `clients/go/internal/state` 的测试。
 - **ccusage 折叠语义是双向后缀剥离**，比 `foldToBaseModelId` 宽得多；两端实现必须保持同序同次数（见 `docs/model-pricing.md` 的「Known limitation」一节）。
 
 ### 新增 usage 来源的检查单
