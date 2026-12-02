@@ -52,24 +52,27 @@ func EnsurePrivateDir(dir string) error {
 	// volume) can be swapped or read by someone else while the path stays
 	// private-looking. The skill's ensurePrivateStateDir refuses the same
 	// shape; MkdirAll would otherwise follow the link silently.
-	if info, err := os.Lstat(cleaned); err == nil {
+	info, err := os.Lstat(cleaned)
+	switch {
+	case err == nil:
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("state directory %s must not be a symbolic link", dir)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	// os.Lstat does not classify a Windows junction as a symlink; the reparse
-	// attribute does. The skill side sees a reparse point as a link, so both
-	// sides refuse the same shape.
-	if err := refuseReparsePoint(cleaned); err != nil {
+		// os.Lstat does not classify a Windows junction as a symlink; the file
+		// attributes it already returned do. Reusing that result keeps the
+		// whole guard on one path-normalized lookup and leaves no window
+		// between the two checks.
+		if err := refuseReparsePoint(info, dir); err != nil {
+			return err
+		}
+	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
 	if err := os.MkdirAll(cleaned, 0o700); err != nil {
 		return err
 	}
 	_ = os.Chmod(cleaned, 0o700)
-	info, err := os.Stat(cleaned)
+	info, err = os.Stat(cleaned)
 	if err != nil {
 		return err
 	}
