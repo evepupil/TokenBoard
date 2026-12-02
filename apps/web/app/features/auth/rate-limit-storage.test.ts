@@ -82,16 +82,28 @@ describe('D1 rate limit storage', () => {
   // `toISOString()` shape both consumers write is a damaged row. `lib/rate-limit.ts` repairs
   // such rows instead of locking the key out, and this storage must agree — otherwise a
   // corrupted auth key stays over-limit until 2099 while the app limiter would have reset it.
-  test('repairs a damaged future reset timestamp instead of locking the key out', async () => {
-    const rule = { window: 10, max: 1 }
-    await expect(storage.consume('sign-in:5.5.5.5', rule)).resolves.toMatchObject({ allowed: true })
-    await db
-      .prepare('UPDATE api_rate_limits SET reset_at = ?, count = ? WHERE key LIKE ?')
-      .bind('2099-01-01T00:00:00.000Z ', 2, 'auth:v1:%')
-      .run()
+  test.each(['2099-01-01T00:00:00.000Z ', '2099-01-01T24:00:01.000Z'])(
+    'repairs a damaged future reset timestamp %s instead of locking the key out',
+    async (stored) => {
+      const rule = { window: 10, max: 1 }
+      await expect(storage.consume('sign-in:5.5.5.5', rule)).resolves.toMatchObject({ allowed: true })
+      await db
+        .prepare('UPDATE api_rate_limits SET reset_at = ?, count = ? WHERE key LIKE ?')
+        .bind(stored, 2, 'auth:v1:%')
+        .run()
 
-    await expect(storage.consume('sign-in:5.5.5.5', rule)).resolves.toMatchObject({ allowed: true })
-  })
+      await expect(storage.consume('sign-in:5.5.5.5', rule)).resolves.toMatchObject({ allowed: true })
+      // The repaired row must also carry a fresh `reset_at`: if only the count branch used the
+      // shared window rule, the damaged timestamp would survive, every later request would
+      // pass on the count reset, and the limiter would be silently disabled for this key.
+      const row = await db
+        .prepare('SELECT reset_at AS resetAt FROM api_rate_limits WHERE key LIKE ?')
+        .bind('auth:v1:%')
+        .first<{ resetAt: string }>()
+      expect(row?.resetAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+      expect(row?.resetAt).not.toBe(stored)
+    }
+  )
 
   test('does not collide with the app rate limit keys in the same table', async () => {
     // lib/rate-limit.ts writes `rl:v1:<policy>:<kind>:<hash>`; the auth namespace differs.
