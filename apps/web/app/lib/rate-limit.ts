@@ -82,8 +82,9 @@ export const readRateLimitPolicies = {
 // catches those. Trailing garbage and out-of-range clock fields miss the GLOB instead and are
 // repaired by the shape branch. SQLite's text functions stop at an embedded NUL byte, so a
 // value like `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window;
-// every `toISOString()` value is exactly 24 ASCII bytes, so the byte length is checked through
-// a BLOB cast (a TEXT `length()` truncates at the NUL too). Finally, the value must be stored
+// in the calendar years a clock can be in (0000–9999), every `toISOString()` value is exactly
+// 24 ASCII bytes, so the byte length is checked through a BLOB cast (a TEXT `length()`
+// truncates at the NUL too). Finally, the value must be stored
 // with TEXT storage class — every writer relies on the column's TEXT affinity — because
 // SQLite would still treat a BLOB of ISO bytes as a live window while the probe receives raw
 // bytes.
