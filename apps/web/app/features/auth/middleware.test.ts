@@ -104,12 +104,17 @@ describe('requireUser', () => {
     await requireUser({
       env: {
         DB: {
-          prepare() {
+          prepare(sql: string) {
             return {
               bind(...values: unknown[]) {
                 bindings.push(values)
                 return {
                   async first() {
+                    // The creating upsert ends in RETURNING; for a fresh profile it stores and
+                    // returns the row bound by this request.
+                    if (sql.includes('INSERT INTO profiles')) {
+                      return { timezone: values[3], displayName: values[2] }
+                    }
                     return null
                   },
                   async run() {
@@ -232,6 +237,11 @@ describe('ensureProfile', () => {
             bindings.push(values)
             return {
               async first() {
+                // The creating upsert ends in RETURNING, so the row it returns is the one it
+                // stored: the timezone and display name this request bound.
+                if (sql.includes('INSERT INTO profiles')) {
+                  return { timezone: values[3], displayName: values[2] }
+                }
                 return existing
               },
               async run() {
@@ -397,6 +407,38 @@ describe('ensureProfile', () => {
     )
 
     expect(profile).toEqual({ timezone: 'Asia/Tokyo', displayName: 'Evelyn' })
+  })
+
+  // Two first requests can both see no profile. The first one's insert wins; the second one's
+  // guarded DO UPDATE changes nothing, so RETURNING yields no row. The page must then render
+  // the zone that stored, not the zone its own cookie carried.
+  test('returns the stored zone when a first visit loses the creation race', async () => {
+    const rows = [null, { timezone: 'Asia/Shanghai', timezoneSource: 'browser', displayName: 'Eve' }]
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('INSERT INTO profiles')) return null
+                return rows.shift() ?? null
+              },
+              async run() {
+                return { success: true }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'America/New_York'
+    )
+
+    expect(profile).toEqual({ timezone: 'Asia/Shanghai', displayName: 'Eve' })
   })
 
   test('syncs a default-sourced timezone from the browser cookie once', async () => {

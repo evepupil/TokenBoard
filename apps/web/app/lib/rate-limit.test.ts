@@ -212,6 +212,32 @@ describe('D1 rate limiter', () => {
     expect(row).toEqual({ count: 1, resetAt: '2026-06-11T00:01:30.000Z' })
   })
 
+  // `julianday('2040')` is the Julian day number 2040 (roughly 4700 BC) while JS reads it as
+  // 2040-01-01, so a bare-year corruption used to look expired to the SQL guard and future to
+  // the read-only probe. Both sides now agree it is a damaged row and repair it the same way
+  // as any unparseable timestamp: a fresh window.
+  test('repairs a reset timestamp that only SQLite can parse', async () => {
+    const db = createRateLimitDb(tempDirs)
+    const policy: RateLimitPolicy = {
+      id: 'sqlite-parsable',
+      maxRequests: 1,
+      windowSeconds: 60
+    }
+    const subject = { kind: 'ip' as const, value: 'sqlite-parsable' }
+    const now = new Date('2026-06-11T00:00:00.000Z')
+
+    await enforceRateLimit(db, { policy, subject, now })
+    await db
+      .prepare('UPDATE api_rate_limits SET reset_at = ?, count = ? WHERE key LIKE ?')
+      .bind('2040', 1, 'rl:v1:sqlite-parsable:%')
+      .run()
+
+    await expect(assertRateLimitAvailable(db, { policy, subject, now })).resolves.toBeUndefined()
+    await expect(
+      enforceRateLimit(db, { policy, subject, now: new Date('2026-06-11T00:00:10.000Z') })
+    ).resolves.toMatchObject({ remaining: 0, resetAt: '2026-06-11T00:01:10.000Z' })
+  })
+
   test('prunes invalid reset timestamps instead of retaining them forever', async () => {
     const db = createRateLimitDb(tempDirs)
     const policy: RateLimitPolicy = {

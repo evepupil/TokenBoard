@@ -63,6 +63,17 @@ export const readRateLimitPolicies = {
   publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
 
+// A stored `reset_at` has to look like the `toISOString()` values this module writes; anything
+// else is a damaged row and is repaired by starting a fresh window. The shape check is not
+// cosmetic: `julianday('2040')` reads a bare year as the Julian day number 2040 (roughly 4700
+// BC), so a corrupted future-stamped row would otherwise count as long expired and hand out a
+// free reset, while `Date.parse('2040')` reads it as 2040-01-01. The two sides of the limiter
+// (the SQL guard and the read-only probe) share this rule so they cannot disagree on a row.
+const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
+const windowExpiredSql = `api_rate_limits.reset_at IS NULL
+          OR NOT (api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*')
+          OR julianday(api_rate_limits.reset_at) <= julianday(?)`
+
 export async function assertRateLimitAvailable(
   db: D1Database,
   input: {
@@ -86,7 +97,11 @@ export async function assertRateLimitAvailable(
     .first<{ count: number; resetAt: string }>()
   if (existing && Number(existing.count) >= input.policy.maxRequests) {
     const existingResetTimestamp = Date.parse(existing.resetAt)
-    if (Number.isFinite(existingResetTimestamp) && existingResetTimestamp > now.getTime()) {
+    if (
+      resetAtIsoShape.test(existing.resetAt) &&
+      Number.isFinite(existingResetTimestamp) &&
+      existingResetTimestamp > now.getTime()
+    ) {
       throw rateLimitExceeded(existing.resetAt, now, input.policy.windowSeconds)
     }
   }
@@ -113,7 +128,8 @@ export async function enforceRateLimit(
   // accepted request, one read for a rejection. The guard keeps rejections read-only and drops
   // the read from the accepted path; a rejection now pays the refused upsert plus one read,
   // which is what its accurate `Retry-After` costs. The `CASE` windows reset the budget when
-  // the stored window has expired, and repair a stored timestamp that is not parseable.
+  // the stored window has expired, and repair a stored timestamp that is not parseable or not
+  // shaped like the ISO strings written here (see `windowExpiredSql`).
   const row = await db
     .prepare(
       `
@@ -121,18 +137,15 @@ export async function enforceRateLimit(
         VALUES (?, 1, ?, ?)
         ON CONFLICT(key) DO UPDATE SET
           count = CASE
-            WHEN julianday(api_rate_limits.reset_at) IS NULL
-              OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN 1
+            WHEN ${windowExpiredSql} THEN 1
             ELSE api_rate_limits.count + 1
           END,
           reset_at = CASE
-            WHEN julianday(api_rate_limits.reset_at) IS NULL
-              OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN excluded.reset_at
+            WHEN ${windowExpiredSql} THEN excluded.reset_at
             ELSE api_rate_limits.reset_at
           END,
           updated_at = excluded.updated_at
-        WHERE julianday(api_rate_limits.reset_at) IS NULL
-          OR julianday(api_rate_limits.reset_at) <= julianday(?)
+        WHERE ${windowExpiredSql}
           OR api_rate_limits.count < ?
         RETURNING count, reset_at as resetAt
       `

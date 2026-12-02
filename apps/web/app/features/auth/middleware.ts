@@ -131,7 +131,9 @@ export async function verifyUploadToken(
 // until the user picks one by hand. This used to run as an upsert on every request — a D1 write
 // per page load that changed nothing once the row had settled. It now reads the row once and
 // writes only when the profile is missing or a default-sourced zone hears a browser zone for the
-// first time, and it returns the row it found so the page does not re-read the same data.
+// first time, and it returns the row it found so the page does not re-read the same data. The
+// creating write returns the row it stored, so two first requests racing to create the profile
+// both render the zone that actually won instead of their own cookie's.
 export async function ensureProfile(
   db: D1Database,
   user: SessionUser,
@@ -177,7 +179,7 @@ export async function ensureProfile(
     return { timezone: normalizeTimezone(existing.timezone), displayName }
   }
 
-  await db
+  const inserted = await db
     .prepare(
       `
         INSERT INTO profiles (
@@ -198,10 +200,31 @@ export async function ensureProfile(
           updated_at = excluded.updated_at
         WHERE profiles.timezone_source = 'default'
           AND excluded.timezone_source = 'browser'
+        RETURNING timezone, display_name as displayName
       `
     )
     .bind(user.id, profileSlug(user), profileDisplayName(user), timezone, timezoneSource, now, now)
-    .run()
+    .first<{ timezone: string; displayName: string | null }>()
+  if (inserted) {
+    // The row this write actually stored — on a first visit that is this request's zone, and
+    // on a default→browser sync it is the same. Returning it instead of the computed value
+    // keeps the page on the zone that exists in the table.
+    return {
+      timezone: normalizeTimezone(inserted.timezone),
+      displayName: inserted.displayName?.trim() || profileDisplayName(user)
+    }
+  }
+
+  // The conflicting DO UPDATE was skipped: a concurrent request created the profile between
+  // our read and this write, and its zone won. This request's computed zone is not stored, so
+  // the page has to render the one that is.
+  const raced = await readProfileSummary(db, user.id)
+  if (raced) {
+    return {
+      timezone: normalizeTimezone(raced.timezone),
+      displayName: raced.displayName?.trim() || profileDisplayName(user)
+    }
+  }
   return { timezone, displayName: profileDisplayName(user) }
 }
 
