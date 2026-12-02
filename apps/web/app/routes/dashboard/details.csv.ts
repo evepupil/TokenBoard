@@ -1,13 +1,12 @@
 import { createRoute } from 'honox/factory'
-import { requireUser } from '../../features/auth/middleware'
-import { getProfileTimezoneSettings } from '../../features/settings/service'
+import { requireUserWithProfile } from '../../features/auth/middleware'
 import { getUsageDetails } from '../../features/usage/queries'
 import { parseUsageDetailsFilters, usageDetailsToCsv } from '../../features/usage/service'
 
 export const GET = createRoute(async (c) => {
-  const user = await requireUser(c)
-  // The default window is the user's own day, matching the dashboard and the export.
-  const { timezone } = await getProfileTimezoneSettings(c.env.DB, user.id)
+  // The auth boundary already read the profile row; reuse its zone instead of a second lookup.
+  const { user, profile } = await requireUserWithProfile(c)
+  const timezone = profile.timezone
   const filters = parseUsageDetailsFilters(
     {
       source: c.req.query('source'),

@@ -1,7 +1,6 @@
 import { renderToString } from 'hono/jsx/dom/server'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { getOptionalUser } from '../features/auth/middleware'
-import { renderUsageCardSvg } from '../features/public-card/svg'
 import handler from './index'
 
 vi.mock('../features/auth/middleware', () => ({
@@ -14,8 +13,6 @@ vi.mock('../features/public-card/svg', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../features/public-card/svg')>()
   return { renderUsageCardSvg: vi.fn(actual.renderUsageCardSvg) }
 })
-
-const mockedRenderUsageCardSvg = vi.mocked(renderUsageCardSvg)
 
 const mockedGetOptionalUser = vi.mocked(getOptionalUser)
 
@@ -45,19 +42,32 @@ describe('home route', () => {
 
   // The specimens render from a fixed input and the page is no-store, so building them per
   // request wasted CPU; building them at module scope would charge every isolate's startup.
-  // They are built on the first landing render and reused, not rebuilt per request.
+  // They are built on the first landing render and reused, not rebuilt per request. The fresh
+  // module graph makes the counterfactual real: an eager module-scope build would show three
+  // renders before the first request, and a per-request build would show six after the second.
   test('builds the specimen cards once and reuses them', async () => {
-    mockedGetOptionalUser.mockResolvedValue(null)
+    vi.resetModules()
+    // The svg module mock is shared across module graphs, so its counter must be cleared before
+    // the fresh route module is imported — otherwise an eager build at import time would be
+    // indistinguishable from a build during the first render.
+    const freshSvg = await import('../features/public-card/svg')
+    const renderSpy = vi.mocked(freshSvg.renderUsageCardSvg)
+    renderSpy.mockClear()
 
-    const response = (await handler[0](homeContext() as never, async () => undefined)) as Response
-    const callsAfterFirstRender = mockedRenderUsageCardSvg.mock.calls.length
-    expect(callsAfterFirstRender).toBe(3)
+    const freshHandler = (await import('./index')).default
+    const freshAuth = await import('../features/auth/middleware')
+    vi.mocked(freshAuth.getOptionalUser).mockResolvedValue(null)
+
+    expect(renderSpy).not.toHaveBeenCalled()
+
+    const response = (await freshHandler[0](homeContext() as never, async () => undefined)) as Response
+    expect(renderSpy).toHaveBeenCalledTimes(3)
 
     const html = await response.text()
     expect(html).toContain('data:image/svg+xml')
 
-    await handler[0](homeContext() as never, async () => undefined)
-    expect(mockedRenderUsageCardSvg.mock.calls.length).toBe(callsAfterFirstRender)
+    await freshHandler[0](homeContext() as never, async () => undefined)
+    expect(renderSpy).toHaveBeenCalledTimes(3)
   })
 
   test('keeps hero copy wrapped inside narrow mobile viewports', async () => {

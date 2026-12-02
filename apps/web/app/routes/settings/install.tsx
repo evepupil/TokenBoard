@@ -1,6 +1,6 @@
 import { createRoute } from 'honox/factory'
 import { AppNav } from '../../components/app-nav'
-import { requireUser } from '../../features/auth/middleware'
+import { requireUser, requireUserWithProfile } from '../../features/auth/middleware'
 import { InstallCommand } from '../../features/device/components/install-command'
 import { D1DevicePairingRepository } from '../../features/device/repository'
 import { createPairingCode, createPairingCodeDeps } from '../../features/device/service'
@@ -12,12 +12,13 @@ import { enforceRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 import { normalizeTimezone, parseTimezone } from '../../lib/timezone'
 
 export const GET = createRoute(async (c) => {
-  const user = await requireUser(c)
+  // The install snippet prints the collector's timezone; the auth boundary already loaded the
+  // profile row that holds it.
+  const { user, profile } = await requireUserWithProfile(c)
   const publicOrigin = getCanonicalPublicOrigin({
     configuredOrigin: c.env.BETTER_AUTH_URL,
     requestOrigin: new URL(c.req.url).origin
   })
-  const profile = await getProfileTimezoneSettings(c.env.DB, user.id)
   return c.render(
     <main class="min-h-screen bg-[var(--app-bg)] px-4 py-4 text-[var(--app-text)] sm:px-8 sm:py-6">
       <title>连接 TokenBoard</title>

@@ -11,6 +11,7 @@ afterEach(() => {
 
 function installCache() {
   const entries = new Map<string, string>()
+  const cacheControls = new Map<string, string>()
   globalThis.caches = {
     default: {
       async match(request: Request) {
@@ -19,10 +20,11 @@ function installCache() {
       },
       async put(request: Request, response: Response) {
         entries.set(request.url, await response.text())
+        cacheControls.set(request.url, response.headers.get('cache-control') ?? '')
       }
     }
   } as unknown as CacheStorage
-  return entries
+  return { entries, cacheControls }
 }
 
 function countingDb(rows: unknown[] = []) {
@@ -63,7 +65,7 @@ const now = new Date('2026-05-01T10:00:00.000Z')
 
 describe('leaderboard worker cache', () => {
   test('reuses the stored board for a repeated request', async () => {
-    const entries = installCache()
+    const { entries, cacheControls } = installCache()
     const { db, queries } = countingDb()
     const first = await getLeaderboard(db, { period: 'daily', metric: 'tokens' }, now, {}, 'Asia/Shanghai')
     const second = await getLeaderboard(db, { period: 'daily', metric: 'tokens' }, now, {}, 'Asia/Shanghai')
@@ -71,6 +73,9 @@ describe('leaderboard worker cache', () => {
     expect(queries()).toBe(1)
     expect(entries.size).toBe(1)
     expect(second).toEqual(first)
+    // The lifetime is the freshness/privacy window for the whole branch: without it a board
+    // could serve revoke-then-visible transitions for far longer, or never be reused at all.
+    expect([...cacheControls.values()]).toEqual(['public, max-age=30'])
   })
 
   test('returns the cached board with every field intact', async () => {
@@ -89,7 +94,7 @@ describe('leaderboard worker cache', () => {
   })
 
   test("keeps one viewer's highlight out of another viewer's board", async () => {
-    const entries = installCache()
+    const { entries } = installCache()
     const { db, queries } = countingDb()
 
     await getLeaderboard(db, { viewerUserId: 'user_a' }, now, {}, 'Asia/Shanghai')

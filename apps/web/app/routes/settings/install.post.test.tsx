@@ -8,7 +8,8 @@ import { enforceRateLimit } from '../../lib/rate-limit'
 import { POST } from './install'
 
 vi.mock('../../features/auth/middleware', () => ({
-  requireUser: vi.fn()
+  requireUser: vi.fn(),
+  requireUserWithProfile: vi.fn()
 }))
 
 // The settings form mints the same one-time pairing code as POST /api/v1/device/pairing-codes,

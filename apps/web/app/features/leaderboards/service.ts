@@ -113,6 +113,11 @@ export async function getLeaderboard(
  * same query. The Worker cache keeps one copy per (window, viewer) for a short window: the
  * board stays live within that window, and the entries are the same object the database path
  * returns, so a cached answer is indistinguishable from a fresh one except for its age.
+ *
+ * That age is also the privacy window: this is the one public surface whose cached copy is not
+ * re-checked per request, so a user who goes private keeps appearing for at most the TTL.
+ * Thirty seconds bounds it to what a page load can expose anyway; checking visibility per hit
+ * would put the D1 read the cache exists to remove back on every hit.
  */
 const leaderboardCacheTtlSeconds = 30
 

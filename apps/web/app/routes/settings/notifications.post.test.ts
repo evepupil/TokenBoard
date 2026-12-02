@@ -14,7 +14,8 @@ import { enforceRateLimit } from '../../lib/rate-limit'
 import { POST, notificationFormErrorMessage } from './notifications'
 
 vi.mock('../../features/auth/middleware', () => ({
-  requireUser: vi.fn()
+  requireUser: vi.fn(),
+  requireUserWithProfile: vi.fn()
 }))
 
 // The form's `test` action sends an outbound webhook request and every action writes D1 rows,
