@@ -1,6 +1,7 @@
 import { listLeaderboard, type LeaderboardEntry, type LeaderboardQuery } from './queries'
 import { leaderboardMetricSchema, leaderboardPeriodSchema } from './schema'
 import { usageSummaryStrictMode } from '../usage/deduped-daily-usage'
+import { sha256Hex } from '../../lib/crypto'
 import { localIsoDate, timezoneOffsetLabel } from '../../lib/time'
 import { defaultTimezone } from '../../lib/timezone'
 import type { Bindings } from '../../lib/db'
@@ -61,6 +62,20 @@ export async function getLeaderboard(
   const today = localIsoDate(now, timezone)
   const range =
     period === 'monthly' ? currentMonthRange(today) : { startDate: today, endDateExclusive: addUtcDaysIso(today, 1) }
+  const summaryStrict = usageSummaryStrictMode(env)
+  const viewerUserId = options.viewerUserId ?? null
+  const cache = leaderboardCache()
+  const cacheRequest = cache
+    ? await leaderboardCacheRequest({ period, metric, timezone, rangeDate: today, summaryStrict, viewerUserId })
+    : null
+  if (cache && cacheRequest) {
+    try {
+      const cached = await cache.match(cacheRequest)
+      if (cached) return (await cached.json()) as LeaderboardView
+    } catch {
+      // A cache fault falls through to the database; the board must still render.
+    }
+  }
 
   const entries = await listLeaderboard(db, {
     period,
@@ -68,11 +83,11 @@ export async function getLeaderboard(
     startDate: range.startDate,
     endDateExclusive: range.endDateExclusive,
     limit: leaderboardRowLimit,
-    summaryStrict: usageSummaryStrictMode(env),
-    viewerUserId: options.viewerUserId ?? null
+    summaryStrict,
+    viewerUserId
   })
 
-  return {
+  const view = {
     entries,
     period,
     metric,
@@ -81,6 +96,61 @@ export async function getLeaderboard(
     timezoneLabel: timezoneOffsetLabel(timezone, now),
     limit: leaderboardRowLimit
   } satisfies LeaderboardView
+
+  if (cache && cacheRequest) {
+    try {
+      await cache.put(cacheRequest, leaderboardCacheResponse(view))
+    } catch {
+      // Storing is best effort; the rendered board above is already the answer.
+    }
+  }
+  return view
+}
+
+/**
+ * A shared board only moves when someone uploads, yet the pages that render it are `no-store`
+ * and recompute the whole aggregate per request — every visitor and every tab click pays the
+ * same query. The Worker cache keeps one copy per (window, viewer) for a short window: the
+ * board stays live within that window, and the entries are the same object the database path
+ * returns, so a cached answer is indistinguishable from a fresh one except for its age.
+ */
+const leaderboardCacheTtlSeconds = 30
+
+async function leaderboardCacheRequest(input: {
+  period: LeaderboardQuery['period']
+  metric: LeaderboardQuery['metric']
+  timezone: string
+  rangeDate: string
+  summaryStrict: boolean
+  viewerUserId: string | null
+}) {
+  const url = new URL('https://cache.tokenboard.internal/leaderboard')
+  url.searchParams.set('period', input.period)
+  url.searchParams.set('metric', input.metric)
+  url.searchParams.set('timezone', input.timezone)
+  // The ranked window is derived from this date, so crossing midnight has to miss the entry
+  // instead of serving yesterday's board until the TTL runs out.
+  url.searchParams.set('date', input.rangeDate)
+  url.searchParams.set('strict', input.summaryStrict ? '1' : '0')
+  // The viewer highlight is the only per-viewer field; hashing keeps the id out of the key.
+  if (input.viewerUserId) {
+    url.searchParams.set('viewer', (await sha256Hex(input.viewerUserId)).slice(0, 32))
+  }
+  return new Request(url.toString())
+}
+
+function leaderboardCacheResponse(view: LeaderboardView) {
+  return new Response(JSON.stringify(view), {
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': `public, max-age=${leaderboardCacheTtlSeconds}`
+    }
+  })
+}
+
+function leaderboardCache() {
+  const workerCaches = typeof caches === 'undefined' ? null : (caches as unknown as { default?: Cache })
+  return workerCaches?.default ?? null
 }
 
 // Plain calendar arithmetic on the viewer's local date string, so the month boundaries are the
