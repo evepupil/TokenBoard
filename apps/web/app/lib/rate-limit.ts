@@ -55,11 +55,11 @@ export const readRateLimitPolicies = {
   // Without a ceiling anyone can turn random ids into unbounded reads, the same hazard the
   // public card and pricing endpoints are capped for.
   publicReportRead: { id: 'public-report-read', maxRequests: 120, windowSeconds: 60 },
-  // The leaderboard page and the fragment that swaps in its panel are both public and both
-  // `no-store`, and each renders by aggregating the whole summary table for the ranked window.
-  // Nothing is cached between requests, so an anonymous visitor can drive that aggregate at
-  // will; the board is the heaviest read on the site, so it gets the same ceiling as the other
-  // anonymous read paths.
+  // The leaderboard page and the fragment that swaps in its panel are both public. A miss
+  // renders by aggregating the whole summary table for the ranked window — the heaviest read
+  // on the site — and the 30-second cache hit cannot be decided until the viewer's session is
+  // read (the viewer id is part of the key). The ceiling charges every request, hit or miss,
+  // so an anonymous visitor cannot drive either path unbounded.
   publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
 
@@ -68,14 +68,17 @@ export const readRateLimitPolicies = {
 // `julianday('2040')` reads a bare year as the Julian day number 2040 (roughly 4700 BC), so a
 // corrupted future-stamped row would otherwise count as long expired and hand out a free
 // reset, while `Date.parse('2040')` reads it as 2040-01-01. The shape is matched exactly — the
-// milliseconds and `Z` included — because SQLite's parser tolerates trailing whitespace and
-// garbage while `Date.parse` rejects them, and the two sides must not disagree about the same
-// stored value. A value that passes the shape but fails `julianday`'s calendar validation
-// (month 13, minute 60) yields a NULL comparison, which would skip the guarded update and lock
-// the key out until the daily prune — so NULL is its own repair branch, as it was before the
-// shape check.
+// milliseconds and `Z` included — because SQLite's parser tolerates trailing whitespace while
+// `Date.parse` rejects it, and a future value carrying that whitespace must not be a live
+// window to one side and a damaged row to the other. Values SQLite cannot parse at all
+// (trailing garbage, month 13, minute 60) yield a NULL comparison, which would skip the
+// guarded update and lock the key out until the daily prune — so NULL is its own repair
+// branch, as it was before the shape check.
 const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
-const windowExpiredSql = `api_rate_limits.reset_at IS NULL
+// Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
+// `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
+// treating a corrupted future-stamped value as a live window.
+export const windowExpiredSql = `api_rate_limits.reset_at IS NULL
           OR NOT (api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z')
           OR julianday(api_rate_limits.reset_at) IS NULL
           OR julianday(api_rate_limits.reset_at) <= julianday(?)`
