@@ -236,7 +236,12 @@ describe('D1 rate limiter', () => {
     '2099-01-01T24:00:00.000Z',
     '2099-01-01T24:00:01.000Z',
     '2099-01-01T00:00:00.000Z\u0000',
-    '2099-01-01T00:00:00.000Z\u0000garbage'
+    '2099-01-01T00:00:00.000Z\u0000garbage',
+    // Day 1–31 in a month that does not have it: both parsers normalize these to a nearby
+    // date, so the shape passes and only the canonical round-trip check catches them.
+    '2099-02-30T00:00:00.000Z',
+    '2099-04-31T00:00:00.000Z',
+    '2100-02-29T00:00:00.000Z'
   ])('repairs a damaged reset timestamp %j', async (stored) => {
     const db = createRateLimitDb(tempDirs)
     const policy: RateLimitPolicy = {
@@ -259,33 +264,37 @@ describe('D1 rate limiter', () => {
     ).resolves.toMatchObject({ remaining: 0, resetAt: '2026-06-11T00:01:10.000Z' })
   })
 
-  // The 20–23 hour branch of the shape cannot be exercised by rows this module writes at the
-  // test's fixed clock (their windows end at 00:01), so it is pinned with a stored live window
-  // directly: a looser shape — either the regular expression losing `2[0-3]` or the GLOB losing
-  // its second pattern — would repair this row instead of enforcing it, and the window would
-  // hand out a fresh budget.
-  test('keeps a live window that ends in the evening hours', async () => {
-    const db = createRateLimitDb(tempDirs)
-    const policy: RateLimitPolicy = {
-      id: 'evening-window',
-      maxRequests: 1,
-      windowSeconds: 60
-    }
-    const subject = { kind: 'ip' as const, value: 'evening-window' }
-    const now = new Date('2026-06-11T00:00:00.000Z')
-    await enforceRateLimit(db, { policy, subject, now })
-    await db
-      .prepare('UPDATE api_rate_limits SET reset_at = ? WHERE key LIKE ?')
-      .bind('2026-06-11T20:00:00.000Z', 'rl:v1:evening-window:%')
-      .run()
+  // The mid-range branches of the shape cannot be exercised by rows this module writes at the
+  // test's fixed clock (their windows end at 00:01), so they are pinned with stored live
+  // windows directly, one per boundary: hour tens and ones on both sides of the split between
+  // the two GLOB patterns, and the tens/ones digits of minutes and seconds. A looser shape —
+  // either the regular expression or one of the GLOB patterns drifting — would repair these
+  // rows instead of enforcing them and hand out a fresh budget.
+  test.each(['2026-06-11T10:05:05.999Z', '2026-06-11T19:59:59.999Z', '2026-06-11T23:00:00.000Z'])(
+    'keeps a live window stored as %s',
+    async (stored) => {
+      const db = createRateLimitDb(tempDirs)
+      const policy: RateLimitPolicy = {
+        id: 'live-window',
+        maxRequests: 1,
+        windowSeconds: 60
+      }
+      const subject = { kind: 'ip' as const, value: 'live-window' }
+      const now = new Date('2026-06-11T00:00:00.000Z')
+      await enforceRateLimit(db, { policy, subject, now })
+      await db
+        .prepare('UPDATE api_rate_limits SET reset_at = ? WHERE key LIKE ?')
+        .bind(stored, 'rl:v1:live-window:%')
+        .run()
 
-    await expect(assertRateLimitAvailable(db, { policy, subject, now })).rejects.toMatchObject({
-      code: 'RATE_LIMITED'
-    })
-    await expect(enforceRateLimit(db, { policy, subject, now })).rejects.toMatchObject({
-      code: 'RATE_LIMITED'
-    })
-  })
+      await expect(assertRateLimitAvailable(db, { policy, subject, now })).rejects.toMatchObject({
+        code: 'RATE_LIMITED'
+      })
+      await expect(enforceRateLimit(db, { policy, subject, now })).rejects.toMatchObject({
+        code: 'RATE_LIMITED'
+      })
+    }
+  )
 
   // TEXT affinity keeps every value this module writes text, so a BLOB holding the same ISO
   // bytes is damaged. SQLite itself would still GLOB and julianday it as a live window while

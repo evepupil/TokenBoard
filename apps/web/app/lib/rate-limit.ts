@@ -73,14 +73,17 @@ export const readRateLimitPolicies = {
 // window to one side and a damaged row to the other. The clock fields are bounded to the
 // ranges `toISOString()` emits because SQLite normalizes hour 24 into the next day: a
 // corrupted `T24:00:01` would parse as a live future instant and lock the key out, while V8
-// rejects it. Values that are digit-shaped but calendar-invalid (month 13, day 32, month or
-// day 00) yield a NULL comparison, which would skip the guarded update and lock the key out
-// until the daily prune — so NULL is its own repair branch, as it was before the shape check;
-// trailing garbage and out-of-range clock fields miss the GLOB instead and are repaired by the
-// shape branch. SQLite's text functions stop at an embedded NUL byte, so a value like
-// `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window; every
-// `toISOString()` value is exactly 24 ASCII bytes, so the byte length is checked through a
-// BLOB cast (a TEXT `length()` truncates at the NUL too). Finally, the value must be stored
+// rejects it. Values that are digit-shaped but calendar-invalid split in two: month 13, day 32
+// and month or day 00 yield a NULL comparison, which would skip the guarded update and lock
+// the key out until the daily prune — so NULL is its own repair branch, as it was before the
+// shape check; days that exist in the digit range but not in their month (`Feb 30`, `Apr 31`)
+// are normalized to a nearby date by both parsers instead, so both sides would agree the row is
+// a live window if the value were never echoed back — the canonical round-trip comparison
+// catches those. Trailing garbage and out-of-range clock fields miss the GLOB instead and are
+// repaired by the shape branch. SQLite's text functions stop at an embedded NUL byte, so a
+// value like `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window;
+// every `toISOString()` value is exactly 24 ASCII bytes, so the byte length is checked through
+// a BLOB cast (a TEXT `length()` truncates at the NUL too). Finally, the value must be stored
 // with TEXT storage class — every writer relies on the column's TEXT affinity — because
 // SQLite would still treat a BLOB of ISO bytes as a live window while the probe receives raw
 // bytes.
@@ -97,6 +100,7 @@ export const windowExpiredSql = `api_rate_limits.reset_at IS NULL
             api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[01][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
             OR api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T2[0-3]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
           )
+          OR strftime('%Y-%m-%dT%H:%M:%fZ', api_rate_limits.reset_at) <> api_rate_limits.reset_at
           OR julianday(api_rate_limits.reset_at) IS NULL
           OR julianday(api_rate_limits.reset_at) <= julianday(?)`
 
@@ -126,7 +130,10 @@ export async function assertRateLimitAvailable(
     if (
       resetAtIsoShape.test(existing.resetAt) &&
       Number.isFinite(existingResetTimestamp) &&
-      existingResetTimestamp > now.getTime()
+      existingResetTimestamp > now.getTime() &&
+      // A value that parses but does not round-trip (`Feb 30`, `Apr 31`, …) is normalized to a
+      // nearby instant by both parsers; only the canonical echo is a window this module wrote.
+      new Date(existingResetTimestamp).toISOString() === existing.resetAt
     ) {
       throw rateLimitExceeded(existing.resetAt, now, input.policy.windowSeconds)
     }
