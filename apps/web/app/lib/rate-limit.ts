@@ -70,16 +70,23 @@ export const readRateLimitPolicies = {
 // reset, while `Date.parse('2040')` reads it as 2040-01-01. The shape is matched exactly — the
 // milliseconds and `Z` included — because SQLite's parser tolerates trailing whitespace while
 // `Date.parse` rejects it, and a future value carrying that whitespace must not be a live
-// window to one side and a damaged row to the other. Values SQLite cannot parse at all
-// (trailing garbage, month 13, minute 60) yield a NULL comparison, which would skip the
-// guarded update and lock the key out until the daily prune — so NULL is its own repair
-// branch, as it was before the shape check.
-const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+// window to one side and a damaged row to the other. The clock fields are bounded to the
+// ranges `toISOString()` emits because SQLite normalizes hour 24 into the next day: a
+// corrupted `T24:00:01` would parse as a live future instant and lock the key out, while V8
+// rejects it. Values SQLite cannot parse at all (trailing garbage, month 13, minute 60) yield
+// a NULL comparison, which would skip the guarded update and lock the key out until the daily
+// prune — so NULL is its own repair branch, as it was before the shape check.
+const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/
 // Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
 // `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
-// treating a corrupted future-stamped value as a live window.
+// treating a corrupted future-stamped value as a live window. The GLOB is the same shape as
+// `resetAtIsoShape`; GLOB has no alternation, so the 00–23 hour range is spelled as two
+// patterns.
 export const windowExpiredSql = `api_rate_limits.reset_at IS NULL
-          OR NOT (api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z')
+          OR NOT (
+            api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[01][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
+            OR api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T2[0-3]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
+          )
           OR julianday(api_rate_limits.reset_at) IS NULL
           OR julianday(api_rate_limits.reset_at) <= julianday(?)`
 

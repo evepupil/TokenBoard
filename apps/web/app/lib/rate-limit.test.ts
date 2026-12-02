@@ -218,9 +218,11 @@ describe('D1 rate limiter', () => {
   // start a fresh one. The inputs cover each way a value can miss: SQLite-only parsing
   // (`2040`), a SQLite-readable date that is not the format (`2040-01-01`), invalid calendar
   // fields (`julianday` NULL), trailing whitespace/garbage that only SQLite tolerates, a
-  // space-separated timestamp JavaScript would read in the local zone, and future values in a
+  // space-separated timestamp JavaScript would read in the local zone, future values in a
   // near-miss shape — the case where a looser shape check would let the probe reject a request
-  // the SQL guard repairs.
+  // the SQL guard repairs — and hour-24 values SQLite folds into the next day while V8 rejects
+  // them (`24:00:01`), or accepts them (`24:00:00`) where both sides must still agree they are
+  // outside the shape this module writes.
   test.each([
     '2040',
     '2040-01-01',
@@ -229,7 +231,9 @@ describe('D1 rate limiter', () => {
     '2026-13-45T00:00:00.000Z',
     '2026-06-11T00:00:00.000Z ',
     '2026-06-11T00:00:00.000Zgarbage',
-    '2026-06-11 00:00:00'
+    '2026-06-11 00:00:00',
+    '2099-01-01T24:00:00.000Z',
+    '2099-01-01T24:00:01.000Z'
   ])('repairs a damaged reset timestamp %s', async (stored) => {
     const db = createRateLimitDb(tempDirs)
     const policy: RateLimitPolicy = {
