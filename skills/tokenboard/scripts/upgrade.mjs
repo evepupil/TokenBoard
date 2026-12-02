@@ -177,6 +177,10 @@ export function runUpgrade(options = {}) {
   try {
     assertStateDirNotSymlink(lockDir)
     mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+    // Recheck after the mkdir, the way sync.mjs's guard does: a link planted between the
+    // check and the mkdir would make the mkdir follow it, and this second pass is what
+    // refuses that directory before the lock is opened in it.
+    assertStateDirNotSymlink(lockDir)
   } catch (error) {
     if (error?.code === 'ENOTDIR') {
       throw new Error(`TokenBoard state directory is not a directory: ${lockDir}`)

@@ -663,6 +663,7 @@ export async function installClientBinary({
   tag,
   baseUrl = defaultReleaseBaseUrl,
   configDir,
+  env = process.env,
   platform = process.platform,
   arch = process.arch,
   fetcher = fetch,
@@ -681,17 +682,22 @@ export async function installClientBinary({
   // Go's `self-update` takes this lock in state.ResolveDir, which prefers
   // TOKENBOARD_STATE_DIR over TOKENBOARD_CONFIG_DIR. Use the same resolution
   // here or the two paths lock different files when an operator overrides the
-  // state directory, reintroducing the staged-file race.
+  // state directory, reintroducing the staged-file race. The environment is an
+  // explicit parameter so an in-process caller (and the tests) can point at an
+  // override without mutating process.env.
   const lockDir = resolveStateDir({
-    TOKENBOARD_STATE_DIR: process.env.TOKENBOARD_STATE_DIR ?? '',
+    TOKENBOARD_STATE_DIR: env.TOKENBOARD_STATE_DIR ?? '',
     TOKENBOARD_CONFIG_DIR: configDir
   })
   const lockPath = join(lockDir, selfUpdateLockFileName)
   const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
   // This bootstrap writes the same lock before any sync guard runs; refuse a
-  // symlinked state directory itself, as Go's state.EnsurePrivateDir does.
+  // symlinked state directory itself, as Go's state.EnsurePrivateDir does. The
+  // check repeats after the mkdir (as sync.mjs does) so a link planted before
+  // the mkdir is caught before the lock is opened in it.
   assertStateDirNotSymlink(lockDir)
   mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+  assertStateDirNotSymlink(lockDir)
   const lock = acquireLock(lockPath, lockRuntime)
   if (!lock) {
     throw new Error(

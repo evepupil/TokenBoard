@@ -1645,13 +1645,12 @@ test('installClientBinary refuses a symlinked state directory before taking the 
   mkdirSync(real, { recursive: true })
   const link = join(root, 'link')
   symlinkSync(real, link)
-  const previousStateDir = process.env.TOKENBOARD_STATE_DIR
-  process.env.TOKENBOARD_STATE_DIR = `${link}/`
   try {
     await assert.rejects(
       installClientBinary({
         baseUrl: 'http://127.0.0.1:1',
         configDir: link,
+        env: { TOKENBOARD_STATE_DIR: `${link}/` },
         platform: 'darwin',
         arch: 'x64',
         log: () => {}
@@ -1660,8 +1659,6 @@ test('installClientBinary refuses a symlinked state directory before taking the 
     )
     assert.deepEqual(readdirSync(real), [], 'no lock file may be written through the link')
   } finally {
-    if (previousStateDir === undefined) delete process.env.TOKENBOARD_STATE_DIR
-    else process.env.TOKENBOARD_STATE_DIR = previousStateDir
     rmSync(root, { recursive: true, force: true })
   }
 })
