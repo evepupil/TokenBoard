@@ -73,9 +73,17 @@ export const readRateLimitPolicies = {
 // window to one side and a damaged row to the other. The clock fields are bounded to the
 // ranges `toISOString()` emits because SQLite normalizes hour 24 into the next day: a
 // corrupted `T24:00:01` would parse as a live future instant and lock the key out, while V8
-// rejects it. Values SQLite cannot parse at all (trailing garbage, month 13, minute 60) yield
-// a NULL comparison, which would skip the guarded update and lock the key out until the daily
-// prune — so NULL is its own repair branch, as it was before the shape check.
+// rejects it. Values that are digit-shaped but calendar-invalid (month 13, day 32, month or
+// day 00) yield a NULL comparison, which would skip the guarded update and lock the key out
+// until the daily prune — so NULL is its own repair branch, as it was before the shape check;
+// trailing garbage and out-of-range clock fields miss the GLOB instead and are repaired by the
+// shape branch. SQLite's text functions stop at an embedded NUL byte, so a value like
+// `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window; every
+// `toISOString()` value is exactly 24 ASCII bytes, so the byte length is checked through a
+// BLOB cast (a TEXT `length()` truncates at the NUL too). Finally, the value must be stored
+// with TEXT storage class — every writer relies on the column's TEXT affinity — because
+// SQLite would still treat a BLOB of ISO bytes as a live window while the probe receives raw
+// bytes.
 const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/
 // Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
 // `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
@@ -83,6 +91,8 @@ const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\
 // `resetAtIsoShape`; GLOB has no alternation, so the 00–23 hour range is spelled as two
 // patterns.
 export const windowExpiredSql = `api_rate_limits.reset_at IS NULL
+          OR typeof(api_rate_limits.reset_at) <> 'text'
+          OR length(CAST(api_rate_limits.reset_at AS BLOB)) <> 24
           OR NOT (
             api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[01][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
             OR api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T2[0-3]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'

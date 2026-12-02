@@ -220,9 +220,10 @@ describe('D1 rate limiter', () => {
   // fields (`julianday` NULL), trailing whitespace/garbage that only SQLite tolerates, a
   // space-separated timestamp JavaScript would read in the local zone, future values in a
   // near-miss shape — the case where a looser shape check would let the probe reject a request
-  // the SQL guard repairs — and hour-24 values SQLite folds into the next day while V8 rejects
+  // the SQL guard repairs — hour-24 values SQLite folds into the next day while V8 rejects
   // them (`24:00:01`), or accepts them (`24:00:00`) where both sides must still agree they are
-  // outside the shape this module writes.
+  // outside the shape this module writes, and NUL-bearing values that SQLite's text functions
+  // truncate (making the prefix look live) while V8 sees the whole string.
   test.each([
     '2040',
     '2040-01-01',
@@ -233,8 +234,10 @@ describe('D1 rate limiter', () => {
     '2026-06-11T00:00:00.000Zgarbage',
     '2026-06-11 00:00:00',
     '2099-01-01T24:00:00.000Z',
-    '2099-01-01T24:00:01.000Z'
-  ])('repairs a damaged reset timestamp %s', async (stored) => {
+    '2099-01-01T24:00:01.000Z',
+    '2099-01-01T00:00:00.000Z\u0000',
+    '2099-01-01T00:00:00.000Z\u0000garbage'
+  ])('repairs a damaged reset timestamp %j', async (stored) => {
     const db = createRateLimitDb(tempDirs)
     const policy: RateLimitPolicy = {
       id: 'damaged-reset',
@@ -254,6 +257,60 @@ describe('D1 rate limiter', () => {
     await expect(
       enforceRateLimit(db, { policy, subject, now: new Date('2026-06-11T00:00:10.000Z') })
     ).resolves.toMatchObject({ remaining: 0, resetAt: '2026-06-11T00:01:10.000Z' })
+  })
+
+  // The 20–23 hour branch of the shape cannot be exercised by rows this module writes at the
+  // test's fixed clock (their windows end at 00:01), so it is pinned with a stored live window
+  // directly: a looser shape — either the regular expression losing `2[0-3]` or the GLOB losing
+  // its second pattern — would repair this row instead of enforcing it, and the window would
+  // hand out a fresh budget.
+  test('keeps a live window that ends in the evening hours', async () => {
+    const db = createRateLimitDb(tempDirs)
+    const policy: RateLimitPolicy = {
+      id: 'evening-window',
+      maxRequests: 1,
+      windowSeconds: 60
+    }
+    const subject = { kind: 'ip' as const, value: 'evening-window' }
+    const now = new Date('2026-06-11T00:00:00.000Z')
+    await enforceRateLimit(db, { policy, subject, now })
+    await db
+      .prepare('UPDATE api_rate_limits SET reset_at = ? WHERE key LIKE ?')
+      .bind('2026-06-11T20:00:00.000Z', 'rl:v1:evening-window:%')
+      .run()
+
+    await expect(assertRateLimitAvailable(db, { policy, subject, now })).rejects.toMatchObject({
+      code: 'RATE_LIMITED'
+    })
+    await expect(enforceRateLimit(db, { policy, subject, now })).rejects.toMatchObject({
+      code: 'RATE_LIMITED'
+    })
+  })
+
+  // TEXT affinity keeps every value this module writes text, so a BLOB holding the same ISO
+  // bytes is damaged. SQLite itself would still GLOB and julianday it as a live window while
+  // the probe receives raw bytes and treats the row as damaged — repairing keeps the two
+  // consumers in agreement.
+  test('repairs a reset timestamp stored with a BLOB storage class', async () => {
+    const db = createRateLimitDb(tempDirs)
+    const policy: RateLimitPolicy = {
+      id: 'blob-reset',
+      maxRequests: 1,
+      windowSeconds: 60
+    }
+    const subject = { kind: 'ip' as const, value: 'blob-reset' }
+    const now = new Date('2026-06-11T00:00:00.000Z')
+    await enforceRateLimit(db, { policy, subject, now })
+    await db
+      .prepare('UPDATE api_rate_limits SET reset_at = ?, count = ? WHERE key LIKE ?')
+      .bind(new TextEncoder().encode('2099-01-01T00:00:00.000Z'), 1, 'rl:v1:blob-reset:%')
+      .run()
+
+    await expect(assertRateLimitAvailable(db, { policy, subject, now })).resolves.toBeUndefined()
+    await expect(enforceRateLimit(db, { policy, subject, now })).resolves.toMatchObject({
+      remaining: 0,
+      resetAt: '2026-06-11T00:01:00.000Z'
+    })
   })
 
   test('prunes invalid reset timestamps instead of retaining them forever', async () => {
