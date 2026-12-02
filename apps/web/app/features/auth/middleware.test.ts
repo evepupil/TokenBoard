@@ -109,6 +109,9 @@ describe('requireUser', () => {
               bind(...values: unknown[]) {
                 bindings.push(values)
                 return {
+                  async first() {
+                    return null
+                  },
                   async run() {
                     return { success: true }
                   }
@@ -128,7 +131,7 @@ describe('requireUser', () => {
       header() {}
     } as never)
 
-    expect(bindings[0][3]).toBe('Asia/Shanghai')
+    expect(bindings.at(-1)?.[3]).toBe('Asia/Shanghai')
   })
 })
 
@@ -217,19 +220,22 @@ describe('verifyUploadToken', () => {
 })
 
 describe('ensureProfile', () => {
-  test('creates new profiles as private by default', async () => {
+  function profileDb(existing: { timezone: string; timezoneSource: string; displayName: string | null } | null) {
+    const statements: string[] = []
     const bindings: unknown[][] = []
+    let writes = 0
     const db = {
       prepare(sql: string) {
-        expect(sql).toContain('INSERT INTO profiles')
-        expect(sql).toContain('VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)')
-        expect(sql).toContain("WHERE profiles.timezone_source = 'default'")
-        expect(sql).toContain("excluded.timezone_source = 'browser'")
+        statements.push(sql)
         return {
           bind(...values: unknown[]) {
             bindings.push(values)
             return {
+              async first() {
+                return existing
+              },
               async run() {
+                writes += 1
                 return { success: true }
               }
             }
@@ -237,6 +243,11 @@ describe('ensureProfile', () => {
         }
       }
     } as unknown as D1Database
+    return { db, statements, bindings, writes: () => writes }
+  }
+
+  test('creates new profiles as private by default', async () => {
+    const { db, statements, bindings } = profileDb(null)
 
     await ensureProfile(db, {
       id: 'USER123456789',
@@ -245,7 +256,11 @@ describe('ensureProfile', () => {
       image: null
     })
 
-    expect(bindings[0]).toEqual([
+    const insert = statements.find((sql) => sql.includes('INSERT INTO profiles'))
+    expect(insert).toContain('VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)')
+    expect(insert).toContain("WHERE profiles.timezone_source = 'default'")
+    expect(insert).toContain("excluded.timezone_source = 'browser'")
+    expect(bindings.at(-1)).toEqual([
       'USER123456789',
       'eve-user1234',
       'Eve',
@@ -257,21 +272,7 @@ describe('ensureProfile', () => {
   })
 
   test('uses a valid browser timezone when creating a profile', async () => {
-    const bindings: unknown[][] = []
-    const db = {
-      prepare() {
-        return {
-          bind(...values: unknown[]) {
-            bindings.push(values)
-            return {
-              async run() {
-                return { success: true }
-              }
-            }
-          }
-        }
-      }
-    } as unknown as D1Database
+    const { db, bindings } = profileDb(null)
 
     await ensureProfile(
       db,
@@ -284,7 +285,7 @@ describe('ensureProfile', () => {
       'Asia/Shanghai'
     )
 
-    expect(bindings[0]).toEqual([
+    expect(bindings.at(-1)).toEqual([
       'USER123456789',
       'eve-user1234',
       'Eve',
@@ -300,21 +301,7 @@ describe('ensureProfile', () => {
   // profile JSON and SVG card serve verbatim the moment the profile is made public — a leak
   // the user never chose. The email's local part is the same fallback the slug already uses.
   test('falls back to the email local part, never the full address, for the display name', async () => {
-    const bindings: unknown[][] = []
-    const db = {
-      prepare() {
-        return {
-          bind(...values: unknown[]) {
-            bindings.push(values)
-            return {
-              async run() {
-                return { success: true }
-              }
-            }
-          }
-        }
-      }
-    } as unknown as D1Database
+    const { db, bindings } = profileDb(null)
 
     await ensureProfile(db, {
       id: 'USER123456789',
@@ -323,7 +310,7 @@ describe('ensureProfile', () => {
       image: null
     })
 
-    expect(bindings[0]).toEqual([
+    expect(bindings.at(-1)).toEqual([
       'USER123456789',
       'eve-user1234',
       'eve',
@@ -332,7 +319,103 @@ describe('ensureProfile', () => {
       expect.any(String),
       expect.any(String)
     ])
-    expect(JSON.stringify(bindings[0])).not.toContain('eve@example.com')
+    expect(JSON.stringify(bindings.at(-1))).not.toContain('eve@example.com')
+  })
+
+  // The upsert used to run on every authenticated page load; once the row has settled it
+  // changed nothing and still cost a D1 write per request. Reading first means a settled
+  // profile costs one read and no write, and a hand-picked zone is never overwritten.
+  test('does not write when the profile already exists', async () => {
+    const { db, statements, writes } = profileDb({
+      timezone: 'Asia/Shanghai',
+      timezoneSource: 'browser',
+      displayName: 'Eve'
+    })
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'America/New_York'
+    )
+
+    expect(writes()).toBe(0)
+    expect(statements.some((sql) => sql.includes('INSERT INTO profiles') || sql.includes('UPDATE profiles'))).toBe(
+      false
+    )
+    expect(profile).toEqual({ timezone: 'Asia/Shanghai', displayName: 'Eve' })
+  })
+
+  // Rows written before timezone validation (or repaired by hand) can hold a value Intl
+  // rejects; the dashboard feeds this return straight into the date formatter, so it is
+  // normalized on the way out the same way the settings surface normalizes it.
+  test('normalizes a stored timezone before returning it', async () => {
+    const { db } = profileDb({
+      timezone: 'Asia/Shanghai ',
+      timezoneSource: 'browser',
+      displayName: 'Eve'
+    })
+
+    const profile = await ensureProfile(db, {
+      id: 'USER123456789',
+      email: 'eve@example.com',
+      name: 'Eve',
+      image: null
+    })
+
+    expect(profile.timezone).toBe('Asia/Shanghai')
+  })
+
+  // A manual save that lands between the read and the sync update wins the WHERE clause and
+  // changes no row. The page must render the zone that actually stored, not the cookie's.
+  test('keeps the stored zone when a manual change wins the race', async () => {
+    const rows = [
+      { timezone: 'UTC', timezoneSource: 'default', displayName: 'Eve' },
+      // The manual save writes the display name too; the rerender must use both new values.
+      { timezone: 'Asia/Tokyo', timezoneSource: 'user', displayName: 'Evelyn' }
+    ]
+    const db = {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async first() {
+                return rows.shift() ?? null
+              },
+              async run() {
+                return { success: true, meta: { changes: 0 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'Asia/Shanghai'
+    )
+
+    expect(profile).toEqual({ timezone: 'Asia/Tokyo', displayName: 'Evelyn' })
+  })
+
+  test('syncs a default-sourced timezone from the browser cookie once', async () => {
+    const { db, statements, bindings, writes } = profileDb({
+      timezone: 'UTC',
+      timezoneSource: 'default',
+      displayName: 'Eve'
+    })
+
+    const profile = await ensureProfile(
+      db,
+      { id: 'USER123456789', email: 'eve@example.com', name: 'Eve', image: null },
+      'Asia/Shanghai'
+    )
+
+    expect(writes()).toBe(1)
+    expect(statements.at(-1)).toContain('UPDATE profiles')
+    expect(bindings.at(-1)).toEqual(['Asia/Shanghai', expect.any(String), 'USER123456789'])
+    expect(profile).toEqual({ timezone: 'Asia/Shanghai', displayName: 'Eve' })
   })
 })
 
@@ -364,6 +447,9 @@ describe('requireUser response caching', () => {
             return {
               bind() {
                 return {
+                  async first() {
+                    return null
+                  },
                   async run() {
                     return { success: true }
                   }
