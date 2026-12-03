@@ -37,14 +37,17 @@ export const writeRateLimitPolicies = {
 // Read-side policies for the unauthenticated GETs. A cached public response costs
 // nothing to serve, but a cache miss — and every 404/private-slug lookup, which is
 // `no-store` by policy and so never cached — reaches D1. Without a ceiling anyone
-// can turn anonymous traffic into D1 reads; past the ceiling the counter read is
-// the only query the request makes.
+// can turn anonymous traffic into D1 reads; past the ceiling the counter statements
+// (a refused upsert plus one read) are the only queries the request makes.
 export const readRateLimitPolicies = {
   modelPricingRead: { id: 'model-pricing-read', maxRequests: 120, windowSeconds: 60 },
   // The public alias of the same catalogue. It answers from the Worker cache when it
-  // can, but only 200s are stored there: a novel `?cursor=` or a rejected limit is a
-  // guaranteed miss that reaches D1, so it needs the same ceiling as the versioned
-  // route. Separate id so the two counters do not spend each other's budget.
+  // can, and a hit is served before the ceiling on purpose — it costs no D1 read, so
+  // there is nothing to bound (the same placement the public card route uses). The
+  // ceiling charges every miss: a novel `?cursor=` is a guaranteed miss that reads D1,
+  // and a rejected query shape is a guaranteed miss that fails before reading — both
+  // are charged, since bounding the path is cheaper than deciding per query.
+  // Separate id so the two counters do not spend each other's budget.
   publicModelPricingRead: { id: 'public-model-pricing-read', maxRequests: 120, windowSeconds: 60 },
   publicCardRead: { id: 'public-card-read', maxRequests: 120, windowSeconds: 60 },
   // The shared daily-report page is anonymous by design (the `drr_` id is the capability) and
@@ -52,13 +55,64 @@ export const readRateLimitPolicies = {
   // Without a ceiling anyone can turn random ids into unbounded reads, the same hazard the
   // public card and pricing endpoints are capped for.
   publicReportRead: { id: 'public-report-read', maxRequests: 120, windowSeconds: 60 },
-  // The leaderboard page and the fragment that swaps in its panel are both public and both
-  // `no-store`, and each renders by aggregating the whole summary table for the ranked window.
-  // Nothing is cached between requests, so an anonymous visitor can drive that aggregate at
-  // will; the board is the heaviest read on the site, so it gets the same ceiling as the other
-  // anonymous read paths.
+  // The leaderboard page and the fragment that swaps in its panel are both public. A miss
+  // renders by aggregating the whole summary table for the ranked window — the heaviest read
+  // on the site — and the 30-second cache hit cannot be decided until the viewer's session is
+  // read (the viewer id is part of the key). The ceiling charges every request, hit or miss,
+  // so an anonymous visitor cannot drive either path unbounded.
   publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
+
+// A stored `reset_at` has to look like the `toISOString()` values this module writes; anything
+// else is a damaged row and is repaired by starting a fresh window. The check is not cosmetic:
+// `julianday('2040')` reads a bare year as the Julian day number 2040 (roughly 4700 BC), so a
+// corrupted future-stamped row would otherwise count as long expired and hand out a free
+// reset, while `Date.parse('2040')` reads it as 2040-01-01. The shape is matched exactly — the
+// milliseconds and `Z` included — because SQLite's parser tolerates trailing whitespace while
+// `Date.parse` rejects it, and a future value carrying that whitespace must not be a live
+// window to one side and a damaged row to the other. The clock fields are bounded to the
+// ranges `toISOString()` emits because SQLite normalizes hour 24 into the next day: a
+// corrupted `T24:00:01` would parse as a live future instant and lock the key out, while V8
+// rejects it. Values that are digit-shaped but calendar-invalid split in two: month 13, day 32
+// and month or day 00 yield a NULL comparison, which would skip the guarded update and lock
+// the key out until the daily prune — so NULL is its own repair branch, as it was before the
+// shape check; days that exist in the digit range but not in their month (`Feb 30`, `Apr 31`)
+// are normalized to a nearby date by both parsers instead, so both sides would agree the row is
+// a live window if the value were never echoed back — the canonical round-trip comparison
+// catches those. Trailing garbage and out-of-range clock fields miss the GLOB instead and are
+// repaired by the shape branch. SQLite's text functions stop at an embedded NUL byte, so a
+// value like `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window;
+// every `toISOString()` value is exactly 24 ASCII bytes for years 0000–9999, the only range
+// that renders four-digit years, so the byte length is checked through a BLOB cast (a TEXT
+// `length()` truncates at the NUL too). A clock outside 0000–9999, or a window end that
+// crosses the boundary (the last minute of 9999), writes 27-byte values that this branch
+// treats as damaged on every request — a limiter reset per request rather than a lockout.
+// Both require the system clock to sit at or past the end of the four-digit range and are
+// accepted. Finally, the value must be stored with TEXT storage class — every writer relies
+// on the column's TEXT affinity — because SQLite would still treat a BLOB of ISO bytes as a
+// live window while the probe receives raw bytes.
+const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/
+// Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
+// `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
+// treating a corrupted future-stamped value as a live window. The shape is checked with short
+// GLOBs over `substr` windows rather than one 24-character pattern: D1 rejects LIKE/GLOB
+// patterns longer than 50 bytes ("pattern too complex"), a limit the node:sqlite test engine
+// does not enforce, and GLOB has no alternation, so the 00–23 hour range is spelled as two
+// patterns.
+export const windowExpiredSql = `api_rate_limits.reset_at IS NULL
+          OR typeof(api_rate_limits.reset_at) <> 'text'
+          OR length(CAST(api_rate_limits.reset_at AS BLOB)) <> 24
+          OR NOT (
+            substr(api_rate_limits.reset_at, 1, 11) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T'
+            AND (
+              substr(api_rate_limits.reset_at, 12, 5) GLOB '[01][0-9]:[0-5][0-9]'
+              OR substr(api_rate_limits.reset_at, 12, 5) GLOB '2[0-3]:[0-5][0-9]'
+            )
+            AND substr(api_rate_limits.reset_at, 17, 8) GLOB ':[0-5][0-9].[0-9][0-9][0-9]Z'
+          )
+          OR strftime('%Y-%m-%dT%H:%M:%fZ', api_rate_limits.reset_at) <> api_rate_limits.reset_at
+          OR julianday(api_rate_limits.reset_at) IS NULL
+          OR julianday(api_rate_limits.reset_at) <= julianday(?)`
 
 export async function assertRateLimitAvailable(
   db: D1Database,
@@ -83,7 +137,14 @@ export async function assertRateLimitAvailable(
     .first<{ count: number; resetAt: string }>()
   if (existing && Number(existing.count) >= input.policy.maxRequests) {
     const existingResetTimestamp = Date.parse(existing.resetAt)
-    if (Number.isFinite(existingResetTimestamp) && existingResetTimestamp > now.getTime()) {
+    if (
+      resetAtIsoShape.test(existing.resetAt) &&
+      Number.isFinite(existingResetTimestamp) &&
+      existingResetTimestamp > now.getTime() &&
+      // A value that parses but does not round-trip (`Feb 30`, `Apr 31`, …) is normalized to a
+      // nearby instant by both parsers; only the canonical echo is a window this module wrote.
+      new Date(existingResetTimestamp).toISOString() === existing.resetAt
+    ) {
       throw rateLimitExceeded(existing.resetAt, now, input.policy.windowSeconds)
     }
   }
@@ -97,11 +158,21 @@ export async function enforceRateLimit(
     now?: Date
   }
 ): Promise<RateLimitResult> {
+  validatePolicy(input.policy)
+
   const now = input.now ?? new Date()
-  await assertRateLimitAvailable(db, { ...input, now })
   const nowIso = now.toISOString()
   const resetAt = new Date(now.getTime() + input.policy.windowSeconds * 1000).toISOString()
   const key = await rateLimitKey(input.policy.id, input.subject)
+  // One statement both charges and decides: the `WHERE` on `DO UPDATE` refuses the write once
+  // the window holds `maxRequests`, and an upsert whose update is skipped returns no row — so
+  // a rejected request costs no write, and an accepted one costs a single round trip. The
+  // statement this replaced read the row first and then upserted: two round trips for every
+  // accepted request, one read for a rejection. The guard keeps rejections read-only and drops
+  // the read from the accepted path; a rejection now pays the refused upsert plus one read,
+  // which is what its accurate `Retry-After` costs. The `CASE` windows reset the budget when
+  // the stored window has expired, and repair a stored timestamp that is not parseable or not
+  // shaped like the ISO strings written here (see `windowExpiredSql`).
   const row = await db
     .prepare(
       `
@@ -109,32 +180,48 @@ export async function enforceRateLimit(
         VALUES (?, 1, ?, ?)
         ON CONFLICT(key) DO UPDATE SET
           count = CASE
-            WHEN julianday(api_rate_limits.reset_at) IS NULL
-              OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN 1
-            ELSE min(api_rate_limits.count + 1, ?)
+            WHEN ${windowExpiredSql} THEN 1
+            ELSE api_rate_limits.count + 1
           END,
           reset_at = CASE
-            WHEN julianday(api_rate_limits.reset_at) IS NULL
-              OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN excluded.reset_at
+            WHEN ${windowExpiredSql} THEN excluded.reset_at
             ELSE api_rate_limits.reset_at
           END,
           updated_at = excluded.updated_at
+        WHERE ${windowExpiredSql}
+          OR api_rate_limits.count < ?
         RETURNING count, reset_at as resetAt
       `
     )
-    .bind(key, resetAt, nowIso, nowIso, input.policy.maxRequests + 1, nowIso)
+    .bind(key, resetAt, nowIso, nowIso, nowIso, nowIso, input.policy.maxRequests)
     .first<{ count: number; resetAt: string }>()
 
-  const count = Number(row?.count ?? input.policy.maxRequests + 1)
-  const effectiveResetAt = row?.resetAt ?? resetAt
-  if (count > input.policy.maxRequests) {
-    throw rateLimitExceeded(effectiveResetAt, now, input.policy.windowSeconds)
+  if (!row) {
+    // The guard refused the write, so the stored window is the truth about when the budget
+    // returns. One follow-up read buys an accurate `Retry-After` and does not write either.
+    const existing = await db
+      .prepare(
+        `SELECT reset_at as resetAt
+         FROM api_rate_limits
+         WHERE key = ?
+         LIMIT 1`
+      )
+      .bind(key)
+      .first<{ resetAt: string }>()
+    throw rateLimitExceeded(existing?.resetAt ?? resetAt, now, input.policy.windowSeconds)
+  }
+
+  const count = Number(row.count)
+  if (!Number.isFinite(count) || count > input.policy.maxRequests) {
+    // Unreachable through the statement above (an accepted upsert writes at most `maxRequests`),
+    // but a driver that answers something unexpected must fail closed, not wave the request on.
+    throw rateLimitExceeded(row.resetAt ?? resetAt, now, input.policy.windowSeconds)
   }
 
   return {
     limit: input.policy.maxRequests,
-    remaining: Math.max(input.policy.maxRequests - count, 0),
-    resetAt: effectiveResetAt
+    remaining: input.policy.maxRequests - count,
+    resetAt: row.resetAt ?? resetAt
   }
 }
 

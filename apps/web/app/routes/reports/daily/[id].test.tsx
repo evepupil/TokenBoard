@@ -302,9 +302,10 @@ function reportItemBase() {
   }
 }
 
-// The route's read ceiling issues the same two statements the real table sees: a `SELECT count`
-// probe and the upsert that returns the incremented counter. Reporting `rateLimitCount` as the
-// count lets a test drive a request past the ceiling without a real D1.
+// The route's read ceiling charges with one guarded upsert against `api_rate_limits`.
+// Reporting `rateLimitCount` as the charged count lets a test drive a request past the ceiling
+// without a real D1; only "far below" and "over" are modelled, not the exact-boundary refusal
+// the `WHERE` guard implements.
 function createRateLimitDb(rateLimitCount: number) {
   return {
     prepare: (sql: string) => ({

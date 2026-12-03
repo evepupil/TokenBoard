@@ -17,6 +17,7 @@ import {
   PUBLIC_API_WORKER_CACHE_CONTROL
 } from './features/public-card/http'
 import { assertPublicUsageVisible } from './features/public-card/service'
+import type { PublicUsageVisibility } from './features/public-card/service'
 import { pruneDeviceRetention } from './features/device/retention'
 import { usageSummaryStrictMode } from './features/usage/deduped-daily-usage'
 import type { Bindings } from './lib/db'
@@ -86,18 +87,23 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
     if (url.pathname === '/api/public/version') return null
     if (url.pathname === '/api/public/model-pricing') {
       // The Worker cache only stores 200s, so a request that misses it — a novel
-      // `?cursor=`, a rejected limit — reaches D1 every time. Without a ceiling that
-      // is an unbounded anonymous read path; `/api/v1/model-pricing` and the public
-      // card route both cap at 120/60s, and this is the same shape of endpoint.
-      await enforceRateLimit(env.DB, {
-        policy: readRateLimitPolicies.publicModelPricingRead,
-        subject: clientIpRateLimitSubject(request.headers)
-      })
+      // `?cursor=` or any uncached query shape — reaches D1 every time. Without a
+      // ceiling that is an unbounded anonymous read path; `/api/v1/model-pricing` and
+      // the public card route both cap at 120/60s, and this is the same shape of
+      // endpoint. The ceiling charges the miss only, matching the card route: a cache
+      // hit reads no rows, so charging it would spend the caller's budget and counter
+      // statements on a free answer. (Collectors do not use this endpoint — they read
+      // `/api/v1/model-pricing`; the beneficiaries are browsers and docs fetchers.)
       return createCachedModelPricingResponse({
         db: env.DB,
         url,
         requestHeaders: request.headers,
-        waitUntil: ctx.waitUntil.bind(ctx)
+        waitUntil: ctx.waitUntil.bind(ctx),
+        rateLimit: () =>
+          enforceRateLimit(env.DB, {
+            policy: readRateLimitPolicies.publicModelPricingRead,
+            subject: clientIpRateLimitSubject(request.headers)
+          })
       })
     }
     // Paths that fail to parse (a bad extension, malformed encoding) throw before any D1 read,
@@ -107,7 +113,7 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
 
     const summaryStrict = usageSummaryStrictMode(env)
     const cache = publicApiCache()
-    let subject: PublicApiSubject
+    let subject: PublicUsageVisibility
     try {
       subject = await assertPublicUsageVisible(env.DB, route.slug)
     } catch (error) {
@@ -151,7 +157,10 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
       route,
       configuredOrigin: env.BETTER_AUTH_URL,
       requestOrigin: url.origin,
-      summaryStrict
+      summaryStrict,
+      // The slug lookup above already read this row; handing it down keeps a miss at one
+      // profile read instead of paying the same SELECT twice.
+      visibility: subject
     })
     if (cache && cacheKey && response.ok) {
       ctx.waitUntil(cache.put(cacheKey, publicApiWorkerCacheResponse(response)))
@@ -162,17 +171,10 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
   }
 }
 
-type PublicApiSubject = {
-  userId: string
-  updatedAt: string
-  usageUpdatedAt: string
-  summaryUpdatedAt: string
-}
-
 async function publicApiCacheKey(
   url: URL,
   route: { slug: string; format: 'json' | 'svg' },
-  subject: PublicApiSubject,
+  subject: PublicUsageVisibility,
   summaryStrict: boolean
 ) {
   const cacheUrl = new URL(`${url.origin}/api/public/${encodeURIComponent(route.slug)}.${route.format}`)

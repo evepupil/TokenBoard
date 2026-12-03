@@ -158,10 +158,10 @@ describe('worker server', () => {
     }
   )
 
-  // The two ceilings must not stack. Each `enforceRateLimit` call issues exactly one counter
-  // read and one counter increment, so counting the `api_rate_limits` statements in one request
-  // is a direct measurement of how many times the request was charged: two means a single
-  // request spent two of the 120, which would silently halve the advertised ceiling.
+  // The two ceilings must not stack. `enforceRateLimit` charges with one guarded statement, so
+  // counting the `api_rate_limits` statements in one miss is a direct measurement of how many
+  // times the request was charged: two means a single request spent two of the 120, which would
+  // silently halve the advertised ceiling.
   test.each([
     ['the canonical spelling', '/api/public/model-pricing'],
     ['an encoded spelling', '/%61pi/public/model-pricing']
@@ -172,7 +172,33 @@ describe('worker server', () => {
     await worker.fetch(workerRequest(`https://tokenboard.example${pathname}?limit=2`), env, createExecutionContext())
 
     const rateLimitStatements = env.sqlStatements.filter((sql) => sql.includes('api_rate_limits'))
-    expect(rateLimitStatements).toHaveLength(2)
+    expect(rateLimitStatements).toHaveLength(1)
+  })
+
+  // A cache hit reads no rows and writes no counter, so it is served even when the caller's
+  // budget is exhausted — the same placement the card route uses. Charging hits spent two
+  // counter statements and one unit of the 120 on every collector revalidation, the traffic
+  // the cache exists to serve without touching D1.
+  test('serves a public model pricing cache hit even when the caller is over the ceiling', async () => {
+    const cache = createCache()
+    globalThis.caches = { default: cache } as unknown as CacheStorage
+    mockedGetModelPricing.mockResolvedValue({ state: null, models: [], nextCursor: null })
+    const url = 'https://tokenboard.example/api/public/model-pricing?limit=2'
+
+    const primingContext = createExecutionContext()
+    const priming = await worker.fetch(workerRequest(url), createEnv(), primingContext)
+    await Promise.all(primingContext.waitUntilPromises)
+    expect(priming.status).toBe(200)
+
+    const overCeiling = await worker.fetch(
+      workerRequest(url),
+      createEnv({ rateLimitCount: 121 }),
+      createExecutionContext()
+    )
+
+    expect(overCeiling.status).toBe(200)
+    expect(overCeiling.headers.get('x-cache-test')).toBe('hit')
+    expect(mockedGetModelPricing).toHaveBeenCalledOnce()
   })
 
   // A HEAD that passes the ceiling still answers without a body — the status and headers
@@ -341,11 +367,11 @@ describe('worker server', () => {
     expect(secondResponse.headers.get('x-cache-test')).toBe('hit')
     expect(secondResponse.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
     expect(await secondResponse.text()).toContain('<svg')
-    // Request 1: profile + two summary reads + the rate-limit read and increment. Request 2
-    // answers from the cache and pays nothing beyond the slug visibility recheck — the
-    // ceiling is charged on misses only, so a popular card behind a shared proxy egress is
-    // never 429'd out of a cache hit.
-    expect(env.DB.prepare).toHaveBeenCalledTimes(6)
+    // Request 1: slug visibility + the one-statement ceiling + the totals read; the renderer
+    // reuses the row the visibility lookup already read. Request 2 answers from the cache and
+    // pays nothing beyond the slug visibility recheck — the ceiling is charged on misses only,
+    // so a popular card behind a shared proxy egress is never 429'd out of a cache hit.
+    expect(env.DB.prepare).toHaveBeenCalledTimes(4)
     expect(cache.match).toHaveBeenCalledTimes(2)
     expect(cache.put).toHaveBeenCalledTimes(1)
     const secondRequestStatements = env.sqlStatements.slice(env.sqlStatements.length - 1)
@@ -451,9 +477,9 @@ describe('worker server', () => {
     expect(secondResponse.status).toBe(200)
     expect(secondResponse.headers.get('x-cache-test')).toBeNull()
     expect(await secondResponse.text()).toContain('<svg')
-    // Request 1: rate-limit read + profile + two summary reads. Request 2 re-checks after the
-    // ownership change: rate-limit read + profile + two summary reads again.
-    expect(env.DB.prepare).toHaveBeenCalledTimes(10)
+    // Request 1: visibility + ceiling + totals. Request 2 re-checks after the ownership
+    // change: visibility + ceiling + totals again.
+    expect(env.DB.prepare).toHaveBeenCalledTimes(6)
     expect(cache.put).toHaveBeenCalledTimes(2)
   })
 
@@ -1322,9 +1348,11 @@ function createDb(
         boundValues.push(values)
         return {
           first: vi.fn(async () => {
-            // The read-side rate limit reads and increments a counter row on every request.
-            // Without an answer here the increment falls back to "over the ceiling" and every
-            // request 429s, so this stub reports a fresh, far-from-limit counter.
+            // The rate-limit ceiling charges with one guarded upsert whenever a request is
+            // counted (pricing cache hits are not). Without an answer here the charge falls
+            // back to "over the ceiling" and every request 429s, so this stub reports a
+            // fresh, far-from-limit counter; `rateLimitCount: 121` models the over state
+            // only — the exact-boundary refusal lives in the SQL guard, not this stub.
             if (sql.includes('api_rate_limits')) {
               return { count: rateLimitCount ?? 1, resetAt: '2099-01-01T00:00:00.000Z' }
             }

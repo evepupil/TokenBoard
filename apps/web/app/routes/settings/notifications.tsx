@@ -1,6 +1,6 @@
 import { createRoute } from 'honox/factory'
 import { ZodError } from 'zod'
-import { requireUser } from '../../features/auth/middleware'
+import { requireUser, requireUserWithProfile } from '../../features/auth/middleware'
 import { NotificationsPage } from '../../features/notifications/components'
 import { dailyReportHistoryRetentionDays, listDailyReportHistory } from '../../features/notifications/report-history'
 import { getDailyReportShareSettings } from '../../features/notifications/report-share'
@@ -22,17 +22,17 @@ import {
   updateWebhookSubscription
 } from '../../features/notifications/service'
 import { NotificationFormError, notificationFormErrorMessage } from '../../features/notifications/errors'
-import { getProfileTimezoneSettings } from '../../features/settings/service'
 import { jsonError } from '../../lib/http'
 import { enforceRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 
 export { NotificationsPage }
 
 export const GET = createRoute(async (c) => {
-  const user = await requireUser(c)
+  // The auth boundary already loaded the profile row; its zone feeds the page directly instead
+  // of a duplicate lookup inside the batch below.
+  const { user, profile } = await requireUserWithProfile(c)
   const reportHistoryRetentionDays = dailyReportHistoryRetentionDays(c.env)
-  const [profile, subscriptions, reportHistory, shareSettings] = await Promise.all([
-    getProfileTimezoneSettings(c.env.DB, user.id),
+  const [subscriptions, reportHistory, shareSettings] = await Promise.all([
     listWebhookSubscriptions(c.env.DB, user.id),
     listDailyReportHistory({
       db: c.env.DB,

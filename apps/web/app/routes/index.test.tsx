@@ -7,6 +7,13 @@ vi.mock('../features/auth/middleware', () => ({
   getOptionalUser: vi.fn()
 }))
 
+// The real renderer, counted: the specimen cards are built on the first landing render and
+// reused, not rebuilt per request.
+vi.mock('../features/public-card/svg', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../features/public-card/svg')>()
+  return { renderUsageCardSvg: vi.fn(actual.renderUsageCardSvg) }
+})
+
 const mockedGetOptionalUser = vi.mocked(getOptionalUser)
 
 describe('home route', () => {
@@ -31,6 +38,36 @@ describe('home route', () => {
     const response = (await handler[0](homeContext() as never, async () => undefined)) as Response
 
     expect(response.headers.get('Cache-Control')).toBe('no-store')
+  })
+
+  // The specimens render from a fixed input and the page is no-store, so building them per
+  // request wasted CPU; building them at module scope would charge every isolate's startup.
+  // They are built on the first landing render and reused, not rebuilt per request. The fresh
+  // module graph makes the counterfactual real: an eager module-scope build would show three
+  // renders before the first request, and a per-request build would show six after the second.
+  test('builds the specimen cards once and reuses them', async () => {
+    vi.resetModules()
+    // The svg module mock is shared across module graphs, so its counter must be cleared before
+    // the fresh route module is imported — otherwise an eager build at import time would be
+    // indistinguishable from a build during the first render.
+    const freshSvg = await import('../features/public-card/svg')
+    const renderSpy = vi.mocked(freshSvg.renderUsageCardSvg)
+    renderSpy.mockClear()
+
+    const freshHandler = (await import('./index')).default
+    const freshAuth = await import('../features/auth/middleware')
+    vi.mocked(freshAuth.getOptionalUser).mockResolvedValue(null)
+
+    expect(renderSpy).not.toHaveBeenCalled()
+
+    const response = (await freshHandler[0](homeContext() as never, async () => undefined)) as Response
+    expect(renderSpy).toHaveBeenCalledTimes(3)
+
+    const html = await response.text()
+    expect(html).toContain('data:image/svg+xml')
+
+    await freshHandler[0](homeContext() as never, async () => undefined)
+    expect(renderSpy).toHaveBeenCalledTimes(3)
   })
 
   test('keeps hero copy wrapped inside narrow mobile viewports', async () => {

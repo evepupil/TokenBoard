@@ -1,9 +1,16 @@
 import { renderUsageCardSvg } from '../svg'
 import { localShortDateTime, timezoneOffsetLabel } from '../../../lib/time'
 import { getPublicUsageProfile, getPublicUsageProfileCore } from './profile'
+import type { ProfileRow } from './types'
 
-export async function getPublicUsageJson(db: D1Database, slug: string, now = new Date(), summaryStrict = false) {
-  const profile = await getPublicUsageProfile(db, slug, now, summaryStrict)
+export async function getPublicUsageJson(
+  db: D1Database,
+  slug: string,
+  now = new Date(),
+  summaryStrict = false,
+  preloadedProfile?: ProfileRow
+) {
+  const profile = await getPublicUsageProfile(db, slug, now, summaryStrict, preloadedProfile)
   return {
     slug: profile.slug,
     displayName: profile.displayName,
@@ -42,12 +49,13 @@ export async function getPublicUsageCard(
   slug: string,
   now = new Date(),
   publicUrl = 'TokenBoard',
-  summaryStrict = false
+  summaryStrict = false,
+  preloadedProfile?: ProfileRow
 ) {
   // The SVG renderer draws configured metrics plus the split all-time / monthly Model Unit Matrix
   // from `cardAllTimeModels` and `cardMonthModels`. Do not compute the JSON-only `sourceSplit` or
   // `topModels` projections on this path.
-  const profile = await getPublicUsageProfileCore(db, slug, now, summaryStrict, false, false, true)
+  const profile = await getPublicUsageProfileCore(db, slug, now, summaryStrict, false, false, true, preloadedProfile)
   return renderUsageCardSvg(
     {
       displayName: profile.displayName,

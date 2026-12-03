@@ -43,8 +43,24 @@ describe('public usage route', () => {
     expect(extensionlessResponse.headers.get('content-type')).toContain('application/json')
     expect(await jsonResponse.json()).toEqual({ slug: 'eve-tokenboard' })
     expect(await extensionlessResponse.json()).toEqual({ slug: 'eve-tokenboard' })
-    expect(mockedGetPublicUsageJson).toHaveBeenNthCalledWith(1, {}, 'eve-tokenboard', expect.any(Date), false)
-    expect(mockedGetPublicUsageJson).toHaveBeenNthCalledWith(2, {}, 'eve-tokenboard', expect.any(Date), false)
+    // The fallback route did no slug pre-lookup, so no preloaded profile is passed (the
+    // entrypoint hands one down on its own path to save the duplicate read).
+    expect(mockedGetPublicUsageJson).toHaveBeenNthCalledWith(
+      1,
+      {},
+      'eve-tokenboard',
+      expect.any(Date),
+      false,
+      undefined
+    )
+    expect(mockedGetPublicUsageJson).toHaveBeenNthCalledWith(
+      2,
+      {},
+      'eve-tokenboard',
+      expect.any(Date),
+      false,
+      undefined
+    )
   })
 
   test('serves SVG for .svg public URLs', async () => {
@@ -63,7 +79,8 @@ describe('public usage route', () => {
       'eve-tokenboard',
       expect.any(Date),
       'https://tokenboard.example',
-      false
+      false,
+      undefined
     )
   })
 

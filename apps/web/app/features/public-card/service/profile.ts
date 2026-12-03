@@ -9,11 +9,29 @@ import { parseCardModels, parseSourceSplit, parseTopModels } from './parse'
 import { getPublicTotals } from './totals'
 import type { ProfileRow, PublicUsageProfile, PublicUsageProfileCore } from './types'
 
+/**
+ * What the entrypoint learns from the slug lookup that keys the public cache. The row is
+ * selected once and carries both halves of what a miss then needs: the freshness stamps the
+ * cache key hashes, and the profile fields the JSON/SVG builders would otherwise re-read.
+ *
+ * Structurally a `ProfileRow` plus the stamps, so the visibility row can be handed to the
+ * builders as their preloaded profile without a hand-copied field list, and a new required
+ * `ProfileRow` field makes the returned literal cover it. The SQL projection is still written
+ * by hand and asserted with `first<…>()`, so a new field also has to be added to the SELECT —
+ * the type alone cannot check that.
+ */
+export type PublicUsageVisibility = ProfileRow & {
+  updatedAt: string
+  usageUpdatedAt: string
+  summaryUpdatedAt: string
+}
+
 export async function getPublicUsageProfile(
   db: D1Database,
   slug: string,
   now = new Date(),
-  summaryStrict = false
+  summaryStrict = false,
+  preloadedProfile?: ProfileRow
 ): Promise<PublicUsageProfile> {
   // The core carries `userId` so its own queries can bind it; spreading it here would copy
   // that field into the public-facing profile object. Nothing reads it today — the JSON and
@@ -29,7 +47,7 @@ export async function getPublicUsageProfile(
     allTimeModelCount: _allTimeModelCount,
     monthModelCount: _monthModelCount,
     ...core
-  } = await getPublicUsageProfileCore(db, slug, now, summaryStrict)
+  } = await getPublicUsageProfileCore(db, slug, now, summaryStrict, true, true, false, preloadedProfile)
 
   return core
 }
@@ -41,7 +59,8 @@ export async function getPublicUsageProfileCore(
   summaryStrict: boolean,
   includeBreakdown = true,
   includeSourceSplit = includeBreakdown,
-  includeCardModels = false
+  includeCardModels = false,
+  preloadedProfile?: ProfileRow
 ): Promise<
   PublicUsageProfileCore &
     Pick<PublicUsageProfile, 'sourceSplit' | 'topModels'> & {
@@ -53,9 +72,17 @@ export async function getPublicUsageProfileCore(
       monthModelCount: number
     }
 > {
-  const profile = await db
-    .prepare(
-      `
+  // The entrypoint already read this row to decide visibility and key the cache; passing it
+  // here skips a second serial round trip on every cache miss. The visible/private check still
+  // runs on whichever row was used, so a caller that forgets to pre-check cannot render a
+  // private profile. A row for another slug is ignored — the service is a boundary of its own,
+  // not just the response layer that normally guards this.
+  const profile =
+    preloadedProfile && preloadedProfile.slug === slug
+      ? preloadedProfile
+      : await db
+          .prepare(
+            `
         SELECT
           user_id as userId,
           slug,
@@ -67,9 +94,9 @@ export async function getPublicUsageProfileCore(
         WHERE slug = ?
         LIMIT 1
       `
-    )
-    .bind(slug)
-    .first<ProfileRow>()
+          )
+          .bind(slug)
+          .first<ProfileRow>()
 
   if (!profile || !canShowPublicProfile(Boolean(profile.isPublic))) {
     throw new ApiError('NOT_FOUND', 'Public profile not found', 404)
@@ -130,12 +157,16 @@ export async function getPublicUsageProfileCore(
   }
 }
 
-export async function assertPublicUsageVisible(db: D1Database, slug: string) {
+export async function assertPublicUsageVisible(db: D1Database, slug: string): Promise<PublicUsageVisibility> {
   const profile = await db
     .prepare(
       `
         SELECT
           profiles.user_id as userId,
+          profiles.slug as slug,
+          profiles.display_name as displayName,
+          profiles.timezone as timezone,
+          profiles.public_card_config as publicCardConfig,
           profiles.is_public as isPublic,
           profiles.updated_at as updatedAt,
           user_usage_totals.updated_at as usageUpdatedAt,
@@ -151,13 +182,12 @@ export async function assertPublicUsageVisible(db: D1Database, slug: string) {
       `
     )
     .bind(slug)
-    .first<{
-      userId: string
-      isPublic: number | boolean
-      updatedAt: string
-      usageUpdatedAt: string | null
-      summaryUpdatedAt: string | null
-    }>()
+    .first<
+      Omit<PublicUsageVisibility, 'usageUpdatedAt' | 'summaryUpdatedAt'> & {
+        usageUpdatedAt: string | null
+        summaryUpdatedAt: string | null
+      }
+    >()
 
   if (!profile || !canShowPublicProfile(Boolean(profile.isPublic))) {
     throw new ApiError('NOT_FOUND', 'Public profile not found', 404)
@@ -165,6 +195,11 @@ export async function assertPublicUsageVisible(db: D1Database, slug: string) {
 
   return {
     userId: profile.userId,
+    slug: profile.slug,
+    displayName: profile.displayName,
+    timezone: profile.timezone,
+    publicCardConfig: profile.publicCardConfig ?? null,
+    isPublic: profile.isPublic,
     updatedAt: profile.updatedAt,
     usageUpdatedAt: profile.usageUpdatedAt ?? '',
     summaryUpdatedAt: profile.summaryUpdatedAt ?? ''

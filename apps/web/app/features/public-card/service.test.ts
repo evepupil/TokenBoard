@@ -120,6 +120,139 @@ describe('public card service', () => {
     expect(sqlStatements[1]).not.toContain('CASE WHEN daily_usage_summary.usage_date')
   })
 
+  // The entrypoint reads the profile row once to decide visibility and key its cache; handing
+  // that row down must skip the renderer's own SELECT, leaving the totals read as the only
+  // query a cache miss makes here.
+  test('reuses a preloaded profile instead of reading it again', async () => {
+    const sqlStatements: string[] = []
+    const db = {
+      prepare(sql: string) {
+        sqlStatements.push(sql)
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('FROM profiles')) {
+                  throw new Error('The preloaded profile should not be read again')
+                }
+                return {
+                  totalTokens: 1200,
+                  totalTokensWithoutCacheRead: 900,
+                  totalCostUsd: 3.75,
+                  totalCostAvailable: 1,
+                  todayTokens: 100,
+                  todayTokensWithoutCacheRead: 70,
+                  todayCostUsd: 0.2,
+                  todayCostAvailable: 1,
+                  monthTokens: 500,
+                  monthTokensWithoutCacheRead: 380,
+                  monthCostUsd: 1.5,
+                  monthCostAvailable: 1,
+                  sourceSplit: '[]',
+                  topModels: '[]'
+                }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await getPublicUsageJson(db, 'eve', new Date('2026-04-29T10:00:00.000Z'), false, {
+      userId: 'internal-user-id',
+      slug: 'eve',
+      displayName: 'Eve',
+      timezone: 'UTC',
+      publicCardConfig: null,
+      isPublic: 1
+    })
+
+    expect(result.displayName).toBe('Eve')
+    expect(sqlStatements).toHaveLength(1)
+    expect(sqlStatements[0]).not.toContain('FROM profiles')
+    expect(JSON.stringify(result)).not.toContain('internal-user-id')
+  })
+
+  // Skipping the read must not skip the check: a caller that preloads a private row is
+  // refused exactly as an unread one would be, without any query at all.
+  test('refuses a preloaded private profile without querying', async () => {
+    const db = {
+      prepare() {
+        throw new Error('A rejected profile should not be queried')
+      }
+    } as unknown as D1Database
+
+    await expect(
+      getPublicUsageJson(db, 'eve', new Date('2026-04-29T10:00:00.000Z'), false, {
+        userId: 'internal-user-id',
+        slug: 'eve',
+        displayName: 'Eve',
+        timezone: 'UTC',
+        publicCardConfig: null,
+        isPublic: 0
+      })
+    ).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 })
+  })
+
+  // The response layer drops a mismatched preload before calling the service, but the service is
+  // its own boundary: a preloaded row for another slug must be ignored and the requested slug
+  // read, never rendered in its place.
+  test('ignores a preloaded profile for another slug', async () => {
+    const bindings: unknown[][] = []
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            bindings.push(values)
+            return {
+              async first() {
+                if (sql.includes('FROM profiles')) {
+                  return {
+                    userId: 'user_2',
+                    slug: 'eve',
+                    displayName: 'Eve',
+                    timezone: 'UTC',
+                    publicCardConfig: null,
+                    isPublic: 1
+                  }
+                }
+                return {
+                  totalTokens: 0,
+                  totalTokensWithoutCacheRead: 0,
+                  totalCostUsd: 0,
+                  totalCostAvailable: 1,
+                  todayTokens: 0,
+                  todayTokensWithoutCacheRead: 0,
+                  todayCostUsd: 0,
+                  todayCostAvailable: 1,
+                  monthTokens: 0,
+                  monthTokensWithoutCacheRead: 0,
+                  monthCostUsd: 0,
+                  monthCostAvailable: 1,
+                  sourceSplit: '[]',
+                  topModels: '[]'
+                }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await getPublicUsageJson(db, 'eve', new Date('2026-04-29T10:00:00.000Z'), false, {
+      userId: 'user_1',
+      slug: 'mallory',
+      displayName: 'Mallory',
+      timezone: 'UTC',
+      publicCardConfig: null,
+      isPublic: 1
+    })
+
+    expect(result.slug).toBe('eve')
+    expect(result.displayName).toBe('Eve')
+    expect(bindings[0]).toEqual(['eve'])
+  })
+
   test('renders a GitHub card with total and monthly token statistics', async () => {
     const sqlStatements: string[] = []
     const db = {
@@ -388,6 +521,53 @@ describe('public card service', () => {
     expect(bindings).toHaveLength(2)
   })
 
+  // The preloaded row feeds every field the builders read — not just the display name. Its
+  // stored zone has to attribute "today" and the month start exactly as the second SELECT did,
+  // or a miss would report a different day than a renderer-owned read.
+  test('attributes totals by the preloaded profile timezone', async () => {
+    const bindings: unknown[][] = []
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            bindings.push(values)
+            return {
+              async first() {
+                if (sql.includes('FROM profiles')) {
+                  throw new Error('The preloaded profile should not be read again')
+                }
+                return {
+                  totalTokens: 0,
+                  totalTokensWithoutCacheRead: 0,
+                  totalCostUsd: 0,
+                  todayTokens: 0,
+                  todayTokensWithoutCacheRead: 0,
+                  todayCostUsd: 0,
+                  monthTokens: 0,
+                  monthTokensWithoutCacheRead: 0,
+                  monthCostUsd: 0
+                }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    await getPublicUsageJson(db, 'eve', new Date('2026-04-30T16:30:00.000Z'), false, {
+      userId: 'user_1',
+      slug: 'eve',
+      displayName: 'Eve',
+      timezone: 'Asia/Shanghai',
+      publicCardConfig: null,
+      isPublic: 1
+    })
+
+    // 16:30Z is already 2026-05-01 in Shanghai.
+    expect(bindings[0]).toEqual(['user_1', '2026-05-01', '2026-05-01'])
+    expect(bindings).toHaveLength(1)
+  })
+
   test('falls back to UTC for legacy invalid stored timezones instead of crashing', async () => {
     const bindings: unknown[][] = []
     const db = {
@@ -497,6 +677,57 @@ describe('public card service', () => {
     expect(sqlStatements[1]).toContain("'[]' as topModels")
     expect(sqlStatements[1]).toContain('allTimeModelCount')
     expect(sqlStatements[1]).toContain('monthModelCount')
+  })
+
+  // The card config controls which metrics the SVG draws. It lives only on the profile row, so
+  // a preloaded row that silently dropped it would render the default card — every stub test
+  // would still pass. Pin it on the preloaded path: only the totals query runs.
+  test('draws the preloaded profile card config, not the default', async () => {
+    const db = {
+      prepare(sql: string) {
+        if (sql.includes('FROM profiles')) {
+          throw new Error('The preloaded profile should not be read again')
+        }
+        return {
+          bind() {
+            return {
+              async first() {
+                return {
+                  totalTokens: 10,
+                  totalTokensWithoutCacheRead: 10,
+                  totalCostUsd: 1,
+                  totalCostAvailable: 1,
+                  todayTokens: 5,
+                  todayTokensWithoutCacheRead: 5,
+                  todayCostUsd: 0.5,
+                  todayCostAvailable: 0,
+                  monthTokens: 6,
+                  monthTokensWithoutCacheRead: 6,
+                  monthCostUsd: 0.6,
+                  monthCostAvailable: 1
+                }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const svg = await getPublicUsageCard(db, 'eve', new Date('2026-04-29T10:00:00.000Z'), 'TokenBoard', false, {
+      userId: 'user_1',
+      slug: 'eve',
+      displayName: 'Eve',
+      timezone: 'UTC',
+      publicCardConfig: JSON.stringify({
+        language: 'en',
+        metrics: ['totalCost', 'monthCost', 'todayCost']
+      }),
+      isPublic: 1
+    })
+
+    expect(svg).toContain('Total Cost')
+    expect(svg).toContain('Monthly Cost')
+    expect(svg).toContain('Today Cost*')
   })
 
   test('the JSON path still computes the source split without all-time card model aggregates', async () => {

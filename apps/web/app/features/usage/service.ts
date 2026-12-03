@@ -80,7 +80,7 @@ export function parseUsageDetailsFilters(
   const startDate = readIsoDate(query.startDate, defaultStart)
   const endDate = readIsoDate(query.endDate, today)
   const deviceId = normalizeDeviceFilter(query.device)
-  const modelQuery = String(query.model ?? '').trim()
+  const modelQuery = truncateModelQuery(String(query.model ?? '').trim())
 
   // Both endpoints are caller-supplied and both are accepted as long as they look like a
   // date, so the span between them was unbounded. `getUsageDetails` then pre-creates a row
@@ -105,6 +105,23 @@ export function parseUsageDetailsFilters(
 // A year plus a day, so a full leap year and every preset the dashboard offers fit without
 // being clamped. The point is only to bound the work, not to express a product rule.
 export const maxUsageDetailsSpanDays = 366
+
+// D1 rejects LIKE/GLOB patterns longer than 50 bytes, and the details query builds
+// `'%' || lower(?) || '%'` from this value — an overlong search turned the page and its CSV
+// export into a 500. Cap the text at 40 bytes measured in UTF-8 (the wildcards add two, and a
+// short CJK query is already three bytes per character), truncating on character boundaries so
+// a multi-byte character is never split.
+const maxModelQueryBytes = 40
+
+function truncateModelQuery(query: string) {
+  if (new TextEncoder().encode(query).length <= maxModelQueryBytes) return query
+  let truncated = ''
+  for (const char of query) {
+    if (new TextEncoder().encode(truncated + char).length > maxModelQueryBytes) break
+    truncated += char
+  }
+  return truncated
+}
 
 function spanExceedsLimit(startDate: string, endDate: string) {
   const start = Date.parse(`${startDate}T00:00:00.000Z`)

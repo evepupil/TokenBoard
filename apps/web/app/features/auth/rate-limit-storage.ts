@@ -1,4 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types'
+import { windowExpiredSql } from '../../lib/rate-limit'
 
 // Better Auth only enables its built-in limiter when `NODE_ENV === 'production'`, and a
 // Worker does not get that variable, so on this deployment the limiter was off: `/sign-in`
@@ -67,20 +68,21 @@ export function createD1RateLimitStorage(db: D1Database) {
       const nowIso = new Date(now).toISOString()
       const resetAt = new Date(now + rule.window * 1000).toISOString()
       // The `min(..., max + 1)` cap keeps a hammered key from growing without bound while
-      // still reading as over-limit. A row whose window has passed starts a fresh count.
+      // still reading as over-limit. A row whose window has passed starts a fresh count, and
+      // `windowExpiredSql` (shared with `lib/rate-limit.ts`) also repairs a stored timestamp
+      // that is not the exact shape both modules write — a damaged future-stamped value must
+      // start a fresh window here too, or the key would stay over-limit until it is pruned.
       const row = await db
         .prepare(
           `INSERT INTO api_rate_limits (key, count, reset_at, updated_at)
            VALUES (?, 1, ?, ?)
            ON CONFLICT(key) DO UPDATE SET
              count = CASE
-               WHEN julianday(api_rate_limits.reset_at) IS NULL
-                 OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN 1
+               WHEN ${windowExpiredSql} THEN 1
                ELSE min(api_rate_limits.count + 1, ?)
              END,
              reset_at = CASE
-               WHEN julianday(api_rate_limits.reset_at) IS NULL
-                 OR julianday(api_rate_limits.reset_at) <= julianday(?) THEN excluded.reset_at
+               WHEN ${windowExpiredSql} THEN excluded.reset_at
                ELSE api_rate_limits.reset_at
              END,
              updated_at = excluded.updated_at

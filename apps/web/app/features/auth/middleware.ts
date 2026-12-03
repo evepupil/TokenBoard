@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { ApiError } from '../../lib/errors'
 import type { Bindings } from '../../lib/db'
 import { sha256Hex } from '../../lib/crypto'
-import { defaultTimezone, parseTimezone, readTimezoneCookie } from '../../lib/timezone'
+import { defaultTimezone, normalizeTimezone, parseTimezone, readTimezoneCookie } from '../../lib/timezone'
 import { createAuth } from './auth'
 
 export type SessionUser = {
@@ -19,7 +19,28 @@ export type AuthenticatedUser = {
   installationId: string | null
 }
 
+export type ProfileSummary = {
+  timezone: string
+  displayName: string
+}
+
+export type SessionUserWithProfile = {
+  user: SessionUser
+  profile: ProfileSummary
+}
+
 export async function requireUser(c: Context): Promise<SessionUser> {
+  const { user } = await requireUserWithProfile(c)
+  return user
+}
+
+/**
+ * The same session boundary as `requireUser`, plus the profile it just loaded. Pages that
+ * render the profile (the dashboard shows its display name and attributes "today" by its
+ * timezone) would otherwise re-read the same row, spending a second round trip on data the
+ * boundary already has.
+ */
+export async function requireUserWithProfile(c: Context): Promise<SessionUserWithProfile> {
   // Set at the auth boundary rather than per route. Every page behind this renders the signed-in
   // user's email in the nav, and a browser may keep a heuristically-cached copy or restore one
   // from the back/forward cache — on a shared machine that shows the previous user's account
@@ -30,8 +51,8 @@ export async function requireUser(c: Context): Promise<SessionUser> {
 
   const session = await requireSessionUser(c)
 
-  await ensureProfile(c.env.DB, session, readTimezoneCookie(c.req.header('cookie')))
-  return session
+  const profile = await ensureProfile(c.env.DB, session, readTimezoneCookie(c.req.header('cookie')))
+  return { user: session, profile }
 }
 
 export async function requireSessionUser(c: Context): Promise<SessionUser> {
@@ -106,12 +127,60 @@ export async function verifyUploadToken(
   throw new ApiError('UNAUTHORIZED', 'Invalid upload token', 401)
 }
 
-export async function ensureProfile(db: D1Database, user: SessionUser, timezoneInput?: string | null) {
+// A profile is created on the first authenticated page, and its timezone follows the browser
+// until the user picks one by hand. This used to run as an upsert on every request — a D1 write
+// per page load that changed nothing once the row had settled. It now reads the row once and
+// writes only when the profile is missing or a default-sourced zone hears a browser zone for the
+// first time, and it returns the row it found so the page does not re-read the same data. The
+// creating write returns the row it stored, so a request whose guarded update was skipped
+// because another first request created the profile re-reads and renders the zone that won
+// instead of the zone its own cookie carried.
+export async function ensureProfile(
+  db: D1Database,
+  user: SessionUser,
+  timezoneInput?: string | null
+): Promise<ProfileSummary> {
   const now = new Date().toISOString()
   const detectedTimezone = parseTimezone(timezoneInput)
   const timezone = detectedTimezone ?? defaultTimezone
   const timezoneSource = detectedTimezone ? 'browser' : 'default'
-  await db
+  const existing = await readProfileSummary(db, user.id)
+
+  if (existing) {
+    const displayName = existing.displayName?.trim() || profileDisplayName(user)
+    if (detectedTimezone && existing.timezoneSource === 'default') {
+      const updated = await db
+        .prepare(
+          `
+            UPDATE profiles
+            SET timezone = ?, timezone_source = 'browser', updated_at = ?
+            WHERE user_id = ? AND timezone_source = 'default'
+          `
+        )
+        .bind(detectedTimezone, now, user.id)
+        .run()
+      // A manual save that landed between the read and this update wins the WHERE clause and
+      // changes no row. Returning the cookie zone then would render this one page in a zone the
+      // user did not pick, so re-read the row that actually stored — both values, since the same
+      // save writes the display name too.
+      if ((updated as { meta?: { changes?: number } } | undefined)?.meta?.changes === 0) {
+        const raced = await readProfileSummary(db, user.id)
+        if (raced) {
+          return {
+            timezone: normalizeTimezone(raced.timezone),
+            displayName: raced.displayName?.trim() || profileDisplayName(user)
+          }
+        }
+      }
+      return { timezone: detectedTimezone, displayName }
+    }
+    // Rows written before timezone validation (or repaired by hand) can hold a value Intl
+    // rejects; the settings surface normalizes it on read, and this return feeds the same
+    // formatter, so it normalizes the same way.
+    return { timezone: normalizeTimezone(existing.timezone), displayName }
+  }
+
+  const inserted = await db
     .prepare(
       `
         INSERT INTO profiles (
@@ -132,23 +201,63 @@ export async function ensureProfile(db: D1Database, user: SessionUser, timezoneI
           updated_at = excluded.updated_at
         WHERE profiles.timezone_source = 'default'
           AND excluded.timezone_source = 'browser'
+        RETURNING timezone, display_name as displayName
       `
     )
-    // GitHub accounts without a display name reach the session with an empty `name`.
-    // Falling back to the full address wrote the user's email into `display_name`, which
-    // the public profile JSON and SVG card serve verbatim once the profile is public — a
-    // leak the user never chose. The email's local part is what the slug already falls
-    // back to for the same reason.
-    .bind(
-      user.id,
-      profileSlug(user),
-      user.name || user.email.split('@')[0] || 'user',
-      timezone,
-      timezoneSource,
-      now,
-      now
+    .bind(user.id, profileSlug(user), profileDisplayName(user), timezone, timezoneSource, now, now)
+    .first<{ timezone: string; displayName: string | null }>()
+  if (inserted) {
+    // The row this write actually stored — on a first visit that is this request's zone, and
+    // on a default→browser sync it is the same. Returning it instead of the computed value
+    // keeps the page on the zone that exists in the table.
+    return {
+      timezone: normalizeTimezone(inserted.timezone),
+      displayName: inserted.displayName?.trim() || profileDisplayName(user)
+    }
+  }
+
+  // The conflicting DO UPDATE was skipped: a concurrent request created the profile between
+  // our read and this write, and its zone won. This request's computed zone is not stored, so
+  // the page has to render the one that is.
+  const raced = await readProfileSummary(db, user.id)
+  if (raced) {
+    return {
+      timezone: normalizeTimezone(raced.timezone),
+      displayName: raced.displayName?.trim() || profileDisplayName(user)
+    }
+  }
+  return { timezone, displayName: profileDisplayName(user) }
+}
+
+type ProfileSummaryRow = {
+  timezone: string
+  timezoneSource: string
+  displayName: string | null
+}
+
+async function readProfileSummary(db: D1Database, userId: string) {
+  return db
+    .prepare(
+      `
+        SELECT
+          timezone,
+          COALESCE(timezone_source, 'default') as timezoneSource,
+          display_name as displayName
+        FROM profiles
+        WHERE user_id = ?
+        LIMIT 1
+      `
     )
-    .run()
+    .bind(userId)
+    .first<ProfileSummaryRow>()
+}
+
+// GitHub accounts without a display name reach the session with an empty `name`. Falling back
+// to the full address wrote the user's email into `display_name`, which the public profile JSON
+// and SVG card serve verbatim once the profile is public — a leak the user never chose. The
+// email's local part is what the slug already falls back to for the same reason.
+function profileDisplayName(user: SessionUser) {
+  return user.name || user.email.split('@')[0] || 'user'
 }
 
 function profileSlug(user: SessionUser) {

@@ -1,14 +1,14 @@
 import { renderToString } from 'hono/jsx/dom/server'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
-import { requireUser } from '../../features/auth/middleware'
+import { requireUserWithProfile } from '../../features/auth/middleware'
 import { createPairingCode } from '../../features/device/service'
-import { getCanonicalPublicOrigin, getProfileTimezoneSettings } from '../../features/settings/service'
+import { getCanonicalPublicOrigin } from '../../features/settings/service'
 import { ApiError } from '../../lib/errors'
 import { enforceRateLimit } from '../../lib/rate-limit'
 import { POST } from './install'
 
 vi.mock('../../features/auth/middleware', () => ({
-  requireUser: vi.fn()
+  requireUserWithProfile: vi.fn()
 }))
 
 // The settings form mints the same one-time pairing code as POST /api/v1/device/pairing-codes,
@@ -35,28 +35,33 @@ vi.mock('../../features/device/service', async (importOriginal) => {
 })
 
 vi.mock('../../features/settings/service', () => ({
-  getCanonicalPublicOrigin: vi.fn(() => 'https://tokenboard.example'),
-  getProfileTimezoneSettings: vi.fn()
+  getCanonicalPublicOrigin: vi.fn(() => 'https://tokenboard.example')
 }))
 
-const mockedRequireUser = vi.mocked(requireUser)
+const mockedRequireUserWithProfile = vi.mocked(requireUserWithProfile)
 const mockedCreatePairingCode = vi.mocked(createPairingCode)
 const mockedGetCanonicalPublicOrigin = vi.mocked(getCanonicalPublicOrigin)
-const mockedGetProfileTimezoneSettings = vi.mocked(getProfileTimezoneSettings)
 const mockedEnforceRateLimit = vi.mocked(enforceRateLimit)
 
 describe('install POST route', () => {
   beforeEach(() => {
-    mockedRequireUser.mockReset()
+    mockedRequireUserWithProfile.mockReset()
     mockedCreatePairingCode.mockReset()
     mockedGetCanonicalPublicOrigin.mockClear()
-    mockedGetProfileTimezoneSettings.mockReset()
     mockedEnforceRateLimit.mockReset()
   })
 
+  function signedIn() {
+    mockedRequireUserWithProfile.mockResolvedValue({
+      user: { id: 'user_1', email: 'user@example.com' },
+      // The form defaults its timezone to the boundary's profile row.
+      profile: { timezone: 'Asia/Shanghai', displayName: 'Eve' }
+    } as never)
+  }
+
   test('rate-limits pairing code creation per user', async () => {
     const context = postContext({ timezone: 'Asia/Shanghai' })
-    mockedRequireUser.mockResolvedValue({ id: 'user_1', email: 'user@example.com' } as never)
+    signedIn()
     mockedEnforceRateLimit.mockRejectedValue(new ApiError('RATE_LIMITED', 'Too many requests', 429))
 
     const response = (await POST[0](context as never, async () => undefined)) as Response
@@ -71,8 +76,7 @@ describe('install POST route', () => {
 
   test('prevents caching one-time pairing code pages', async () => {
     const context = postContext({ timezone: 'Asia/Shanghai' })
-    mockedRequireUser.mockResolvedValue({ id: 'user_1', email: 'user@example.com' } as never)
-    mockedGetProfileTimezoneSettings.mockResolvedValue({ timezone: 'Asia/Shanghai' } as never)
+    signedIn()
     mockedCreatePairingCode.mockResolvedValue({
       pairingCode: 'pair_123',
       expiresAt: '2026-06-30T10:30:00.000Z'

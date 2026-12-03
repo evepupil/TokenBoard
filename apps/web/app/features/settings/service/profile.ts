@@ -6,7 +6,6 @@ import { isReservedPublicSlug } from '../../public-card/service/slug'
 import { publicProfileSchema, type PublicProfileInput } from '../schema'
 import {
   profileTimezoneSource,
-  type ProfileDisplayNameRow,
   type ProfilePageInput,
   type ProfileRow,
   type ProfileSettings,
@@ -65,16 +64,6 @@ export async function getProfileTimezoneSettings(db: D1Database, userId: string)
   }
 
   return toProfileTimezoneSettings(row)
-}
-
-export async function getProfileDisplayName(db: D1Database, userId: string, fallback?: string | null) {
-  const row = await db
-    .prepare('SELECT display_name as displayName FROM profiles WHERE user_id = ? LIMIT 1')
-    .bind(userId)
-    .first<ProfileDisplayNameRow>()
-
-  const displayName = row?.displayName?.trim()
-  return displayName || fallback || undefined
 }
 
 export async function updateProfileSettings(

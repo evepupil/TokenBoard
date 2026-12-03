@@ -14,6 +14,22 @@ describe('parseUsageDetailsFilters', () => {
     })
   })
 
+  // D1 rejects LIKE/GLOB patterns longer than 50 bytes, and the details query builds
+  // `'%' || lower(?) || '%'` from this value. Without a cap, a longer search — or a short CJK
+  // one, at three bytes per character — turned the page and its CSV export into a 500. The
+  // exact cut points are pinned so a change to the cap cannot silently narrow every search.
+  test('caps the model search within the D1 LIKE pattern limit', () => {
+    const query = (model: string) => parseUsageDetailsFilters({ model }).modelQuery
+    expect(query('a'.repeat(39))).toBe('a'.repeat(39))
+    expect(query('a'.repeat(40))).toBe('a'.repeat(40))
+    expect(query('a'.repeat(41))).toBe('a'.repeat(40))
+    expect(query('a'.repeat(60))).toBe('a'.repeat(40))
+    expect(query('模'.repeat(13))).toBe('模'.repeat(13))
+    expect(query('模'.repeat(14))).toBe('模'.repeat(13))
+    expect(query('a'.repeat(38) + '模')).toBe('a'.repeat(38))
+    expect(query('claude-sonnet-4-5')).toBe('claude-sonnet-4-5')
+  })
+
   // The default window has to be the user's own day. `daily_usage.usage_date` is stamped by the
   // collector in local time, so a UTC window shows the previous day for the whole evening in the
   // Americas and mismatches the README card, which already reads its date in the profile zone.

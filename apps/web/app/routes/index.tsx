@@ -52,40 +52,7 @@ export default createRoute(async (c) => {
     return c.redirect('/dashboard')
   }
 
-  const lightBalancedSvg = svgDataUri(
-    renderUsageCardSvg(specimenPreviewInput, {
-      theme: 'light',
-      layout: 'balanced',
-      language: 'zh',
-      showUpdatedAt: true,
-      metrics: ['totalTokens', 'monthTokens', 'totalCacheReadRate', 'totalCost']
-    })
-  )
-  const darkWideSvg = svgDataUri(
-    renderUsageCardSvg(specimenPreviewInput, {
-      theme: 'dark',
-      layout: 'wide',
-      language: 'en',
-      showUpdatedAt: true,
-      metrics: ['totalTokens', 'totalCacheReadRate', 'totalCost']
-    })
-  )
-  const lightCompactSvg = svgDataUri(
-    renderUsageCardSvg(specimenPreviewInput, {
-      theme: 'light',
-      layout: 'compact',
-      language: 'zh',
-      showUpdatedAt: true,
-      metrics: [
-        'totalTokens',
-        'totalTokensWithoutCacheRead',
-        'totalCacheReadRate',
-        'monthTokens',
-        'monthCost',
-        'todayTokens'
-      ]
-    })
-  )
+  const cards = specimenCards()
 
   return c.render(
     <main class="min-h-screen bg-[var(--app-bg)] px-4 py-4 text-[var(--app-text)] sm:px-8 sm:py-6">
@@ -389,7 +356,7 @@ export default createRoute(async (c) => {
                 <div data-folio-tab-panel="light-balanced" data-folio-tab-group="svg-specimen">
                   <img
                     class="block h-auto w-full"
-                    src={lightBalancedSvg}
+                    src={cards.balanced}
                     alt="TokenBoard 浅色均衡四格 README SVG 卡片预览"
                     width="520"
                     height="220"
@@ -398,7 +365,7 @@ export default createRoute(async (c) => {
                 <div data-folio-tab-panel="dark-wide" data-folio-tab-group="svg-specimen" hidden>
                   <img
                     class="block h-auto w-full"
-                    src={darkWideSvg}
+                    src={cards.wide}
                     alt="TokenBoard 深色宽幅三列 README SVG 卡片预览"
                     width="520"
                     height="220"
@@ -407,7 +374,7 @@ export default createRoute(async (c) => {
                 <div data-folio-tab-panel="light-compact" data-folio-tab-group="svg-specimen" hidden>
                   <img
                     class="block h-auto w-full"
-                    src={lightCompactSvg}
+                    src={cards.compact}
                     alt="TokenBoard 浅色紧凑六格 README SVG 卡片预览"
                     width="520"
                     height="220"
@@ -437,4 +404,51 @@ function CoverKpi(props: { value: string; caption: string; annotation: string })
 
 function svgDataUri(svg: string) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+}
+
+// The specimens render from a fixed input, and the page is `no-store` (it redirects a signed-in
+// visitor), so the handler used to re-render three full SVG cards and encode ~92KB of data URIs
+// on every anonymous request. Rendering them at module scope would charge that CPU to every
+// cold start — a worker that only serves API traffic never needs them — so they are built on
+// the first landing render and kept for the isolate.
+let specimenCardDataUris: { balanced: string; wide: string; compact: string } | undefined
+
+function specimenCards() {
+  specimenCardDataUris ??= {
+    balanced: svgDataUri(
+      renderUsageCardSvg(specimenPreviewInput, {
+        theme: 'light',
+        layout: 'balanced',
+        language: 'zh',
+        showUpdatedAt: true,
+        metrics: ['totalTokens', 'monthTokens', 'totalCacheReadRate', 'totalCost']
+      })
+    ),
+    wide: svgDataUri(
+      renderUsageCardSvg(specimenPreviewInput, {
+        theme: 'dark',
+        layout: 'wide',
+        language: 'en',
+        showUpdatedAt: true,
+        metrics: ['totalTokens', 'totalCacheReadRate', 'totalCost']
+      })
+    ),
+    compact: svgDataUri(
+      renderUsageCardSvg(specimenPreviewInput, {
+        theme: 'light',
+        layout: 'compact',
+        language: 'zh',
+        showUpdatedAt: true,
+        metrics: [
+          'totalTokens',
+          'totalTokensWithoutCacheRead',
+          'totalCacheReadRate',
+          'monthTokens',
+          'monthCost',
+          'todayTokens'
+        ]
+      })
+    )
+  }
+  return specimenCardDataUris
 }

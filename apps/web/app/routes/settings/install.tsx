@@ -1,23 +1,24 @@
 import { createRoute } from 'honox/factory'
 import { AppNav } from '../../components/app-nav'
-import { requireUser } from '../../features/auth/middleware'
+import { requireUserWithProfile } from '../../features/auth/middleware'
 import { InstallCommand } from '../../features/device/components/install-command'
 import { D1DevicePairingRepository } from '../../features/device/repository'
 import { createPairingCode, createPairingCodeDeps } from '../../features/device/service'
 import { requireDeviceStepUp } from '../../features/device/step-up'
-import { getCanonicalPublicOrigin, getProfileTimezoneSettings } from '../../features/settings/service'
+import { getCanonicalPublicOrigin } from '../../features/settings/service'
 import { ApiError } from '../../lib/errors'
 import { jsonError } from '../../lib/http'
 import { enforceRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 import { normalizeTimezone, parseTimezone } from '../../lib/timezone'
 
 export const GET = createRoute(async (c) => {
-  const user = await requireUser(c)
+  // The install snippet prints the collector's timezone; the auth boundary already loaded the
+  // profile row that holds it.
+  const { user, profile } = await requireUserWithProfile(c)
   const publicOrigin = getCanonicalPublicOrigin({
     configuredOrigin: c.env.BETTER_AUTH_URL,
     requestOrigin: new URL(c.req.url).origin
   })
-  const profile = await getProfileTimezoneSettings(c.env.DB, user.id)
   return c.render(
     <main class="min-h-screen bg-[var(--app-bg)] px-4 py-4 text-[var(--app-text)] sm:px-8 sm:py-6">
       <title>连接 TokenBoard</title>
@@ -34,7 +35,9 @@ export const GET = createRoute(async (c) => {
 
 export const POST = createRoute(async (c) => {
   try {
-    const user = await requireUser(c)
+    // The auth boundary's profile row already carries the fallback timezone the form needs,
+    // so a second lookup here would be a serial round trip for data in hand.
+    const { user, profile } = await requireUserWithProfile(c)
     // This form mints the same one-time pairing code as POST /api/v1/device/pairing-codes, so it
     // carries the same per-user ceiling: leaving it out would let the API limit be bypassed by
     // posting the form instead.
@@ -47,7 +50,6 @@ export const POST = createRoute(async (c) => {
       configuredOrigin: c.env.BETTER_AUTH_URL,
       requestOrigin: new URL(c.req.url).origin
     })
-    const profile = await readProfile(c.env.DB, user.id)
     const timezone = parseInstallTimezone(form.timezone, profile.timezone)
     const targetDeviceId = parseOptionalDeviceId(form.targetDeviceId)
     if (targetDeviceId) {
@@ -88,10 +90,6 @@ export const POST = createRoute(async (c) => {
     return jsonError(c, error)
   }
 })
-
-async function readProfile(db: D1Database, userId: string) {
-  return getProfileTimezoneSettings(db, userId)
-}
 
 function parseInstallTimezone(value: unknown, fallback: string) {
   if (typeof value !== 'string' || value.trim() === '') return normalizeTimezone(fallback)

@@ -1,7 +1,6 @@
 export { parseProfileForm, parseProfilePageForm } from './service/forms'
 export { getCanonicalPublicOrigin, canShowPublicProfile } from './service/public'
 export {
-  getProfileDisplayName,
   getProfileSettings,
   getProfileTimezoneSettings,
   updateProfilePageSettings,

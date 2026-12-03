@@ -5,22 +5,26 @@ import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } fro
 
 // The Worker cache only stores 200s, so a request that misses it — a novel `?cursor=`, a
 // rejected limit — reaches D1 every time. The entrypoint (app/server.ts) answers the canonical
-// spelling of this path and caps it there; the ceiling is repeated here because Hono
+// spelling of this path and caps its misses there; the ceiling is repeated here because Hono
 // percent-decodes the path before matching, so `/%61pi/public/model-pricing` reaches this route
 // having declined the entrypoint's exact-string comparison. One of the two always returns before
 // the other runs, so a request is counted once and the effective ceiling stays 120/60s.
+//
+// The ceiling runs on the miss only: a cache hit reads no rows, so charging it would spend the
+// caller's budget on the response the cache exists to serve.
 export const GET = createRoute(async (c) => {
   try {
-    await enforceRateLimit(c.env.DB, {
-      policy: readRateLimitPolicies.publicModelPricingRead,
-      subject: clientIpRateLimitSubject(c.req.raw.headers)
-    })
     const executionContext = readExecutionContext(c)
     return createCachedModelPricingResponse({
       db: c.env.DB,
       url: new URL(c.req.url),
       requestHeaders: c.req.raw.headers,
-      waitUntil: executionContext?.waitUntil.bind(executionContext)
+      waitUntil: executionContext?.waitUntil.bind(executionContext),
+      rateLimit: () =>
+        enforceRateLimit(c.env.DB, {
+          policy: readRateLimitPolicies.publicModelPricingRead,
+          subject: clientIpRateLimitSubject(c.req.raw.headers)
+        })
     })
   } catch (error) {
     return jsonError(c, error)
