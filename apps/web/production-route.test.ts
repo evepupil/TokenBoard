@@ -189,17 +189,25 @@ describe('production route preflight entry guard', () => {
   test('runs when reached through a symlinked path', () => {
     const directory = mkdtempSync(join(tmpdir(), 'tokenboard-route-symlink-'))
     try {
+      const config = join(directory, 'wrangler.production.jsonc')
+      writeFileSync(
+        config,
+        JSON.stringify({ routes: [{ pattern: 'tokenboard.example.com', custom_domain: true }] })
+      )
       const link = join(directory, 'check-linked.mjs')
       symlinkSync(fileURLToPath(new URL('./scripts/check-production-route.mjs', import.meta.url)), link)
 
-      // No Cloudflare credentials in a test environment, so the real check fails and exits
-      // non-zero — the point is that it ran at all, rather than exiting 0 having done nothing.
+      // The repository does not carry a production config in CI, so point the checker at a
+      // temporary one; without it the run stops at config resolution and never reaches the
+      // credential branch this test means to exercise.
       const result = spawnSync(process.execPath, [link], {
         encoding: 'utf8',
         timeout: 30_000,
-        env: { PATH: process.env.PATH, HOME: directory }
+        env: { PATH: process.env.PATH, HOME: directory, TOKENBOARD_WRANGLER_CONFIG: config }
       })
 
+      // No Cloudflare credentials in a test environment, so the real check fails and exits
+      // non-zero — the point is that it ran at all, rather than exiting 0 having done nothing.
       expect(result.status).not.toBe(0)
       expect(`${result.stdout}${result.stderr}`).toContain('Cloudflare')
     } finally {
