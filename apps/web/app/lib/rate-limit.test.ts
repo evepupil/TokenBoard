@@ -357,10 +357,16 @@ describe('D1 rate limiter', () => {
   // D1 caps LIKE/GLOB patterns at 50 bytes ("pattern too complex"), while the node:sqlite
   // engine the tests run on uses the 50000-byte default. A single long pattern would pass
   // every test here and then fail every conflicting rate-limit upsert in production, so the
-  // platform limit is asserted against the guard's own SQL.
+  // platform limit is asserted against the guard's own SQL. Every GLOB keyword must carry a
+  // literal letter-for-letter pattern — a bound (`GLOB ?`), lower-case spelling, or a
+  // concatenated pattern would slip past the capture — and the fragment must not build
+  // patterns by concatenation at all.
   test('keeps every GLOB pattern in the guard within the D1 byte limit', () => {
-    const patterns = [...windowExpiredSql.matchAll(/GLOB\s+'([^']*)'/g)].map((match) => match[1] ?? '')
+    const keywords = [...windowExpiredSql.matchAll(/\bglob\b/gi)].length
+    const patterns = [...windowExpiredSql.matchAll(/\bGLOB\s+'([^']*)'/g)].map((match) => match[1] ?? '')
+    expect(patterns.length).toBe(keywords)
     expect(patterns.length).toBeGreaterThan(0)
+    expect(windowExpiredSql).not.toContain('||')
     for (const pattern of patterns) {
       expect(new TextEncoder().encode(pattern).length).toBeLessThanOrEqual(50)
     }
