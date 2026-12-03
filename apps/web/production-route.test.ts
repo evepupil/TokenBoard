@@ -190,10 +190,7 @@ describe('production route preflight entry guard', () => {
     const directory = mkdtempSync(join(tmpdir(), 'tokenboard-route-symlink-'))
     try {
       const config = join(directory, 'wrangler.production.jsonc')
-      writeFileSync(
-        config,
-        JSON.stringify({ routes: [{ pattern: 'tokenboard.example.com', custom_domain: true }] })
-      )
+      writeFileSync(config, JSON.stringify({ routes: [{ pattern: 'tokenboard.example.com', custom_domain: true }] }))
       const link = join(directory, 'check-linked.mjs')
       symlinkSync(fileURLToPath(new URL('./scripts/check-production-route.mjs', import.meta.url)), link)
 
