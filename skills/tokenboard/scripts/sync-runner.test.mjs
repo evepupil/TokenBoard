@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, normalize } from 'node:path'
 import test from 'node:test'
 import { buildSyncInvocation, runWithSyncLock, shouldRunUpgrade } from './sync.mjs'
 import { memoryFileMap, sameMemoryPath } from './coordinator-test-helpers.mjs'
@@ -117,9 +117,13 @@ test('direct sync creates and restricts the state directory', async () => {
     'complete'
   )
 
+  // The state directory is created through the cleaned path, which is
+  // platform-normalized (`/state` is `\state` on Windows), so the expectation
+  // has to follow the platform too.
+  const created = normalize('/state')
   assert.deepEqual(fs.directoryOps, [
-    { type: 'mkdir', path: '/state', options: { recursive: true, mode: 0o700 } },
-    { type: 'chmod', path: '/state', mode: 0o700 }
+    { type: 'mkdir', path: created, options: { recursive: true, mode: 0o700 } },
+    { type: 'chmod', path: created, mode: 0o700 }
   ])
 })
 
