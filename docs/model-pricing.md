@@ -106,7 +106,10 @@ to the four-hour Browser Cache TTL, so the public route cannot express its polic
 `public, max-age=0, must-revalidate`, which the zone passes through untouched (measured), and
 relies on the ETag to turn each revalidation into a `304`. Its Worker cache entry is written
 separately under `public, max-age=300` so an edge hit does not reach D1; `server.ts` splits the
-two the same way for the usage cards. The collector is unaffected either way: it reads
+two the same way for the usage cards. A request answered from that Worker cache entry returns
+before the endpoint's 120/60s IP ceiling runs, so a cache hit is not charged against it; every
+miss — including a novel `cursor`, which cannot match an entry — is charged. The collector is
+unaffected either way: it reads
 `/api/v1/model-pricing`, which is not matched by the rule and keeps `max-age=60`.
 An invalid, expired, or filter-mismatched cursor or limit returns HTTP 400 with an explicit API
 error; discard that cursor and restart from the first page. Keep the same `provider`,
