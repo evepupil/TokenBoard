@@ -16,15 +16,18 @@ describe('parseUsageDetailsFilters', () => {
 
   // D1 rejects LIKE/GLOB patterns longer than 50 bytes, and the details query builds
   // `'%' || lower(?) || '%'` from this value. Without a cap, a longer search — or a short CJK
-  // one, at three bytes per character — turned the page and its CSV export into a 500.
+  // one, at three bytes per character — turned the page and its CSV export into a 500. The
+  // exact cut points are pinned so a change to the cap cannot silently narrow every search.
   test('caps the model search within the D1 LIKE pattern limit', () => {
-    expect(
-      new TextEncoder().encode(parseUsageDetailsFilters({ model: 'a'.repeat(60) }).modelQuery).length
-    ).toBeLessThanOrEqual(40)
-    expect(
-      new TextEncoder().encode(parseUsageDetailsFilters({ model: '模'.repeat(30) }).modelQuery).length
-    ).toBeLessThanOrEqual(40)
-    expect(parseUsageDetailsFilters({ model: 'claude-sonnet-4-5' }).modelQuery).toBe('claude-sonnet-4-5')
+    const query = (model: string) => parseUsageDetailsFilters({ model }).modelQuery
+    expect(query('a'.repeat(39))).toBe('a'.repeat(39))
+    expect(query('a'.repeat(40))).toBe('a'.repeat(40))
+    expect(query('a'.repeat(41))).toBe('a'.repeat(40))
+    expect(query('a'.repeat(60))).toBe('a'.repeat(40))
+    expect(query('模'.repeat(13))).toBe('模'.repeat(13))
+    expect(query('模'.repeat(14))).toBe('模'.repeat(13))
+    expect(query('a'.repeat(38) + '模')).toBe('a'.repeat(38))
+    expect(query('claude-sonnet-4-5')).toBe('claude-sonnet-4-5')
   })
 
   // The default window has to be the user's own day. `daily_usage.usage_date` is stamped by the
