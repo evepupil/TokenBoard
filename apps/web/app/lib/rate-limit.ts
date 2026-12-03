@@ -92,15 +92,21 @@ export const readRateLimitPolicies = {
 const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/
 // Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
 // `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
-// treating a corrupted future-stamped value as a live window. The GLOB is the same shape as
-// `resetAtIsoShape`; GLOB has no alternation, so the 00–23 hour range is spelled as two
+// treating a corrupted future-stamped value as a live window. The shape is checked with short
+// GLOBs over `substr` windows rather than one 24-character pattern: D1 rejects LIKE/GLOB
+// patterns longer than 50 bytes ("pattern too complex"), a limit the node:sqlite test engine
+// does not enforce, and GLOB has no alternation, so the 00–23 hour range is spelled as two
 // patterns.
 export const windowExpiredSql = `api_rate_limits.reset_at IS NULL
           OR typeof(api_rate_limits.reset_at) <> 'text'
           OR length(CAST(api_rate_limits.reset_at AS BLOB)) <> 24
           OR NOT (
-            api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[01][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
-            OR api_rate_limits.reset_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T2[0-3]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z'
+            substr(api_rate_limits.reset_at, 1, 11) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T'
+            AND (
+              substr(api_rate_limits.reset_at, 12, 5) GLOB '[01][0-9]:[0-5][0-9]'
+              OR substr(api_rate_limits.reset_at, 12, 5) GLOB '2[0-3]:[0-5][0-9]'
+            )
+            AND substr(api_rate_limits.reset_at, 17, 8) GLOB ':[0-5][0-9].[0-9][0-9][0-9]Z'
           )
           OR strftime('%Y-%m-%dT%H:%M:%fZ', api_rate_limits.reset_at) <> api_rate_limits.reset_at
           OR julianday(api_rate_limits.reset_at) IS NULL

@@ -8,6 +8,7 @@ import {
   clientIpRateLimitSubject,
   enforceRateLimit,
   pruneExpiredRateLimits,
+  windowExpiredSql,
   type RateLimitPolicy
 } from './rate-limit'
 
@@ -351,6 +352,18 @@ describe('D1 rate limiter', () => {
       .bind('rl:v1:invalid-prune:%')
       .first<{ present: number }>()
     expect(row).toBeUndefined()
+  })
+
+  // D1 caps LIKE/GLOB patterns at 50 bytes ("pattern too complex"), while the node:sqlite
+  // engine the tests run on uses the 50000-byte default. A single long pattern would pass
+  // every test here and then fail every conflicting rate-limit upsert in production, so the
+  // platform limit is asserted against the guard's own SQL.
+  test('keeps every GLOB pattern in the guard within the D1 byte limit', () => {
+    const patterns = [...windowExpiredSql.matchAll(/GLOB\s+'([^']*)'/g)].map((match) => match[1] ?? '')
+    expect(patterns.length).toBeGreaterThan(0)
+    for (const pattern of patterns) {
+      expect(new TextEncoder().encode(pattern).length).toBeLessThanOrEqual(50)
+    }
   })
 
   test('uses the expression index when pruning reset timestamps', () => {
