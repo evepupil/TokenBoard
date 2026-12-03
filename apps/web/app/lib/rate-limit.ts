@@ -82,12 +82,13 @@ export const readRateLimitPolicies = {
 // catches those. Trailing garbage and out-of-range clock fields miss the GLOB instead and are
 // repaired by the shape branch. SQLite's text functions stop at an embedded NUL byte, so a
 // value like `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window;
-// in the calendar years a clock can be in (0000–9999), every `toISOString()` value is exactly
-// 24 ASCII bytes, so the byte length is checked through a BLOB cast (a TEXT `length()`
-// truncates at the NUL too). Finally, the value must be stored
-// with TEXT storage class — every writer relies on the column's TEXT affinity — because
-// SQLite would still treat a BLOB of ISO bytes as a live window while the probe receives raw
-// bytes.
+// every `toISOString()` value is exactly 24 ASCII bytes for years 0000–9999, the only range
+// that renders four-digit years, so the byte length is checked through a BLOB cast (a TEXT
+// `length()` truncates at the NUL too) — an extended-year clock would write 27-byte values
+// that this branch treats as damaged on every request, which takes a broken clock and is
+// accepted. Finally, the value must be stored with TEXT storage class — every writer relies
+// on the column's TEXT affinity — because SQLite would still treat a BLOB of ISO bytes as a
+// live window while the probe receives raw bytes.
 const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/
 // Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
 // `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
