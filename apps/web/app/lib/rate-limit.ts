@@ -84,11 +84,13 @@ export const readRateLimitPolicies = {
 // value like `'…000Z\u0000junk'` would pass the GLOB on its prefix and parse as a live window;
 // every `toISOString()` value is exactly 24 ASCII bytes for years 0000–9999, the only range
 // that renders four-digit years, so the byte length is checked through a BLOB cast (a TEXT
-// `length()` truncates at the NUL too) — a clock, or a window end, outside that range writes
-// 27-byte values that this branch treats as damaged on every request, which takes a broken
-// clock and is accepted. Finally, the value must be stored with TEXT storage class — every
-// writer relies on the column's TEXT affinity — because SQLite would still treat a BLOB of
-// ISO bytes as a live window while the probe receives raw bytes.
+// `length()` truncates at the NUL too). A clock outside 0000–9999, or a window end that
+// crosses the boundary (the last minute of 9999), writes 27-byte values that this branch
+// treats as damaged on every request — a limiter reset per request rather than a lockout.
+// Both require the system clock to sit at or past the end of the four-digit range and are
+// accepted. Finally, the value must be stored with TEXT storage class — every writer relies
+// on the column's TEXT affinity — because SQLite would still treat a BLOB of ISO bytes as a
+// live window while the probe receives raw bytes.
 const resetAtIsoShape = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/
 // Exported so the other consumer of `api_rate_limits` — the Better Auth limiter storage in
 // `features/auth/rate-limit-storage.ts` — repairs damaged rows by the same rule instead of
