@@ -824,6 +824,23 @@ test('status reports a missing binary instead of implying a healthy install', ()
   assert.equal(status.client.ccusagePresent, false)
 })
 
+// A recorded non-default feed explains a client that never moves (its feed's
+// latest may sit below the installed version): report it, with the base URL
+// redacted because a private mirror's URL can carry userinfo.
+test('status reports a recorded release feed for a binary install, redacted', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {
+      clientType: 'binary',
+      timezone: 'UTC',
+      source: 'all',
+      releaseRepo: 'MisonL/TokenBoard',
+      releaseBaseUrl: 'https://user:token@mirror.example'
+    }
+  })
+  assert.deepEqual(status.releaseFeed, { repo: 'MisonL/TokenBoard', baseUrl: 'https://mirror.example' })
+})
+
 // A git install has no released binary to report.
 test('status omits the client block for a git install', () => {
   const status = buildStatus({

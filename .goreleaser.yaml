@@ -95,7 +95,9 @@ release:
     beyond the release assets):
 
     ```bash
-    ~/.tokenboard/bin/tokenboard self-update --tag v0.2.0
+    # An earlier release that lives on another feed (the fork kept v0.2.0)
+    # is addressed with --repo; a tag that exists on this feed needs only --tag.
+    ~/.tokenboard/bin/tokenboard self-update --repo MisonL/TokenBoard --tag v0.2.0
     ```
 
     A pinned `--tag` installs exactly that release even though it is older:

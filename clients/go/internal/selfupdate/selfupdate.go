@@ -80,7 +80,8 @@ type Input struct {
 	// Platform and Arch default to the runtime values; tests pin them.
 	Platform string
 	Arch     string
-	// HTTPClient overrides the client; nil uses a 30s one.
+	// HTTPClient overrides the client; nil uses the release package's bounded
+	// client (a 15s lookup budget and a 120s per-download budget).
 	HTTPClient *http.Client
 	// Env resolves TOKENBOARD_RELEASE_REPO; nil means none.
 	Env func(string) string
@@ -173,6 +174,17 @@ func Run(input Input) (Result, error) {
 			currentVersion, version))
 		return Result{Version: currentVersion}, nil
 	}
+	// Two releases that share a numeric core but carry different suffixes
+	// cannot be ordered. Installing "whichever the feed says" would let a feed
+	// pointed at 1.2.3-rc1 replace an installed 1.2.3-rc2 on every run, so an
+	// unpinned update leaves the installed binary alone. A pinned --tag is
+	// still the operator's explicit choice.
+	if !pinned(input.Tag) && ambiguousSameCoreRelease(version, currentVersion) {
+		stderr(fmt.Sprintf(
+			"TokenBoard %s and the published release %s share a version core and cannot be ordered; leaving the installed binary in place",
+			currentVersion, version))
+		return Result{Version: currentVersion}, nil
+	}
 
 	archiveData, err := release.Download(client, assets.Archive)
 	if err != nil {
@@ -195,10 +207,13 @@ func Run(input Input) (Result, error) {
 	}
 	dir := filepath.Dir(current)
 	staged := filepath.Join(dir, binaryName(goos)+".new")
+	// Registered before the write so a partial `WriteFile` (disk full, quota)
+	// cannot leave a half-written `.new` behind on the error path. On success
+	// the swap renames it away and the remove finds nothing.
+	defer func() { _ = os.Remove(staged) }()
 	if err := writeExecutable(staged, binary); err != nil {
 		return Result{}, err
 	}
-	defer func() { _ = os.Remove(staged) }()
 	if err := verifyStaged(staged, version); err != nil {
 		_ = os.Remove(staged)
 		return Result{}, fmt.Errorf("the downloaded TokenBoard binary does not run: %w", err)
@@ -281,10 +296,18 @@ func fileExists(path string) bool {
 func pinned(tag string) bool { return strings.TrimSpace(tag) != "" }
 
 // compareReleaseVersions orders two release versions by their leading dotted
-// numeric components. It returns 0 when either side is not a plain version
-// (an unstamped "dev" build, a snapshot stamp, a pre-release suffix): an
+// numeric components, then by suffix presence. It returns 0 when either side is
+// not a plain version (an unstamped "dev" build, a snapshot stamp): an
 // unparseable version cannot establish that the feed went backwards, and
 // refusing the update on a guess would freeze a machine on a broken build.
+//
+// When the numeric cores are equal, a version carrying a pre-release/build
+// suffix ("1.2.3-rc1", "1.2.3+build") is ordered below the plain "1.2.3":
+// without this, a feed whose "latest" was pointed at the same core's
+// pre-release would satisfy the downgrade guard (0) and be installed over the
+// stable release. Two differently-suffixed builds of the same core (rc1 vs
+// rc2) still compare equal (0) — ordering them would need a SemVer-aware
+// comparator, and a conservative 0 keeps the guard from guessing.
 func compareReleaseVersions(left, right string) int {
 	leftParts, ok := numericVersionParts(left)
 	if !ok {
@@ -309,14 +332,67 @@ func compareReleaseVersions(left, right string) int {
 			return 1
 		}
 	}
-	return 0
+	leftSuffix := versionSuffix(left)
+	rightSuffix := versionSuffix(right)
+	switch {
+	case leftSuffix == "" && rightSuffix == "":
+		return 0
+	case leftSuffix == "":
+		return 1
+	case rightSuffix == "":
+		return -1
+	default:
+		return 0
+	}
+}
+
+// versionSuffix returns what follows the dotted numeric prefix ("1.2.3-rc1"
+// → "-rc1"), empty when the version is plain.
+func versionSuffix(version string) string {
+	for index, char := range strings.TrimSpace(version) {
+		if (char >= '0' && char <= '9') || char == '.' {
+			continue
+		}
+		return strings.TrimSpace(version)[index:]
+	}
+	return ""
+}
+
+// ambiguousSameCoreRelease reports whether two different versions parse to the
+// same numeric core with no order between them — differently-suffixed
+// pre-releases of one release. An unparseable version ("dev") is not
+// ambiguous: it must still be able to follow the feed.
+func ambiguousSameCoreRelease(left, right string) bool {
+	if left == right {
+		return false
+	}
+	if _, ok := numericVersionParts(left); !ok {
+		return false
+	}
+	if _, ok := numericVersionParts(right); !ok {
+		return false
+	}
+	return compareReleaseVersions(left, right) == 0
 }
 
 // numericVersionParts reads the dotted numeric prefix of a version, stopping at
-// the first non-numeric component ("1.2.3-rc1" → [1 2 3]). A version whose
-// first component is not a number is not a release version.
+// the first character that is neither a digit nor a dot ("1.2.3-rc1" and
+// "1.2.3-rc.1" both → [1 2 3]). The suffix has to be cut before splitting on
+// dots: a suffix that itself contains dots ("-rc.1") would otherwise turn the
+// last numeric component into "3-rc", fail Atoi, and silently drop it — making
+// "1.2.3-rc.1" sort below "1.2.2". A version whose prefix is not a number is
+// not a release version.
 func numericVersionParts(version string) ([]int, bool) {
-	fields := strings.Split(strings.TrimSpace(version), ".")
+	trimmed := strings.TrimSpace(version)
+	core := trimmed
+	for index, char := range trimmed {
+		if (char >= '0' && char <= '9') || char == '.' {
+			continue
+		}
+		core = trimmed[:index]
+		break
+	}
+	fields := strings.Split(core, ".")
 	parts := make([]int, 0, len(fields))
 	for _, field := range fields {
 		number, err := strconv.Atoi(field)
@@ -377,17 +453,37 @@ func targetPath(explicit string) (string, error) {
 // successful update replaces it.
 //
 // The stamp is second-precision, and the name is the target of a rename that
-// replaces what it lands on: two swaps inside one second (two `self-update`
-// processes racing; nothing serializes them) would otherwise destroy the only
-// rollback copy. A per-process sequence number keeps them apart. It is
-// zero-padded and follows the stamp, so the newest backup still sorts last —
-// `recoverOrphanedBinary` in the skill picks the newest by sorting names.
+// replaces what it lands on: two swaps inside one second would otherwise
+// destroy the only rollback copy. The CLI serializes self-update runs with
+// self-update.lock, so the supported path has one swap at a time; the
+// per-process sequence number still keeps two same-second swaps in one
+// process — or two processes that resolved different lock directories — apart.
+// It is zero-padded and follows the stamp, so the newest backup still sorts
+// last — `recoverOrphanedBinary` in the skill picks the newest by sorting
+// names.
 func backupPath(current string, now func() time.Time) string {
+	return backupPathWith(current, now, nextBackupSequence)
+}
+
+// backupPathWith exposes the sequence source so the exists-check can be tested
+// with a fixed sequence: with the process-wide counter every call already
+// gets a fresh name, which would make the check untestable.
+func backupPathWith(current string, now func() time.Time, next func() uint64) string {
 	stamp := time.Now().UTC()
 	if now != nil {
 		stamp = now().UTC()
 	}
-	return fmt.Sprintf("%s.backup-%s-%06d", current, stamp.Format("20060102T150405Z"), nextBackupSequence())
+	formatted := stamp.Format("20060102T150405Z")
+	// The sequence only orders names made by this process; it says nothing
+	// about a backup the skill's bootstrap install wrote in the same second.
+	// The rename that follows replaces its target, so a name that already
+	// exists must be skipped rather than overwritten.
+	for {
+		candidate := fmt.Sprintf("%s.backup-%s-%06d", current, formatted, next())
+		if _, err := os.Lstat(candidate); err != nil {
+			return candidate
+		}
+	}
 }
 
 // backupSequence orders backups made by this process. Its first value is 1 so
@@ -432,6 +528,10 @@ func swapWith(staged, current, backup string, rename func(from, to string) error
 		}
 		return fmt.Errorf("cannot install the new TokenBoard binary: %w", err)
 	}
+	// Make the two renames durable. Failure here means only that a power loss
+	// could undo the swap (the files are already in place), so it is not
+	// reported as an install failure; the Go client prints nothing extra.
+	_ = syncDir(filepath.Dir(current))
 	return nil
 }
 
@@ -439,13 +539,30 @@ func writeExecutable(path string, data []byte) error {
 	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o755); err != nil {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
 		return err
 	}
 	// The umask may have stripped the execute bit; without it the new binary
 	// cannot run at all, and the verification below would fail for a reason
-	// that has nothing to do with the download.
+	// that has nothing to do with the download. The chmod happens before the
+	// sync so the durable copy carries the final mode, not the umask's.
 	if err := os.Chmod(path, 0o755); err != nil {
+		file.Close()
+		return err
+	}
+	// The staged copy is renamed over the running binary, and on a power loss
+	// the rename can be durable while the file contents are not. Syncing the
+	// file first means the swap can never publish a truncated executable.
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
 		return err
 	}
 	return nil
@@ -459,6 +576,29 @@ var verifyStaged = verifyExecutable
 
 // versionProbeTimeout bounds the staged binary's version check.
 const versionProbeTimeout = 10 * time.Second
+
+// maxVersionProbeOutput mirrors the TS probe's 64 MiB child output cap. The
+// staged binary is untrusted until this probe passes; cmd.Output() would
+// buffer whatever it prints without bound and let a misbehaving artifact
+// exhaust the updater's memory before verification fails.
+const maxVersionProbeOutput = 64 * 1024 * 1024
+
+var errVersionProbeOutputTooLarge = errors.New("the binary printed more than 64 MiB during the version probe")
+
+// boundedOutput collects a child's stdout up to a cap and refuses the rest.
+type boundedOutput struct {
+	buf        bytes.Buffer
+	max        int
+	overflowed bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.max {
+		b.overflowed = true
+		return 0, errVersionProbeOutputTooLarge
+	}
+	return b.buf.Write(p)
+}
 
 // verifyExecutable runs the staged binary's version check. A binary that
 // cannot answer is not installed: swapping it in would break the next
@@ -482,11 +622,17 @@ func verifyExecutable(path, want string) error {
 	// handed the inherited environment, a tampered feed could read the upload token (or the
 	// release feed's own `user:token@host`) by answering `version` and never touching a run path.
 	cmd.Env = ccusage.ScrubCredentialEnv(os.Environ())
-	output, err := cmd.Output()
-	if err != nil {
+	var stdout boundedOutput
+	stdout.max = maxVersionProbeOutput
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		if stdout.overflowed || errors.Is(err, errVersionProbeOutputTooLarge) {
+			return errVersionProbeOutputTooLarge
+		}
 		return err
 	}
-	printed := strings.TrimSpace(string(output))
+	printed := strings.TrimSpace(stdout.buf.String())
 	if printed == "" {
 		return errors.New("the binary printed no version")
 	}
@@ -523,9 +669,12 @@ func namesVersion(output, version string) bool {
 }
 
 // isVersionContinuation reports whether a byte continues a version number, so
-// "1.2.3" is not found inside "1.2.30" or "v1.2.3.1".
+// "1.2.3" is not found inside "1.2.30", "v1.2.3.1", "1.2.3-rc1" or
+// "1.2.3+build". A pre-release or build-metadata suffix is part of the
+// version's identity: a release tagged v1.2.3 whose asset self-reports
+// 1.2.3-rc1 is mis-stamped and must be refused before it is swapped in.
 func isVersionContinuation(char byte) bool {
-	return (char >= '0' && char <= '9') || char == '.'
+	return (char >= '0' && char <= '9') || char == '.' || char == '-' || char == '+'
 }
 
 // extractBinary pulls the executable out of the release tarball. A tarball
@@ -546,10 +695,15 @@ func extractBinary(tarball []byte, name string) ([]byte, error) {
 	return data, nil
 }
 
+// maxTarballEntries bounds how many members extractBinary steps over before
+// the binary is found; a var so a test can lower it without constructing a
+// sixteen-thousand-member fixture.
+var maxTarballEntries = 1 << 14
+
 // readTarballEntry reads the first regular file whose base name matches. The
 // entry is bounded and must be non-empty; anything else is a malformed archive.
 func readTarballEntry(archive *tar.Reader, name string) ([]byte, bool, error) {
-	for {
+	for entries := 0; entries < maxTarballEntries; entries++ {
 		header, err := archive.Next()
 		if err == io.EOF {
 			return nil, false, nil
@@ -575,4 +729,5 @@ func readTarballEntry(archive *tar.Reader, name string) ([]byte, bool, error) {
 		}
 		return data, true, nil
 	}
+	return nil, false, fmt.Errorf("TokenBoard release tarball has more than %d entries", maxTarballEntries)
 }

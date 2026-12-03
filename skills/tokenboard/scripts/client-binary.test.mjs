@@ -2,23 +2,36 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { createServer } from 'node:http'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
 import {
   archiveName,
+  assertReleaseBaseUrl,
   binaryFileName,
   clientBinaryPath,
   extractBinary,
   installClientBinary,
   latestTag,
+  releaseFeedOrigin,
+  namesVersion,
   readChecksums,
   recoverOrphanedBinary,
   releasePlatform,
   resolveRelease,
+  resolveReleaseFeedForInstall,
   runSelfUpdate,
   tagFromURL,
   verifyChecksum,
@@ -329,6 +342,90 @@ test('installClientBinary installs a verified binary and leaves no staged file',
   assert.equal(existsSync(join(configDir, 'client-install')), false)
 })
 
+// A bootstrap install overwrites the client the machine runs next. The
+// previous binary is kept (and older backups pruned), the same rollback the Go
+// self-update leaves behind and recoverOrphanedBinary restores.
+test('installClientBinary keeps one rollback copy of the binary it replaces', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  const first = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  await installClientBinary({
+    baseUrl: first.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.3' }),
+    log: () => {}
+  })
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+
+  // An older backup and an operator file that merely shares the prefix: the
+  // install must prune the first and leave the second alone.
+  const staleBackup = join(dirname(target), 'tokenboard.backup-20200101T000000Z-000001')
+  writeFileSync(staleBackup, 'ancient')
+  const operatorNote = join(dirname(target), 'tokenboard.backup-notes.txt')
+  writeFileSync(operatorNote, 'keep me')
+
+  const second = await withServer(t, { platform: 'darwin_amd64', version: '1.2.4', tag: 'v1.2.4' })
+  await installClientBinary({
+    baseUrl: second.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.4' }),
+    log: () => {}
+  })
+
+  assert.match(readFileSync(target, 'utf8'), /1\.2\.4/)
+  const backups = readdirSync(dirname(target)).filter((name) => /^tokenboard\.backup-\d{8}T\d{6}Z-\d+$/.test(name))
+  assert.equal(backups.length, 1, `expected exactly one backup, saw ${JSON.stringify(backups)}`)
+  assert.match(readFileSync(join(dirname(target), backups[0]), 'utf8'), /1\.2\.3/)
+  assert.equal(existsSync(staleBackup), false, 'older backups must be pruned')
+  assert.equal(existsSync(operatorNote), true, 'a file sharing the prefix is not a backup')
+})
+
+// The install copies the old binary before the atomic rename. A rename that
+// fails must leave the old binary in place (it was never moved) and must not
+// leave an unused backup behind.
+test('a failed install leaves the previous binary in place and no backup', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  const first = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  await installClientBinary({
+    baseUrl: first.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.3' }),
+    log: () => {}
+  })
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+
+  const second = await withServer(t, { platform: 'darwin_amd64', version: '1.2.4', tag: 'v1.2.4' })
+  await assert.rejects(
+    () =>
+      installClientBinary({
+        baseUrl: second.baseUrl,
+        configDir,
+        platform: 'darwin',
+        arch: 'x64',
+        spawn: fixtureSpawn({ tokenboard: '1.2.4' }),
+        rename: (from, to) => {
+          if (from.endsWith('.new')) {
+            const error = new Error('EIO: i/o error')
+            error.code = 'EIO'
+            throw error
+          }
+          renameSync(from, to)
+        },
+        log: () => {}
+      }),
+    /EIO/
+  )
+
+  assert.match(readFileSync(target, 'utf8'), /1\.2\.3/, 'the previous binary must stay in place')
+  const leftovers = readdirSync(dirname(target)).filter((name) => name.startsWith('tokenboard.backup-'))
+  assert.deepEqual(leftovers, [], 'a failed install must not leave an unused backup behind')
+})
+
 // A running collector can hold the target on Windows for a moment, and
 // MoveFileEx then answers EPERM. Recovery and the Go swap retry that; the
 // bootstrap used to give up on the first one, so the very first install on a
@@ -412,7 +509,15 @@ test('runSelfUpdate restores a binary left behind by an interrupted swap', () =>
   const binaryPath = join(dir, binaryFileName('darwin'))
   writeFileSync(`${binaryPath}.backup-20260101T000000Z`, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
 
-  runSelfUpdate({ binaryPath, spawn: () => ({ status: 0, stdout: 'tokenboard (go) 1.2.3\n' }), log: () => {} })
+  // Recovery is gated on self-update.lock, so keep it in this test's own dir:
+  // falling back to the real state dir would let anything holding that lock
+  // make the test's outcome depend on the machine.
+  runSelfUpdate({
+    binaryPath,
+    env: { TOKENBOARD_STATE_DIR: dir },
+    spawn: () => ({ status: 0, stdout: 'tokenboard (go) 1.2.3\n' }),
+    log: () => {}
+  })
 
   assert.equal(existsSync(binaryPath), true)
   assert.equal(existsSync(`${binaryPath}.backup-20260101T000000Z`), false)
@@ -549,6 +654,69 @@ test('downloadBytes enforces the size bound while streaming, not only after the 
   )
 })
 
+test('downloadBytes honors a smaller maxBytes for the digest manifest', async () => {
+  const { downloadBytes } = await import('./client-binary.mjs')
+  const body = Buffer.alloc(2 * 1024 * 1024, 0x61)
+  const response = {
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    body: (async function* generate() {
+      yield body
+    })()
+  }
+  await assert.rejects(
+    () =>
+      downloadBytes({
+        url: 'https://example.invalid/checksums.txt',
+        name: 'checksums.txt',
+        fetcher: () => response,
+        maxBytes: 1024 * 1024
+      }),
+    /exceeds 1048576 bytes/
+  )
+})
+
+// The feed credential is scoped to the feed's own origin. GitHub answers an
+// asset request with a redirect to its CDN, and that hop must not receive the
+// mirror's Authorization header (Go's net/http drops it on a host change).
+test('a CDN redirect drops the feed Authorization header', async () => {
+  const { downloadBytes } = await import('./client-binary.mjs')
+  const seen = []
+  const fetcher = (url, options) => {
+    seen.push({ url, authorization: options?.headers?.authorization ?? null })
+    if (seen.length === 1) {
+      return {
+        ok: false,
+        status: 302,
+        headers: {
+          get: (name) => (name.toLowerCase() === 'location' ? 'https://objects.githubusercontent.com/x' : null)
+        },
+        body: null
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: (async function* () {
+        yield Buffer.from('ok')
+      })()
+    }
+  }
+
+  await downloadBytes({
+    url: 'https://github.com/MisonL/TokenBoard/releases/download/v1/tokenboard.tar.gz',
+    name: 'tokenboard.tar.gz',
+    authorization: 'Basic dXNlcjp0b2s=',
+    fetcher
+  })
+
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].authorization, 'Basic dXNlcjp0b2s=')
+  assert.equal(seen[1].authorization, null, 'the CDN hop must not receive the feed credential')
+})
+
 // The asset download is the hop that carries the tarball and its checksums.
 // Letting fetch follow redirects to any host would let a redirect chain serve
 // both from somewhere the release page never named; the Go client pins the
@@ -653,11 +821,12 @@ test('downloadBytes follows a redirect to the GitHub asset CDN', async () => {
 })
 
 // Retry classification is a cross-language contract: Go's
-// release.isRetryableStatus retries 429 and every 5xx except 501 and 505, and
-// treats the rest as the release not existing. One side retrying what the
+// release.isRetryableStatus retries 408, 429 and every 5xx except 501 and 505,
+// and treats the rest as the release not existing. One side retrying what the
 // other gives up on would show up as installs that work on one client and not
 // the other against the same server.
 for (const [status, attempts] of [
+  [408, 3],
   [429, 3],
   [500, 3],
   [503, 3],
@@ -1304,4 +1473,192 @@ test('recovery does not treat an unlistable directory as having no backups', () 
     /EACCES/
   )
   assert.equal(existsSync(binaryPath), false, 'nothing may be restored from an unknown directory')
+})
+
+// The resolver separates "the default applies" from "the user asked for the
+// default": only the latter may clear a stored non-default override.
+test('resolveReleaseFeedForInstall distinguishes an explicit default from a defaulted feed', () => {
+  assert.deepEqual(
+    resolveReleaseFeedForInstall({
+      flags: { 'release-repo': 'evepupil/TokenBoard' },
+      env: {},
+      saved: { releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' }
+    }),
+    { repo: 'evepupil/TokenBoard', baseUrl: 'https://mirror.example', explicitRepo: true, explicitBase: false }
+  )
+
+  assert.deepEqual(resolveReleaseFeedForInstall({ flags: {}, env: {}, saved: {} }), {
+    repo: 'evepupil/TokenBoard',
+    baseUrl: undefined,
+    explicitRepo: false,
+    explicitBase: false
+  })
+
+  // The recorded override is reused when nothing is passed.
+  assert.deepEqual(
+    resolveReleaseFeedForInstall({
+      flags: {},
+      env: {},
+      saved: { releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' }
+    }),
+    {
+      repo: 'MisonL/TokenBoard',
+      baseUrl: 'https://mirror.example',
+      explicitRepo: false,
+      explicitBase: false
+    }
+  )
+
+  // The inline empty form clears a recorded base URL.
+  assert.deepEqual(
+    resolveReleaseFeedForInstall({
+      flags: { 'release-base-url': '' },
+      env: {},
+      saved: { releaseBaseUrl: 'https://mirror.example' }
+    }),
+    { repo: 'evepupil/TokenBoard', baseUrl: undefined, explicitRepo: false, explicitBase: true }
+  )
+
+  // A bare flag is a usage error, not a repository named "true".
+  assert.throws(
+    () => resolveReleaseFeedForInstall({ flags: { 'release-repo': true }, env: {}, saved: {} }),
+    /--release-repo requires a value/
+  )
+})
+
+// namesVersion requires the whole version token, including a suffix
+test('namesVersion requires the whole version token, including a suffix', () => {
+  assert.equal(namesVersion('tokenboard (go) 1.2.3', '1.2.3'), true)
+  assert.equal(namesVersion('tokenboard (go) v1.2.3', '1.2.3'), true)
+  assert.equal(namesVersion('tokenboard (go) 1.2.30', '1.2.3'), false)
+  assert.equal(namesVersion('tokenboard (go) 1.2.3.4', '1.2.3'), false)
+  assert.equal(namesVersion('tokenboard (go) 1.2.3-rc1', '1.2.3'), false)
+  assert.equal(namesVersion('tokenboard (go) 1.2.3+build.7', '1.2.3'), false)
+})
+
+// A remote plain-http feed lets an on-path attacker replace both the tarball
+// and the checksums that vouch for it; http stays for loopback mirrors only.
+test('assertReleaseBaseUrl requires https unless the host is loopback', () => {
+  assert.equal(assertReleaseBaseUrl('https://github.example'), 'https://github.example')
+  assert.equal(assertReleaseBaseUrl('http://127.0.0.1:8080'), 'http://127.0.0.1:8080')
+  assert.equal(assertReleaseBaseUrl('http://localhost:8080'), 'http://localhost:8080')
+  assert.throws(() => assertReleaseBaseUrl('http://mirror.example'), /must use https/)
+  assert.throws(() => assertReleaseBaseUrl('ftp://mirror.example'), /expected https/)
+})
+
+// Node's fetch refuses a URL that carries userinfo, while Go's net/http turns
+// it into a Basic Authorization header. An authenticated mirror would install
+// through the Go client but fail the first binary install from the skill.
+test('an authenticated feed moves its userinfo into a Basic Authorization header', async (t) => {
+  const seen = []
+  const server = createServer((request, response) => {
+    seen.push(request.headers.authorization)
+    if (request.url.endsWith('/releases/latest')) {
+      response.writeHead(302, { location: '/evepupil/TokenBoard/releases/tag/v1.2.3' })
+      response.end()
+      return
+    }
+    if (request.url.endsWith('/releases/tag/v1.2.3')) {
+      response.writeHead(200, { 'content-type': 'text/html' })
+      response.end('<html></html>')
+      return
+    }
+    response.writeHead(404)
+    response.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const baseUrl = `http://user:tok@127.0.0.1:${server.address().port}`
+
+  const release = await resolveRelease({ baseUrl, platform: 'darwin', arch: 'x64' })
+
+  assert.equal(release.tag, 'v1.2.3')
+  assert.ok(!release.archive.url.includes('user:tok@'), 'the credential must not stay in the URL')
+  assert.equal(release.authorization, `Basic ${Buffer.from('user:tok').toString('base64')}`)
+  assert.ok(
+    seen.every((value) => value === `Basic ${Buffer.from('user:tok').toString('base64')}`),
+    `every hop must carry the Basic header, saw ${JSON.stringify(seen)}`
+  )
+})
+
+test('the archive and checksum downloads carry the feed credential as a header', async () => {
+  const seen = []
+  const fetcher = (url, options) => {
+    seen.push({ url, authorization: options?.headers?.authorization ?? null })
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      arrayBuffer: async () => Buffer.from('payload')
+    }
+  }
+  const release = await resolveRelease({
+    tag: 'v1.2.3',
+    baseUrl: 'https://user:tok@mirror.example',
+    platform: 'darwin',
+    arch: 'x64',
+    fetcher
+  })
+  const { downloadBytes } = await import('./client-binary.mjs')
+  await downloadBytes({
+    url: release.archive.url,
+    name: release.archive.name,
+    fetcher,
+    authorization: release.authorization
+  })
+  await downloadBytes({
+    url: release.checksums.url,
+    name: release.checksums.name,
+    fetcher,
+    authorization: release.authorization
+  })
+
+  assert.equal(seen.length, 2)
+  for (const call of seen) {
+    assert.equal(call.authorization, `Basic ${Buffer.from('user:tok').toString('base64')}`)
+    assert.ok(!call.url.includes('user:tok@'))
+  }
+})
+
+test('a rejected release base URL never echoes its credential', () => {
+  for (const value of ['ftp://user:tok@mirror.example', 'http://user:tok@mirror.example']) {
+    assert.throws(
+      () => assertReleaseBaseUrl(value),
+      (error) => !String(error.message).includes('tok@') && !String(error.message).includes('user:')
+    )
+  }
+})
+
+test('releaseFeedOrigin keeps the credential apart from the origin', () => {
+  const feed = releaseFeedOrigin('https://user:tok%40en@mirror.example/root/')
+  assert.equal(feed.origin, 'https://mirror.example/root')
+  assert.equal(feed.authorization, `Basic ${Buffer.from('user:tok@en').toString('base64')}`)
+  assert.equal(releaseFeedOrigin('https://mirror.example').authorization, null)
+})
+
+// The bootstrap install takes self-update.lock before any sync guard runs, so it refuses a
+// symlinked state directory itself instead of writing the lock through the link.
+test('installClientBinary refuses a symlinked state directory before taking the lock', async () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-install-link-'))
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  try {
+    await assert.rejects(
+      installClientBinary({
+        baseUrl: 'http://127.0.0.1:1',
+        configDir: link,
+        env: { TOKENBOARD_STATE_DIR: `${link}/` },
+        platform: 'darwin',
+        arch: 'x64',
+        log: () => {}
+      }),
+      /must not be a symbolic link/
+    )
+    assert.deepEqual(readdirSync(real), [], 'no lock file may be written through the link')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

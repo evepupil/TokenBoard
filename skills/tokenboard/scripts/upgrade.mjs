@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from './is-main.mjs'
 import {
@@ -10,10 +10,14 @@ import {
   mergeConfig,
   parseArgs,
   readConfig,
-  readPackageManager
+  readPackageManager,
+  resolveStateDir
 } from './config.mjs'
+import { acquireLock, releaseLock } from './coordinator-lock.mjs'
+import { assertStateDirNotSymlink } from './state-dir.mjs'
+import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
 import { hasHelpFlag, printHelpIfRequested } from './cli-help.mjs'
-import { defaultReleaseRepo, installClientBinary } from './client-binary.mjs'
+import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { scrubbedChildEnv } from './child-env.mjs'
 import { assertSupportedNodeVersion } from './node-version.mjs'
@@ -45,27 +49,36 @@ export async function migrateToBinaryClient({
   flags = {},
   env = process.env,
   configDirectory = defaultConfigDir(),
+  saved = {},
   install = installClientBinary,
   mergeConfigFile = mergeConfig,
   log = console.log
 } = {}) {
-  const repo = trimmedString(flags['release-repo'] || env.TOKENBOARD_RELEASE_REPO) || defaultReleaseRepo
+  // A re-run with no feed flags keeps the recorded feed — the same rule
+  // install-collector follows. An explicit feed is recorded; an explicit
+  // default is recorded as a `null` tombstone so the next self-update stops
+  // following the previous override. The tag is deliberately not recorded: it
+  // pins this one install, and persisting it would freeze the client on that
+  // version.
+  const feed = resolveReleaseFeedForInstall({ flags, env, saved })
   const tag = trimmedString(flags['release-tag'] || env.TOKENBOARD_RELEASE_TAG) || undefined
-  const baseUrl = trimmedString(flags['release-base-url'] || env.TOKENBOARD_RELEASE_BASE_URL) || undefined
-  const installed = await install({ repo, tag, baseUrl, configDir: configDirectory, log })
-  // The switch is recorded so the next sync knows which client to run. A
-  // release source that came from a flag or the environment is recorded too:
-  // every later `self-update` resolves the feed on its own, and forgetting it
-  // would silently move the machine back to the default repository. The tag
-  // is deliberately not recorded — it pins this one install, and persisting it
-  // would freeze the client on that version.
+  const installed = await install({ repo: feed.repo, tag, baseUrl: feed.baseUrl, configDir: configDirectory, log })
+  // The switch is recorded so the next sync knows which client to run.
   //
   // The install location is still derived from the config directory, so a
   // config copied to another machine cannot point at this one's binary.
   const next = mergeConfigFile({
     clientType: 'binary',
-    ...(repo !== defaultReleaseRepo ? { releaseRepo: repo } : {}),
-    ...(baseUrl ? { releaseBaseUrl: baseUrl } : {})
+    ...(feed.explicitRepo
+      ? { releaseRepo: feed.repo !== defaultReleaseRepo ? feed.repo : null }
+      : feed.repo !== defaultReleaseRepo
+        ? { releaseRepo: feed.repo }
+        : {}),
+    ...(feed.explicitBase
+      ? { releaseBaseUrl: feed.baseUrl || null }
+      : feed.baseUrl
+        ? { releaseBaseUrl: feed.baseUrl }
+        : {})
   })
   log(
     `TokenBoard will run the released Go client (${installed.version}) from now on. ` +
@@ -99,7 +112,9 @@ export function buildUpgradePlan({
     collectorExists && collectorIsGitRepo
       ? [
           { command: 'git', args: ['remote', 'set-url', 'origin', repoUrl], options: { cwd: collectorDir } },
-          ...buildFetchAndCheckoutRefSteps({ dir: collectorDir, repoRef }),
+          // An existing checkout can carry local commits even with a clean
+          // worktree; anchor its tip before checkout -B moves the branch.
+          ...buildFetchAndCheckoutRefSteps({ dir: collectorDir, repoRef, pinLocalHead: collectorExists }),
           ...(repoRef ? [] : buildDefaultBranchPullSteps({ dir: collectorDir }))
         ]
       : collectorExists
@@ -141,7 +156,53 @@ export function buildUpgradePlan({
   return steps
 }
 
-export function runUpgrade({
+// runUpgrade serializes every checkout upgrade behind the same self-update
+// lock the Go binary and the bootstrap install take. A manual upgrade used to
+// run with no lock at all: it could rewrite the checkout while a scheduled
+// sync was running `pnpm install` in it, or while the Go self-update swapped
+// the binary the sync was about to spawn. The automatic path also reaches
+// here, already holding sync.lock; this second lock only excludes the other
+// update entrypoints, so it is taken after that and released first.
+export function runUpgrade(options = {}) {
+  const { env = process.env, automatic = false, log = (line) => console.log(redactUrlCredentials(line)) } = options
+  const lockDir = resolveStateDir(env)
+  const lockPath = join(lockDir, selfUpdateLockFileName)
+  const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
+  // The directory may not exist on a first run. Creating it before locking is
+  // what makes the lock meaningful: an unlocked first upgrade could otherwise
+  // overlap a scheduled sync that creates the directory and takes the lock.
+  // A directory that cannot be created is reported — this run could not record
+  // the state an upgrade depends on anyway. This entrypoint writes the lock
+  // before any sync guard runs, so it refuses a symlinked directory itself.
+  try {
+    assertStateDirNotSymlink(lockDir)
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+    // Recheck after the mkdir, the way sync.mjs's guard does: a link planted between the
+    // check and the mkdir would make the mkdir follow it, and this second pass is what
+    // refuses that directory before the lock is opened in it.
+    assertStateDirNotSymlink(lockDir)
+  } catch (error) {
+    if (error?.code === 'ENOTDIR') {
+      throw new Error(`TokenBoard state directory is not a directory: ${lockDir}`)
+    }
+    throw error
+  }
+  const lock = acquireLock(lockPath, lockRuntime)
+  if (!lock) {
+    if (automatic) {
+      log(`TokenBoard upgrade skipped: another update holds ${lockPath}`)
+      return { skipped: true }
+    }
+    throw new Error(`another TokenBoard update is running (${lockPath}); try again when it finishes`)
+  }
+  try {
+    return runUpgradeUnlocked(options)
+  } finally {
+    releaseLock(lockPath, lockRuntime, lock)
+  }
+}
+
+function runUpgradeUnlocked({
   flags = {},
   env = process.env,
   platform = process.platform,
@@ -266,7 +327,10 @@ export function runUpgrade({
 // on `git status`), and those are code from the checkout, not from this skill:
 // none of them gets the upload token or a pairing code the parent may hold.
 function runGitProbe(spawn, args, options) {
-  return spawn('git', args, { ...options, env: scrubbedChildEnv() })
+  // The same wall-clock bound the upgrade steps use: a hook or credential
+  // helper that hangs must not hold sync.lock through `assertCleanGitWorktree`
+  // or the post-upgrade commit probe.
+  return spawn('git', args, { timeout: 10 * 60 * 1000, ...options, env: scrubbedChildEnv() })
 }
 
 // Archive fallbacks and checkoutless installs have no HEAD to name; record null rather than
@@ -493,14 +557,22 @@ function runCli() {
   if (
     printHelpIfRequested(
       process.argv.slice(2),
-      'Usage: upgrade.mjs [--repo-url URL] [--repo-ref REF] [--skill-dir DIR] [--archive-url URL] [--package-manager pnpm|bun|npm] [--to-binary]'
+      'Usage: upgrade.mjs [--repo-url URL] [--repo-ref REF] [--skill-dir DIR] [--archive-url URL] [--package-manager pnpm|bun|npm] [--to-binary] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
     )
   ) {
     return
   }
   const flags = parseArgs(process.argv.slice(2))
   if (flags['to-binary']) {
-    migrateToBinaryClient({ flags, configDirectory: defaultConfigDir() }).catch((error) => {
+    // No config yet is not an error here: the defaults apply, and the merged
+    // record is created by the switch itself.
+    let saved = {}
+    try {
+      saved = readConfig()
+    } catch {
+      // A missing or unreadable config leaves the default feed in force.
+    }
+    migrateToBinaryClient({ flags, saved, configDirectory: defaultConfigDir() }).catch((error) => {
       console.error(redactUrlCredentials(errorMessage(error)))
       process.exit(1)
     })

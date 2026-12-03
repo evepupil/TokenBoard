@@ -3,8 +3,10 @@ import { spawn } from 'node:child_process'
 import test from 'node:test'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { join, parse } from 'node:path'
 import {
+  cleanStateDirPath,
   mergeConfig,
   normalizeActiveServerConfig,
   packageManagerCommand,
@@ -12,6 +14,7 @@ import {
   readClientType,
   readPerSource,
   resolveClientForSource,
+  resolveStateDir,
   readConfig,
   serverOriginFromEndpoint,
   stripUtf8Bom,
@@ -44,6 +47,77 @@ test('parseArgs keeps the space-separated and boolean forms', () => {
   })
   // A bare positional is not a flag.
   assert.deepEqual(parseArgs(['preview']), {})
+})
+
+test('parseArgs normalizes inline boolean flags instead of leaving them strings', () => {
+  // Readers compare with `=== true`, so a string here would fail open:
+  // `--hook=true` would upgrade and reach the network, `--skip-upgrade=false`
+  // would skip. Boolean flags accept the inline true/false spelling too.
+  assert.deepEqual(parseArgs(['--hook=true']), { hook: true })
+  assert.deepEqual(parseArgs(['--skip-upgrade=1']), { 'skip-upgrade': true })
+  assert.deepEqual(parseArgs(['--scheduled=false']), { scheduled: false })
+  assert.throws(() => parseArgs(['--hook=yes']), /--hook expects true or false/)
+})
+
+test('parseArgs normalizes the spaced boolean spelling too', () => {
+  // `--hook true` is what a shell user types; a string value would fail the
+  // same `=== true` readers the inline form protects.
+  assert.deepEqual(parseArgs(['--hook', 'true']), { hook: true })
+  assert.deepEqual(parseArgs(['--skip-upgrade', 'false']), { 'skip-upgrade': false })
+  assert.throws(() => parseArgs(['--scheduled', 'sometimes']), /--scheduled expects true or false/)
+})
+
+test('resolveStateDir mirrors the Go precedence and trims the value', () => {
+  // `node:path` is the platform's implementation, and so is Go's filepath.Clean: on Windows a
+  // `/state` value normalizes to `\state` on both sides. Build the expected values the same
+  // way instead of hardcoding the POSIX spelling, which would fail the Windows CI job.
+  const stateDir = join('/', 'state')
+  const configDir = join('/', 'config')
+  // state.ResolveDir trims before deciding; a value with surrounding spaces
+  // otherwise made the skill and the Go client lock different directories.
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: ' /state ' }), stateDir)
+  assert.equal(
+    resolveStateDir({ TOKENBOARD_STATE_DIR: '   ', TOKENBOARD_CONFIG_DIR: '/config' }),
+    configDir,
+    'a blank state dir must fall through to the config dir, as Go does'
+  )
+  assert.equal(resolveStateDir({ TOKENBOARD_CONFIG_DIR: ' /config ' }), configDir)
+  assert.equal(resolveStateDir({}), join(homedir(), '.tokenboard'), 'neither variable set falls back to ~/.tokenboard')
+  // The returned value is cleaned like Go's filepath.Clean: a trailing separator or a
+  // trailing `.` segment would let a symlinked directory slip past the lstat check that
+  // exists to refuse it, in whichever module writes into the directory first.
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: `${stateDir}/` }), stateDir)
+  assert.equal(resolveStateDir({ TOKENBOARD_STATE_DIR: `${stateDir}/.` }), stateDir)
+  assert.equal(
+    resolveStateDir({ TOKENBOARD_STATE_DIR: `${stateDir}/./nested//` }),
+    join(stateDir, 'nested'),
+    'interior `.` and doubled separators collapse the way filepath.Clean does'
+  )
+})
+
+test('cleanStateDirPath matches Go filepath.Clean without touching legal POSIX names', () => {
+  // Platform-built expectations: on Windows normalize('/state') is `\state`, exactly what
+  // filepath.Clean('/state') returns there.
+  const state = join('/', 'state')
+  const root = parse(state).root
+  assert.equal(cleanStateDirPath(state), state)
+  assert.equal(cleanStateDirPath(`${state}/`), state)
+  assert.equal(cleanStateDirPath(`${state}//`), state)
+  assert.equal(cleanStateDirPath(`${state}/.`), state)
+  assert.equal(cleanStateDirPath(`${state}/./`), state)
+  assert.equal(cleanStateDirPath(root), root, 'the filesystem root keeps its separator')
+  assert.equal(cleanStateDirPath('.'), '.')
+  assert.equal(cleanStateDirPath('state/../other'), 'other', 'a `..` segment collapses like filepath.Clean')
+  assert.equal(cleanStateDirPath(''), '')
+  if (process.platform !== 'win32') {
+    // POSIX treats a backslash as an ordinary filename character; trimming it would lstat a
+    // different path than Go's filepath.Clean inspects.
+    assert.equal(cleanStateDirPath('/tmp/state\\'), '/tmp/state\\')
+  } else {
+    assert.equal(cleanStateDirPath('C:\\state\\'), 'C:\\state')
+    assert.equal(cleanStateDirPath('C:\\state\\.'), 'C:\\state')
+    assert.equal(cleanStateDirPath('C:\\'), 'C:\\')
+  }
 })
 
 test('readClientType defaults to git so an existing install is untouched', () => {

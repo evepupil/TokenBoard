@@ -56,6 +56,14 @@ is sent and exits with a one-line error.
 > is explicit too — `--release-repo evepupil/TokenBoard` clears a recorded repository and
 > the inline empty form `--release-base-url=` clears a recorded base URL. A re-install with
 > no feed flags keeps whatever the config records.
+>
+> `--release-base-url` must be `https`; plain `http` is accepted only for a loopback host
+> (`localhost`, `127.0.0.1`, `::1`). A remote `http` feed would let an on-path attacker
+> replace both the tarball and the checksums that vouch for it. A mirror that needs
+> basic auth may put `user:token@` in the URL; the skill sends it as an `Authorization`
+> header to that host only, never inside a request URL. The feed is recorded in
+> `config.json` (mode 0600) so later self-updates can authenticate, and every
+> display — `status` output, errors, logs — redacts the credential.
 
 To roll an install back from `binary` to `git`, do not hand-edit the config
 file: with `activeServer`/`servers` present, `clientType` is profile-scoped and a

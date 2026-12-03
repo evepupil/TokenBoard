@@ -233,10 +233,23 @@ func TestRepoValidation(t *testing.T) {
 	if repo, err := Repo(" owner/name "); err != nil || repo != "owner/name" {
 		t.Errorf("Repo trimmed = %q, %v", repo, err)
 	}
-	for _, value := range []string{"not-a-repo", "a/b/c", "a/b c", "/b", "a/"} {
+	for _, value := range []string{
+		"not-a-repo", "a/b/c", "a/b c", "/b", "a/",
+		// URL syntax characters would be parsed as query/fragment/escape and
+		// fail later with a confusing message instead of naming the bad input.
+		"owner/repo?tab=readme", "owner/re#frag", "owner/re%20po",
+	} {
 		if _, err := Repo(value); err == nil {
 			t.Errorf("Repo(%q) accepted", value)
 		}
+	}
+}
+
+// The digest manifest is a few hundred bytes; the tarball-sized download cap
+// is far too generous to hand to strings.Split.
+func TestChecksumsRefusesAnOversizedManifest(t *testing.T) {
+	if _, err := Checksums(make([]byte, maxChecksumsBytes+1)); err == nil {
+		t.Fatal("an oversized checksums manifest was accepted")
 	}
 }
 
@@ -261,6 +274,54 @@ func TestDownloadRedirectRefusesHTTPSDowngrade(t *testing.T) {
 	upgrade := &url.URL{Scheme: "https", Host: "tokens.internal:8080"}
 	if !sameRedirectHost(mirror, upgrade) {
 		t.Fatal("sameRedirectHost refused an http -> https upgrade")
+	}
+	// A base URL that spells out the default port is the same host: GitHub's
+	// redirect Location never carries :443.
+	explicitPort := &url.URL{Scheme: "https", Host: "github.com:443"}
+	if !sameRedirectHost(origin, explicitPort) {
+		t.Fatal("sameRedirectHost refused the same host with the default :443 written out")
+	}
+	// A different port stays a different host.
+	otherPort := &url.URL{Scheme: "https", Host: "github.com:8443"}
+	if sameRedirectHost(origin, otherPort) {
+		t.Fatal("sameRedirectHost treated a non-default port as the same host")
+	}
+}
+
+// A remote plain-http feed lets an on-path attacker replace both the tarball
+// and the checksums that vouch for it: same-origin hashes show the two
+// responses agree with each other, not that the publisher sent them. http is
+// accepted only for a loopback host, so a local mirror keeps working.
+func TestBaseURLRefusesRemoteHTTP(t *testing.T) {
+	if _, err := (Options{}).baseURL(); err != nil {
+		t.Fatalf("the default base URL must resolve: %v", err)
+	}
+	if _, err := (Options{BaseURL: "https://github.com"}).baseURL(); err != nil {
+		t.Fatalf("https must resolve: %v", err)
+	}
+	for _, value := range []string{"http://mirror.example", "ftp://mirror.example", "https://"} {
+		if _, err := (Options{BaseURL: value}).baseURL(); err == nil {
+			t.Errorf("baseURL(%q) accepted", value)
+		}
+	}
+	for _, value := range []string{"http://localhost", "http://127.0.0.1", "http://[::1]"} {
+		if _, err := (Options{BaseURL: value}).baseURL(); err != nil {
+			t.Errorf("baseURL(%q) must allow loopback http: %v", value, err)
+		}
+	}
+}
+
+// The rejection message reaches stderr and scheduled logs, and a private
+// mirror names its credential in the URL itself. It must never echo it back.
+func TestBaseURLRejectionRedactsTheCredential(t *testing.T) {
+	for _, value := range []string{"ftp://user:tok@mirror.example", "http://user:tok@mirror.example"} {
+		_, err := (Options{BaseURL: value}).baseURL()
+		if err == nil {
+			t.Fatalf("baseURL(%q) accepted", value)
+		}
+		if strings.Contains(err.Error(), "tok@") || strings.Contains(err.Error(), "user:") {
+			t.Errorf("baseURL(%q) error echoes the credential: %v", value, err)
+		}
 	}
 }
 
@@ -416,6 +477,7 @@ func TestDownloadRetryPolicyByStatus(t *testing.T) {
 		retryable bool
 	}{
 		{http.StatusTooManyRequests, maxDownloadAttempts, true},
+		{http.StatusRequestTimeout, maxDownloadAttempts, true},
 		{http.StatusInternalServerError, maxDownloadAttempts, true},
 		{http.StatusServiceUnavailable, maxDownloadAttempts, true},
 		{http.StatusNotImplemented, 1, false},

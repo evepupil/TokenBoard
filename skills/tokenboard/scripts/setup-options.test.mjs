@@ -133,7 +133,15 @@ test('setup rejects malformed or empty Codex symlink root configuration', () => 
 })
 
 test('initial setup sync uses a full history scan by default', () => {
-  assert.deepEqual(buildInitialSyncArgs({ flags: {} }), ['--mode', 'sync', '--source', 'all', '--since', 'all'])
+  assert.deepEqual(buildInitialSyncArgs({ flags: {} }), [
+    '--mode',
+    'sync',
+    '--source',
+    'all',
+    '--since',
+    'all',
+    '--skip-upgrade'
+  ])
 })
 
 test('initial setup sync forwards an explicit since value', () => {
@@ -143,7 +151,8 @@ test('initial setup sync forwards an explicit since value', () => {
     '--source',
     'all',
     '--since',
-    '20260501'
+    '20260501',
+    '--skip-upgrade'
   ])
 })
 
@@ -587,5 +596,19 @@ test('setup forwards the release source flags to the collector installer', () =>
       '--release-base-url',
       'https://github.example'
     ]
+  )
+})
+
+test('setup forwards the inline empty form so a recorded feed can be cleared', () => {
+  // Forwarded as `--name=` rather than a bare `--name ''` pair: the latter
+  // parses as a missing value, and the empty inline form is what the
+  // installer reads as "explicitly use the default".
+  assert.deepEqual(
+    buildInstallCollectorArgs({
+      flags: { client: 'binary', 'release-repo': '', 'release-base-url': '' },
+      clientType: 'binary',
+      installCollectorScript: '/repo/i.mjs'
+    }),
+    ['/repo/i.mjs', '--client', 'binary', '--release-repo=', '--release-base-url=']
   )
 })

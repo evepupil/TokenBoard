@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, normalize, parse, sep } from 'node:path'
 import { assertCredentialsLockOwnership, withCredentialsLock } from './credentials-lock.mjs'
 import { usageSources } from './usage-sources.mjs'
 
@@ -25,6 +25,42 @@ function chmodConfigDirPrivate(dir) {
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
+}
+
+// resolveStateDir mirrors Go's state.ResolveDir (TOKENBOARD_STATE_DIR, then
+// TOKENBOARD_CONFIG_DIR, then ~/.tokenboard) including its trim: the skill and the Go
+// client must resolve the same directory, or each side holds its own lock and the
+// upgrade/recovery locks stop excluding each other.
+export function resolveStateDir(env = process.env) {
+  const stateDir = String(env.TOKENBOARD_STATE_DIR ?? '').trim()
+  if (stateDir) return cleanStateDirPath(stateDir)
+  const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
+  if (configDir) return cleanStateDirPath(configDir)
+  return join(homedir(), '.tokenboard')
+}
+
+// Normalizes a state directory the way Go's `filepath.Clean` does, because both clients must
+// inspect and write the same directory: `lstat("link/")` follows the final symlink and reports
+// its target, so a trailing separator lets a symlinked state directory slip past the check that
+// exists to refuse it; `link/.` survives a check that only trims separators. Collapsing `.`
+// segments and trailing separators (while preserving the filesystem root) closes both. Only the
+// platform's own separator is a separator — on POSIX a trailing backslash is a legal filename
+// character, and trimming it would lstat a different path than Go's Clean would. A
+// drive-relative value (`C:`) is outside the supported contract: filepath.Clean turns it into
+// `C:.`, and Go's Join cleans after concatenation while join() here cleans the directory before
+// it, so that value names different directories on the two clients. Every usable state dir is
+// absolute, where both orders agree.
+export function cleanStateDirPath(value) {
+  if (typeof value !== 'string' || value.length === 0) return value
+  const normalized = normalize(value)
+  const root = parse(normalized).root
+  let end = normalized.length
+  while (end > root.length && isPathSeparator(normalized[end - 1])) end -= 1
+  return normalized.slice(0, end)
+}
+
+function isPathSeparator(character) {
+  return character === '/' || (sep === '\\' && character === '\\')
 }
 
 export function configPath() {
@@ -420,6 +456,22 @@ const profileScopedRootKeys = new Set([
   'updatedAt'
 ])
 
+// Boolean flags whose readers compare with `=== true`. The inline spelling
+// (`--hook=true`) is what a user or wrapper copying a flag might write; left
+// as a string it would silently open the gate instead of closing it — a hook
+// run would upgrade and reach the network, `--skip-upgrade=false` would skip,
+// and `--scheduled=false` would read as scheduled. Normalizing here keeps the
+// `=== true` checks honest without touching every reader.
+const inlineBooleanFlags = new Set(['hook', 'skip-upgrade', 'scheduled'])
+
+function readInlineValue(key, value) {
+  if (!inlineBooleanFlags.has(key)) return value
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'true' || normalized === '1') return true
+  if (normalized === 'false' || normalized === '0') return false
+  throw new Error(`--${key} expects true or false, got ${JSON.stringify(value)}`)
+}
+
 // Flags may be written as `--key value` or `--key=value`. The inline form is
 // what this project writes into its own hook commands (`--source=codex`), so a
 // user copying that spelling into sync.mjs must get the same result instead of
@@ -431,12 +483,21 @@ export function parseArgs(args) {
     if (!arg.startsWith('--')) continue
     const [key, inlineValue] = arg.slice(2).split(/=(.*)/s, 2)
     if (inlineValue !== undefined) {
-      flags[key] = inlineValue
+      flags[key] = readInlineValue(key, inlineValue)
       continue
     }
     const next = args[index + 1]
     if (!next || next.startsWith('--')) {
       flags[key] = true
+      continue
+    }
+    // `--hook true` is how a shell answers "the flag, please"; normalizing it
+    // keeps it from becoming the flag's value string, which readers comparing
+    // with `=== true` would miss (a hook run would upgrade, --skip-upgrade=false
+    // would skip).
+    if (inlineBooleanFlags.has(key)) {
+      flags[key] = readInlineValue(key, next)
+      index += 1
       continue
     }
     flags[key] = next

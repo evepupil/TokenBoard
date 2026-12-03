@@ -372,3 +372,27 @@ test('a default-source binary install records only the switch', () => {
     updatedAt: 'now'
   })
 })
+
+// A machine recorded a non-default feed and now asks for the default one. The
+// record must be cleared, not left behind: every later self-update resolves
+// the feed on its own, and a surviving override would keep following the old
+// (possibly retired) feed and refuse to move.
+test('an explicit default feed clears a recorded override', () => {
+  assert.deepEqual(
+    buildBinaryInstallConfig({ repo: defaultReleaseRepo, explicitRepo: true, explicitBase: true, updatedAt: 'now' }),
+    { clientType: 'binary', updatedAt: 'now', releaseRepo: null, releaseBaseUrl: null }
+  )
+})
+
+// The empty inline form is the documented way to clear a recorded base URL.
+test('an explicit empty base URL clears a recorded base URL', () => {
+  assert.deepEqual(
+    buildBinaryInstallConfig({
+      repo: 'other/TokenBoard',
+      baseUrl: undefined,
+      explicitBase: true,
+      updatedAt: 'now'
+    }),
+    { clientType: 'binary', updatedAt: 'now', releaseRepo: 'other/TokenBoard', releaseBaseUrl: null }
+  )
+})

@@ -27,9 +27,31 @@ import {
   runUpgrade
 } from './upgrade.mjs'
 import { runArchiveFallback } from './upgrade-archive.mjs'
-import { errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
+import { buildFetchAndCheckoutRefSteps, errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
+
+// Scratch directories for this file, removed when the test process exits so a
+// full-suite run does not accumulate them in the system tmp directory.
+const scratchDirs = []
+function scratchDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  scratchDirs.push(dir)
+  return dir
+}
+process.on('exit', () => {
+  for (const dir of scratchDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // A leftover temp directory must not fail the run.
+    }
+  }
+})
+
+// Where the upgrade takes self-update.lock: a scratch directory, so the tests
+// never compete with a real update on the machine running them.
+const upgradeStateDir = scratchDir('tokenboard-upgrade-state-')
 
 test('upgrade child output is captured and scrubbed of credentials', () => {
   const out = []
@@ -114,6 +136,35 @@ test('reports a spawn that failed or was stopped instead of a bare exit code', (
   assert.throws(
     () => runStep(step, runtimeFor({ error: Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' }) })),
     /failed to start/
+  )
+})
+
+test('upgrade children carry a wall-clock timeout and report ETIMEDOUT clearly', () => {
+  let seen
+  const step = { command: 'git', args: ['fetch', 'origin'], options: { cwd: '/repo' } }
+  runStep(step, {
+    platform: 'linux',
+    log: () => {},
+    spawn: (command, args, options) => {
+      seen = options
+      return { status: 0, stdout: '', stderr: '' }
+    }
+  })
+  assert.equal(seen.timeout, 10 * 60 * 1000)
+
+  assert.throws(
+    () =>
+      runStep(step, {
+        platform: 'linux',
+        log: () => {},
+        spawn: () => ({
+          status: null,
+          stdout: '',
+          stderr: '',
+          error: Object.assign(new Error('spawn git ETIMEDOUT'), { code: 'ETIMEDOUT' })
+        })
+      }),
+    /did not finish within 600000ms and was stopped/
   )
 })
 
@@ -212,6 +263,39 @@ test('the archive fallback error redacts a credentialed repo URL', () => {
       return true
     }
   )
+})
+
+test('archive fallback downloads carry a wall-clock timeout', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-archive-timeout-'))
+  const seen = []
+  try {
+    assert.throws(
+      () =>
+        runArchiveFallback({
+          archiveUrls: ['https://example.test/tokenboard.zip'],
+          collectorDir: join(root, 'TokenBoard'),
+          configDir: join(root, 'config'),
+          skillDir: join(root, 'skill'),
+          workDir: join(root, 'config', 'upgrade-work'),
+          platform: 'linux',
+          spawn: (command, args, options) => {
+            seen.push({ command, timeout: options?.timeout })
+            return { status: 17 }
+          },
+          copy: cpSync,
+          mkdir: mkdirSync,
+          readDir: readdirSync,
+          remove: rmSync,
+          rename: renameSync
+        }),
+      /curl failed with exit code 17/
+    )
+    // A wedged curl must not hold sync.lock indefinitely.
+    assert.equal(seen[0].command, 'curl')
+    assert.equal(seen[0].timeout, 10 * 60 * 1000)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('normalizes empty error diagnostics', () => {
@@ -365,6 +449,7 @@ test('refreshes installed notifier handlers from the upgraded collector checkout
       'skill-dir': `${collectorDir}/skills/tokenboard`
     },
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: configDirectory,
       PATH: '/usr/bin:/bin',
       TOKENBOARD_UPLOAD_TOKEN: 'tb_upload_secret',
@@ -417,7 +502,7 @@ test('fails visibly when the upgraded notifier handler refresh fails', () => {
           'repo-ref': 'feature/reliability',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -454,7 +539,7 @@ test('skips notifier refresh when the upgraded ref predates the refresh script',
       'repo-ref': 'legacy/v1',
       'skill-dir': `${collectorDir}/skills/tokenboard`
     },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -494,7 +579,7 @@ test('automatic upgrade refuses to switch a clean development branch', () => {
           'repo-ref': 'master',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -531,7 +616,7 @@ test('automatic upgrade continues when the checked out branch matches the config
       'repo-ref': 'master',
       'skill-dir': `${collectorDir}/skills/tokenboard`
     },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -569,7 +654,7 @@ test('automatic upgrade refuses a detached checkout before mutating it', () => {
           'repo-ref': 'master',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -608,7 +693,7 @@ test('automatic upgrade refuses a configured tag before mutating the checkout', 
           'repo-ref': 'refs/tags/v1.2.3',
           'skill-dir': `${collectorDir}/skills/tokenboard`
         },
-        env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+        env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
         readConfigFile: () => ({
           collectorDir,
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -886,6 +971,7 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
         flags: {},
         platform: 'linux',
         env: {
+          TOKENBOARD_STATE_DIR: upgradeStateDir,
           TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
           TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
         },
@@ -940,12 +1026,15 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
 
 test('refuses to upgrade a dirty collector checkout before changing repository state', () => {
   const calls = []
+  // The upgrade takes self-update.lock in the resolved state directory; point
+  // it at a scratch directory so the test never competes with a real update.
+  const stateDir = scratchDir('tokenboard-upgrade-state-')
 
   assert.throws(
     () =>
       runUpgrade({
         flags: {},
-        env: {},
+        env: { TOKENBOARD_STATE_DIR: stateDir },
         readConfigFile: () => ({
           collectorDir: '/home/user/.tokenboard/TokenBoard',
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -975,12 +1064,13 @@ test('refuses to upgrade a dirty collector checkout before changing repository s
 
 test('refuses to upgrade when the collector worktree cannot be inspected', () => {
   const calls = []
+  const stateDir = scratchDir('tokenboard-upgrade-state-')
 
   assert.throws(
     () =>
       runUpgrade({
         flags: {},
-        env: {},
+        env: { TOKENBOARD_STATE_DIR: stateDir },
         readConfigFile: () => ({
           collectorDir: '/home/user/.tokenboard/TokenBoard',
           repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -1132,6 +1222,7 @@ test('short repo ref uses a tracking branch when the branch exists', () => {
     },
     {
       platform: 'linux',
+      now: () => new Date('2026-12-01T05:00:00Z'),
       spawn: (command, args, options) => {
         calls.push({ command, args, options })
         return { status: 0 }
@@ -1143,6 +1234,9 @@ test('short repo ref uses a tracking branch when the branch exists', () => {
     calls.map((call) => call.args),
     [
       ['fetch', '--depth', '1', 'origin', 'refs/heads/research/agy-token-support-plan'],
+      // Before checkout -B moves the branch, the current tip is anchored.
+      ['rev-parse', '--verify', '--quiet', 'HEAD'],
+      ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
       ['checkout', '-B', 'research/agy-token-support-plan', 'FETCH_HEAD'],
       ['config', 'branch.research/agy-token-support-plan.remote', 'origin'],
       ['config', 'branch.research/agy-token-support-plan.merge', 'refs/heads/research/agy-token-support-plan']
@@ -1160,6 +1254,7 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
     },
     {
       platform: 'linux',
+      now: () => new Date('2026-12-01T05:00:00Z'),
       spawn: (command, args, options) => {
         calls.push({ command, args, options })
         return { status: 0 }
@@ -1171,11 +1266,126 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
     calls.map((call) => call.args),
     [
       ['fetch', '--depth', '1', 'origin', 'refs/heads/deadbeef'],
+      ['rev-parse', '--verify', '--quiet', 'HEAD'],
+      ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
       ['checkout', '-B', 'deadbeef', 'FETCH_HEAD'],
       ['config', 'branch.deadbeef.remote', 'origin'],
       ['config', 'branch.deadbeef.merge', 'refs/heads/deadbeef']
     ]
   )
+})
+
+// A manual upgrade used to run unlocked and could rewrite the checkout while
+// a scheduled sync or the Go self-update was mid-flight. It now takes the same
+// self-update.lock; an automatic run yields with a message instead of failing.
+test('upgrade refuses to start while another update holds the lock', async () => {
+  const { acquireLock, releaseLock } = await import('./coordinator-lock.mjs')
+  const { selfUpdateLockFileName, stateLockRuntime } = await import('./state-lock-runtime.mjs')
+  const dir = scratchDir('tokenboard-upgrade-lock-')
+  const runtime = stateLockRuntime({ lockTimeoutMs: 0 })
+  const owner = acquireLock(join(dir, selfUpdateLockFileName), runtime)
+  try {
+    // Fakes for everything past the lock: if the lock ever lets a run through,
+    // the test fails on these instead of touching the real config or spawning
+    // a real upgrade on the machine running the suite.
+    const neverReached = () => {
+      throw new Error('the lock must stop the upgrade before it reads the config')
+    }
+    assert.throws(
+      () =>
+        runUpgrade({
+          flags: {},
+          env: { TOKENBOARD_STATE_DIR: dir },
+          readConfigFile: neverReached,
+          spawn: neverReached
+        }),
+      /another TokenBoard update is running/
+    )
+
+    const logs = []
+    const skipped = runUpgrade({
+      flags: {},
+      automatic: true,
+      env: { TOKENBOARD_STATE_DIR: dir },
+      readConfigFile: neverReached,
+      spawn: neverReached,
+      log: (line) => logs.push(line)
+    })
+    assert.deepEqual(skipped, { skipped: true })
+    assert.match(logs.join('\n'), /upgrade skipped: another update holds/)
+  } finally {
+    releaseLock(join(dir, selfUpdateLockFileName), runtime, owner)
+  }
+})
+
+test('anchors the current tip before checkout -B', () => {
+  const calls = []
+  runStep(
+    { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+    {
+      platform: 'linux',
+      now: () => new Date('2026-12-01T05:00:00Z'),
+      spawn: (command, args) => {
+        calls.push(args)
+        return { status: 0 }
+      }
+    }
+  )
+
+  assert.deepEqual(calls, [
+    ['rev-parse', '--verify', '--quiet', 'HEAD'],
+    ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD']
+  ])
+})
+
+test('leaves an unborn HEAD alone when anchoring', () => {
+  const calls = []
+  runStep(
+    { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+    {
+      platform: 'linux',
+      spawn: (command, args) => {
+        calls.push(args)
+        return { status: args[0] === 'rev-parse' ? 1 : 0 }
+      }
+    }
+  )
+
+  // A fresh `clone --no-checkout` has no commit yet; update-ref would fail.
+  assert.deepEqual(calls, [['rev-parse', '--verify', '--quiet', 'HEAD']])
+})
+
+test('a failed anchor stops the upgrade instead of moving the branch', () => {
+  // checkout -B discards the local-only tip; if the anchor ref cannot be
+  // written, proceeding would lose exactly the commits the anchor preserves.
+  assert.throws(
+    () =>
+      runStep(
+        { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+        {
+          platform: 'linux',
+          now: () => new Date('2026-12-01T05:00:00Z'),
+          spawn: (command, args) => ({ status: args[0] === 'update-ref' ? 128 : 0 })
+        }
+      ),
+    /update-ref refs\/tokenboard\/pre-upgrade\/20261201T050000Z failed/
+  )
+})
+
+test('anchors only an existing checkout, and only for a branch ref', () => {
+  const branch = buildFetchAndCheckoutRefSteps({
+    dir: '/repo',
+    repoRef: 'refs/heads/main',
+    pinLocalHead: true
+  })
+  assert.equal(branch[0].command, 'git')
+  assert.equal(branch[1].command, 'git-anchor-head')
+
+  const fresh = buildFetchAndCheckoutRefSteps({ dir: '/repo', repoRef: 'refs/heads/main' })
+  assert.ok(!fresh.some((step) => step.command === 'git-anchor-head'))
+
+  const tag = buildFetchAndCheckoutRefSteps({ dir: '/repo', repoRef: 'refs/tags/v1.0.0', pinLocalHead: true })
+  assert.ok(!tag.some((step) => step.command === 'git-anchor-head'))
 })
 
 test('short repo ref falls back to detached checkout when only a tag exists', () => {
@@ -1536,6 +1746,7 @@ test('archive fallback also refuses to install the skill into the config directo
       runUpgrade({
         flags: { 'skill-dir': '/home/user/.tokenboard' },
         env: {
+          TOKENBOARD_STATE_DIR: upgradeStateDir,
           TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
           TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
         },
@@ -2102,6 +2313,7 @@ test('archive fallback also refuses to replace the config directory as collector
     () =>
       runUpgrade({
         env: {
+          TOKENBOARD_STATE_DIR: upgradeStateDir,
           TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
           TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard'
         },
@@ -2344,6 +2556,7 @@ test('archive fallback retries a short tag ref after branch archive download fai
     flags: { 'repo-ref': 'v1.2.3' },
     platform: 'linux',
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
       TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
     },
@@ -2384,6 +2597,7 @@ test('archive fallback skips copying the installed skill onto itself', () => {
   runUpgrade({
     flags: { 'skill-dir': '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard',
       TOKENBOARD_COLLECTOR_DIR: '/home/user/.tokenboard/TokenBoard'
     },
@@ -2425,6 +2639,7 @@ test('windows archive fallback retries a short tag ref after branch archive down
   runUpgrade({
     flags: { 'repo-ref': 'v1.2.3' },
     env: {
+      TOKENBOARD_STATE_DIR: upgradeStateDir,
       TOKENBOARD_CONFIG_DIR: 'C:\\Users\\example\\.tokenboard',
       TOKENBOARD_COLLECTOR_DIR: 'C:\\Users\\example\\.tokenboard\\TokenBoard'
     },
@@ -2477,7 +2692,7 @@ test('upgrade records the resolved commit and shows the from/to pair in the log'
 
   runUpgrade({
     flags: { 'repo-ref': 'master', 'skill-dir': `${collectorDir}/skills/tokenboard` },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -2513,7 +2728,7 @@ test('archive-style upgrades leave upgradedCommit null when rev-parse fails', ()
 
   runUpgrade({
     flags: { 'repo-ref': 'master', 'skill-dir': `${collectorDir}/skills/tokenboard` },
-    env: { TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
+    env: { TOKENBOARD_STATE_DIR: upgradeStateDir, TOKENBOARD_CONFIG_DIR: '/home/user/.tokenboard' },
     readConfigFile: () => ({
       collectorDir,
       repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -2622,6 +2837,62 @@ test('migrateToBinaryClient records a non-default release source', async () => {
   ])
 })
 
+// The escape hatch for a machine stuck on a retired feed: passing the default
+// repository explicitly must clear the recorded override, or the next
+// self-update keeps following the old feed and refuses to move.
+test('migrateToBinaryClient clears a recorded feed when the default is passed explicitly', async () => {
+  const merged = []
+  const installed = []
+  await migrateToBinaryClient({
+    flags: { 'release-repo': defaultReleaseRepo, 'release-base-url': '' },
+    env: {},
+    configDirectory: '/home/user/.tokenboard',
+    saved: { releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' },
+    install: async (options) => {
+      installed.push(options)
+      return { version: '0.3.0', path: '/x/tokenboard', tag: 'v0.3.0' }
+    },
+    mergeConfigFile: (patch) => {
+      merged.push(patch)
+      return { ...patch }
+    },
+    log: () => {}
+  })
+
+  assert.equal(installed[0].repo, defaultReleaseRepo)
+  assert.equal(installed[0].baseUrl, undefined)
+  assert.deepEqual(merged, [{ clientType: 'binary', releaseRepo: null, releaseBaseUrl: null }])
+})
+
+// With no feed flags the recorded feed is reused, the same rule
+// install-collector follows; otherwise a mirror-backed machine would silently
+// move onto the public feed.
+test('migrateToBinaryClient reuses the recorded feed when no flags are given', async () => {
+  const merged = []
+  const installed = []
+  await migrateToBinaryClient({
+    flags: {},
+    env: {},
+    configDirectory: '/home/user/.tokenboard',
+    saved: { releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' },
+    install: async (options) => {
+      installed.push(options)
+      return { version: '0.2.0', path: '/x/tokenboard', tag: 'v0.2.0' }
+    },
+    mergeConfigFile: (patch) => {
+      merged.push(patch)
+      return { ...patch }
+    },
+    log: () => {}
+  })
+
+  assert.equal(installed[0].repo, 'MisonL/TokenBoard')
+  assert.equal(installed[0].baseUrl, 'https://mirror.example')
+  assert.deepEqual(merged, [
+    { clientType: 'binary', releaseRepo: 'MisonL/TokenBoard', releaseBaseUrl: 'https://mirror.example' }
+  ])
+})
+
 // A tag pins one install; pinning it into the config would freeze the client
 // on that version forever, since self-update reads the same field.
 test('migrateToBinaryClient never records the pinned tag', async () => {
@@ -2663,4 +2934,31 @@ test('migrateToBinaryClient leaves clientType alone when the install fails', asy
   // A failed install must not flip the config: the machine would then spawn a
   // binary that does not exist and every sync would fail.
   assert.deepEqual(merged, [])
+})
+
+// runUpgrade takes self-update.lock before any sync guard runs, so it has to refuse a
+// symlinked state directory itself: `link/` used to be followed here, writing the lock (and,
+// in a real run, cursors and tokens) into the link's target.
+test('runUpgrade refuses a symlinked state directory before writing its lock', () => {
+  if (process.platform === 'win32') return
+  const root = scratchDir('tokenboard-upgrade-link-')
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  assert.throws(
+    () =>
+      runUpgrade({
+        env: { TOKENBOARD_STATE_DIR: `${link}/.` },
+        readConfigFile: () => {
+          throw new Error('the guard must run before the config is read')
+        },
+        spawn: () => {
+          throw new Error('the guard must run before any child process')
+        },
+        log: () => {}
+      }),
+    /must not be a symbolic link/
+  )
+  assert.deepEqual(readdirSync(real), [], 'no lock file may be written through the link')
 })

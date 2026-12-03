@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { cleanStateDirPath } from './config.mjs'
 
 export const scheduledSyncStateFileName = 'scheduled-sync-state.json'
 export const scheduledSyncStateSchemaVersion = 'tokenboard-scheduled-sync/v1'
@@ -11,13 +12,21 @@ export function scheduledSyncStatePath(stateDir, source = 'all') {
   if (typeof stateDir !== 'string' || !stateDir.trim()) {
     throw new Error('TokenBoard scheduled sync state directory is required')
   }
+  // Clean before joining so the writer's symlink check and this path name the same directory:
+  // `link/` makes lstat follow the link, and `link/.` survives a check that only trims
+  // separators. Matches Go's filepath.Clean.
+  const cleanedStateDir = cleanStateDirPath(stateDir.trim())
   const normalizedSource = readRequiredString(source, 'TokenBoard scheduled sync source is required')
-  if (normalizedSource === 'all') return join(stateDir, scheduledSyncStateFileName)
-  return join(stateDir, `scheduled-sync-state.${encodeURIComponent(normalizedSource)}.json`)
+  if (normalizedSource === 'all') return join(cleanedStateDir, scheduledSyncStateFileName)
+  return join(cleanedStateDir, `scheduled-sync-state.${encodeURIComponent(normalizedSource)}.json`)
 }
 
 export function writeScheduledSyncState(input, providedRuntime) {
-  const stateDir = readRequiredString(input?.stateDir, 'TokenBoard scheduled sync state directory is required')
+  // Cleaned here as well as in the path builder: the symlink check below and the write must
+  // inspect the same directory, and a scheduled run is the first writer to create it.
+  const stateDir = cleanStateDirPath(
+    readRequiredString(input?.stateDir, 'TokenBoard scheduled sync state directory is required')
+  )
   const source = readRequiredString(input?.source, 'TokenBoard scheduled sync source is required')
   const status = input?.status
   if (!scheduledSyncStatuses.has(status)) {

@@ -55,10 +55,29 @@ func ScrubCredentialEnv(env []string) []string {
 	out := make([]string, 0, len(source))
 	for _, entry := range source {
 		name, _, _ := strings.Cut(entry, "=")
-		if credentialEnvKeys[name] {
+		if isCredentialEnvKey(name) {
 			continue
 		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+// isCredentialEnvKey matches the canonical spelling first, then falls back to a
+// case-insensitive comparison. Windows environment names are case-insensitive:
+// a credential exported as `Tokenboard_Upload_Token` is still the value the
+// process reads there, but an exact-name scrub would pass it to child
+// processes. Matching case-insensitively on every platform is deliberate — the
+// five names are distinctive enough that an unrelated POSIX variable would not
+// collide — and keeps one code path testable everywhere.
+func isCredentialEnvKey(name string) bool {
+	if credentialEnvKeys[name] {
+		return true
+	}
+	for key := range credentialEnvKeys {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }

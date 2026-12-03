@@ -1069,8 +1069,19 @@ func runSelfUpdate(args []string, env Env, stdout, stderr io.Writer) int {
 		case arg == "--scheduled":
 			scheduled = true
 		case strings.HasPrefix(arg, "--scheduled="):
+			// A typo here used to read as "not scheduled", which changes the
+			// exit code the scheduler records. Only the two documented spellings
+			// are accepted; anything else is a usage error.
 			value := strings.TrimPrefix(arg, "--scheduled=")
-			scheduled = value == "true" || value == "1"
+			switch value {
+			case "true", "1":
+				scheduled = true
+			case "false", "0":
+				scheduled = false
+			default:
+				fmt.Fprintf(stderr, "Invalid --scheduled value %q; expected true or false\n", value)
+				return ExitUsage
+			}
 		default:
 			rest = append(rest, arg)
 		}

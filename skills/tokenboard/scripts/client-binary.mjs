@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { scrubbedChildEnv } from './child-env.mjs'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -27,6 +28,8 @@ import {
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { errorMessage } from './error-message.mjs'
+import { resolveStateDir } from './config.mjs'
+import { assertStateDirNotSymlink } from './state-dir.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { acquireLock, releaseLock } from './coordinator-lock.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
@@ -34,9 +37,70 @@ import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.m
 export const defaultReleaseRepo = 'evepupil/TokenBoard'
 export const defaultReleaseBaseUrl = 'https://github.com'
 
+const loopbackReleaseHostnames = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+
+// assertReleaseBaseUrl refuses a plain-http feed unless it names this machine.
+// A remote http feed lets an on-path attacker replace both the tarball and the
+// checksums that vouch for it: same-origin hashes prove the two responses
+// agree with each other, not that the publisher sent them. Go's release
+// package draws the same line, and the upload endpoint already requires https
+// except for loopback.
+export function assertReleaseBaseUrl(baseUrl) {
+  const value = String(baseUrl)
+  // The value may carry `user:token@` for an authenticated mirror; an error
+  // message travels to terminals and scheduled logs, so it never echoes the
+  // credential back.
+  const shown = redactUrlCredentials(JSON.stringify(value))
+  let parsed
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error(`Invalid release base URL ${shown}; expected https://host`)
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Invalid release base URL ${shown}; expected https://host`)
+  }
+  if (parsed.protocol === 'http:' && !loopbackReleaseHostnames.has(parsed.hostname.toLowerCase())) {
+    throw new Error('Release base URL must use https; plain http is allowed only for a loopback host')
+  }
+  return value
+}
+
+// resolveReleaseFeedForInstall decides which feed an install downloads from
+// and whether the caller asked for it explicitly. An explicit feed wins; an
+// explicit *default* is a request to return to the default feed, which must
+// override a stored non-default override — that is why explicitness is
+// returned separately: a resolved `repo` alone cannot tell "the user chose the
+// default" from "nothing was chosen and the default applies". The empty inline
+// form (`--release-base-url=`) is explicit too: it clears a recorded base URL.
+export function resolveReleaseFeedForInstall({ flags = {}, env = process.env, saved = {} } = {}) {
+  const repoInput = flags['release-repo'] !== undefined ? flags['release-repo'] : env.TOKENBOARD_RELEASE_REPO
+  const baseInput =
+    flags['release-base-url'] !== undefined ? flags['release-base-url'] : env.TOKENBOARD_RELEASE_BASE_URL
+  const explicitRepo = repoInput !== undefined
+  const explicitBase = baseInput !== undefined
+  if (explicitRepo && typeof repoInput !== 'string') {
+    throw new Error('--release-repo requires a value')
+  }
+  if (explicitBase && typeof baseInput !== 'string') {
+    throw new Error('--release-base-url requires a value')
+  }
+  const repoValue = explicitRepo ? repoInput.trim() : saved.releaseRepo
+  const baseValue = explicitBase ? baseInput.trim() : saved.releaseBaseUrl
+  if (baseValue) assertReleaseBaseUrl(baseValue)
+  return {
+    repo: repoValue || defaultReleaseRepo,
+    baseUrl: baseValue || undefined,
+    explicitRepo,
+    explicitBase
+  }
+}
+
 // Bounds mirror internal/release: a few megabytes of binary, capped so a
 // redirect to something else cannot fill the disk.
 const maxDownloadBytes = 128 * 1024 * 1024
+// checksums.txt is a one-line-per-asset digest list, a few hundred bytes.
+const maxChecksumsBytes = 1 * 1024 * 1024
 const downloadTimeoutMs = 120_000
 const releaseLookupTimeoutMs = 15_000
 const maxDownloadAttempts = 3
@@ -109,7 +173,7 @@ export async function resolveRelease({
   fetcher = fetch
 } = {}) {
   const suffix = releasePlatform(platform, arch)
-  const root = String(baseUrl).replace(/\/+$/, '')
+  const root = assertReleaseBaseUrl(String(baseUrl).replace(/\/+$/, ''))
   let resolvedTag = typeof tag === 'string' ? tag.trim() : ''
   if (!resolvedTag) {
     resolvedTag = await latestTag({ repo, baseUrl: root, fetcher })
@@ -117,10 +181,15 @@ export async function resolveRelease({
   if (!resolvedTag) {
     throw new Error('TokenBoard release tag is empty')
   }
-  const downloadBase = `${root}/${repo}/releases/download/${encodeURIComponent(resolvedTag)}`
+  // The feed credential travels as the request's Authorization header (see
+  // releaseFeedOrigin), never in a URL the install logs or stores; the caller
+  // hands `authorization` to the downloads.
+  const feed = releaseFeedOrigin(root)
+  const downloadBase = `${feed.origin}/${repo}/releases/download/${encodeURIComponent(resolvedTag)}`
   return {
     tag: resolvedTag,
     version: versionOf(resolvedTag),
+    authorization: feed.authorization,
     archive: { name: archiveName(suffix), url: `${downloadBase}/${archiveName(suffix)}` },
     checksums: { name: checksumsName(), url: `${downloadBase}/${checksumsName()}` }
   }
@@ -134,7 +203,8 @@ export async function resolveRelease({
 // would block every scheduled self-update for as long as the connection
 // hangs; Go's release package draws the same line at 15s.
 export async function latestTag({ repo, baseUrl, fetcher = fetch, lookupTimeoutMs = releaseLookupTimeoutMs }) {
-  const origin = new URL(`${baseUrl}/${repo}/releases/latest`)
+  const feed = releaseFeedOrigin(`${baseUrl}/${repo}/releases/latest`)
+  const origin = new URL(feed.origin)
   let current = origin.toString()
   const controller = new AbortController()
   let timedOut = false
@@ -143,7 +213,7 @@ export async function latestTag({ repo, baseUrl, fetcher = fetch, lookupTimeoutM
     controller.abort()
   }, lookupTimeoutMs)
   try {
-    return await latestTagHops({ repo, origin, current, fetcher, controller })
+    return await latestTagHops({ repo, origin, current, fetcher, controller, authorization: feed.authorization })
   } catch (error) {
     if (timedOut) throw permanentDownloadError('TokenBoard release lookup timed out')
     throw error
@@ -152,10 +222,14 @@ export async function latestTag({ repo, baseUrl, fetcher = fetch, lookupTimeoutM
   }
 }
 
-async function latestTagHops({ repo, origin, current, fetcher, controller }) {
+async function latestTagHops({ repo, origin, current, fetcher, controller, authorization }) {
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const response = await raceAbort(
-      fetcher(current, { redirect: 'manual', signal: controller.signal }),
+      fetcher(current, {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: releaseRequestHeaders(authorization, origin, new URL(current))
+      }),
       controller.signal
     )
     if (response.status === 404) {
@@ -223,14 +297,16 @@ export async function downloadBytes({
   url,
   name,
   fetcher = fetch,
+  authorization,
   timeoutMs = downloadTimeoutMs,
   maxAttempts = maxDownloadAttempts,
-  retryDelayMs = downloadRetryDelayMs
+  retryDelayMs = downloadRetryDelayMs,
+  maxBytes = maxDownloadBytes
 }) {
   let lastError
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      return await downloadBytesOnce({ url, name, fetcher, timeoutMs })
+      return await downloadBytesOnce({ url, name, fetcher, timeoutMs, maxBytes, authorization })
     } catch (error) {
       lastError = error
       if (error?.permanent) throw error
@@ -250,6 +326,33 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+// releaseFeedOrigin splits a configured feed URL into the request origin and,
+// when the URL carries `user:token@`, the Authorization header for it. Node's
+// fetch refuses a URL that includes credentials, while Go's net/http answers
+// such a URL with a Basic Authorization header — so without this the first
+// binary install against an authenticated mirror fails where every later Go
+// self-update succeeds. The header is kept apart from the URL so a redirect to
+// a host the feed did not name never carries it (Go drops it on a host
+// change, and every hop here is same-host-pinned anyway).
+export function releaseFeedOrigin(baseUrl) {
+  const parsed = new URL(String(baseUrl))
+  const hasUserInfo = parsed.username !== '' || parsed.password !== ''
+  const authorization = hasUserInfo
+    ? `Basic ${Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`).toString('base64')}`
+    : null
+  parsed.username = ''
+  parsed.password = ''
+  return { origin: parsed.toString().replace(/\/+$/, ''), authorization }
+}
+
+// releaseRequestHeaders attaches the feed credential only while the request
+// stays on the feed's own origin. A redirect to the asset CDN (or anywhere
+// else) must not carry the mirror's token: Go's net/http drops Authorization on
+// a host change, and this keeps the skill's hop handling matching it.
+function releaseRequestHeaders(authorization, feedOrigin, current) {
+  return authorization && current.origin === feedOrigin.origin ? { authorization } : undefined
+}
+
 function abortError() {
   const error = new Error('TokenBoard release download timed out')
   error.name = 'AbortError'
@@ -259,8 +362,12 @@ function abortError() {
   return error
 }
 
-async function downloadBytesOnce({ url, name, fetcher, timeoutMs }) {
-  const origin = new URL(url)
+async function downloadBytesOnce({ url, name, fetcher, timeoutMs, maxBytes, authorization }) {
+  const feed = releaseFeedOrigin(url)
+  const origin = new URL(feed.origin)
+  // resolveRelease already separated the feed credential from the URL; a
+  // direct caller may still pass a URL that carries it.
+  const credential = authorization ?? feed.authorization
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -268,11 +375,15 @@ async function downloadBytesOnce({ url, name, fetcher, timeoutMs }) {
     controller.abort()
   }, timeoutMs)
   try {
-    let current = url
+    let current = origin
     let response
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       response = await raceAbort(
-        fetcher(current.toString(), { redirect: 'manual', signal: controller.signal }),
+        fetcher(current.toString(), {
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: releaseRequestHeaders(credential, origin, current)
+        }),
         controller.signal
       )
       // Only the statuses a browser follows are redirects. Treating any 3xx
@@ -285,7 +396,7 @@ async function downloadBytesOnce({ url, name, fetcher, timeoutMs }) {
       if (!location) {
         throw permanentDownloadError(`download ${name} returned HTTP ${response.status} without a Location`)
       }
-      const next = new URL(location, new URL(current))
+      const next = new URL(location, current)
       if (!sameRedirectHost(origin, next)) {
         throw permanentDownloadError(`download ${name} redirected to ${next.host}, which is not the release host`)
       }
@@ -295,22 +406,26 @@ async function downloadBytesOnce({ url, name, fetcher, timeoutMs }) {
       }
     }
     if (!response.ok) {
-      // A retry only helps when the server is saying "not now": 429 (rate
-      // limited) and 5xx except 501/505, which mean it will never answer this
-      // request. Everything else — a 4xx — is the release not existing.
+      // A retry only helps when the server is saying "not now": 408 (request
+      // timeout), 429 (rate limited) and 5xx except 501/505, which mean it will
+      // never answer this request. Everything else — a 4xx — is the release not
+      // existing. Go's release.isRetryableStatus carries the same set; the two
+      // installers must give up and retry on the same answers.
       const retryable =
-        response.status === 429 || (response.status >= 500 && response.status !== 501 && response.status !== 505)
+        response.status === 408 ||
+        response.status === 429 ||
+        (response.status >= 500 && response.status !== 501 && response.status !== 505)
       const message = `download ${name} returned HTTP ${response.status}`
       throw retryable ? new Error(message) : permanentDownloadError(message)
     }
     const declared = Number(response.headers?.get?.('content-length') ?? 0)
-    if (Number.isFinite(declared) && declared > maxDownloadBytes) {
-      throw permanentDownloadError(`download ${name} exceeds ${maxDownloadBytes} bytes`)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw permanentDownloadError(`download ${name} exceeds ${maxBytes} bytes`)
     }
     if (!response.body || typeof response.body[Symbol.asyncIterator] !== 'function') {
       const data = Buffer.from(await raceAbort(response.arrayBuffer(), controller.signal))
-      if (data.length > maxDownloadBytes) {
-        throw permanentDownloadError(`download ${name} exceeds ${maxDownloadBytes} bytes`)
+      if (data.length > maxBytes) {
+        throw permanentDownloadError(`download ${name} exceeds ${maxBytes} bytes`)
       }
       return data
     }
@@ -318,8 +433,8 @@ async function downloadBytesOnce({ url, name, fetcher, timeoutMs }) {
     let total = 0
     for await (const chunk of raceAbortStream(response.body, controller.signal)) {
       total += chunk.length
-      if (total > maxDownloadBytes) {
-        throw permanentDownloadError(`download ${name} exceeds ${maxDownloadBytes} bytes`)
+      if (total > maxBytes) {
+        throw permanentDownloadError(`download ${name} exceeds ${maxBytes} bytes`)
       }
       chunks.push(Buffer.from(chunk))
     }
@@ -403,6 +518,11 @@ function runExternal(command, args, { spawn, platform = process.platform, log = 
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
+    // tar is a system tool, but it parses an archive the release feed supplied
+    // and runs with whatever the caller's environment holds. The credential
+    // keys have no use for it (or for any child), so they are stripped here
+    // like every other spawn in the upgrade chain.
+    env: scrubbedChildEnv(),
     ...(cwd ? { cwd } : {})
   })
   const stdout = String(result.stdout ?? '')
@@ -512,7 +632,10 @@ export function verifyExecutable(path, version, { spawn = spawnSync } = {}) {
 // namesVersion reports whether the output names the version as a standalone
 // token, delimited by anything that is not part of a version number.
 export function namesVersion(output, version) {
-  const isContinuation = (char) => (char >= '0' && char <= '9') || char === '.'
+  // A pre-release or build-metadata suffix belongs to the version's identity:
+  // the Go probe treats '-' and '+' as continuations too, so a release tagged
+  // v1.2.3 whose asset self-reports 1.2.3-rc1 is refused on both sides.
+  const isContinuation = (char) => (char >= '0' && char <= '9') || char === '.' || char === '-' || char === '+'
   let start = 0
   for (;;) {
     const index = output.indexOf(version, start)
@@ -540,12 +663,14 @@ export async function installClientBinary({
   tag,
   baseUrl = defaultReleaseBaseUrl,
   configDir,
+  env = process.env,
   platform = process.platform,
   arch = process.arch,
   fetcher = fetch,
   spawn = spawnSync,
   workDir,
   rename = renameSync,
+  readDir = readdirSync,
   log = () => {}
 }) {
   const target = clientBinaryPath({ configDir, platform })
@@ -557,11 +682,22 @@ export async function installClientBinary({
   // Go's `self-update` takes this lock in state.ResolveDir, which prefers
   // TOKENBOARD_STATE_DIR over TOKENBOARD_CONFIG_DIR. Use the same resolution
   // here or the two paths lock different files when an operator overrides the
-  // state directory, reintroducing the staged-file race.
-  const lockDir = process.env.TOKENBOARD_STATE_DIR || configDir
+  // state directory, reintroducing the staged-file race. The environment is an
+  // explicit parameter so an in-process caller (and the tests) can point at an
+  // override without mutating process.env.
+  const lockDir = resolveStateDir({
+    TOKENBOARD_STATE_DIR: env.TOKENBOARD_STATE_DIR ?? '',
+    TOKENBOARD_CONFIG_DIR: configDir
+  })
   const lockPath = join(lockDir, selfUpdateLockFileName)
   const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
+  // This bootstrap writes the same lock before any sync guard runs; refuse a
+  // symlinked state directory itself, as Go's state.EnsurePrivateDir does. The
+  // check repeats after the mkdir (as sync.mjs does) so a link planted before
+  // the mkdir is caught before the lock is opened in it.
+  assertStateDirNotSymlink(lockDir)
   mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+  assertStateDirNotSymlink(lockDir)
   const lock = acquireLock(lockPath, lockRuntime)
   if (!lock) {
     throw new Error(
@@ -581,6 +717,7 @@ export async function installClientBinary({
       workDir: work,
       target,
       rename,
+      readDir,
       log
     })
   } finally {
@@ -600,6 +737,7 @@ async function installClientBinaryLocked({
   workDir: work,
   target,
   rename,
+  readDir = readdirSync,
   log
 }) {
   const release = await resolveRelease({ repo, tag, baseUrl, platform, arch, fetcher })
@@ -609,11 +747,21 @@ async function installClientBinaryLocked({
   rmSync(work, { recursive: true, force: true })
   mkdirSync(work, { recursive: true })
   try {
-    const archiveData = await downloadBytes({ url: release.archive.url, name: release.archive.name, fetcher })
+    const archiveData = await downloadBytes({
+      url: release.archive.url,
+      name: release.archive.name,
+      fetcher,
+      authorization: release.authorization
+    })
+    // The digest manifest is a few hundred bytes; bounding it at the archive's
+    // allowance would let a bad host buffer 128 MiB before the parse. Go's
+    // release.Checksums draws the same 1 MiB line.
     const checksumData = await downloadBytes({
       url: release.checksums.url,
       name: release.checksums.name,
-      fetcher
+      fetcher,
+      authorization: release.authorization,
+      maxBytes: maxChecksumsBytes
     })
     verifyChecksum(archiveData, release.archive.name, readChecksums(checksumData.toString('utf8')))
     writeFileSync(archivePath, archiveData, { mode: 0o600 })
@@ -637,28 +785,70 @@ async function installClientBinaryLocked({
     // The umask may have stripped the execute bit; without it the verification
     // below would fail for a reason unrelated to the download.
     chmodSync(staged, 0o755)
+    // Keep the binary this install replaces, exactly as the Go self-update
+    // does: the bootstrap overwrites the client the machine is about to run,
+    // and a download that answers `version` can still be broken in ways only
+    // the next start reveals. The backup is the documented rollback path and
+    // is what recoverOrphanedBinary restores after an interrupted swap.
+    let backup = null
     try {
       verifyExecutable(staged, release.version, { spawn })
+      if (existsSync(target)) {
+        // Copy rather than rename aside: moving the target away leaves a
+        // window in which the path is missing, and a concurrent sync that
+        // sees the lock held skips recovery and reports "client is not
+        // installed". With a copy the old binary stays in place until the
+        // verified staged file atomically replaces it.
+        backup = nextBackupPath(target)
+        copyFileSync(target, backup)
+      }
       // The bootstrap replaces a file a running collector may be holding, and
       // Windows answers that with EPERM/EBUSY for a moment. Recovery and the
       // Go swap already retry those; a plain rename made the first install on
       // such a machine fail where a second attempt would have worked.
-      renameWithRetry(staged, target, rename)
+      try {
+        renameWithRetry(staged, target, rename)
+      } catch (error) {
+        // The target was never moved, so the previous binary is still in
+        // place; the copy is not a rollback of anything.
+        if (backup) {
+          try {
+            rmSync(backup, { force: true })
+          } catch {
+            // The original error is the actionable one.
+          }
+        }
+        throw error
+      }
     } catch (error) {
-      rmSync(staged, { force: true })
+      try {
+        rmSync(staged, { force: true })
+      } catch {
+        // Windows can hold the file open for a moment; the staged copy is
+        // unusable either way, and the verification error is the one to report.
+      }
       throw error
     }
+    if (backup) pruneInstallBackups(target, backup, readDir)
     const staleCcusage = join(configDir, 'bin', ccusageName)
+    const kept = backup ? ` (previous binary kept at ${backup})` : ''
     if (existsSync(staleCcusage)) {
       log(
-        `TokenBoard client ${release.version} installed at ${target}; the client no longer bundles or uses ccusage, so the existing ${staleCcusage} is left in place`
+        `TokenBoard client ${release.version} installed at ${target}${kept}; the client no longer bundles or uses ccusage, so the existing ${staleCcusage} is left in place`
       )
     } else {
-      log(`TokenBoard client ${release.version} installed at ${target}`)
+      log(`TokenBoard client ${release.version} installed at ${target}${kept}`)
     }
     return { version: release.version, path: target, tag: release.tag }
   } finally {
-    rmSync(work, { recursive: true, force: true })
+    // The binary is already verified and in place. A work directory that
+    // Windows still holds open (AV scanner, indexer) must not turn that
+    // success into a failure, so a cleanup error is only reported.
+    try {
+      rmSync(work, { recursive: true, force: true })
+    } catch (error) {
+      log(`TokenBoard install cleanup left ${work} behind: ${errorMessage(error)}`)
+    }
   }
 }
 
@@ -693,14 +883,9 @@ export function recoverUnderInstallLock({ binaryPath, env, readDir, rename, log,
 }
 
 // configDirFromEnvironment resolves the state directory exactly as Go's
-// state.ResolveDir does: TOKENBOARD_STATE_DIR, then TOKENBOARD_CONFIG_DIR, then
-// ~/.tokenboard. The lock only excludes the Go side when both agree.
+// state.ResolveDir does. The lock only excludes the Go side when both agree.
 function configDirFromEnvironment(env = process.env) {
-  const stateDir = String(env.TOKENBOARD_STATE_DIR ?? '').trim()
-  if (stateDir) return stateDir
-  const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
-  if (configDir) return configDir
-  return join(homedir(), '.tokenboard')
+  return resolveStateDir(env)
 }
 
 // renameWithRetry renames a file, retrying the transient Windows busy errors.
@@ -802,6 +987,50 @@ export function recoverOrphanedBinary({
   renameWithRetry(join(directory, newestBackup), binaryPath, rename)
   log(`TokenBoard client was missing; restored ${binaryPath} from ${newestBackup}`)
   return join(directory, newestBackup)
+}
+
+// nextBackupPath names the rollback copy an install makes before it replaces
+// the target. The shape matches the Go side (`<current>.backup-<UTC
+// stamp>[-<seq>]`), so recoverOrphanedBinary can find it; a same-second second
+// install adds a sequence suffix instead of overwriting the first backup.
+function nextBackupPath(target) {
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z')
+  // Always carry the sequence, starting at 1 like the Go side's backups. Two
+  // backups in one second must still sort in creation order: a plain
+  // `<stamp>` name sorts before Go's `<stamp>-000001`, so recovery would pick
+  // the older binary as the newest.
+  for (let sequence = 1; ; sequence += 1) {
+    const candidate = `${target}.backup-${stamp}-${String(sequence).padStart(6, '0')}`
+    if (!existsSync(candidate)) return candidate
+  }
+}
+
+// pruneInstallBackups keeps the backup this install just made and removes the
+// older ones. Each is a full copy of the binary, and a machine that reinstalls
+// often would otherwise accumulate one per install.
+function pruneInstallBackups(target, keep, readDir) {
+  const directory = dirname(target)
+  const prefix = `${basename(target)}.backup-`
+  let names
+  try {
+    names = readDir(directory)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (name === basename(keep) || !name.startsWith(prefix)) continue
+    // Only names recovery understands (`…backup-<stamp>[-seq]`) are backups:
+    // a sibling the operator keeps beside the binary may share the prefix.
+    if (!backupStamp(name)) continue
+    try {
+      rmSync(join(directory, name), { force: true })
+    } catch {
+      // Cleanup never fails an install: the new binary is already in place.
+    }
+  }
 }
 
 // listBackups returns this binary's backup file names, oldest first.

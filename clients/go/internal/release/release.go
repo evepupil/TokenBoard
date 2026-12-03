@@ -54,11 +54,27 @@ func Repo(value string) (string, error) {
 		return "", fmt.Errorf("Invalid release repository %q; expected owner/repo", value)
 	}
 	for _, part := range parts {
-		if strings.ContainsAny(part, " \t\r\n") {
+		if !isRepoNamePart(part) {
 			return "", fmt.Errorf("Invalid release repository %q; expected owner/repo", value)
 		}
 	}
 	return trimmed, nil
+}
+
+// isRepoNamePart matches the characters GitHub allows in an owner or
+// repository name. A `?`, `#` or `%` left in the value would otherwise be
+// parsed as URL query, fragment or escape and fail later with a confusing
+// "did not land on a tag page" instead of naming the bad input.
+func isRepoNamePart(part string) bool {
+	for _, char := range part {
+		switch {
+		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z', char >= '0' && char <= '9':
+		case char == '-', char == '_', char == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Asset is one downloadable file of a release.
@@ -133,7 +149,8 @@ type Options struct {
 	Arch     string
 	// BaseURL overrides github.com; tests point it at a local server.
 	BaseURL string
-	// HTTPClient overrides the client; nil uses a 30s one.
+	// HTTPClient overrides the client; nil uses this package's bounded default
+	// (15s latest-tag lookup, 120s per-download budget).
 	HTTPClient *http.Client
 	// Env resolves TOKENBOARD_RELEASE_REPO; nil means none.
 	Env func(string) string
@@ -155,12 +172,46 @@ func (o Options) repo() (string, error) {
 	return DefaultRepo, nil
 }
 
-func (o Options) baseURL() string {
+func (o Options) baseURL() (string, error) {
 	value := strings.TrimSpace(o.BaseURL)
 	if value == "" {
-		return DefaultBaseURL
+		return DefaultBaseURL, nil
 	}
-	return strings.TrimSuffix(value, "/")
+	value = strings.TrimSuffix(value, "/")
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return "", fmt.Errorf("Invalid release base URL %q; expected https://host", displayBaseURL(value))
+	}
+	if parsed.Scheme == "http" && !isLoopbackReleaseHost(parsed.Hostname()) {
+		return "", fmt.Errorf(
+			"Release base URL %q must use https; plain http is allowed only for a loopback host",
+			displayBaseURL(value))
+	}
+	return value, nil
+}
+
+// displayBaseURL is how a rejected base URL appears in an error message. The
+// value may carry `user:token@` for an authenticated mirror, and this message
+// reaches stderr and scheduled logs, so only scheme and host are echoed back.
+func displayBaseURL(value string) string {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" {
+		return "(unparseable URL)"
+	}
+	return parsed.Scheme + "://" + parsed.Host
+}
+
+// isLoopbackReleaseHost reports whether a hostname names this machine — the
+// only place a plain-http release feed is accepted. A remote http feed lets an
+// on-path attacker replace both the tarball and the checksums that vouch for
+// it: same-origin hashes prove the two responses agree with each other, not
+// that they came from the release publisher.
+func isLoopbackReleaseHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 func (o Options) platform() (string, error) {
@@ -218,6 +269,9 @@ func Resolve(options Options) (Assets, error) {
 	if err != nil {
 		return Assets{}, err
 	}
+	if _, err := options.baseURL(); err != nil {
+		return Assets{}, err
+	}
 	platform, err := options.platform()
 	if err != nil {
 		return Assets{}, err
@@ -232,7 +286,11 @@ func Resolve(options Options) (Assets, error) {
 	if tag == "" {
 		return Assets{}, fmt.Errorf("TokenBoard release tag is empty")
 	}
-	downloadBase := fmt.Sprintf("%s/%s/releases/download/%s", options.baseURL(), repo, url.PathEscape(tag))
+	baseURL, err := options.baseURL()
+	if err != nil {
+		return Assets{}, err
+	}
+	downloadBase := fmt.Sprintf("%s/%s/releases/download/%s", baseURL, repo, url.PathEscape(tag))
 	return Assets{
 		Tag: tag,
 		Archive: Asset{
@@ -255,7 +313,11 @@ func latestTag(options Options, repo string) (string, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	current := fmt.Sprintf("%s/%s/releases/latest", options.baseURL(), repo)
+	baseURL, err := options.baseURL()
+	if err != nil {
+		return "", err
+	}
+	current := fmt.Sprintf("%s/%s/releases/latest", baseURL, repo)
 	origin, err := url.Parse(current)
 	if err != nil {
 		return "", fmt.Errorf("TokenBoard release lookup URL is invalid: %w", err)
@@ -357,7 +419,7 @@ func sameRedirectHost(origin, target *url.URL) bool {
 	if origin.Scheme == "https" && target.Scheme != "https" {
 		return false
 	}
-	if strings.EqualFold(origin.Host, target.Host) {
+	if strings.EqualFold(normalizedHost(origin), normalizedHost(target)) {
 		return true
 	}
 	// The CDN is matched by hostname so an explicit :443 (or none) both work.
@@ -367,6 +429,21 @@ func sameRedirectHost(origin, target *url.URL) bool {
 		}
 	}
 	return false
+}
+
+// normalizedHost lowercases the host and drops the scheme's default port, so
+// a base URL written as `https://github.com:443` still matches GitHub's
+// portless redirect Location. A non-default port stays part of the identity —
+// two servers on the same address are different hosts.
+func normalizedHost(u *url.URL) string {
+	host := strings.ToLower(u.Host)
+	switch {
+	case u.Scheme == "https" && strings.HasSuffix(host, ":443"):
+		return strings.TrimSuffix(host, ":443")
+	case u.Scheme == "http" && strings.HasSuffix(host, ":80"):
+		return strings.TrimSuffix(host, ":80")
+	}
+	return host
 }
 
 // Download fetches an asset's bytes.
@@ -409,10 +486,11 @@ func retryDelay(attempt int) time.Duration {
 }
 
 // isRetryableStatus reports whether a non-200 status is worth another attempt.
-// 501 (not implemented) and 505 (HTTP version not supported) are permanent:
-// the server will answer the same way however many times it is asked.
+// 408 (request timeout) is the gateway asking for a later try; 501 (not
+// implemented) and 505 (HTTP version not supported) are permanent: the server
+// will answer the same way however many times it is asked.
 func isRetryableStatus(code int) bool {
-	if code == http.StatusTooManyRequests {
+	if code == http.StatusTooManyRequests || code == http.StatusRequestTimeout {
 		return true
 	}
 	return code >= 500 && code != http.StatusNotImplemented && code != http.StatusHTTPVersionNotSupported
@@ -492,7 +570,15 @@ func downloadOnce(client *http.Client, asset Asset) ([]byte, error) {
 // Checksums parses a GoReleaser checksums.txt: one "<hex>  <name>" line per
 // file. A malformed line is an error, not a skipped entry — a manifest that
 // cannot be read in full cannot vouch for the asset it covers.
+// maxChecksumsBytes bounds the digest manifest. The real file is a few hundred
+// bytes; the tarball-sized download cap is far too generous to hand to
+// strings.Split, which would copy and split up to 128 MiB.
+const maxChecksumsBytes = 1 << 20
+
 func Checksums(content []byte) (map[string]string, error) {
+	if len(content) > maxChecksumsBytes {
+		return nil, fmt.Errorf("checksums.txt exceeds %d bytes", maxChecksumsBytes)
+	}
 	out := map[string]string{}
 	for _, raw := range strings.Split(string(content), "\n") {
 		line := strings.TrimRight(raw, "\r")

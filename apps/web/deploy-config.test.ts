@@ -13,7 +13,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
+
+// Every test here spawns Node to run the deploy/config scripts. The default
+// 5s budget is a flake source on a loaded machine (cold V8 start plus the
+// script's own module graph); the tests that already pass an explicit 15s
+// value keep it.
+vi.setConfig({ testTimeout: 15_000 })
 import { runSqliteScript } from './app/test/sqlite-script'
 
 const packageDir = dirname(fileURLToPath(import.meta.url))

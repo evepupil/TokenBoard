@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
   isScheduledSyncState,
   readScheduledSyncState,
+  scheduledSyncStateFileName,
   scheduledSyncStatePath,
   writeScheduledSyncState
 } from './scheduled-sync-state.mjs'
@@ -127,4 +128,36 @@ test('scheduled sync state reports an unreadable state path instead of treating 
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
   }
+})
+
+// A scheduled run writes its `running` row before the sync lock is taken, so this writer is
+// the first thing that touches the state directory. With `link/` lstat followed the final
+// symlink and reported the target as a plain directory, and with `link/.` the dot segment
+// survived a check that only trimmed separators — either shape wrote the state file and
+// chmodded the target before the sync refused the directory.
+test('scheduled sync state refuses a symlinked state directory written with a trailing separator or dot', () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-state-link-'))
+  const real = join(root, 'real')
+  mkdirSync(real, { recursive: true })
+  const link = join(root, 'link')
+  symlinkSync(real, link)
+  try {
+    for (const stateDir of [`${link}/`, `${link}/.`]) {
+      assert.throws(
+        () => writeScheduledSyncState({ stateDir, source: 'all', status: 'running' }),
+        /must not be a symbolic link/
+      )
+    }
+    assert.deepEqual(readdirSync(real), [], 'nothing may be written through the link')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// notify passes TOKENBOARD_STATE_DIR through verbatim, while Go's state.ResolveDir and the
+// skill's resolveStateDir both trim it. Without the trim here, a value with surrounding spaces
+// put the state file in a directory the sync that reads it never used.
+test('scheduled sync state path trims and cleans its directory like ResolveDir', () => {
+  assert.equal(scheduledSyncStatePath(' /tmp/state/ '), join('/tmp/state', scheduledSyncStateFileName))
 })
