@@ -3,12 +3,14 @@ import { cacheReadRateFromTotals, formatPercentRate } from '../../lib/usage-metr
 import { defaultPublicCardConfig, parsePublicCardConfig, type PublicCardConfig, type PublicCardMetric } from './config'
 import {
   aggregateCardModels,
+  aggregateDualCardModels,
   buildHeatmapCells,
   formatEditorialTokens,
   formatSharePercent,
-  formatUnitScaleTokens,
   truncateModelLabel,
-  type AggregatedModelGroup
+  type AggregatedModelGroup,
+  type DualCardMatrixSummary,
+  type SharedLegendEntry
 } from './model-matrix'
 import { palettes, type Palette, type UsageCardInput } from './svg-types'
 
@@ -16,6 +18,13 @@ export type { UsageCardInput } from './svg-types'
 
 const SANS_FONT = "'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', Arial, sans-serif"
 const MONO_FONT = "'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
+
+const DUAL_MATRIX_COLS = 25
+const DUAL_MATRIX_ROWS = 4
+const DUAL_MATRIX_CELLS_PER_HALF = DUAL_MATRIX_COLS * DUAL_MATRIX_ROWS
+const COMPACT_MATRIX_COLS = 16
+const COMPACT_MATRIX_ROWS = 2
+const COMPACT_MATRIX_CELLS = COMPACT_MATRIX_COLS * COMPACT_MATRIX_ROWS
 
 export function renderUsageCardSvg(input: UsageCardInput, configInput?: Partial<PublicCardConfig> | null) {
   const config = parsePublicCardConfig(configInput ? { ...defaultPublicCardConfig, ...configInput } : null)
@@ -30,20 +39,52 @@ export function renderUsageCardSvg(input: UsageCardInput, configInput?: Partial<
   const updatedNote = buildUpdatedNote(input, config)
   const cacheRate = resolvedCacheRate(input)
   const isCompact = config.layout === 'compact'
-  const modelSummary = aggregateCardModels(input.models, {
-    language: config.language,
-    totalTokens: input.monthTokens > 0 ? input.monthTokens : input.totalTokens,
-    totalModelCount: input.totalModelCount
+  const resolvedModels = resolveCardModelInputs(input)
+  const dualModelSummary = aggregateDualCardModels({
+    allTimeModels: resolvedModels.allTimeModels,
+    allTimeTotalTokens: resolvedModels.allTimeTotalTokens,
+    allTimeModelCount: resolvedModels.allTimeModelCount,
+    monthModels: resolvedModels.monthModels,
+    monthTotalTokens: resolvedModels.monthTotalTokens,
+    monthModelCount: resolvedModels.monthModelCount,
+    cellsPerHalf: DUAL_MATRIX_CELLS_PER_HALF,
+    language: config.language
   })
+  const compactModelSummary = isCompact
+    ? aggregateCardModels(
+        resolvedModels.allTimeModels && resolvedModels.allTimeModels.length > 0
+          ? resolvedModels.allTimeModels
+          : resolvedModels.monthModels,
+        {
+          language: config.language,
+          totalTokens:
+            resolvedModels.allTimeModels && resolvedModels.allTimeModels.length > 0
+              ? resolvedModels.allTimeTotalTokens
+              : resolvedModels.monthTotalTokens,
+          totalModelCount:
+            resolvedModels.allTimeModels && resolvedModels.allTimeModels.length > 0
+              ? resolvedModels.allTimeModelCount
+              : resolvedModels.monthModelCount,
+          totalCells: COMPACT_MATRIX_CELLS
+        }
+      )
+    : null
 
   const mastheadMeta = buildMastheadMeta(timezoneNote, updatedNote, isCompact, palette)
-  const mastheadMiniMatrix = isCompact
-    ? buildCompactMastheadMatrix(modelSummary.groups, cacheRate, config.language, palette, Boolean(mastheadMeta))
-    : ''
+  const mastheadMiniMatrix =
+    isCompact && compactModelSummary
+      ? buildCompactMastheadMatrix(
+          compactModelSummary.groups,
+          cacheRate,
+          config.language,
+          palette,
+          Boolean(mastheadMeta)
+        )
+      : ''
 
   const bodyMarkup = isCompact
     ? buildCompactBody(input, config, palette, bodyBottom)
-    : buildEditorialMatrixBody(input, config, palette, bodyBottom, modelSummary, cacheRate)
+    : buildEditorialMatrixBody(input, config, palette, bodyBottom, dualModelSummary, cacheRate)
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="220" viewBox="0 0 520 220" role="img" aria-label="${escapeXml(title)}" color-scheme="${colorScheme}">
   <title>${escapeXml(title)}</title>
@@ -73,6 +114,27 @@ export function renderUsageCardSvg(input: UsageCardInput, configInput?: Partial<
 </svg>`
 }
 
+function resolveCardModelInputs(input: UsageCardInput) {
+  if (input.allTimeModels !== undefined || input.monthModels !== undefined) {
+    return {
+      allTimeModels: input.allTimeModels,
+      allTimeTotalTokens: input.totalTokens,
+      allTimeModelCount: input.allTimeModelCount,
+      monthModels: input.monthModels,
+      monthTotalTokens: input.monthTokens,
+      monthModelCount: input.monthModelCount
+    }
+  }
+  return {
+    allTimeModels: input.models,
+    allTimeTotalTokens: input.totalTokens,
+    allTimeModelCount: input.totalModelCount,
+    monthModels: undefined,
+    monthTotalTokens: input.monthTokens,
+    monthModelCount: undefined
+  }
+}
+
 function maxMetricCount(layout: PublicCardConfig['layout']) {
   if (layout === 'compact') return 6
   if (layout === 'wide') return 3
@@ -86,14 +148,15 @@ function visibleMetrics(config: PublicCardConfig) {
 /**
  * Editorial Folio Layout (`balanced` & `wide`):
  * Top band: Swiss Big-Number + Small-Description KPI strip with vertical hairlines.
- * Bottom band: Full-width Heatmap-Style Model Unit Matrix (or Prompt Cache Matrix fallback).
+ * Bottom band: Split All-Time / This-Month Model Unit Matrix with shared swatches
+ * (or Prompt Cache Matrix fallback when no model breakdown exists).
  */
 function buildEditorialMatrixBody(
   input: UsageCardInput,
   config: PublicCardConfig,
   palette: Palette,
   bodyBottom: number,
-  modelSummary: ReturnType<typeof aggregateCardModels>,
+  dualModelSummary: DualCardMatrixSummary,
   cacheRate: number
 ) {
   const isWide = config.layout === 'wide'
@@ -131,10 +194,9 @@ function buildEditorialMatrixBody(
   const matrixSection = buildFullWidthHeatmapSection({
     topY: stripBottom,
     bottomY: bodyBottom,
-    isWide,
     language: config.language,
     palette,
-    modelSummary,
+    dualModelSummary,
     cacheRate
   })
 
@@ -146,33 +208,103 @@ function buildEditorialMatrixBody(
 
 /**
  * Full-width Heatmap Unit Matrix Section:
- * - When `modelSummary.groups` has data: renders a 48-col color-coded model heatmap
- *   where low-share models (< 5% or beyond top 4) are folded into "其他 N 个模型" / "Other N models".
- * - Otherwise: renders the identical 48-col heatmap grid driven by Prompt Cache reuse rate.
+ * - When `dualModelSummary.hasAnyData`: renders two 25×4 (100-cell) matrices side by side
+ *   (left: All-Time, right: This Month), separated by a center hairline matching the KPI strip,
+ *   sharing a unified swatch palette and bottom legend. Models smaller than 1 cell fold into "其他模型" / "Other".
+ * - Otherwise: renders the 48-col heatmap grid driven by Prompt Cache reuse rate.
  */
 function buildFullWidthHeatmapSection(input: {
   topY: number
   bottomY: number
-  isWide: boolean
   language: PublicCardConfig['language']
   palette: Palette
-  modelSummary: ReturnType<typeof aggregateCardModels>
+  dualModelSummary: DualCardMatrixSummary
   cacheRate: number
 }) {
-  const { topY, bottomY, isWide, language, palette, modelSummary, cacheRate } = input
+  const { topY, bottomY, language, palette, dualModelSummary, cacheRate } = input
   const availH = bottomY - topY
+
+  if (dualModelSummary.hasAnyData) {
+    const cols = DUAL_MATRIX_COLS
+    const rows = DUAL_MATRIX_ROWS
+    const cellSize = 7.6
+    const gap = 1.75
+    const leftStartX = 18
+    const rightStartX = 270
+    const dividerX = 260
+    const legendRows = dualModelSummary.legend.length > 3 ? 2 : 1
+    const tight = availH < 90
+    const roomy = availH >= 108
+
+    const headerY = Number((topY + (tight ? 12.5 : roomy ? 15 : 13.5)).toFixed(1))
+    const gridStartY = Number((topY + (tight ? 18.5 : roomy ? 22.5 : 20)).toFixed(1))
+    const gridHeight = rows * cellSize + (rows - 1) * gap
+    const gridEndY = Number((gridStartY + gridHeight).toFixed(1))
+    const dividerTopY = Number((topY + (roomy ? 7 : 6)).toFixed(1))
+    const dividerBottomY = Number((gridEndY + 2).toFixed(1))
+
+    const legendRowStep = legendRows === 2 ? (tight ? 12.5 : roomy ? 14 : 13) : 0
+    const legendStartY =
+      legendRows === 1
+        ? Number(Math.min(gridEndY + 21, gridEndY + (bottomY - gridEndY) / 2 + 2.5).toFixed(1))
+        : Number((gridEndY + (tight ? 12.5 : roomy ? 17 : 14)).toFixed(1))
+
+    const allTimeTitle = language === 'en' ? 'MODELS · ALL TIME' : '模型用量 · 全部'
+    const monthTitle = language === 'en' ? 'MODELS · THIS MONTH' : '模型用量 · 本月'
+
+    const leftHalf = renderModelMatrixHalf({
+      halfId: 'all-time',
+      title: allTimeTitle,
+      groups: dualModelSummary.allTime.groups,
+      cols,
+      rows,
+      startX: leftStartX,
+      rightEdgeX: 250,
+      headerY,
+      gridStartY,
+      cellSize,
+      gap,
+      language,
+      palette
+    })
+
+    const rightHalf = renderModelMatrixHalf({
+      halfId: 'month',
+      title: monthTitle,
+      groups: dualModelSummary.month.groups,
+      cols,
+      rows,
+      startX: rightStartX,
+      rightEdgeX: 502,
+      headerY,
+      gridStartY,
+      cellSize,
+      gap,
+      language,
+      palette
+    })
+
+    const legendItems = buildSharedModelLegend(dualModelSummary.legend, legendStartY, legendRowStep, palette)
+
+    return `<g data-card-model-matrix="true">
+    ${leftHalf}
+    <line data-card-model-divider="true" x1="${dividerX}" y1="${dividerTopY}" x2="${dividerX}" y2="${dividerBottomY}" stroke="${palette.border}" stroke-width="1"/>
+    ${rightHalf}
+    <g data-card-model-legend="true">
+      ${legendItems}
+    </g>
+  </g>`
+  }
+
+  // Fallback: Prompt Cache Reuse Heatmap Matrix (48-col visual architecture)
   const cols = 48
   const cellSize = 8
   const gap = 2.08
   const startX = 18.6
-  const hasModels = modelSummary.groups.length > 0
-  const legendRows = hasModels && modelSummary.groups.length > 3 ? 2 : 1
-
-  // Select row count cleanly so header + heatmap + legend always fit with generous breathing room.
   let rows = 5
   if (availH < 88) {
     rows = 3
-  } else if (availH < 104 || (isWide && legendRows === 2) || (availH < 110 && legendRows === 2)) {
+  } else if (availH < 104) {
     rows = 4
   }
 
@@ -182,40 +314,6 @@ function buildFullWidthHeatmapSection(input: {
   const gridStartY = topY + 21
   const legendStartY = Number((gridStartY + gridHeight + (availH < 96 ? 12 : 14.5)).toFixed(1))
 
-  if (hasModels) {
-    const cells = buildHeatmapCells({
-      groups: modelSummary.groups,
-      cols,
-      rows,
-      startX,
-      startY: gridStartY,
-      cellSize,
-      gap
-    })
-
-    const rects = cells.map((cell) => {
-      const fill = seriesColor(cell.seriesIndex, cell.isOther, palette)
-      return `<rect x="${cell.x}" y="${cell.y}" width="${cellSize}" height="${cellSize}" fill="${fill}"/>`
-    })
-
-    const perCellTokens = modelSummary.totalTokens / totalCells
-    const titleText = language === 'en' ? 'MODEL UNIT MATRIX' : '模型用量矩阵'
-    const scaleText =
-      language === 'en'
-        ? `1 cell ≈ ${formatUnitScaleTokens(perCellTokens)} · ${modelSummary.totalModelCount} models`
-        : `每格 ≈ ${formatUnitScaleTokens(perCellTokens)} · 共 ${modelSummary.totalModelCount} 个模型`
-
-    const legendItems = buildModelLegend(modelSummary.groups, legendStartY, legendRows === 2 ? 13 : 0, palette)
-
-    return `<g data-card-model-matrix="true">
-    <text x="18" y="${headerY}" fill="${palette.text}" font-family="${SANS_FONT}" font-size="8.4" font-weight="700" letter-spacing="0.2">${escapeXml(titleText)}</text>
-    <text x="502" y="${headerY}" text-anchor="end" fill="${palette.subtle}" font-family="${MONO_FONT}" font-size="7.8">${escapeXml(scaleText)}</text>
-    ${rects.join('\n    ')}
-    ${legendItems}
-  </g>`
-  }
-
-  // Fallback: Prompt Cache Reuse Heatmap Matrix (same 48-col visual architecture)
   const filledCells = Math.round(cacheRate * totalCells)
   const pitch = cellSize + gap
   const cells: string[] = []
@@ -254,31 +352,102 @@ function buildFullWidthHeatmapSection(input: {
   </g>`
 }
 
-function buildModelLegend(
-  groups: ReadonlyArray<AggregatedModelGroup>,
+function renderModelMatrixHalf(input: {
+  halfId: 'all-time' | 'month'
+  title: string
+  groups: ReadonlyArray<AggregatedModelGroup>
+  cols: number
+  rows: number
+  startX: number
+  rightEdgeX: number
+  headerY: number
+  gridStartY: number
+  cellSize: number
+  gap: number
+  language: PublicCardConfig['language']
+  palette: Palette
+}) {
+  const {
+    halfId,
+    title,
+    groups,
+    cols,
+    rows,
+    startX,
+    rightEdgeX,
+    headerY,
+    gridStartY,
+    cellSize,
+    gap,
+    language,
+    palette
+  } = input
+
+  if (groups.length > 0) {
+    const cells = buildHeatmapCells({
+      groups,
+      cols,
+      rows,
+      startX,
+      startY: gridStartY,
+      cellSize,
+      gap
+    })
+    const rects = cells.map((cell) => {
+      const fill = seriesColor(cell.seriesIndex, cell.isOther, palette)
+      return `<rect x="${cell.x}" y="${cell.y}" width="${cellSize}" height="${cellSize}" fill="${fill}"/>`
+    })
+
+    return `<g data-card-model-half="${halfId}">
+      <text x="${startX}" y="${headerY}" fill="${palette.text}" font-family="${SANS_FONT}" font-size="8.2" font-weight="700" letter-spacing="0.2">${escapeXml(title)}</text>
+      ${rects.join('\n      ')}
+    </g>`
+  }
+
+  const totalCells = cols * rows
+  const pitch = cellSize + gap
+  const emptyRects: string[] = []
+  for (let idx = 0; idx < totalCells; idx += 1) {
+    const col = Math.floor(idx / rows)
+    const row = idx % rows
+    const cx = Number((startX + col * pitch + 0.3).toFixed(1))
+    const cy = Number((gridStartY + row * pitch + 0.3).toFixed(1))
+    const inner = Number((cellSize - 0.6).toFixed(1))
+    emptyRects.push(
+      `<rect x="${cx}" y="${cy}" width="${inner}" height="${inner}" fill="${palette.primaryCellBg}" stroke="${palette.border}" stroke-width="0.6"/>`
+    )
+  }
+  const emptyText = language === 'en' ? 'No usage' : '暂无用量'
+
+  return `<g data-card-model-half="${halfId}" data-empty="true">
+      <text x="${startX}" y="${headerY}" fill="${palette.text}" font-family="${SANS_FONT}" font-size="8.2" font-weight="700" letter-spacing="0.2">${escapeXml(title)}</text>
+      <text x="${rightEdgeX}" y="${headerY}" text-anchor="end" fill="${palette.subtle}" font-family="${MONO_FONT}" font-size="7.6">${escapeXml(emptyText)}</text>
+      ${emptyRects.join('\n      ')}
+    </g>`
+}
+
+function buildSharedModelLegend(
+  legend: ReadonlyArray<SharedLegendEntry>,
   startY: number,
   rowStep: number,
   palette: Palette
 ) {
   const colXs = [18, 184, 350]
-  return groups
-    .map((group, idx) => {
+  return legend
+    .map((entry, idx) => {
       const col = idx % 3
       const row = Math.floor(idx / 3)
       const x = colXs[col]
       const y = Number((startY + row * rowStep).toFixed(1))
-      const swatchColor = seriesColor(group.seriesIndex, group.isOther, palette)
-      const shortName = truncateModelLabel(group.label, 18)
-      const shareText = formatSharePercent(group.share)
-      const rightEdge = col === 2 ? 502 : colXs[col + 1] - 12
+      const swatchColor = seriesColor(entry.seriesIndex, entry.isOther, palette)
+      const shortName = truncateModelLabel(entry.label, 24)
 
       return `<g>
-      <rect x="${x}" y="${(y - 6.2).toFixed(1)}" width="6.5" height="6.5" fill="${swatchColor}"/>
-      <text x="${x + 10.5}" y="${y}" fill="${group.isOther ? palette.muted : palette.text}" font-family="${SANS_FONT}" font-size="8.2" font-weight="${group.isOther ? 500 : 600}">${escapeXml(shortName)}</text>
-      <text x="${rightEdge}" y="${y}" text-anchor="end" fill="${palette.subtle}" font-family="${MONO_FONT}" font-size="7.9">${escapeXml(shareText)}</text>
-    </g>`
+        <rect x="${x}" y="${(y - 6.2).toFixed(1)}" width="6.5" height="6.5" fill="${swatchColor}"/>
+        <text x="${x + 10.5}" y="${y}" fill="${entry.isOther ? palette.muted : palette.text}" font-family="${SANS_FONT}" font-size="8.2" font-weight="${entry.isOther ? 500 : 600}">${escapeXml(shortName)}</text>
+      </g>`
     })
-    .join('\n    ')
+    .join('\n      ')
 }
 
 /**
@@ -390,7 +559,7 @@ function buildCompactMastheadMatrix(
 
 function seriesColor(seriesIndex: number, isOther: boolean, palette: Palette) {
   if (isOther) return palette.vizOther
-  const colors = [palette.viz2, palette.viz1, palette.viz3, palette.vizInk]
+  const colors = [palette.viz2, palette.viz1, palette.viz3, palette.viz4, palette.viz5, palette.vizInk]
   return colors[seriesIndex % colors.length]
 }
 

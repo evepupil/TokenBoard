@@ -13,6 +13,13 @@ export type AggregatedModelGroup = {
   seriesIndex: number
 }
 
+export type SharedLegendEntry = {
+  key: string
+  label: string
+  seriesIndex: number
+  isOther: boolean
+}
+
 export type AggregateCardModelsOptions = {
   language: 'zh' | 'en'
   /**
@@ -25,14 +32,41 @@ export type AggregateCardModelsOptions = {
    */
   totalModelCount?: number
   /**
-   * Minimum share (0..1) required for a model to keep its own named cluster.
-   * Models below this share are aggregated into "其他 N 个模型" / "Other N models".
+   * Total cells in the matrix grid. Any model whose share is smaller than 1 cell
+   * (`share < 1 / totalCells`) is folded into "其他模型" / "Other".
+   */
+  totalCells?: number
+  /**
+   * Optional explicit share override (0..1). When omitted, the 1-cell threshold (`1 / totalCells`) applies.
    */
   minShare?: number
   /**
-   * Maximum number of named model clusters before remaining models are folded into "Other".
+   * Maximum number of legend entries (named models + optional "Other").
+   */
+  maxLegendItems?: number
+  /**
+   * Optional explicit cap on named model clusters.
    */
   maxNamedGroups?: number
+}
+
+export type DualCardMatrixInput = {
+  allTimeModels?: ReadonlyArray<UsageCardModelSlice>
+  allTimeTotalTokens?: number
+  allTimeModelCount?: number
+  monthModels?: ReadonlyArray<UsageCardModelSlice>
+  monthTotalTokens?: number
+  monthModelCount?: number
+  cellsPerHalf: number
+  language: 'zh' | 'en'
+  maxLegendItems?: number
+}
+
+export type DualCardMatrixSummary = {
+  allTime: { groups: AggregatedModelGroup[]; totalTokens: number }
+  month: { groups: AggregatedModelGroup[]; totalTokens: number }
+  legend: SharedLegendEntry[]
+  hasAnyData: boolean
 }
 
 export type HeatmapCell = {
@@ -45,88 +79,289 @@ export type HeatmapCell = {
   isOther: boolean
 }
 
-export const DEFAULT_MIN_MODEL_SHARE = 0.05
-export const DEFAULT_MAX_NAMED_MODELS = 4
+export const DEFAULT_MATRIX_CELLS = 100
+export const DEFAULT_MAX_LEGEND_ITEMS = 6
+
+const CELL_THRESHOLD_EPSILON = 1e-12
+
+type NormalizedHalf = {
+  items: Array<{ model: string; totalTokens: number }>
+  tokenByModel: Map<string, number>
+  extraTokens: number
+  extraCount: number
+  denominator: number
+}
+
+function normalizeHalfModels(
+  models: ReadonlyArray<UsageCardModelSlice> | undefined,
+  totalTokens?: number,
+  totalModelCount?: number
+): NormalizedHalf {
+  const tokenByModel = new Map<string, number>()
+  if (models) {
+    for (const entry of models) {
+      const name = entry.model.trim()
+      if (name.length === 0 || !Number.isFinite(entry.totalTokens) || entry.totalTokens <= 0) continue
+      tokenByModel.set(name, (tokenByModel.get(name) ?? 0) + entry.totalTokens)
+    }
+  }
+
+  const items = Array.from(tokenByModel.entries())
+    .map(([model, tokens]) => ({ model, totalTokens: tokens }))
+    .sort((a, b) => b.totalTokens - a.totalTokens || a.model.localeCompare(b.model))
+
+  if (items.length === 0) {
+    return { items: [], tokenByModel, extraTokens: 0, extraCount: 0, denominator: 0 }
+  }
+
+  const listedSum = items.reduce((sum, item) => sum + item.totalTokens, 0)
+  const extraCount = Math.max(0, Math.round(totalModelCount ?? items.length) - items.length)
+  const extraTokens =
+    extraCount > 0 && totalTokens && Number.isFinite(totalTokens) && totalTokens > listedSum
+      ? totalTokens - listedSum
+      : 0
+  const denominator = listedSum + extraTokens
+  if (denominator <= 0) {
+    return { items: [], tokenByModel: new Map(), extraTokens: 0, extraCount: 0, denominator: 0 }
+  }
+
+  return { items, tokenByModel, extraTokens, extraCount, denominator }
+}
+
+export function isBelowOneCell(tokens: number, denominator: number, totalCells: number): boolean {
+  if (denominator <= 0 || totalCells <= 0) return true
+  return tokens * totalCells < denominator * (1 - CELL_THRESHOLD_EPSILON)
+}
+
+function meetsSingleThreshold(
+  tokens: number,
+  denominator: number,
+  totalCells: number,
+  minShareOverride?: number
+): boolean {
+  if (minShareOverride !== undefined) {
+    return tokens / denominator >= minShareOverride - CELL_THRESHOLD_EPSILON
+  }
+  return !isBelowOneCell(tokens, denominator, totalCells)
+}
 
 export function aggregateCardModels(
   models: ReadonlyArray<UsageCardModelSlice> | undefined,
   options: AggregateCardModelsOptions
 ): { groups: AggregatedModelGroup[]; totalTokens: number; totalModelCount: number } {
-  if (!models || models.length === 0) {
+  const normalized = normalizeHalfModels(models, options.totalTokens, options.totalModelCount)
+  if (normalized.items.length === 0) {
     return { groups: [], totalTokens: 0, totalModelCount: 0 }
   }
 
-  const minShare = options.minShare ?? DEFAULT_MIN_MODEL_SHARE
-  const maxNamed = Math.max(1, options.maxNamedGroups ?? DEFAULT_MAX_NAMED_MODELS)
+  const totalCells = Math.max(1, Math.round(options.totalCells ?? DEFAULT_MATRIX_CELLS))
+  const maxLegendItems = Math.max(2, Math.round(options.maxLegendItems ?? DEFAULT_MAX_LEGEND_ITEMS))
 
-  const cleaned = models
-    .filter((entry) => entry.model.trim().length > 0 && Number.isFinite(entry.totalTokens) && entry.totalTokens > 0)
-    .map((entry) => ({ model: entry.model.trim(), totalTokens: entry.totalTokens }))
-    .sort((a, b) => b.totalTokens - a.totalTokens)
+  const qualifying = normalized.items.filter(
+    (item, idx) =>
+      idx === 0 || meetsSingleThreshold(item.totalTokens, normalized.denominator, totalCells, options.minShare)
+  )
+  const hasInitialOther = normalized.extraTokens > 0 || qualifying.length < normalized.items.length
+  const maxNamed =
+    options.maxNamedGroups !== undefined
+      ? Math.max(1, options.maxNamedGroups)
+      : !hasInitialOther && qualifying.length <= maxLegendItems
+        ? maxLegendItems
+        : Math.max(1, maxLegendItems - 1)
 
-  if (cleaned.length === 0) {
-    return { groups: [], totalTokens: 0, totalModelCount: 0 }
-  }
+  const namedSet = new Set(qualifying.slice(0, maxNamed).map((item) => item.model))
+  const groups: AggregatedModelGroup[] = []
+  let otherTokens = normalized.extraTokens
+  let otherCount = normalized.extraCount
 
-  const listedSum = cleaned.reduce((sum, item) => sum + item.totalTokens, 0)
-  const extraCount = Math.max(0, Math.round(options.totalModelCount ?? cleaned.length) - cleaned.length)
-  const extraTokens =
-    extraCount > 0 && options.totalTokens && options.totalTokens > listedSum ? options.totalTokens - listedSum : 0
-  const denominator = listedSum + extraTokens
-  if (denominator <= 0) {
-    return { groups: [], totalTokens: 0, totalModelCount: 0 }
-  }
-
-  const named: Array<{ model: string; totalTokens: number; share: number }> = []
-  let otherTokens = extraTokens
-  let otherCount = extraCount
-
-  for (const item of cleaned) {
-    const share = item.totalTokens / denominator
-    // Always keep at least the single largest model named so the matrix never collapses into a lone "Other" blob.
-    const meetsThreshold = named.length === 0 || (named.length < maxNamed && share >= minShare)
-    if (meetsThreshold) {
-      named.push({ ...item, share })
+  for (const item of normalized.items) {
+    if (namedSet.has(item.model)) {
+      groups.push({
+        key: item.model,
+        label: item.model,
+        tokens: item.totalTokens,
+        share: item.totalTokens / normalized.denominator,
+        isOther: false,
+        otherCount: 0,
+        seriesIndex: groups.length
+      })
     } else {
       otherTokens += item.totalTokens
       otherCount += 1
     }
   }
 
-  const groups: AggregatedModelGroup[] = named.map((item, idx) => ({
-    key: item.model,
-    label: item.model,
-    tokens: item.totalTokens,
-    share: item.share,
-    isOther: false,
-    otherCount: 0,
-    seriesIndex: idx
-  }))
-
-  if (otherCount > 0 && otherTokens > 0) {
+  if (otherTokens > 0) {
     groups.push({
       key: '__other__',
-      label: formatOtherModelsLabel(otherCount, options.language),
+      label: formatOtherModelsLabel(options.language),
       tokens: otherTokens,
-      share: otherTokens / denominator,
+      share: otherTokens / normalized.denominator,
       isOther: true,
       otherCount,
-      seriesIndex: 4
+      seriesIndex: -1
     })
   }
 
   return {
     groups,
-    totalTokens: denominator,
-    totalModelCount: cleaned.length + extraCount
+    totalTokens: normalized.denominator,
+    totalModelCount: normalized.items.length + normalized.extraCount
   }
 }
 
-export function formatOtherModelsLabel(count: number, language: 'zh' | 'en') {
-  if (language === 'en') {
-    return count === 1 ? 'Other 1 model' : `Other ${count} models`
+/**
+ * Aggregates all-time and current-month model slices into two paired matrices that share a single
+ * deterministic color palette and legend.
+ *
+ * Within each half, any model whose share is strictly smaller than one square (`< 1 / cellsPerHalf`)
+ * is folded into "其他模型" / "Other" (while preserving at least the largest model in any non-empty half).
+ * Qualifying models from both halves share colors by combined visual weight so the same model always
+ * renders in the exact same color across both halves.
+ */
+export function aggregateDualCardModels(input: DualCardMatrixInput): DualCardMatrixSummary {
+  const cellsPerHalf = Math.max(1, Math.round(input.cellsPerHalf))
+  const maxLegendItems = Math.max(2, Math.round(input.maxLegendItems ?? DEFAULT_MAX_LEGEND_ITEMS))
+
+  const allTime = normalizeHalfModels(input.allTimeModels, input.allTimeTotalTokens, input.allTimeModelCount)
+  const month = normalizeHalfModels(input.monthModels, input.monthTotalTokens, input.monthModelCount)
+
+  if (allTime.items.length === 0 && month.items.length === 0) {
+    return {
+      allTime: { groups: [], totalTokens: 0 },
+      month: { groups: [], totalTokens: 0 },
+      legend: [],
+      hasAnyData: false
+    }
   }
-  return `其他 ${count} 个模型`
+
+  const allTimeQualifying = new Set(
+    allTime.items
+      .filter((item, idx) => idx === 0 || !isBelowOneCell(item.totalTokens, allTime.denominator, cellsPerHalf))
+      .map((item) => item.model)
+  )
+  const monthQualifying = new Set(
+    month.items
+      .filter((item, idx) => idx === 0 || !isBelowOneCell(item.totalTokens, month.denominator, cellsPerHalf))
+      .map((item) => item.model)
+  )
+
+  const allTimeHasInitialOther = allTime.extraTokens > 0 || allTimeQualifying.size < allTime.items.length
+  const monthHasInitialOther = month.extraTokens > 0 || monthQualifying.size < month.items.length
+  const hasInitialOther = allTimeHasInitialOther || monthHasInitialOther
+
+  const candidateNames = Array.from(new Set([...allTimeQualifying, ...monthQualifying]))
+  const candidateScore = (model: string) => {
+    const allShare = allTime.denominator > 0 ? (allTime.tokenByModel.get(model) ?? 0) / allTime.denominator : 0
+    const monthShare = month.denominator > 0 ? (month.tokenByModel.get(model) ?? 0) / month.denominator : 0
+    return { model, score: allShare + monthShare, allShare, monthShare }
+  }
+
+  const rankedCandidates = candidateNames
+    .map(candidateScore)
+    .sort(
+      (a, b) =>
+        b.score - a.score || b.allShare - a.allShare || b.monthShare - a.monthShare || a.model.localeCompare(b.model)
+    )
+
+  let chosenModels: string[]
+  if (!hasInitialOther && rankedCandidates.length <= maxLegendItems) {
+    chosenModels = rankedCandidates.map((entry) => entry.model)
+  } else {
+    const maxNamed = Math.max(1, maxLegendItems - 1)
+    const selected = new Set<string>()
+    // Guarantee the top model of each non-empty half keeps its own swatch.
+    if (allTime.items[0]) selected.add(allTime.items[0].model)
+    if (month.items[0] && selected.size < maxNamed) selected.add(month.items[0].model)
+    for (const candidate of rankedCandidates) {
+      if (selected.size >= maxNamed) break
+      selected.add(candidate.model)
+    }
+    chosenModels = rankedCandidates.filter((entry) => selected.has(entry.model)).map((entry) => entry.model)
+  }
+
+  const sharedSeriesIndex = new Map<string, number>()
+  chosenModels.forEach((model, idx) => sharedSeriesIndex.set(model, idx))
+
+  const buildHalfGroups = (half: NormalizedHalf, qualifying: Set<string>): AggregatedModelGroup[] => {
+    if (half.items.length === 0) return []
+    const groups: AggregatedModelGroup[] = []
+    let otherTokens = half.extraTokens
+    let otherCount = half.extraCount
+
+    for (const item of half.items) {
+      const seriesIndex = sharedSeriesIndex.get(item.model)
+      if (seriesIndex !== undefined && qualifying.has(item.model)) {
+        groups.push({
+          key: item.model,
+          label: item.model,
+          tokens: item.totalTokens,
+          share: item.totalTokens / half.denominator,
+          isOther: false,
+          otherCount: 0,
+          seriesIndex
+        })
+      } else {
+        otherTokens += item.totalTokens
+        otherCount += 1
+      }
+    }
+
+    if (otherTokens > 0) {
+      groups.push({
+        key: '__other__',
+        label: formatOtherModelsLabel(input.language),
+        tokens: otherTokens,
+        share: otherTokens / half.denominator,
+        isOther: true,
+        otherCount,
+        seriesIndex: -1
+      })
+    }
+
+    return groups
+  }
+
+  const allTimeGroups = buildHalfGroups(allTime, allTimeQualifying)
+  const monthGroups = buildHalfGroups(month, monthQualifying)
+
+  const usedNamedModels = new Set<string>()
+  for (const group of allTimeGroups) {
+    if (!group.isOther) usedNamedModels.add(group.key)
+  }
+  for (const group of monthGroups) {
+    if (!group.isOther) usedNamedModels.add(group.key)
+  }
+
+  const legend: SharedLegendEntry[] = chosenModels
+    .filter((model) => usedNamedModels.has(model))
+    .map((model) => ({
+      key: model,
+      label: model,
+      seriesIndex: sharedSeriesIndex.get(model)!,
+      isOther: false
+    }))
+
+  const hasOtherInEitherHalf = allTimeGroups.some((g) => g.isOther) || monthGroups.some((g) => g.isOther)
+  if (hasOtherInEitherHalf) {
+    legend.push({
+      key: '__other__',
+      label: formatOtherModelsLabel(input.language),
+      seriesIndex: -1,
+      isOther: true
+    })
+  }
+
+  return {
+    allTime: { groups: allTimeGroups, totalTokens: allTime.denominator },
+    month: { groups: monthGroups, totalTokens: month.denominator },
+    legend,
+    hasAnyData: true
+  }
+}
+
+export function formatOtherModelsLabel(language: 'zh' | 'en') {
+  return language === 'en' ? 'Other' : '其他模型'
 }
 
 /**
@@ -247,20 +482,6 @@ export function formatEditorialTokens(value: number): string {
     return `${scaled >= 100 ? scaled.toFixed(1) : scaled >= 10 ? scaled.toFixed(1) : scaled.toFixed(2)}M`
   }
   return new Intl.NumberFormat('en-US').format(Math.round(value))
-}
-
-export function formatUnitScaleTokens(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0'
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1)}B`
-  if (value >= 1_000_000) {
-    const m = value / 1_000_000
-    return `${m >= 10 ? m.toFixed(0) : m.toFixed(1)}M`
-  }
-  if (value >= 1_000) {
-    const k = value / 1_000
-    return `${k >= 10 ? k.toFixed(0) : k.toFixed(1)}K`
-  }
-  return `${Math.max(1, Math.round(value))}`
 }
 
 export function formatSharePercent(share: number): string {

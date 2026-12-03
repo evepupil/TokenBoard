@@ -15,7 +15,9 @@ export async function getPublicTotals(input: {
   summaryStrict: boolean
   includeBreakdown: boolean
   includeSourceSplit: boolean
+  includeCardModels?: boolean
 }) {
+  const includeCardModels = input.includeCardModels ?? false
   // Every token sum below is SQLite's `total()`, never `SUM()`. `SUM()` over integer columns
   // throws "integer overflow" past int64, and a public account can build enough rows (at the
   // 1e12 per-row cap, ~9.2M) to reach it on purpose; the whole public card would 500 for every
@@ -60,7 +62,7 @@ export async function getPublicTotals(input: {
           JOIN params ON params.user_id = effective_daily_usage_summary.user_id
           GROUP BY source
         )
-        ${publicBreakdownCtes(input.includeBreakdown, input.includeSourceSplit)}
+        ${publicBreakdownCtes(input.includeBreakdown, input.includeSourceSplit, includeCardModels)}
         ,
         effective_totals AS (
           SELECT
@@ -127,7 +129,7 @@ export async function getPublicTotals(input: {
           , CASE WHEN EXISTS (SELECT 1 FROM total_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as totalCostAvailable
           , CASE WHEN EXISTS (SELECT 1 FROM today_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as todayCostAvailable
           , CASE WHEN EXISTS (SELECT 1 FROM month_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as monthCostAvailable
-          ${publicBreakdownSelect(input.includeBreakdown, input.includeSourceSplit)}
+          ${publicBreakdownSelect(input.includeBreakdown, input.includeSourceSplit, includeCardModels)}
         FROM params
         LEFT JOIN effective_totals ON effective_totals.user_id = params.user_id
         LEFT JOIN month_usage ON month_usage.user_id = params.user_id
@@ -137,10 +139,12 @@ export async function getPublicTotals(input: {
     .first<TotalsRow>()
 }
 
-function publicBreakdownCtes(includeBreakdown: boolean, includeSourceSplit: boolean) {
-  const ctes = [includeSourceSplit ? sourceBreakdownCte() : '', includeBreakdown ? modelBreakdownCte() : ''].filter(
-    Boolean
-  )
+function publicBreakdownCtes(includeBreakdown: boolean, includeSourceSplit: boolean, includeCardModels: boolean) {
+  const ctes = [
+    includeSourceSplit ? sourceBreakdownCte() : '',
+    includeBreakdown || includeCardModels ? modelBreakdownCte() : '',
+    includeCardModels ? allTimeModelBreakdownCte() : ''
+  ].filter(Boolean)
   return ctes.length > 0 ? `,\n        ${ctes.join(',\n        ')}` : ''
 }
 
@@ -171,15 +175,20 @@ function modelBreakdownCte() {
         )`
 }
 
-function publicBreakdownSelect(includeBreakdown: boolean, includeSourceSplit: boolean) {
-  if (!includeBreakdown && !includeSourceSplit)
-    return `,
-          '[]' as sourceSplit,
-          '[]' as topModels,
-          0 as modelCount`
-  if (includeSourceSplit && !includeBreakdown)
-    return `,
-          (
+function allTimeModelBreakdownCte() {
+  return `all_time_model_usage AS (
+          SELECT
+            model,
+            COALESCE(total(total_tokens), 0) as total_tokens
+          FROM effective_daily_usage_summary
+          JOIN params ON params.user_id = effective_daily_usage_summary.user_id
+          GROUP BY model
+        )`
+}
+
+function sourceSplitSelect(includeSourceSplit: boolean) {
+  if (!includeSourceSplit) return `'[]' as sourceSplit`
+  return `(
             SELECT COALESCE(json_group_array(json_object(
               'source', ordered_sources.source,
               'totalTokens', ordered_sources.total_tokens,
@@ -193,13 +202,15 @@ function publicBreakdownSelect(includeBreakdown: boolean, includeSourceSplit: bo
               FROM source_usage
               ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC
             ) AS ordered_sources
-          ) as sourceSplit,
-          '[]' as topModels,
+          ) as sourceSplit`
+}
+
+function topModelsSelect(includeBreakdown: boolean) {
+  if (!includeBreakdown) {
+    return `'[]' as topModels,
           0 as modelCount`
-  if (includeBreakdown && !includeSourceSplit)
-    return `,
-          '[]' as sourceSplit,
-          (
+  }
+  return `(
             SELECT COALESCE(json_group_array(json_object(
               'model', ordered_models.model,
               'totalTokens', ordered_models.total_tokens,
@@ -220,41 +231,52 @@ function publicBreakdownSelect(includeBreakdown: boolean, includeSourceSplit: bo
             ) AS ordered_models
           ) as topModels,
           (SELECT COUNT(*) FROM model_usage) as modelCount`
+}
+
+function cardModelsSelect(includeCardModels: boolean) {
+  if (!includeCardModels) {
+    return `'[]' as cardAllTimeModels,
+          '[]' as cardMonthModels,
+          0 as allTimeModelCount,
+          0 as monthModelCount`
+  }
+  return `(
+            SELECT COALESCE(json_group_array(json_object(
+              'model', ordered_card_all_time_models.model,
+              'totalTokens', ordered_card_all_time_models.total_tokens
+            )), '[]')
+            FROM (
+              SELECT
+                model,
+                total_tokens
+              FROM all_time_model_usage
+              WHERE total_tokens > 0
+              ORDER BY total_tokens DESC, model ASC
+              LIMIT 24
+            ) AS ordered_card_all_time_models
+          ) as cardAllTimeModels,
+          (
+            SELECT COALESCE(json_group_array(json_object(
+              'model', ordered_card_month_models.model,
+              'totalTokens', ordered_card_month_models.total_tokens
+            )), '[]')
+            FROM (
+              SELECT
+                model,
+                total_tokens
+              FROM model_usage
+              WHERE total_tokens > 0
+              ORDER BY total_tokens DESC, model ASC
+              LIMIT 24
+            ) AS ordered_card_month_models
+          ) as cardMonthModels,
+          (SELECT COUNT(*) FROM all_time_model_usage WHERE total_tokens > 0) as allTimeModelCount,
+          (SELECT COUNT(*) FROM model_usage WHERE total_tokens > 0) as monthModelCount`
+}
+
+function publicBreakdownSelect(includeBreakdown: boolean, includeSourceSplit: boolean, includeCardModels: boolean) {
   return `,
-          (
-            SELECT COALESCE(json_group_array(json_object(
-              'source', ordered_sources.source,
-              'totalTokens', ordered_sources.total_tokens,
-              'totalTokensWithoutCacheRead', ordered_sources.total_tokens_without_cache_read
-            )), '[]')
-            FROM (
-              SELECT
-                source,
-                total_tokens,
-                total_tokens_without_cache_read
-              FROM source_usage
-              ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC
-            ) AS ordered_sources
-          ) as sourceSplit,
-          (
-            SELECT COALESCE(json_group_array(json_object(
-              'model', ordered_models.model,
-              'totalTokens', ordered_models.total_tokens,
-              'totalTokensWithoutCacheRead', ordered_models.total_tokens_without_cache_read,
-              'costUsd', ordered_models.cost_usd,
-              'costAvailable', ordered_models.cost_available
-            )), '[]')
-            FROM (
-              SELECT
-                model,
-                total_tokens,
-                total_tokens_without_cache_read,
-                cost_usd,
-                cost_available
-              FROM model_usage
-              ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC
-              LIMIT 5
-            ) AS ordered_models
-          ) as topModels,
-          (SELECT COUNT(*) FROM model_usage) as modelCount`
+          ${sourceSplitSelect(includeSourceSplit)},
+          ${topModelsSelect(includeBreakdown)},
+          ${cardModelsSelect(includeCardModels)}`
 }

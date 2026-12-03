@@ -207,6 +207,79 @@ test('notify handler treats shell-string references to itself as self notify com
   assert.match(source, /part\.includes\(SELF_PATH\)/)
 })
 
+test('notify handler self-loop guard catches Windows JSON-escaped paths, case variants, and --previous-notify', () => {
+  const selfPath = 'C:\\Users\\User\\.tokenboard\\bin\\notify.cjs'
+  const source = buildNotifyHandler({
+    stateDir: 'C:\\Users\\User\\.tokenboard',
+    notifyScriptPath: 'C:\\repo\\scripts\\notify.mjs',
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe'
+  })
+  const start = source.indexOf('function normalizeNotifyPath(value)')
+  const end = source.indexOf('function recordHandlerError', start)
+  assert.ok(start >= 0 && end > start)
+
+  const context = {
+    process: { platform: 'win32' },
+    SELF_PATH: selfPath,
+    HOME_DIR: 'C:\\Users\\User',
+    join: windowsPath.join,
+    resolve: windowsPath.resolve,
+    result: undefined
+  }
+
+  const wrappedSelf = [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended',
+    '--previous-notify',
+    JSON.stringify(['C:\\Users\\User\\fnm\\node.exe', selfPath, '--source=codex'])
+  ]
+  const wrappedSelfEquals = [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended',
+    `--previous-notify=${JSON.stringify(['C:\\Users\\User\\fnm\\node.exe', 'c:/users/user/.tokenboard/bin/Notify.cjs', '--source=codex'])}`
+  ]
+  const wrappedOther = [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended',
+    '--previous-notify',
+    JSON.stringify(['C:\\Users\\User\\other-notify.exe', '--flag'])
+  ]
+
+  runInNewContext(
+    `${source.slice(start, end)}
+     result = {
+       wrappedSelfDetected: isSelfNotify(${JSON.stringify(wrappedSelf)}),
+       wrappedSelfEqualsDetected: isSelfNotify(${JSON.stringify(wrappedSelfEquals)}),
+       caseSlashDetected: isSelfNotify(['C:/Program Files/nodejs/node.exe', 'c:/users/user/.tokenboard/bin/Notify.cjs']),
+       tildeBackslashDetected: isSelfNotify(['node', '~\\\\.tokenboard\\\\bin\\\\notify.cjs']),
+       doubleEscapedShellDetected: isSelfNotify(['powershell', '-Command', 'node "C:\\\\\\\\Users\\\\\\\\User\\\\\\\\.tokenboard\\\\\\\\bin\\\\\\\\notify.cjs"']),
+       otherNotifyDetected: isSelfNotify(${JSON.stringify(wrappedOther)}),
+       otherScriptDetected: isSelfNotify(['node', 'C:\\\\Users\\\\User\\\\other\\\\notify.cjs']),
+       strippedSelf: stripSelfPreviousNotify(${JSON.stringify(wrappedSelf)}),
+       strippedEquals: stripSelfPreviousNotify(${JSON.stringify(wrappedSelfEquals)}),
+       strippedOther: stripSelfPreviousNotify(${JSON.stringify(wrappedOther)})
+     };`,
+    context
+  )
+
+  assert.equal(context.result.wrappedSelfDetected, true)
+  assert.equal(context.result.wrappedSelfEqualsDetected, true)
+  assert.equal(context.result.caseSlashDetected, true)
+  assert.equal(context.result.tildeBackslashDetected, true)
+  assert.equal(context.result.doubleEscapedShellDetected, true)
+  assert.equal(context.result.otherNotifyDetected, false)
+  assert.equal(context.result.otherScriptDetected, false)
+  assert.deepEqual(Array.from(context.result.strippedSelf), [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended'
+  ])
+  assert.deepEqual(Array.from(context.result.strippedEquals), [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended'
+  ])
+  assert.deepEqual(Array.from(context.result.strippedOther), wrappedOther)
+})
+
 test('notify handler keeps forwarding when live stale-lock restoration throws', () => {
   const source = buildNotifyHandler({
     stateDir: '/state',
@@ -461,6 +534,36 @@ test('refreshes the generated handler for an already installed Codex hook', () =
   assert.equal(refreshed.changed, true)
   assert.equal(fs.files.get(paths.codexConfigPath), codexConfig)
   assert.match(fs.files.get(paths.notifyPath), /TOKENBOARD_NOTIFY_DISPATCH_LOCK_TOKEN/)
+})
+
+test('refreshing handler heals a poisoned codex_notify_original.json backup', () => {
+  const paths = createWindowsPaths()
+  const codexConfig = `model = "gpt-5"\nnotify = ${JSON.stringify(['C:\\Program Files\\nodejs\\node.exe', paths.notifyPath, '--source=codex'])}\n`
+  const poisonedOriginal = [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended',
+    '--previous-notify',
+    JSON.stringify(['C:\\Users\\user\\fnm\\node.exe', paths.notifyPath, '--source=codex'])
+  ]
+  const fs = memoryFs({
+    [paths.codexConfigPath]: codexConfig,
+    [paths.codexOriginalPath]: JSON.stringify({ notify: poisonedOriginal }),
+    [paths.notifyPath]: 'old handler'
+  })
+
+  const refreshed = refreshInstalledNotifyHandler({
+    paths,
+    fs,
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+    platform: 'win32'
+  })
+
+  assert.deepEqual(refreshed.sources, ['codex'])
+  assert.equal(refreshed.changed, true)
+  assert.deepEqual(JSON.parse(fs.files.get(paths.codexOriginalPath)).notify, [
+    'C:\\Program Files\\Codex\\codex-computer-use.exe',
+    'turn-ended'
+  ])
 })
 
 // The `.bak.*` copies of config.toml / settings.json keep the previous settings verbatim —

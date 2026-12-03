@@ -17,7 +17,13 @@ import {
 import { configDir, parseArgs } from './config.mjs'
 import { credentialEnvKeys } from './child-env.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
-import { assertCodexNotifyWritable, getCodexHookStatus, installCodexHook, uninstallCodexHook } from './codex-hook.mjs'
+import {
+  assertCodexNotifyWritable,
+  getCodexHookStatus,
+  installCodexHook,
+  sanitizeCodexOriginalNotify,
+  uninstallCodexHook
+} from './codex-hook.mjs'
 import { errorMessage } from './error-message.mjs'
 import {
   antigravitySource,
@@ -130,7 +136,10 @@ export function refreshInstalledNotifyHandler(options = {}) {
   }
 
   const sources = []
-  if (status.codex === 'installed') sources.push(codexSource)
+  if (status.codex === 'installed') {
+    sources.push(codexSource)
+    sanitizeCodexOriginalNotify({ paths, fs })
+  }
   if (status.claudeCode === 'installed') sources.push(claudeSource)
   if (sources.length === 0) {
     return { notifyPath: paths.notifyPath, changed: false, sources }
@@ -404,7 +413,8 @@ if (source === "codex") {
   let originalCommandPath = "";
   try {
     const original = JSON.parse(readFileSync(join(STATE_DIR, "codex_notify_original.json"), "utf8"));
-    const cmd = Array.isArray(original && original.notify) ? original.notify : null;
+    const rawCmd = Array.isArray(original && original.notify) ? original.notify : null;
+    const cmd = rawCmd ? stripSelfPreviousNotify(rawCmd) : null;
     if (cmd && cmd.length > 0 && !isSelfNotify(cmd)) {
       originalCommandPath = typeof cmd[0] === "string" ? cmd[0] : "";
       const child = spawnOriginalNotify(cmd[0], [...cmd.slice(1), ...payloadArgs]);
@@ -971,15 +981,88 @@ function isProcessAlive(pid) {
   }
 }
 
-function isSelfNotify(cmd) {
+function normalizeNotifyPath(value) {
+  const normalized = String(value).replace(/\\\\/g, "/").replace(/\\/+/g, "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function parseJsonStringArray(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+      return parsed;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function parsePreviousNotifyAt(args, index) {
+  const part = args[index];
+  if (part === "--previous-notify" && index + 1 < args.length) {
+    const inner = parseJsonStringArray(args[index + 1]);
+    if (inner !== null) {
+      return {
+        inner,
+        nextIndex: index + 1,
+        format: (nextInner) => ["--previous-notify", JSON.stringify(nextInner)],
+      };
+    }
+  } else if (typeof part === "string" && part.startsWith("--previous-notify=")) {
+    const inner = parseJsonStringArray(part.slice("--previous-notify=".length));
+    if (inner !== null) {
+      return {
+        inner,
+        nextIndex: index,
+        format: (nextInner) => ["--previous-notify=" + JSON.stringify(nextInner)],
+      };
+    }
+  }
+  return null;
+}
+
+function stripSelfPreviousNotify(cmd, depth = 0) {
+  if (!Array.isArray(cmd) || depth > 16) return cmd;
+  const out = [];
+  for (let index = 0; index < cmd.length; index += 1) {
+    const match = parsePreviousNotifyAt(cmd, index);
+    if (match && isSelfNotify(match.inner, depth + 1)) {
+      const strippedInner = stripSelfPreviousNotify(match.inner, depth + 1);
+      if (strippedInner.length > 0 && !isSelfNotify(strippedInner, depth + 1)) {
+        out.push(...match.format(strippedInner));
+      }
+      index = match.nextIndex;
+      continue;
+    }
+    out.push(cmd[index]);
+  }
+  return out;
+}
+
+function isSelfNotify(cmd, depth = 0) {
+  if (!Array.isArray(cmd) || depth > 16) return false;
+  const normalizedSelf = normalizeNotifyPath(SELF_PATH);
+  const normalizedHome = normalizeNotifyPath(HOME_DIR).replace(/\\/+$/, "");
+  const homeRelativeSelf =
+    normalizedHome && normalizedSelf.startsWith(normalizedHome + "/")
+      ? "~/" + normalizedSelf.slice(normalizedHome.length + 1)
+      : "";
   return cmd.some((part) => {
     if (typeof part !== "string") return false;
-    if (!part.includes("notify.cjs")) return false;
     if (part.includes(SELF_PATH)) return true;
-    const homePath = SELF_PATH.startsWith(HOME_DIR) ? "~" + SELF_PATH.slice(HOME_DIR.length) : "";
-    if (homePath && part.includes(homePath)) return true;
-    const resolved = part.startsWith("~/") ? join(HOME_DIR, part.slice(2)) : resolve(part);
-    return resolved === SELF_PATH;
+    const trimmed = part.trim();
+    if (trimmed.startsWith("[")) {
+      const parsed = parseJsonStringArray(trimmed);
+      if (parsed !== null && isSelfNotify(parsed, depth + 1)) return true;
+    }
+    const normalizedPart = normalizeNotifyPath(part);
+    if (!normalizedPart.includes("notify.cjs")) return false;
+    if (normalizedPart.includes(normalizedSelf)) return true;
+    if (homeRelativeSelf && normalizedPart.includes(homeRelativeSelf)) return true;
+    const resolved = part.startsWith("~/") || part.startsWith("~\\\\")
+      ? join(HOME_DIR, part.slice(2))
+      : resolve(part);
+    return normalizeNotifyPath(resolved) === normalizedSelf;
   });
 }
 

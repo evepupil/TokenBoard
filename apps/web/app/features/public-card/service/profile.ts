@@ -4,7 +4,8 @@ import { normalizeTimezone } from '../../../lib/timezone'
 import { localIsoDate } from '../../../lib/time'
 import { canShowPublicProfile } from '../../settings/service'
 import { parsePublicCardConfig } from '../config'
-import { parseSourceSplit, parseTopModels } from './parse'
+import type { UsageCardModelSlice } from '../model-matrix'
+import { parseCardModels, parseSourceSplit, parseTopModels } from './parse'
 import { getPublicTotals } from './totals'
 import type { ProfileRow, PublicUsageProfile, PublicUsageProfileCore } from './types'
 
@@ -41,8 +42,12 @@ export async function getPublicUsageProfile(
   const {
     userId: _userId,
     modelCount: _modelCount,
+    cardAllTimeModels: _cardAllTimeModels,
+    cardMonthModels: _cardMonthModels,
+    allTimeModelCount: _allTimeModelCount,
+    monthModelCount: _monthModelCount,
     ...core
-  } = await getPublicUsageProfileCore(db, slug, now, summaryStrict, true, true, preloadedProfile)
+  } = await getPublicUsageProfileCore(db, slug, now, summaryStrict, true, true, false, preloadedProfile)
 
   return core
 }
@@ -54,10 +59,18 @@ export async function getPublicUsageProfileCore(
   summaryStrict: boolean,
   includeBreakdown = true,
   includeSourceSplit = includeBreakdown,
+  includeCardModels = false,
   preloadedProfile?: ProfileRow
 ): Promise<
   PublicUsageProfileCore &
-    Pick<PublicUsageProfile, 'sourceSplit' | 'topModels'> & { userId: string; modelCount: number }
+    Pick<PublicUsageProfile, 'sourceSplit' | 'topModels'> & {
+      userId: string
+      modelCount: number
+      cardAllTimeModels: UsageCardModelSlice[]
+      cardMonthModels: UsageCardModelSlice[]
+      allTimeModelCount: number
+      monthModelCount: number
+    }
 > {
   // The entrypoint already read this row to decide visibility and key the cache; passing it
   // here skips a second serial round trip on every cache miss. The visible/private check still
@@ -99,7 +112,8 @@ export async function getPublicUsageProfileCore(
     monthStart,
     summaryStrict,
     includeBreakdown,
-    includeSourceSplit
+    includeSourceSplit,
+    includeCardModels
   })
 
   return {
@@ -135,7 +149,11 @@ export async function getPublicUsageProfileCore(
     publicCardConfig: parsePublicCardConfig(profile.publicCardConfig),
     sourceSplit: parseSourceSplit(totals?.sourceSplit),
     topModels: parseTopModels(totals?.topModels),
-    modelCount: Number(totals?.modelCount ?? 0)
+    modelCount: Number(totals?.modelCount ?? 0),
+    cardAllTimeModels: parseCardModels(totals?.cardAllTimeModels, 'cardAllTimeModels'),
+    cardMonthModels: parseCardModels(totals?.cardMonthModels, 'cardMonthModels'),
+    allTimeModelCount: Number(totals?.allTimeModelCount ?? 0),
+    monthModelCount: Number(totals?.monthModelCount ?? 0)
   }
 }
 

@@ -309,39 +309,105 @@ describe('public card timezone caption', () => {
     expect(svg).not.toContain('y="213"')
   })
 
-  test('renders the heatmap-style model unit matrix and folds low-share models into 其他 N 个模型', () => {
-    const models = [
-      { model: 'claude-sonnet-4-6', totalTokens: 578_200_000 },
-      { model: 'gemini-4-hydrogen', totalTokens: 398_500_000 },
-      { model: 'gpt-5.4-codex', totalTokens: 322_400_000 },
-      { model: 'gemini-2.5-pro', totalTokens: 82_200_000 },
-      { model: 'claude-opus-4-6', totalTokens: 66_700_000 },
-      { model: 'deepseek-r1', totalTokens: 57_300_000 },
-      { model: 'o3-mini', totalTokens: 45_120_000 }
+  test('renders split all-time and monthly model matrices with shared colors, center divider, and <1-cell Other rule', () => {
+    const allTimeModels = [
+      { model: 'claude-sonnet-4-6', totalTokens: 640_000_000 },
+      { model: 'gemini-4-hydrogen', totalTokens: 430_000_000 },
+      { model: 'gpt-5.4-codex', totalTokens: 340_000_000 },
+      { model: 'gemini-2.5-pro', totalTokens: 128_000_000 },
+      { model: 'deepseek-r1', totalTokens: 7_420_000 }, // 0.48% < 1 cell => 其他模型
+      { model: 'o3-mini', totalTokens: 5_000_000 } // 0.32% < 1 cell => 其他模型
+    ]
+    const monthModels = [
+      { model: 'gemini-4-hydrogen', totalTokens: 467_000_000 },
+      { model: 'gpt-5.4-codex', totalTokens: 15_910_000 } // 3.3% >= 1 cell => stays named!
     ]
 
     const zhSvg = renderUsageCardSvg(
-      { ...input, totalTokens: 1_550_420_000, monthTokens: 482_910_000, models, totalModelCount: 7 },
-      { theme: 'light', layout: 'balanced', language: 'zh' }
+      {
+        ...input,
+        totalTokens: 1_550_420_000,
+        monthTokens: 482_910_000,
+        allTimeModels,
+        allTimeModelCount: 6,
+        monthModels,
+        monthModelCount: 2
+      },
+      { theme: 'dark', layout: 'balanced', language: 'zh' }
     )
     expect(zhSvg).toContain('data-card-model-matrix="true"')
+    expect(zhSvg).toContain('data-card-model-half="all-time"')
+    expect(zhSvg).toContain('data-card-model-half="month"')
+    expect(zhSvg).toContain('data-card-model-divider="true"')
+    expect(zhSvg).toContain('data-card-model-legend="true"')
+    expect(zhSvg).toContain('模型用量 · 全部')
+    expect(zhSvg).toContain('模型用量 · 本月')
+    expect(zhSvg).not.toContain('每格 ≈')
+    expect(zhSvg).not.toContain('共 6 个模型')
     expect(zhSvg).toContain('1.55B')
     expect(zhSvg).toContain('482.9M')
     expect(zhSvg).toContain('claude-sonnet-4-6')
     expect(zhSvg).toContain('gemini-4-hydrogen')
     expect(zhSvg).toContain('gpt-5.4-codex')
     expect(zhSvg).toContain('gemini-2.5-pro')
-    expect(zhSvg).toContain('其他 3 个模型')
+    expect(zhSvg).toContain('其他模型')
     expect(zhSvg).not.toContain('deepseek-r1')
     expect(zhSvg).not.toContain('o3-mini')
     expect(zhSvg).not.toContain('style=')
 
+    // Shared legend carries swatch + model name only, with no percentage values.
+    const legendSection = zhSvg.match(/<g data-card-model-legend="true">[\s\S]*?<\/g>\s*<\/g>/)?.[0] ?? ''
+    expect(legendSection).not.toContain('%')
+
+    // gemini-4-hydrogen has the highest combined weight (430/1550 + 467/482.9), so it gets series 0 (#8fa2ff) in both halves.
+    const allTimeHalf = zhSvg.match(/<g data-card-model-half="all-time">[\s\S]*?<\/g>/)?.[0] ?? ''
+    const monthHalf = zhSvg.match(/<g data-card-model-half="month">[\s\S]*?<\/g>/)?.[0] ?? ''
+    expect(allTimeHalf).toContain('fill="#8fa2ff"')
+    expect(monthHalf).toContain('fill="#8fa2ff"')
+    // Each half renders exactly 100 squares (25 x 4).
+    expect(allTimeHalf.match(/<rect /g)).toHaveLength(100)
+    expect(monthHalf.match(/<rect /g)).toHaveLength(100)
+
     const enSvg = renderUsageCardSvg(
-      { ...input, totalTokens: 1_550_420_000, models, totalModelCount: 7 },
-      { theme: 'dark', layout: 'wide', language: 'en' }
+      {
+        ...input,
+        totalTokens: 1_550_420_000,
+        monthTokens: 482_910_000,
+        allTimeModels,
+        allTimeModelCount: 6,
+        monthModels,
+        monthModelCount: 2
+      },
+      { theme: 'light', layout: 'wide', language: 'en' }
     )
-    expect(enSvg).toContain('data-card-model-matrix="true"')
-    expect(enSvg).toContain('MODEL UNIT MATRIX')
-    expect(enSvg).toContain('Other 3 models')
+    expect(enSvg).toContain('MODELS · ALL TIME')
+    expect(enSvg).toContain('MODELS · THIS MONTH')
+    expect(enSvg).toContain('>Other<')
+    expect(enSvg).not.toContain('1 cell ≈')
+    expect(enSvg).not.toContain('models</text>')
+  })
+
+  test('keeps a 3.3% secondary model named instead of folding it into 其他模型 and handles an empty month half', () => {
+    const svg = renderUsageCardSvg(
+      {
+        ...input,
+        totalTokens: 152_000_000_000,
+        monthTokens: 0,
+        allTimeModels: [
+          { model: 'gemini-4-hydrogen', totalTokens: 146_984_000_000 },
+          { model: 'claude-sonnet-4-6', totalTokens: 5_016_000_000 }
+        ],
+        allTimeModelCount: 2,
+        monthModels: [],
+        monthModelCount: 0
+      },
+      { theme: 'dark', layout: 'balanced', language: 'zh' }
+    )
+
+    expect(svg).toContain('gemini-4-hydrogen')
+    expect(svg).toContain('claude-sonnet-4-6')
+    expect(svg).not.toContain('其他模型')
+    expect(svg).toContain('data-card-model-half="month" data-empty="true"')
+    expect(svg).toContain('暂无用量')
   })
 })

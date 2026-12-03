@@ -7,6 +7,7 @@ import { LucideIcon } from '../../components/ui/icon'
 import { Input, Label } from '../../components/ui/input'
 import { requireUser } from '../../features/auth/middleware'
 import { PublicCardConfigEditor } from '../../features/public-card/components/card-config-editor'
+import { buildPublicCardPreviewInput } from '../../features/public-card/preview-sample'
 import { settingsFormErrorMessage, settingsFormErrorCodeForRedirect } from '../../features/settings/errors'
 import {
   getCanonicalPublicOrigin,
@@ -227,19 +228,10 @@ function PublicLinksCard(props: { profile: ProfileSettings }) {
         <PublicCardConfigEditor
           config={props.profile.publicCardConfig}
           isPublic={props.profile.isPublic}
-          preview={{
+          preview={buildPublicCardPreviewInput({
             displayName: props.profile.displayName,
-            publicUrl: props.profile.isPublic ? props.profile.publicSvgUrl : 'Private preview',
-            totalTokens: 1234567,
-            totalTokensWithoutCacheRead: 345678,
-            totalCostUsd: 42.5,
-            monthTokens: 89012,
-            monthTokensWithoutCacheRead: 45678,
-            monthCostUsd: 6.78,
-            todayTokens: 1200,
-            todayTokensWithoutCacheRead: 860,
-            todayCostUsd: 0.2
-          }}
+            publicUrl: props.profile.isPublic ? props.profile.publicSvgUrl : 'Private preview'
+          })}
         />
       </CardContent>
     </Card>

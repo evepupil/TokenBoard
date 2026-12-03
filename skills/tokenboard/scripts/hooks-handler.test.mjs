@@ -658,6 +658,88 @@ test('notify handler preserves payload source args for the original Codex notify
   }
 })
 
+test('notify handler strips self --previous-notify from original Codex wrapper without looping', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-hook-handler-unwrap-'))
+  const handlerPath = join(root, 'notify.cjs')
+  const backgroundScript = join(root, 'background.mjs')
+  const originalWrapperScript = join(root, 'wrapper.mjs')
+  const originalArgsPath = join(root, 'wrapper-args.json')
+
+  try {
+    await writeFile(backgroundScript, 'export {}')
+    await writeFile(
+      originalWrapperScript,
+      [
+        'import { writeFileSync } from "node:fs"',
+        `writeFileSync(${JSON.stringify(originalArgsPath)}, JSON.stringify(process.argv.slice(2)))`
+      ].join('\n')
+    )
+    await writeFile(
+      join(root, 'codex_notify_original.json'),
+      JSON.stringify({
+        notify: [
+          process.execPath,
+          originalWrapperScript,
+          'turn-ended',
+          '--previous-notify',
+          JSON.stringify([process.execPath, handlerPath, '--source=codex'])
+        ]
+      })
+    )
+    await writeFile(
+      handlerPath,
+      buildNotifyHandler({
+        stateDir: root,
+        notifyScriptPath: backgroundScript,
+        nodePath: process.execPath
+      })
+    )
+
+    const result = spawnSync(process.execPath, [handlerPath, '--source=codex', '{"type":"agent-turn-complete"}'])
+
+    assert.equal(result.status, 0)
+    assert.deepEqual(await readJsonFile(originalArgsPath), ['turn-ended', '{"type":"agent-turn-complete"}'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('notify handler skips direct self-referencing original notify commands even in shell wrappers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-hook-handler-self-skip-'))
+  const handlerPath = join(root, 'notify.cjs')
+  const backgroundScript = join(root, 'background.mjs')
+  const markerPath = join(root, 'unexpected-original.txt')
+
+  try {
+    await writeFile(backgroundScript, 'export {}')
+    await writeFile(
+      join(root, 'codex_notify_original.json'),
+      JSON.stringify({
+        notify: [
+          process.execPath,
+          '-e',
+          `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(handlerPath)})`
+        ]
+      })
+    )
+    await writeFile(
+      handlerPath,
+      buildNotifyHandler({
+        stateDir: root,
+        notifyScriptPath: backgroundScript,
+        nodePath: process.execPath
+      })
+    )
+
+    const result = spawnSync(process.execPath, [handlerPath, '--source=codex'])
+    assert.equal(result.status, 0)
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(existsSync(markerPath), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('notify handler records an original notify spawn error without blocking the hook', async () => {
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-hook-handler-original-error-'))
   const handlerPath = join(root, 'notify.cjs')
