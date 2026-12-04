@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
 import { upsertUsageSnapshots, type IngestRecord } from '../ingest/repository'
+import { runDailyUsageSelfHeal, dailySelfHealStateId } from '../ingest/repository/daily-self-heal'
 import { usageSummaryBackfillStateId } from '../ingest/repository/types'
 import { getUsageSummary } from './queries/summary'
 import { getUsageDetails } from './queries/details'
@@ -133,6 +134,148 @@ describe('summary cache parity', () => {
   })
 })
 
+// C1 cutover checks (`TOKENBOARD_USAGE_SUMMARY_STRICT=true`). The block above compares the two
+// read modes after both were written through ingest, which cannot see the failure this cutover
+// must survive: the fallback is not a raw recompute for keys the cache already holds — it only
+// adds keys the cache is missing. A summary row that exists but is wrong therefore reads wrong
+// in *both* modes, and no strict-vs-fallback comparison can notice. These tests use the raw
+// `daily_usage` aggregate as an independent reference, so a defect shared by both SQL paths
+// cannot hide, and they pin the daily self-heal round as what restores parity.
+describe('strict cutover parity against the raw aggregate', () => {
+  const tempDirs: string[] = []
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('a missing summary row is under-reported by strict until a self-heal round restores it', async () => {
+    const { db, path } = createDb(tempDirs)
+    await refreshSummary(db, [
+      row({ totalTokens: 100, cacheReadTokens: 20, costUsd: 1.5, sessionCount: 2 }),
+      row({ model: 'gpt-5.4', totalTokens: 50, cacheReadTokens: 10, costUsd: 0.5, sessionCount: 1 })
+    ])
+    // A partial cache write: the first key landed, the second did not.
+    runSql(path, "DELETE FROM daily_usage_summary WHERE model = 'gpt-5.4';")
+
+    const fallback = await getUsageSummary(db, summaryInput())
+    const strict = await getUsageSummary(db, { ...summaryInput(), summaryStrict: true })
+    // The fallback recomputes the missing key from raw rows; strict reads only what is stored.
+    expect(fallback.todayTokens).toBe(150)
+    expect(strict.todayTokens).toBe(100)
+
+    const healed = await drainSelfHeal(db, new Date('2026-04-28T02:00:00.000Z'))
+    expect(healed.done).toBe(true)
+    expect(healed.summariesHealed).toBeGreaterThan(0)
+
+    const strictAfter = await getUsageSummary(db, { ...summaryInput(), summaryStrict: true })
+    expect(strictAfter.todayTokens).toBe(150)
+    expect(strictAfter).toEqual(await getUsageSummary(db, summaryInput()))
+  })
+
+  test('a wrong summary row reads wrong in both modes until a self-heal round repairs it', async () => {
+    const { db, path } = createDb(tempDirs)
+    await refreshSummary(db, [row({ totalTokens: 165, cacheReadTokens: 5, costUsd: 0.12, sessionCount: 2 })])
+    // The drift shape the 2026-11-25 C1 acceptance note recorded: stored 7 while raw says 165.
+    runSql(path, 'UPDATE daily_usage_summary SET total_tokens = 7;')
+
+    const fallback = await getUsageSummary(db, summaryInput())
+    const strict = await getUsageSummary(db, { ...summaryInput(), summaryStrict: true })
+    // The fallback serves the stored row too, so both modes are wrong in the same way; this is
+    // why the cutover needs the self-heal round and cannot be validated by comparing the modes.
+    expect(fallback.todayTokens).toBe(7)
+    expect(strict.todayTokens).toBe(7)
+    expect(strict).toEqual(fallback)
+
+    // Independent reference: sum the raw rows directly, not through the read path under test.
+    // All fixture rows here are non-legacy; if a legacy row is ever added, this reference must
+    // apply the same dedup rule as the read paths (a bare device filter is not equivalent).
+    expect(await scalar(db, `SELECT SUM(total_tokens) FROM daily_usage WHERE user_id = 'seed-user'`)).toBe(165)
+
+    const healed = await drainSelfHeal(db, new Date('2026-04-28T02:00:00.000Z'))
+    expect(healed.done).toBe(true)
+    expect(healed.summariesHealed).toBeGreaterThan(0)
+
+    // The repair must rebuild every column, not just the one this test corrupted: a repair SQL
+    // that dropped a column from its SET list would otherwise stay green.
+    const raw = await rawAggregate(db)
+    const repaired = await db
+      .prepare(
+        `SELECT input_tokens AS input, output_tokens AS output, cache_creation_tokens AS cacheCreation,
+                cache_read_tokens AS cacheRead, total_tokens AS total,
+                total_tokens_without_cache_read AS withoutCacheRead, cost_usd AS cost,
+                session_count AS sessions
+         FROM daily_usage_summary WHERE user_id = 'seed-user'`
+      )
+      .bind()
+      .first<Record<string, number>>()
+    expect(repaired).toEqual(raw)
+
+    const strictAfter = await getUsageSummary(db, { ...summaryInput(), summaryStrict: true })
+    expect(strictAfter.todayTokens).toBe(165)
+    expect(strictAfter).toEqual(await getUsageSummary(db, summaryInput()))
+  })
+
+  test('a totals row left wrong by a partial commit is repaired by the totals sweep', async () => {
+    const { db, path } = createDb(tempDirs)
+    await refreshSummary(db, [row({ totalTokens: 165, cacheReadTokens: 5, costUsd: 0.12, sessionCount: 2 })])
+    runSql(
+      path,
+      'UPDATE user_usage_totals SET total_tokens = 9, total_tokens_without_cache_read = 9, cost_usd = 9, session_count = 9;'
+    )
+
+    const healed = await drainSelfHeal(db, new Date('2026-04-28T02:00:00.000Z'))
+    expect(healed.done).toBe(true)
+    expect(healed.totalsHealed).toBeGreaterThan(0)
+
+    // The sweep rewrites the whole rollup row; pin every column against the raw aggregate so a
+    // repair that dropped one from its SET list cannot hide behind the totals counter.
+    const raw = await rawAggregate(db)
+    const totalsRow = await db
+      .prepare(
+        `SELECT total_tokens AS total, total_tokens_without_cache_read AS withoutCacheRead,
+                cost_usd AS cost, session_count AS sessions
+         FROM user_usage_totals WHERE user_id = 'seed-user'`
+      )
+      .bind()
+      .first<Record<string, number>>()
+    expect(totalsRow).toEqual({
+      total: raw.total,
+      withoutCacheRead: raw.withoutCacheRead,
+      cost: raw.cost,
+      sessions: raw.sessions
+    })
+  })
+
+  // The staleness check compares eight stored columns (`summaryRefreshCheckSql` in
+  // ingest/repository/refresh.ts) and the repair rewrites the same eight; corrupting any one
+  // of them must trigger a repair that restores it. `total_tokens` is covered above; these
+  // pin the rest one column at a time, so deleting a single comparison predicate from that
+  // OR-chain or a single SET line from the repair cannot stay green.
+  test.each([
+    ['cost_usd', 9, 0.12],
+    ['session_count', 99, 2],
+    ['cache_read_tokens', 99, 5],
+    ['input_tokens', 999, 100],
+    ['output_tokens', 999, 50],
+    ['cache_creation_tokens', 999, 10],
+    ['total_tokens_without_cache_read', 99, 160]
+  ] as const)('a single-column summary drift in %s is detected and repaired', async (column, corrupted, expected) => {
+    const { db, path } = createDb(tempDirs)
+    await refreshSummary(db, [row({ totalTokens: 165, cacheReadTokens: 5, costUsd: 0.12, sessionCount: 2 })])
+    runSql(path, `UPDATE daily_usage_summary SET ${column} = ${corrupted};`)
+
+    const healed = await drainSelfHeal(db, new Date('2026-04-28T02:00:00.000Z'))
+    expect(healed.done).toBe(true)
+    expect(healed.summariesHealed).toBeGreaterThan(0)
+
+    const stored = await scalar(db, `SELECT ${column} FROM daily_usage_summary WHERE user_id = 'seed-user'`)
+    if (column === 'cost_usd') {
+      expect(Number(stored)).toBeCloseTo(expected, 6)
+    } else {
+      expect(stored).toBe(expected)
+    }
+  })
+})
+
 const today = '2026-04-28'
 
 function summaryInput() {
@@ -190,4 +333,47 @@ async function refreshSummary(db: D1Database, rows: ParityRow[]) {
     db,
     rows.map((r) => ({ ...r, userId: 'seed-user', collectedAt: '2026-04-28T07:00:00.000Z' }))
   )
+}
+
+// One call advances a single phase, so the loop is what carries a run through summaries, totals
+// and orphans to `done`; returning `done` keeps a phase that never completes from passing as a
+// silently truncated repair.
+async function drainSelfHeal(db: D1Database, now: Date) {
+  const totals = { summariesHealed: 0, totalsHealed: 0, orphansRemoved: 0, done: false }
+  for (let index = 0; index < 20; index += 1) {
+    const result = await runDailyUsageSelfHeal({ db, now })
+    totals.summariesHealed += result.summariesHealed
+    totals.totalsHealed += result.totalsHealed
+    totals.orphansRemoved += result.orphansRemoved
+    if (
+      (await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = '${dailySelfHealStateId}'`)) ===
+      'done'
+    ) {
+      totals.done = true
+      break
+    }
+  }
+  return totals
+}
+
+// Independent reference for the cutover tests: aggregate the raw rows with plain SQL instead of
+// going through the read path under test.
+async function rawAggregate(db: D1Database) {
+  const row = await db
+    .prepare(
+      `SELECT SUM(input_tokens) AS input, SUM(output_tokens) AS output,
+              SUM(cache_creation_tokens) AS cacheCreation, SUM(cache_read_tokens) AS cacheRead,
+              SUM(total_tokens) AS total, SUM(total_tokens - cache_read_tokens) AS withoutCacheRead,
+              SUM(cost_usd) AS cost, SUM(session_count) AS sessions
+       FROM daily_usage WHERE user_id = 'seed-user'`
+    )
+    .bind()
+    .first<Record<string, number>>()
+  if (!row) throw new Error('raw aggregate returned no row')
+  return row
+}
+
+async function scalar(db: D1Database, sql: string) {
+  const row = await db.prepare(sql).bind().first<Record<string, unknown>>()
+  return row ? Object.values(row)[0] : undefined
 }
