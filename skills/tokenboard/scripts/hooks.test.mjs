@@ -221,9 +221,16 @@ test('notify handler self-loop guard catches Windows JSON-escaped paths, case va
   const context = {
     process: { platform: 'win32' },
     SELF_PATH: selfPath,
+    // The handler bakes the install-path spelling as well; the vm slice needs
+    // both constants. realpathSync throws for paths that do not exist on this
+    // host, which exercises canonicalNotifyPath's fallback.
+    SELF_PATH_GIVEN: selfPath,
     HOME_DIR: 'C:\\Users\\User',
     join: windowsPath.join,
     resolve: windowsPath.resolve,
+    realpathSync: () => {
+      throw new Error('ENOENT')
+    },
     result: undefined
   }
 
@@ -278,6 +285,48 @@ test('notify handler self-loop guard catches Windows JSON-escaped paths, case va
     'turn-ended'
   ])
   assert.deepEqual(Array.from(context.result.strippedOther), wrappedOther)
+
+  // Second spelling: the runtime realpath and the install spelling differ, as
+  // they do when the state directory is reached through a symlink. A shell
+  // one-liner embedding the install spelling must match through the baked
+  // SELF_PATH_GIVEN (including its ~-relative form), and a third alias must
+  // match only through realpath canonicalization — the mechanisms are pinned
+  // independently.
+  const context2 = {
+    process: { platform: 'win32' },
+    SELF_PATH: 'C:\\real\\notify.cjs',
+    SELF_PATH_GIVEN: 'C:\\Users\\User\\.tokenboard\\bin\\notify.cjs',
+    HOME_DIR: 'C:\\Users\\User',
+    join: windowsPath.join,
+    resolve: windowsPath.resolve,
+    realpathSync: (value) => {
+      if (value === 'C:\\alias\\notify.cjs') return 'C:\\real\\notify.cjs'
+      throw new Error('ENOENT')
+    },
+    result: undefined
+  }
+  const givenScriptCommand = [
+    'powershell',
+    '-Command',
+    'node "C:\\Users\\User\\.tokenboard\\bin\\notify.cjs" --source=codex'
+  ]
+  const tildeGivenCommand = ['powershell', '-Command', 'node ~/.tokenboard/bin/notify.cjs --source=codex']
+  const aliasCommand = ['node', 'C:\\alias\\notify.cjs']
+  const unknownCommand = ['node', 'C:\\other\\notify.cjs']
+  runInNewContext(
+    `${source.slice(start, end)}
+     result = {
+       givenSpellingInScriptDetected: isSelfNotify(${JSON.stringify(givenScriptCommand)}),
+       tildeGivenDetected: isSelfNotify(${JSON.stringify(tildeGivenCommand)}),
+       thirdAliasDetected: isSelfNotify(${JSON.stringify(aliasCommand)}),
+       unknownNotifyDetected: isSelfNotify(${JSON.stringify(unknownCommand)})
+     };`,
+    context2
+  )
+  assert.equal(context2.result.givenSpellingInScriptDetected, true)
+  assert.equal(context2.result.tildeGivenDetected, true)
+  assert.equal(context2.result.thirdAliasDetected, true)
+  assert.equal(context2.result.unknownNotifyDetected, false)
 })
 
 test('notify handler keeps forwarding when live stale-lock restoration throws', () => {
@@ -512,6 +561,9 @@ test('installs and restores Codex notify while preserving original command', () 
     /notify = \["\/usr\/bin\/env", "node", "\/home\/user\/\.tokenboard\/bin\/notify\.cjs", "--source=codex"\]/
   )
   assert.match(fs.files.get(paths.codexOriginalPath), /"old"/)
+  // The generated handler must bake the install spelling so a recorded chain
+  // that uses it (possibly through a symlink) is recognised as self.
+  assert.ok(fs.files.get(paths.notifyPath).includes(`const SELF_PATH_GIVEN = ${JSON.stringify(paths.notifyPath)};`))
   assert.equal(hookStatus({ paths, fs }).codex, 'installed')
 
   const removed = uninstallHooks({ paths, fs, platform: 'linux', flags: { source: 'codex' } })
@@ -534,6 +586,7 @@ test('refreshes the generated handler for an already installed Codex hook', () =
   assert.equal(refreshed.changed, true)
   assert.equal(fs.files.get(paths.codexConfigPath), codexConfig)
   assert.match(fs.files.get(paths.notifyPath), /TOKENBOARD_NOTIFY_DISPATCH_LOCK_TOKEN/)
+  assert.ok(fs.files.get(paths.notifyPath).includes(`const SELF_PATH_GIVEN = ${JSON.stringify(paths.notifyPath)};`))
 })
 
 test('refreshing handler heals a poisoned codex_notify_original.json backup', () => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -691,7 +691,8 @@ test('notify handler strips self --previous-notify from original Codex wrapper w
       buildNotifyHandler({
         stateDir: root,
         notifyScriptPath: backgroundScript,
-        nodePath: process.execPath
+        nodePath: process.execPath,
+        notifyHandlerPath: handlerPath
       })
     )
 
@@ -704,39 +705,119 @@ test('notify handler strips self --previous-notify from original Codex wrapper w
   }
 })
 
-test('notify handler skips direct self-referencing original notify commands even in shell wrappers', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'tokenboard-hook-handler-self-skip-'))
-  const handlerPath = join(root, 'notify.cjs')
-  const backgroundScript = join(root, 'background.mjs')
-  const markerPath = join(root, 'unexpected-original.txt')
+test('notify handler recognises a self chain recorded through another symlink alias', async () => {
+  // A symlinked HOME (or any symlinked state directory) makes Node's
+  // __filename a realpath while notify commands recorded in configs keep a
+  // symlink spelling. This chain uses a *second* alias — neither the runtime
+  // realpath nor the install spelling baked into the handler — so only the
+  // realpath canonicalization of the recorded path can recognise it. Junction
+  // links keep the case runnable on Windows, where plain symlinks need extra
+  // privileges.
+  const base = await mkdtemp(join(tmpdir(), 'tokenboard-hook-handler-symlink-'))
+  const realRoot = join(base, 'real')
+  const installLink = join(base, 'install-link')
+  const recordedLink = join(base, 'recorded-link')
+  const handlerPath = join(realRoot, 'notify.cjs')
+  const installHandlerPath = join(installLink, 'notify.cjs')
+  const recordedHandlerPath = join(recordedLink, 'notify.cjs')
+  const backgroundScript = join(realRoot, 'background.mjs')
+  const originalWrapperScript = join(realRoot, 'wrapper.mjs')
+  const originalArgsPath = join(realRoot, 'wrapper-args.json')
 
   try {
+    await mkdir(realRoot)
+    await symlink(realRoot, installLink, 'junction')
+    await symlink(realRoot, recordedLink, 'junction')
     await writeFile(backgroundScript, 'export {}')
     await writeFile(
-      join(root, 'codex_notify_original.json'),
+      originalWrapperScript,
+      [
+        'import { writeFileSync } from "node:fs"',
+        `writeFileSync(${JSON.stringify(originalArgsPath)}, JSON.stringify(process.argv.slice(2)))`
+      ].join('\n')
+    )
+    await writeFile(
+      join(realRoot, 'codex_notify_original.json'),
       JSON.stringify({
         notify: [
           process.execPath,
-          '-e',
-          `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(handlerPath)})`
+          originalWrapperScript,
+          'turn-ended',
+          '--previous-notify',
+          JSON.stringify([process.execPath, recordedHandlerPath, '--source=codex'])
         ]
       })
     )
     await writeFile(
       handlerPath,
       buildNotifyHandler({
-        stateDir: root,
+        stateDir: realRoot,
         notifyScriptPath: backgroundScript,
-        nodePath: process.execPath
+        nodePath: process.execPath,
+        notifyHandlerPath: installHandlerPath
       })
     )
 
-    const result = spawnSync(process.execPath, [handlerPath, '--source=codex'])
+    const result = spawnSync(process.execPath, [installHandlerPath, '--source=codex', '{"type":"agent-turn-complete"}'])
+
     assert.equal(result.status, 0)
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.deepEqual(await readJsonFile(originalArgsPath), ['turn-ended', '{"type":"agent-turn-complete"}'])
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test('notify handler skips direct self-referencing original notify commands even in shell wrappers', async () => {
+  // The recorded command is a shell one-liner that embeds the handler path as
+  // text, so the candidate is not a path realpath can resolve. The self-check
+  // must recognise the install spelling inside the string — here through a
+  // symlinked state directory, where the runtime realpath differs from the
+  // spelling written into configs.
+  const base = await mkdtemp(join(tmpdir(), 'tokenboard-hook-handler-self-skip-'))
+  const realRoot = join(base, 'real')
+  const linkRoot = join(base, 'link')
+  const handlerPath = join(realRoot, 'notify.cjs')
+  const linkedHandlerPath = join(linkRoot, 'notify.cjs')
+  const backgroundScript = join(realRoot, 'background.mjs')
+  const markerPath = join(realRoot, 'unexpected-original.txt')
+
+  try {
+    await mkdir(realRoot)
+    await symlink(realRoot, linkRoot, 'junction')
+    await writeFile(backgroundScript, 'export {}')
+    await writeFile(
+      join(realRoot, 'codex_notify_original.json'),
+      JSON.stringify({
+        notify: [
+          process.execPath,
+          '-e',
+          `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(linkedHandlerPath)})`
+        ]
+      })
+    )
+    await writeFile(
+      handlerPath,
+      buildNotifyHandler({
+        stateDir: realRoot,
+        notifyScriptPath: backgroundScript,
+        nodePath: process.execPath,
+        notifyHandlerPath: linkedHandlerPath
+      })
+    )
+
+    const result = spawnSync(process.execPath, [linkedHandlerPath, '--source=codex'])
+    assert.equal(result.status, 0)
+    // The forwarder spawns detached, so absence cannot be proven instantly.
+    // Poll for a bounded window and fail the moment the marker appears; a
+    // fixed sleep shorter than a loaded machine's Node start-up would let a
+    // broken self-check pass by timing.
+    const markerDeadline = Date.now() + 5_000
+    while (!existsSync(markerPath) && Date.now() < markerDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, backgroundResultRetryMs))
+    }
     assert.equal(existsSync(markerPath), false)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(base, { recursive: true, force: true })
   }
 })
 

@@ -176,7 +176,7 @@
 **入口迁移**：
 
 - `install-schedule.mjs`：三种调度器统一写 `node <configDir>/bin/tokenboard-launcher.mjs scripts/sync.mjs --mode sync --scheduled`（`scriptPath` 参数保留为测试钩子）。
-- `hooks.mjs`：`notify.cjs` 由安装时**内嵌生成**（`hooks.mjs:236-244`），头部的 `STATE_DIR` / `NOTIFY_SCRIPT` / `NODE_PATH` / `SELF_PATH` 都是安装时写死的绝对路径常量（`hooks.mjs:256,276,279,287`），spawn 目标是 `NOTIFY_SCRIPT`（`:359`）；`uninstall` 对 handler 的识别依赖命令行里含 `notify.cjs` 字样（`:977`）。launcher 化后，`NOTIFY_SCRIPT` 应指向 launcher，且 `SELF_PATH` 识别不得因包了一层而失效。Antigravity statusline 同样经 launcher。
+- `hooks.mjs`：`notify.cjs` 由安装时**内嵌生成**（`hooks.mjs:236-244`），头部的 `STATE_DIR` / `NOTIFY_SCRIPT` / `NODE_PATH` / `SELF_PATH_GIVEN` 是安装时写死的绝对路径常量；`SELF_PATH` 在运行时由 `resolve(__filename)` 得出（Node 会把主模块 realpath 化，可能与安装拼写不同）。spawn 目标是 `NOTIFY_SCRIPT`（`:359`）；`uninstall` 对 handler 的识别依赖命令行里含 `notify.cjs` 字样（`:977`）。launcher 化后，`NOTIFY_SCRIPT` 应指向 launcher，且 `SELF_PATH`/`SELF_PATH_GIVEN` 的自我识别不得因包了一层而失效。Antigravity statusline 同样经 launcher。
 - 迁移存量安装：`upgrade.mjs` 与 `setup.mjs` 增加幂等步骤 `ensureLauncher()`（写 launcher 文件）+ `migrateEntrypoints()`（重写当前存在的调度与 hook 条目，仅当条目仍指向 `<skillDir>/scripts/*` 时改写，避免覆盖用户自定义）。`sync.mjs --scheduled` 首行也调用一次（旧调度入口在升级窗口期先完成迁移，下个 tick 起走 launcher）。
 - `uninstall.mjs` 清理 launcher 与残留 staging/backup。
 
@@ -331,6 +331,6 @@ Codex 的三个重点回答：(a) 按严格白名单实现不会泄漏输入值�
 | §2.5 | 无 hook 路径用例 | 补：`classifyFailure`（`cli.go:386-391`）对 hook 失败一律 `ExitFailure` 且不重试，400 在 hook 下每次重扫，需钉住隔离后退出码 0 |
 | §3.1 | 说「归档与 git 路径都要 staging」 | git 路径**早已**是 staging→replace（`upgrade.mjs:120-133`），归档才是 copy 直写（`upgrade-archive.mjs:92-98`）；「install 前置」只针对 git 路径（`upgrade.mjs:135-139` 在交换后），归档路径本就在交换前（`upgrade-archive.mjs:61-64`）。两处方向相反 |
 | §3.1 锁 | 「hook 与调度共用同一把锁的持有者机制」表述含糊 | `runWithSyncLock` 对所有运行成立（`sync.mjs:874` 无模式区分），hook 也持锁；默认等待 60s（`sync.mjs:41`） |
-| §3.2 入口迁移 | 只说 notify.cjs 改 spawn launcher | `notify.cjs` 由安装时内嵌生成，`STATE_DIR/NOTIFY_SCRIPT/NODE_PATH/SELF_PATH` 是写死的绝对路径常量（`hooks.mjs:256,276,279,287`），uninstall 靠命令行含 `notify.cjs` 识别（`:977`）；迁移要同时改生成模板与识别逻辑 |
+| §3.2 入口迁移 | 只说 notify.cjs 改 spawn launcher | `notify.cjs` 由安装时内嵌生成，`STATE_DIR/NOTIFY_SCRIPT/NODE_PATH/SELF_PATH_GIVEN` 是写死的绝对路径常量，`SELF_PATH` 由运行时 `resolve(__filename)` 得出（Node 会 realpath 主模块），uninstall 靠命令行含 `notify.cjs` 识别（`:977`）；迁移要同时改生成模板与识别逻辑 |
 | §4.4 读取 | 「since 来自默认回退时导出 AUTO」 | `readSince`（`sync-options.mjs:3-14`）只有一个返回值，需改为 `{since, auto}`；AUTO 必须与 `TOKENBOARD_SINCE` 同一处 `sharedEnv` 组装（`sync.mjs:789-790`），否则 coordinator 子进程收不到 |
 | §4.4 实现落点 | 「按来源集合取最小值」但没写在哪算 | `options.Since` 在 `parseOptions` 先于 `expandSources`（`cli.go:807` vs `:447`）解析，不能塞进 `flagOrEnvChain`；需在其后新增一步替换 |
