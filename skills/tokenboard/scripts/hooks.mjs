@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -87,6 +88,17 @@ export function installHooks(options = {}) {
 
   if (needsNotifyHandler(sources)) {
     fs.mkdir(paths.binDir, { recursive: true, mode: 0o700 })
+    // The launcher is written by setup, the scheduled tick and the upgrade
+    // refresh; a standalone `install-hooks` run may arrive before any of them
+    // (that is the documented way to add hooks without a full setup). Point the
+    // handler at the launcher only when it is actually installed — without it,
+    // fall back to invoking notify.mjs directly, exactly like a pre-launcher
+    // install, and let the next setup/upgrade refresh switch the handler over.
+    const launcherInstalled = paths.launcherPath
+      ? fs.exists
+        ? fs.exists(paths.launcherPath)
+        : existsSync(paths.launcherPath)
+      : false
     fs.writeFile(
       paths.notifyPath,
       buildNotifyHandler({
@@ -94,7 +106,7 @@ export function installHooks(options = {}) {
         notifyScriptPath: paths.notifyScriptPath,
         nodePath,
         notifyHandlerPath: paths.notifyPath,
-        launcherPath: paths.launcherPath
+        launcherPath: launcherInstalled ? paths.launcherPath : undefined
       }),
       { mode: 0o700 }
     )

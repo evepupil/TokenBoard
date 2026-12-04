@@ -50,17 +50,61 @@ function readRecord(lockPath, runtime) {
 }
 
 function isStale(record, runtime) {
-  if (!record) return true
+  // A corrupt record cannot name its holder — never probe a pid it does not have.
+  if (!record || record.corrupt) return true
   if (runtime.isProcessAlive && !runtime.isProcessAlive(record.pid)) return true
   const started = Date.parse(record.startedAt)
   if (!Number.isFinite(started)) return true
   return runtime.now() - started > skillSwapLockLeaseMs
 }
 
+function quarantinePathFor(lockPath, runtime, kind) {
+  return `${lockPath}.${kind}-${runtime.pid}-${randomBytes(8).toString('hex')}`
+}
+
+// Puts a quarantined record back with `link`, which never clobbers: if a
+// contender already took the freed path, the link fails with EEXIST and the
+// quarantined copy is deliberately left on disk (inert — only `<lockPath>` is
+// ever read) instead of being destroyed by the very call that failed to restore
+// it. Only a successful link (drop the extra name) or a verified-ours record is
+// ever unlinked.
+function restoreQuarantine(lockPath, quarantinePath, runtime) {
+  try {
+    runtime.link(quarantinePath, lockPath)
+  } catch {
+    return false
+  }
+  try {
+    runtime.unlink(quarantinePath)
+  } catch {
+    // The record is back at lockPath; a leftover second name is inert.
+  }
+  return true
+}
+
 function clearStale(lockPath, runtime, record) {
   if (!isStale(record, runtime)) return false
+  // Take over the stale record the way coordinator-lock.mjs does: rename it to a
+  // private quarantine (an atomic per-source move, so only one contender can
+  // take this copy), then verify it really is the record that was judged stale.
+  // If a competitor replaced the lock between the read and the rename, the move
+  // takes their fresh record instead — put it back with `link` rather than ever
+  // deleting a lock this call did not judge stale.
+  const quarantinePath = quarantinePathFor(lockPath, runtime, 'stale')
   try {
-    runtime.unlink(lockPath)
+    runtime.rename(lockPath, quarantinePath)
+  } catch {
+    // Somebody else already took the record; the caller retries.
+    return false
+  }
+  const moved = readRecord(quarantinePath, runtime)
+  const stillTheStaleOne = record.corrupt ? moved.corrupt === true : !moved.corrupt && moved.raw === record.raw
+  if (!stillTheStaleOne) {
+    restoreQuarantine(lockPath, quarantinePath, runtime)
+    return false
+  }
+  try {
+    runtime.unlink(quarantinePath)
     return true
   } catch {
     return false
@@ -82,14 +126,10 @@ export function acquireSkillSwapLock(lockPath, runtime, options = {}) {
   // clock is frozen between calls) must not turn a contended lock into a spin.
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const existing = readRecord(lockPath, runtime)
-    if (existing.missing || existing.corrupt || clearStale(lockPath, runtime, existing)) {
-      if (existing.corrupt) {
-        try {
-          runtime.unlink(lockPath)
-        } catch {
-          // The write below reports EEXIST and the loop retries.
-        }
-      }
+    // Corrupt records are stale by definition (isStale cannot parse them) and go
+    // through the same compare-then-unlink as live-looking ones, so a competitor's
+    // fresh record written in between is never dropped.
+    if (existing.missing || clearStale(lockPath, runtime, existing)) {
       const owner = {
         pid: runtime.pid,
         startedAt: new Date(runtime.now()).toISOString(),
@@ -112,11 +152,36 @@ export function acquireSkillSwapLock(lockPath, runtime, options = {}) {
 export function releaseSkillSwapLock(lockPath, runtime, owner) {
   if (!owner?.token) return false
   const current = readRecord(lockPath, runtime)
-  if (!current || current.token !== owner.token) return false
+  if (!current || current.missing || current.corrupt || current.token !== owner.token) return false
+  // Remove only the exact bytes this holder wrote, via the same
+  // quarantine-verify step the stale takeover uses: a takeover that replaced the
+  // record between the read above and the removal can never have its fresh lock
+  // deleted by the departing holder — the moved record is linked back instead.
+  const quarantinePath = quarantinePathFor(lockPath, runtime, 'release')
   try {
-    runtime.unlink(lockPath)
-    return true
+    runtime.rename(lockPath, quarantinePath)
   } catch {
     return false
   }
+  const moved = readRecord(quarantinePath, runtime)
+  if (!moved.corrupt && moved.raw === current.raw) {
+    try {
+      runtime.unlink(quarantinePath)
+    } catch {
+      // A leftover second name is inert.
+    }
+    return true
+  }
+  restoreQuarantine(lockPath, quarantinePath, runtime)
+  return false
+}
+
+// Covers the time-of-check-to-use gap after acquisition: both swap writers call
+// this immediately before entering their critical section, so a record stolen by
+// a racing take-over in between turns into a visible abort instead of two
+// writers proceeding on one lock.
+export function holdsSkillSwapLock(lockPath, runtime, owner) {
+  if (!owner?.token) return false
+  const current = readRecord(lockPath, runtime)
+  return Boolean(current && !current.corrupt && current.token === owner.token)
 }

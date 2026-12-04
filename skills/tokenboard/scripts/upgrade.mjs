@@ -1,6 +1,16 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  cpSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -34,7 +44,12 @@ import {
   runStep,
   samePath
 } from './upgrade-utils.mjs'
-import { acquireSkillSwapLock, releaseSkillSwapLock, skillSwapLockPath } from './skill-swap-lock.mjs'
+import {
+  acquireSkillSwapLock,
+  holdsSkillSwapLock,
+  releaseSkillSwapLock,
+  skillSwapLockPath
+} from './skill-swap-lock.mjs'
 import { migrateInstalledSchedule } from './migrate-schedule.mjs'
 
 // Runs `fn` while holding the skill-swap lock, so a launcher's recovery and this
@@ -61,6 +76,7 @@ export function withSkillSwapLock({ stateDir, fn, exists = existsSync, log = () 
     writeFile: runtime.writeFile || writeFileSync,
     readFile: runtime.readFile || readFileSync,
     rename: runtime.rename || renameSync,
+    link: runtime.link || linkSync,
     unlink: runtime.unlink || ((path) => rmSync(path, { force: true })),
     sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     isProcessAlive: (pid) => {
@@ -76,6 +92,14 @@ export function withSkillSwapLock({ stateDir, fn, exists = existsSync, log = () 
   const owner = acquireSkillSwapLock(lockPath, lockRuntime)
   if (!owner) {
     throw new Error(`Another TokenBoard skill-directory swap holds ${lockPath}; retrying on the next upgrade`)
+  }
+  // A racing take-over can steal the record between the write and this point;
+  // refuse to enter the swap on a lock the path no longer shows us holding.
+  if (!holdsSkillSwapLock(lockPath, lockRuntime, owner)) {
+    releaseSkillSwapLock(lockPath, lockRuntime, owner)
+    throw new Error(
+      `Lost the TokenBoard skill-directory swap lock at ${lockPath} before the swap started; retrying on the next upgrade`
+    )
   }
   try {
     return fn()
@@ -100,7 +124,7 @@ export async function migrateToBinaryClient({
   flags = {},
   env = process.env,
   configDirectory = defaultConfigDir(),
-  saved = {},
+  saved = null,
   install = installClientBinary,
   mergeConfigFile = mergeConfig,
   readSavedConfig = readSavedReleaseConfig,
@@ -112,7 +136,8 @@ export async function migrateToBinaryClient({
   // following the previous override. The tag is deliberately not recorded: it
   // pins this one install, and persisting it would freeze the client on that
   // version.
-  const feed = resolveReleaseFeedForInstall({ flags, env, saved })
+  const recorded = saved ?? readSavedConfig()
+  const feed = resolveReleaseFeedForInstall({ flags, env, saved: recorded })
   const tag = resolveReleaseTag({ flags, env })
   const installed = await install({ repo: feed.repo, tag, baseUrl: feed.baseUrl, configDir: configDirectory, log })
   // The switch is recorded so the next sync knows which client to run.
@@ -673,15 +698,11 @@ function runCli() {
   }
   const flags = parseArgs(process.argv.slice(2))
   if (flags['to-binary']) {
-    // No config yet is not an error here: the defaults apply, and the merged
-    // record is created by the switch itself.
-    let saved = {}
-    try {
-      saved = readConfig()
-    } catch {
-      // A missing or unreadable config leaves the default feed in force.
-    }
-    migrateToBinaryClient({ flags, saved, configDirectory: defaultConfigDir() }).catch((error) => {
+    // The recorded feed resolves inside migrateToBinaryClient: a missing config
+    // means "defaults", and anything else — a malformed file in particular —
+    // surfaces as the one-line error below instead of silently falling back to
+    // the default repository.
+    migrateToBinaryClient({ flags, configDirectory: defaultConfigDir() }).catch((error) => {
       console.error(redactUrlCredentials(errorMessage(error)))
       process.exit(1)
     })

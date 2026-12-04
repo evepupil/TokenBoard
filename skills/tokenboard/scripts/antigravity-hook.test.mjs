@@ -184,6 +184,7 @@ function memoryFs(initial = {}) {
   return {
     files,
     modes,
+    exists: (path) => files.has(path),
     mkdir: () => {},
     readFile: (path) => {
       if (!files.has(path)) {
@@ -212,7 +213,10 @@ function memoryFs(initial = {}) {
 
 test('routes the Antigravity statusline through the launcher when one is installed', () => {
   const paths = { ...createPaths(), launcherPath: '/home/user/.tokenboard/bin/tokenboard-launcher.mjs' }
-  const fs = memoryFs({ [paths.antigravitySettingsPath]: JSON.stringify({ statusLine: { enabled: true } }) })
+  const fs = memoryFs({
+    [paths.launcherPath]: '#!/usr/bin/env node\n',
+    [paths.antigravitySettingsPath]: JSON.stringify({ statusLine: { enabled: true } })
+  })
   installHooks({ paths, fs, nodePath: '/usr/bin/node', flags: { source: 'antigravity-cli' } })
   const settings = JSON.parse(fs.files.get(paths.antigravitySettingsPath))
   const command = settings.statusLine.command
@@ -221,4 +225,79 @@ test('routes the Antigravity statusline through the launcher when one is install
   // Re-installing must recognise the launcher form and stay idempotent.
   const again = installHooks({ paths, fs, nodePath: '/usr/bin/node', flags: { source: 'antigravity-cli' } })
   assert.equal(again.hooks[0].changed, false)
+})
+
+test('falls back to the statusline script when no launcher file has been installed', () => {
+  // setup --skip-schedule and a bare install-hook.mjs run never write the
+  // launcher; pointing the status line at the missing file would fail on every
+  // render, so the command must keep the direct script form.
+  const paths = { ...createPaths(), launcherPath: '/home/user/.tokenboard/bin/tokenboard-launcher.mjs' }
+  const fs = memoryFs({ [paths.antigravitySettingsPath]: JSON.stringify({ statusLine: { enabled: true } }) })
+  installHooks({ paths, fs, nodePath: '/usr/bin/node', flags: { source: 'antigravity-cli' } })
+  const settings = JSON.parse(fs.files.get(paths.antigravitySettingsPath))
+  const command = settings.statusLine.command
+  assert.doesNotMatch(command, /tokenboard-launcher\.mjs/)
+  assert.match(command, /antigravity-statusline\.mjs/)
+  // The direct form must still be recognised as ours: re-installing never
+  // stacks a second hook, and an already-recognised direct command is preserved
+  // verbatim even once a launcher file appears (the switch to the launcher form
+  // happens on the next fresh install, not by rewriting an enabled entry).
+  fs.files.set(paths.launcherPath, '#!/usr/bin/env node\n')
+  const again = installHooks({ paths, fs, nodePath: '/usr/bin/node', flags: { source: 'antigravity-cli' } })
+  assert.equal(again.hooks[0].changed, false)
+})
+
+test('rewrites a launcher-form status line whose launcher file is gone', () => {
+  // The stored command is recognised as ours (the launcher form), but the
+  // launcher file no longer exists — e.g. an older uninstall removed it. An
+  // install that early-returns here would leave the status line failing on
+  // every render; it must rewrite the command to the direct form.
+  const paths = { ...createPaths(), launcherPath: '/home/user/.tokenboard/bin/tokenboard-launcher.mjs' }
+  const staleCommand = `/usr/bin/env node ${paths.launcherPath} scripts/antigravity-statusline.mjs --state-dir ${paths.stateDir} --original-command-file ${paths.antigravityOriginalStatuslinePath}`
+  const fs = memoryFs({
+    [paths.antigravitySettingsPath]: JSON.stringify({
+      statusLine: { enabled: true, command: staleCommand }
+    })
+  })
+  const installed = installHooks({ paths, fs, nodePath: '/usr/bin/node', flags: { source: 'antigravity-cli' } })
+  assert.equal(installed.hooks[0].changed, true)
+  const command = JSON.parse(fs.files.get(paths.antigravitySettingsPath)).statusLine.command
+  assert.doesNotMatch(command, /tokenboard-launcher\.mjs/)
+  assert.match(command, /antigravity-statusline\.mjs/)
+})
+
+test('heals a Windows launcher-form command whose launcher file is gone', () => {
+  // splitCommandArgs mangles backslashes inside double quotes (a pre-existing
+  // parser wart), so the stale-form probe must use the same normalized
+  // substring test the command recogniser uses — otherwise a Windows install
+  // keeps a launcher-form status line pointing at a missing file.
+  const launcherPath = 'C:\\Users\\example\\.tokenboard\\bin\\tokenboard-launcher.mjs'
+  const paths = {
+    ...createPaths(),
+    stateDir: 'C:\\Users\\example\\.tokenboard',
+    launcherPath,
+    statuslineScriptPath:
+      'C:\\Users\\example\\.tokenboard\\TokenBoard\\skills\\tokenboard\\scripts\\antigravity-statusline.mjs',
+    antigravitySettingsPath: 'C:\\Users\\example\\.gemini\\antigravity-cli\\settings.json',
+    antigravityOriginalStatuslinePath: 'C:\\Users\\example\\.tokenboard\\antigravity_statusline_original.json'
+  }
+  const fs = memoryFs({
+    [paths.antigravitySettingsPath]: JSON.stringify({
+      statusLine: {
+        enabled: true,
+        command: String.raw`"C:\Program Files\nodejs\node.exe" "C:\Users\example\.tokenboard\bin\tokenboard-launcher.mjs" scripts/antigravity-statusline.mjs`
+      }
+    })
+  })
+  const installed = installHooks({
+    paths,
+    fs,
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+    platform: 'win32',
+    flags: { source: 'antigravity-cli' }
+  })
+  assert.equal(installed.hooks[0].changed, true)
+  const command = JSON.parse(fs.files.get(paths.antigravitySettingsPath)).statusLine.command
+  assert.doesNotMatch(command, /tokenboard-launcher\.mjs/)
+  assert.match(command, /antigravity-statusline\.mjs/)
 })

@@ -1407,12 +1407,8 @@ function memoryFs(initial = {}) {
   }
 }
 
-test('uninstall removes the launcher and its vendored modules alongside the handler', () => {
+test('uninstall removes the handler but keeps the launcher a schedule may still invoke', () => {
   const paths = createPaths()
-  // The production cleanup joins these names onto the handler's directory, so the seeded keys
-  // must be joined the same way: on Windows `join` yields backslash paths while these path
-  // fixtures are spelled with forward slashes, and a literal key would never be the one
-  // `unlink` is handed.
   const launcherPath = join(paths.binDir, 'tokenboard-launcher.mjs')
   const fs = memoryFs({
     [paths.codexConfigPath]: 'model = "gpt-5"\n',
@@ -1424,7 +1420,43 @@ test('uninstall removes the launcher and its vendored modules alongside the hand
   assert.ok(fs.files.has(paths.notifyPath))
   uninstallHooks({ paths, fs, platform: 'linux', flags: { source: 'codex' } })
   assert.equal(fs.files.has(paths.notifyPath), false, 'handler removed')
-  assert.equal(fs.files.has(launcherPath), false, 'launcher removed')
-  assert.equal(fs.files.has(join(paths.binDir, 'launcher-runtime.mjs')), false)
-  assert.equal(fs.files.has(join(paths.binDir, 'skill-swap-lock.mjs')), false)
+  // An installed schedule (launchd/systemd/Task Scheduler) may still invoke the
+  // launcher after the hooks are gone — `uninstall --remove-hook` keeps the
+  // schedule — so deleting it here would break every scheduled tick. The files
+  // are inert without a caller; a full uninstall drops the config directory.
+  assert.equal(fs.files.has(launcherPath), true, 'launcher kept for the schedule')
+  assert.equal(fs.files.has(join(paths.binDir, 'launcher-runtime.mjs')), true)
+  assert.equal(fs.files.has(join(paths.binDir, 'skill-swap-lock.mjs')), true)
+})
+
+test('installHooks points the handler at the launcher only when it is installed', () => {
+  const paths = createPaths()
+  const launcherPath = join(paths.binDir, 'tokenboard-launcher.mjs')
+
+  const withLauncher = memoryFs({
+    [paths.codexConfigPath]: 'model = "gpt-5"\n',
+    [launcherPath]: '#!/usr/bin/env node\n'
+  })
+  installHooks({
+    paths: { ...paths, launcherPath },
+    fs: withLauncher,
+    nodePath: '/usr/bin/node',
+    platform: 'linux',
+    flags: { source: 'codex' }
+  })
+  const handler = withLauncher.files.get(paths.notifyPath)
+  assert.ok(handler.includes(`const NOTIFY_SCRIPT = ${JSON.stringify(launcherPath)};`))
+  assert.ok(handler.includes('const NOTIFY_SCRIPT_ARGS = ["scripts/notify.mjs"];'))
+
+  const withoutLauncher = memoryFs({ [paths.codexConfigPath]: 'model = "gpt-5"\n' })
+  installHooks({
+    paths: { ...paths, launcherPath },
+    fs: withoutLauncher,
+    nodePath: '/usr/bin/node',
+    platform: 'linux',
+    flags: { source: 'codex' }
+  })
+  const fallback = withoutLauncher.files.get(paths.notifyPath)
+  assert.ok(fallback.includes(`const NOTIFY_SCRIPT = ${JSON.stringify(paths.notifyScriptPath)};`))
+  assert.ok(fallback.includes('const NOTIFY_SCRIPT_ARGS = [];'))
 })

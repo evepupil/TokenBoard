@@ -3031,6 +3031,30 @@ test('migrateToBinaryClient rejects a bare --release-tag', async () => {
   )
 })
 
+test('migrateToBinaryClient surfaces a malformed saved config instead of using default feeds', async () => {
+  // The recorded feed must outlive the switch, so an unreadable config is an
+  // error — silently falling back to the default repository would retarget
+  // every later self-update. (A merely absent config is not an error; that is
+  // readSavedReleaseConfig's job and is covered by the default-feed cases.)
+  await assert.rejects(
+    () =>
+      migrateToBinaryClient({
+        flags: {},
+        env: {},
+        configDirectory: '/home/user/.tokenboard',
+        readSavedConfig: () => {
+          throw new Error('Unreadable TokenBoard config')
+        },
+        install: async () => {
+          throw new Error('must not resolve a feed before the saved config is read')
+        },
+        mergeConfigFile: (patch) => ({ ...patch }),
+        log: () => {}
+      }),
+    /Unreadable TokenBoard config/
+  )
+})
+
 test('installs the archive skill through a marked staging swap', () => {
   const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-skill-staging-'))
   const collectorDir = join(root, 'TokenBoard')
@@ -3158,4 +3182,34 @@ test('running the upgrade plan never writes beside the repository skill director
     calls.some(([op]) => op === 'writeFile'),
     'the completion marker was written through the injected fs'
   )
+})
+
+test('the skill swap refuses to start when the record was stolen before the swap began', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-lost-'))
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  let ran = false
+  assert.throws(
+    () =>
+      withSkillSwapLock({
+        stateDir,
+        runtime: {
+          // The record this run writes is immediately replaced by a racing
+          // takeover before the ownership re-check reads it back.
+          writeFile: (path, data, options) => {
+            writeFileSync(
+              path,
+              JSON.stringify({ pid: 9999, token: 'stolen', startedAt: new Date().toISOString() }),
+              options
+            )
+          }
+        },
+        fn: () => {
+          ran = true
+        }
+      }),
+    /Lost the TokenBoard skill-directory swap lock/
+  )
+  assert.equal(ran, false, 'the swap must not run on a lock the path no longer shows us holding')
+  rmSync(root, { recursive: true, force: true })
 })

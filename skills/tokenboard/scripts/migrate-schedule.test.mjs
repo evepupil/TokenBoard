@@ -189,3 +189,65 @@ test('running the migration twice is a no-op the second time', (t) => {
   assert.equal(second.status, 'already-migrated')
   assert.equal(readFileSync(entry.path, 'utf8'), afterFirst)
 })
+
+test('reload:false rewrites the entry without touching the scheduler', (t) => {
+  const { homeDir, configDir, entry } = setup(t, 'darwin')
+  const plist = buildMacLaunchAgentPlist({
+    nodePath: '/usr/bin/node',
+    scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
+    packageManager: 'pnpm',
+    pathEnv: '/usr/bin:/bin',
+    homeDir,
+    configDir,
+    logDir: join(configDir, 'logs'),
+    scheduleTimes: ['09:00']
+  })
+  writeFileSync(entry.path, plist)
+  const result = migrateInstalledSchedule({
+    configDir,
+    skillDir,
+    launcherPath,
+    platform: 'darwin',
+    homeDir,
+    reload: false,
+    spawn: () => {
+      throw new Error('reload:false must not spawn the scheduler')
+    }
+  })
+  assert.equal(result.status, 'migrated')
+  assert.match(readFileSync(entry.path, 'utf8'), /tokenboard-launcher\.mjs/)
+})
+
+test('a scheduled run migrates without booting out the launchd job it runs inside', (t) => {
+  const { homeDir, configDir, entry } = setup(t, 'darwin')
+  const plist = buildMacLaunchAgentPlist({
+    nodePath: '/usr/bin/node',
+    scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
+    packageManager: 'pnpm',
+    pathEnv: '/usr/bin:/bin',
+    homeDir,
+    configDir,
+    logDir: join(configDir, 'logs'),
+    scheduleTimes: ['09:00']
+  })
+  writeFileSync(entry.path, plist)
+  const logs = []
+  // The automatic upgrade runs as a child of this very job: `launchctl bootout`
+  // would SIGTERM the process before the bootstrap line could run. The migration
+  // must rewrite the plist and leave the loaded job alone.
+  const result = migrateInstalledSchedule({
+    configDir,
+    skillDir,
+    launcherPath,
+    platform: 'darwin',
+    homeDir,
+    env: { XPC_SERVICE_NAME: 'com.tokenboard.daily-sync' },
+    spawn: () => {
+      throw new Error('must not bootout the job the migration runs inside')
+    },
+    log: (line) => logs.push(line)
+  })
+  assert.equal(result.status, 'migrated')
+  assert.match(readFileSync(entry.path, 'utf8'), /tokenboard-launcher\.mjs/)
+  assert.match(logs.join('\n'), /next login/)
+})

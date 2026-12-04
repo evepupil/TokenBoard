@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -65,6 +66,7 @@ function makeRuntime({ alive = true } = {}) {
         renames.push([from, to])
         renameSync(from, to)
       },
+      link: (from, to) => linkSync(from, to),
       unlink: (p) => rmSync(p, { force: true }),
       rm: (p) => rmSync(p, { recursive: true, force: true })
     },
@@ -75,6 +77,12 @@ function makeRuntime({ alive = true } = {}) {
     onError: (line) => errors.push(line)
   }
   return { runtime, spawns, renames, errors }
+}
+
+// The swap lock's take-over and release also route through fs.rename; these
+// assertions are about directory moves only.
+function dirRenames(renames) {
+  return renames.filter(([from]) => !String(from).includes('skill-swap.lock'))
 }
 
 function newSetup(t) {
@@ -124,7 +132,7 @@ test('a healthy skill directory spawns the requested script and inherits its exi
   // resolved value so a migrated entry cannot fork a second state directory.
   assert.equal(spawns[0].options.env.TOKENBOARD_STATE_DIR, configDir)
   assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
-  assert.deepEqual(renames, [], 'a healthy install is never touched')
+  assert.deepEqual(dirRenames(renames), [], 'a healthy install is never touched')
 })
 
 test('the child exit code is returned untouched', (t) => {
@@ -178,7 +186,7 @@ test('a leftover staging without the completion marker is never promoted', (t) =
   assert.equal(code, 75, 'an unmarked staging is not trustworthy, so nothing is recoverable')
   assert.ok(existsSync(staging), 'an unmarked staging directory must be left alone')
   assert.equal(spawns.length, 0)
-  assert.deepEqual(renames, [])
+  assert.deepEqual(dirRenames(renames), [])
 })
 
 test('a completed staging is promoted when no backup exists', (t) => {
@@ -231,7 +239,7 @@ test('a busy swap lock makes the launcher back off transiently without touching 
   assert.ok(existsSync(backup), 'a contended swap must not be half-recovered')
   assert.ok(!existsSync(skillDir))
   assert.equal(spawns.length, 0)
-  assert.deepEqual(renames, [])
+  assert.deepEqual(dirRenames(renames), [])
 })
 
 test('recovery re-checks health inside the lock and skips work a competitor finished', (t) => {
@@ -252,7 +260,7 @@ test('recovery re-checks health inside the lock and skips work a competitor fini
   })
   assert.equal(code, 0)
   assert.equal(spawns.length, 1)
-  assert.deepEqual(renames, [], 'the in-lock re-check must prevent a second recovery rename')
+  assert.deepEqual(dirRenames(renames), [], 'the in-lock re-check must prevent a second recovery rename')
 })
 
 test('the swap lock is held during recovery and released before the spawn', (t) => {
@@ -288,7 +296,7 @@ test('a legacy install without the completion marker counts as healthy', (t) => 
   })
   assert.equal(code, 0)
   assert.equal(spawns.length, 1)
-  assert.deepEqual(renames, [], 'a legacy-but-present install must not be recovered')
+  assert.deepEqual(dirRenames(renames), [], 'a legacy-but-present install must not be recovered')
 })
 
 test('ensureLauncher writes the launcher and a byte-identical vendored lock module', (t) => {

@@ -81,6 +81,18 @@ function escapeWindowsCmd(value) {
 function reloadScheduler({ kind, plistPath, spawn, log, env }) {
   try {
     if (kind === 'launchd') {
+      // A scheduled upgrade runs inside the very LaunchAgent this reload would
+      // boot out: `bootout` SIGTERMs every process of the job — this one
+      // included — before the bootstrap line can run, leaving the schedule
+      // unloaded until the next login. The rewritten plist is correct on disk
+      // and launchd reads it at login anyway, while the still-loaded legacy
+      // entry keeps working until then. The probe is the same job-label check
+      // logs.mjs uses to recognise a scheduled run.
+      const jobLabel = env && typeof env.XPC_SERVICE_NAME === 'string' ? env.XPC_SERVICE_NAME : ''
+      if (jobLabel.startsWith('com.tokenboard.')) {
+        log('TokenBoard schedule migrated; the running job keeps its loaded entry until the next login or setup reload')
+        return
+      }
       const uid = process.getuid?.() ?? 0
       const domain = `gui/${uid}`
       spawn('launchctl', ['bootout', domain, plistPath], { stdio: 'ignore', env })

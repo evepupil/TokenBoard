@@ -24,10 +24,25 @@
 // child against its own parent.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
-import { acquireSkillSwapLock, releaseSkillSwapLock, skillSwapLockPath } from './skill-swap-lock.mjs'
+import {
+  acquireSkillSwapLock,
+  holdsSkillSwapLock,
+  releaseSkillSwapLock,
+  skillSwapLockPath
+} from './skill-swap-lock.mjs'
 
 export const launcherTransientExitCode = 75
 export const skillCompleteMarkerName = '.tokenboard-skill-complete'
@@ -130,6 +145,8 @@ function lockRuntimeFor(runtime) {
     isProcessAlive: runtime.isProcessAlive,
     readFile: runtime.fs.readFile,
     writeFile: runtime.fs.writeFile,
+    rename: runtime.fs.rename,
+    link: runtime.fs.link,
     unlink: runtime.fs.unlink,
     budgetMs: swapLockBudgetMs
   }
@@ -192,10 +209,20 @@ export function runLauncherCli({ argv = [], env = {}, runtime = defaultLauncherR
   let recoveryError = null
   if (!isSkillHealthy({ skillDir, scriptRelative, fs: runtime.fs })) {
     const lockPath = skillSwapLockPath(configDir)
-    const owner = acquireSkillSwapLock(lockPath, lockRuntimeFor(runtime))
+    const lockRuntime = lockRuntimeFor(runtime)
+    const owner = acquireSkillSwapLock(lockPath, lockRuntime)
     if (!owner) {
       runtime.onError(
         `skill swap lock at ${lockPath} is busy; skill directory ${skillDir} is not usable yet — retrying on the next scheduled run`
+      )
+      return launcherTransientExitCode
+    }
+    // A racing take-over can steal the record between the write and this point;
+    // recovering on it would race the upgrade that now holds the lock.
+    if (!holdsSkillSwapLock(lockPath, lockRuntime, owner)) {
+      releaseSkillSwapLock(lockPath, lockRuntime, owner)
+      runtime.onError(
+        `lost the skill swap lock at ${lockPath}; skill directory ${skillDir} is not usable yet — retrying on the next scheduled run`
       )
       return launcherTransientExitCode
     }
@@ -206,7 +233,7 @@ export function runLauncherCli({ argv = [], env = {}, runtime = defaultLauncherR
         recoveryError = recoverSkillDir({ skillDir, scriptRelative, runtime })
       }
     } finally {
-      releaseSkillSwapLock(lockPath, lockRuntimeFor(runtime), owner)
+      releaseSkillSwapLock(lockPath, lockRuntime, owner)
     }
     if (recoveryError) {
       runtime.onError(`cannot run ${scriptRelative}: ${recoveryError}`)
@@ -248,6 +275,7 @@ export function defaultLauncherRuntime(env = process.env) {
       writeFile: (p, data, options) => writeFileSync(p, data, options),
       mkdir: (p, options) => mkdirSync(p, options),
       rename: (from, to) => renameSync(from, to),
+      link: (from, to) => linkSync(from, to),
       unlink: (p) => rmSync(p, { force: true }),
       rm: (p) => rmSync(p, { recursive: true, force: true })
     },

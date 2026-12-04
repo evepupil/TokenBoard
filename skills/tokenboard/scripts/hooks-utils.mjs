@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
 
 export const notifyHandlerMarker = 'TOKENBOARD_NOTIFY_HANDLER'
 export { antigravitySource, claudeSource, codexSource, readSources, readUninstallSources } from './hook-sources.mjs'
@@ -9,19 +9,11 @@ export function removeNotifyHandler({ paths, fs }) {
   if (text === null) return false
   const removed = isTokenBoardNotifyHandler(text)
   if (removed) fs.unlink(paths.notifyPath)
-  // The launcher and its vendored modules only exist to host the handlers; once
-  // the handlers are gone the directory is dead weight. Ignore missing files so a
-  // pre-migration uninstall (no launcher installed) is a no-op.
-  for (const name of ['tokenboard-launcher.mjs', 'launcher-runtime.mjs', 'skill-swap-lock.mjs']) {
-    const file = join(dirname(paths.notifyPath), name)
-    // Best-effort: a missing file (pre-migration install) or a Windows-locked one
-    // must not fail an uninstall that already cleared the handlers and hook config.
-    try {
-      if (fs.exists ? fs.exists(file) : existsSync(file)) fs.unlink(file)
-    } catch {
-      // ignored on purpose
-    }
-  }
+  // The launcher and its vendored modules are deliberately left in place: an
+  // installed schedule may still invoke them (`uninstall --remove-hook` keeps
+  // the schedule), and deleting the launcher would leave every scheduled tick
+  // failing with a missing module. They are inert without a caller, and a full
+  // uninstall removes the config directory that holds them.
   return removed
 }
 
