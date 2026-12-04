@@ -17,9 +17,11 @@ import { describe, expect, test, vi } from 'vitest'
 
 // Every test here spawns Node to run the deploy/config scripts. The default
 // 5s budget is a flake source on a loaded machine (cold V8 start plus the
-// script's own module graph); the tests that already pass an explicit 15s
-// value keep it.
-vi.setConfig({ testTimeout: 15_000 })
+// script's own module graph), and even 15s was hit once when the whole
+// workspace suite saturated the CPU. 60s leaves headroom for the slowest
+// serial-spawn cases; the five explicit 15s values below are raised to match,
+// while the six 30s in-process sqlite cases keep their budget.
+vi.setConfig({ testTimeout: 60_000 })
 import { runSqliteScript } from './app/test/sqlite-script'
 
 const packageDir = dirname(fileURLToPath(import.meta.url))
@@ -863,7 +865,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15000)
+  }, 60_000)
 
   test('production config checker rejects unreplaced resource control placeholders', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-retention-placeholder-config-'))
@@ -990,7 +992,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15000)
+  }, 60_000)
 
   test('production config checker rejects secrets placed in vars', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-inline-secret-config-'))
@@ -1103,7 +1105,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  }, 60_000)
 
   // pnpm's standalone install sets `npm_execpath` to an executable binary, not a JS file.
   // Wrapping that in `node` dies on its first byte, which is what a real deploy hit. The
@@ -1156,7 +1158,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  }, 60_000)
 
   test('production config checker resolves its default config next to the script, not the cwd', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-empty-config-'))
@@ -1414,7 +1416,7 @@ describe('Wrangler deploy config', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
-  }, 15_000)
+  }, 60_000)
 
   test('production config checker rejects configured route values that are not bare hosts', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-bad-route-config-'))
