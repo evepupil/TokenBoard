@@ -11,12 +11,39 @@ import type { CollectorConfig } from './config'
 
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>
 
-const snapshotBatchSize = 30
+// 200 snapshots per request (batch C3). The server accepts up to 500 and re-chunks
+// internally at 30 records per D1 transaction (plus one derived-aggregate transaction
+// per chunk), so the request size changes only the number of round trips: 200-row
+// batches were measured on the private Worker (all-changed 1.7 s, all-identical 1.1 s,
+// 100-mixed 2.1 s wall, far below the 30 s request timeout).
+// Row isolation absorbs a full batch's worth of named rejects: the server names up
+// to 32 rows per 400 (maxIngestErrorDetails) and the round budget below covers
+// ceil(200/32) rounds, so a pathological source blocks its own rows instead of
+// throwing mid-loop — a throw aborts every later batch in the run (other sources'
+// data) and feeds the 24h upload pause.
+export const snapshotBatchSize = 200
+// The server names at most this many rows per 400 response
+// (apps/web/app/features/ingest/error-details.ts `maxIngestErrorDetails`).
+// Keep in step with that constant: the round budget below is derived from it, and both
+// are pinned by literal on the server side too, so a change anywhich way fails a test.
+export const maxServerNamedRejects = 32
+// Rounds needed to drain one full batch of server-named rows. Beyond this the server is
+// misbehaving and the batch fails loudly (rows stay pending either way).
+export const maxIsolationRounds = Math.ceil(snapshotBatchSize / maxServerNamedRejects)
 const transientFetchAttempts = 3
 const defaultRetryDelayMs = 250
 const maxRetryDelayMs = 5_000
 const defaultRequestTimeoutMs = 30_000
 const maxRequestTimeoutMs = 120_000
+// The server's `Retry-After` is honoured in-process only up to maxRetryDelayMs; the rest
+// travels on the thrown error (see uploadRetryAfterSymbol) so the scheduled runner can
+// wait it out across runs. A rate-limited response with no header still names a rate
+// window, so it defaults to one minute instead of none.
+const defaultRateLimitDeferralMs = 60_000
+// Sanity cap on the carried floor. The value rides in a state file and the scheduler
+// honours it up to a few minutes; anything past a day is a broken server clock, not an
+// instruction, and must not keep the retry chain deferring forever.
+export const maxDeferralRetryAfterMs = 24 * 60 * 60 * 1000
 const usageDatePattern = /^\d{4}-\d{2}-\d{2}$/
 const snapshotHashPattern = /^[a-f0-9]{64}$/
 const positiveIntegerPattern = /^[1-9]\d*$/
@@ -72,11 +99,61 @@ export function readUploadBlocked(value: unknown): BlockedUploadSnapshot[] | und
   return Array.isArray(blocked) ? blocked : undefined
 }
 
+// The rows the server reported but did not write, with the reason. `stale` means the
+// server holds a *newer* measurement for the key (usually this machine's clock went
+// backwards) and `unknown` means no explanation at all — an unrecognized future status is
+// kept here too, because acknowledging a row the server did not write would discard its
+// measurement for good. Like blocked rows they stay pending in the cursor for a later run.
+export const uploadWithheldSymbol = Symbol('tokenboard.uploadWithheld')
+
+export type WithheldUploadSnapshot = { snapshot: UsageSnapshot; status: string }
+
+export function readUploadWithheld(value: unknown): WithheldUploadSnapshot[] | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const withheld = (value as { [uploadWithheldSymbol]?: WithheldUploadSnapshot[] })[uploadWithheldSymbol]
+  return Array.isArray(withheld) ? withheld : undefined
+}
+
+// The server's own floor between attempts, carried on the thrown error when a run ends on
+// a retryable response — or on a transport error that ended a run which saw one earlier.
+// The in-process retry cap (5s) is far below the rate-limit windows the server advertises,
+// so without this the scheduled runner would keep re-collecting on its own 60s cadence
+// regardless of what the server asked for.
+export const uploadRetryAfterSymbol = Symbol('tokenboard.uploadRetryAfter')
+
+export function attachUploadRetryAfter<T extends Error>(error: T, retryAfterMs: number | undefined): T {
+  // A zero floor means "retry now" and has nothing to defer; the Go client reads it the
+  // same way, so neither side records a useless immediate-expiry entry.
+  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return error
+  // The terminal-error path attaches to an error this module did not construct, so the
+  // property write must never be able to replace that error: a frozen object or a second
+  // attach leaves it unmarked, which only loses the deferral hint, not the failure.
+  if (Object.prototype.hasOwnProperty.call(error, uploadRetryAfterSymbol)) return error
+  try {
+    Object.defineProperty(error, uploadRetryAfterSymbol, {
+      configurable: false,
+      enumerable: false,
+      value: retryAfterMs,
+      writable: false
+    })
+  } catch {
+    // Keep the original error as thrown.
+  }
+  return error
+}
+
+export function readUploadRetryAfter(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const value = (error as { [uploadRetryAfterSymbol]?: unknown })[uploadRetryAfterSymbol]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
 function withDelivered<T extends object>(
   payload: T,
   delivered: UsageSnapshot[],
   rejected: RejectedUploadSnapshot[],
-  blocked: BlockedUploadSnapshot[]
+  blocked: BlockedUploadSnapshot[],
+  withheld: WithheldUploadSnapshot[]
 ): T {
   Object.defineProperty(payload, uploadDeliveredSymbol, {
     configurable: false,
@@ -96,6 +173,12 @@ function withDelivered<T extends object>(
     value: blocked,
     writable: false
   })
+  Object.defineProperty(payload, uploadWithheldSymbol, {
+    configurable: false,
+    enumerable: false,
+    value: withheld,
+    writable: false
+  })
   return payload
 }
 
@@ -103,7 +186,7 @@ export async function uploadSnapshots(
   config: CollectorConfig,
   snapshots: UsageSnapshot[],
   fetcher: Fetcher = fetch,
-  options: { now?: Date; stderr?: (line: string) => void } = {}
+  options: { now?: Date; stderr?: (line: string) => void; skipSnapshotCheck?: boolean } = {}
 ): Promise<unknown> {
   // The server rejects a whole batch when any snapshot's usageDate falls outside
   // [minUploadIsoDate, today + 1], and the client cannot retry its way out of that: the
@@ -138,24 +221,32 @@ export async function uploadSnapshots(
     // at all, so the server's `upserted:0` keeps answering the same way for a genuinely
     // empty run. A run whose only snapshots were rejected sends no batch: posting an
     // empty one would claim a delivery that did not happen.
-    const upserted = snapshots.length === 0 ? await uploadSnapshotBatch(config, [], fetcher) : 0
-    return withDelivered(withRejectionCount({ upserted, skipped: 0 }, rejected.length), [], rejected, [])
+    const upserted = snapshots.length === 0 ? (await uploadSnapshotBatch(config, [], fetcher)).upserted : 0
+    return withDelivered(withRejectionCount({ upserted, skipped: 0 }, rejected.length), [], rejected, [], [])
   }
 
   let upserted = 0
   let skipped = 0
   let uploaded = false
   const blocked: BlockedUploadSnapshot[] = []
+  const withheld: WithheldUploadSnapshot[] = []
 
   for (const batch of chunkSnapshots(uploadable, snapshotBatchSize)) {
-    const checked = await filterChangedWithIsolation(config, batch, fetcher)
+    // `/check` is a pre-filter, not part of the delivery contract. Skipping it posts every
+    // row and lets the ingest response say what was already there: the same rows land as
+    // `same` outcomes, no writes happen for them, and one round trip per batch disappears.
+    const checked = options.skipSnapshotCheck
+      ? { snapshots: batch, skipped: 0 }
+      : await filterChangedWithIsolation(config, batch, fetcher)
     skipped += checked.skipped
 
     if (checked.snapshots.length === 0) {
       continue
     }
 
-    upserted += await uploadBatchWithIsolation(config, checked.snapshots, fetcher, blocked)
+    const accepted = await uploadBatchWithIsolation(config, checked.snapshots, fetcher, blocked, withheld)
+    upserted += accepted.upserted
+    skipped += accepted.same
     uploaded = true
   }
 
@@ -163,14 +254,21 @@ export async function uploadSnapshots(
   // when nothing needed uploading, which covers both "every snapshot was already there"
   // and the genuinely-empty run handled above.
   if (!uploaded) {
-    upserted += await uploadSnapshotBatch(config, [], fetcher)
+    upserted += (await uploadSnapshotBatch(config, [], fetcher)).upserted
   }
 
-  // A blocked row never reached the server: it must not be acknowledged. Everything
-  // else in `uploadable` did (posted, or already present server-side).
-  const blockedRows = new Set(blocked.map((entry) => entry.snapshot))
-  const delivered = uploadable.filter((snapshot) => !blockedRows.has(snapshot))
-  return withDelivered(withRejectionCount({ upserted, skipped }, rejected.length), delivered, rejected, blocked)
+  // A blocked row never reached the server, and a withheld row reached it but was not
+  // written without being already-present: neither may be acknowledged. Everything else in
+  // `uploadable` did land (posted, or `same`/`protected` on the server).
+  const notDelivered = new Set([...blocked.map((entry) => entry.snapshot), ...withheld.map((entry) => entry.snapshot)])
+  const delivered = uploadable.filter((snapshot) => !notDelivered.has(snapshot))
+  return withDelivered(
+    withRejectionCount({ upserted, skipped }, rejected.length),
+    delivered,
+    rejected,
+    blocked,
+    withheld
+  )
 }
 
 // The server can only reject a key it can name. A rejected key is dropped and the
@@ -229,18 +327,24 @@ async function filterChangedWithIsolation(
 
 // Posts one batch; when the server names rejected rows, removes exactly those and
 // re-sends the rest, at most `maxIsolationRounds` times. Rows the server named land in
-// `blockedAcc`; any other error (no usable details, a non-validation failure, rounds
+// `blockedAcc`; rows it did not write but did not reject (`stale`/`unknown` outcomes) land
+// in `withheldAcc`; any other error (no usable details, a non-validation failure, rounds
 // exhausted) fails the upload as it would have before.
 async function uploadBatchWithIsolation(
   config: CollectorConfig,
   snapshots: UsageSnapshot[],
   fetcher: Fetcher,
-  blockedAcc: BlockedUploadSnapshot[]
-): Promise<number> {
+  blockedAcc: BlockedUploadSnapshot[],
+  withheldAcc: WithheldUploadSnapshot[]
+): Promise<{ upserted: number; same: number }> {
   let send = snapshots
   for (let round = 0; ; round += 1) {
     try {
-      return await uploadSnapshotBatch(config, send, fetcher)
+      const accepted = await uploadSnapshotBatch(config, send, fetcher)
+      // Outcome indexes referred to the array this round posted (`send`, after any blocked
+      // removals); uploadSnapshotBatch already re-keyed them to snapshot objects.
+      withheldAcc.push(...accepted.withheld)
+      return { upserted: accepted.upserted, same: accepted.same }
     } catch (error) {
       if (!(error instanceof ValidationRejection) || error.snapshots.length === 0 || round >= maxIsolationRounds) {
         throw error
@@ -254,12 +358,11 @@ async function uploadBatchWithIsolation(
       }
       if (removed.size === 0) throw error
       send = send.filter((_, index) => !removed.has(index))
-      if (send.length === 0) return 0
+      if (send.length === 0) return { upserted: 0, same: 0 }
     }
   }
 }
 
-const maxIsolationRounds = 2
 const maxValidationBodyBytes = 64 * 1024
 
 type ValidationIssue = { index: number; code: string }
@@ -397,7 +500,7 @@ async function fetchExistingSnapshotHashes(config: CollectorConfig, keys: UsageS
     return { existing: [] }
   }
 
-  const { response, value } = await fetchWithRetries(
+  const { response, value, retryAfterMs } = await fetchWithRetries(
     fetcher,
     `${config.endpoint}/check`,
     {
@@ -423,7 +526,7 @@ async function fetchExistingSnapshotHashes(config: CollectorConfig, keys: UsageS
   }
 
   if (!response.ok) {
-    throw new Error(`Snapshot check failed with status ${response.status}`)
+    throw attachUploadRetryAfter(new Error(`Snapshot check failed with status ${response.status}`), retryAfterMs)
   }
 
   return value as { existing: ExistingSnapshotHash[] }
@@ -434,7 +537,7 @@ function isUnsupportedSnapshotCheckResponse(response: Response) {
 }
 
 async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnapshot[], fetcher: Fetcher) {
-  const { response, value } = await fetchWithRetries(
+  const { response, value, retryAfterMs } = await fetchWithRetries(
     fetcher,
     config.endpoint,
     {
@@ -456,10 +559,77 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
   )
 
   if (!response.ok) {
-    throw new Error(`Upload failed with status ${response.status}`)
+    throw attachUploadRetryAfter(new Error(`Upload failed with status ${response.status}`), retryAfterMs)
   }
 
-  return value as number
+  const parsed = value as ParsedUploadResponse
+  if (parsed.outcomes === undefined) {
+    // A server writes at most one row per posted one, so a count above the batch is a
+    // response the server cannot have produced — and an old-server reply must still
+    // leave every row acknowledged only if the count is plausible.
+    if (parsed.upserted > snapshots.length) throw new Error('Upload returned invalid response')
+    // A server that omits `outcomes` still has to make its counts agree with the batch
+    // (the Go client enforces the same rule); only an absent `counts` is skipped over.
+    // Without outcomes no row can be named, so a tally of stale/unknown rows cannot be
+    // withheld precisely — acknowledging them would discard those measurements, and the
+    // only fail-closed answer is to refuse the response and retry the batch.
+    if (parsed.counts !== undefined) {
+      const counts = parsed.counts
+      if (
+        counts.received !== snapshots.length ||
+        counts.written !== parsed.upserted ||
+        counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received ||
+        counts.stale > 0 ||
+        counts.unknown > 0
+      ) {
+        throw new Error('Upload returned invalid response')
+      }
+      return { upserted: parsed.upserted, withheld: [], same: counts.same }
+    }
+    return { upserted: parsed.upserted, withheld: [], same: 0 }
+  }
+  // The outcomes array names every row this batch did not write, so — against a server
+  // that emits it — every posted row is accounted for exactly once. Enforcing that
+  // closes the one path where a contradictory response could ack a row nobody vouched
+  // for: an in-range outcome for one row plus a bogus index for another.
+  if (parsed.upserted + parsed.outcomes.length !== snapshots.length) {
+    throw new Error('Upload returned invalid response')
+  }
+  const seen = new Set<number>()
+  const withheld: WithheldUploadSnapshot[] = []
+  for (const entry of parsed.outcomes) {
+    const snapshot = snapshots[entry.index]
+    if (snapshot === undefined || seen.has(entry.index)) throw new Error('Upload returned invalid response')
+    seen.add(entry.index)
+    if (deliveredOutcomeStatuses.has(entry.status)) continue
+    withheld.push({ snapshot, status: entry.status })
+  }
+  // `counts`, when present, must describe the batch this call posted and agree with the
+  // row-level outcomes — a tally that is self-consistent but names other statuses than
+  // the outcomes would let one row count both as withheld and as skipped.
+  let same = 0
+  if (parsed.counts !== undefined) {
+    const counts = parsed.counts
+    if (
+      counts.received !== snapshots.length ||
+      counts.written !== parsed.upserted ||
+      counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received
+    ) {
+      throw new Error('Upload returned invalid response')
+    }
+    const tallies = { same: 0, protected: 0, stale: 0, unknown: 0 }
+    for (const entry of parsed.outcomes) tallies[entry.status as keyof typeof tallies] += 1
+    if (
+      counts.same !== tallies.same ||
+      counts.protected !== tallies.protected ||
+      counts.stale !== tallies.stale ||
+      counts.unknown !== tallies.unknown
+    ) {
+      throw new Error('Upload returned invalid response')
+    }
+    same = counts.same
+  }
+  return { upserted: parsed.upserted, withheld, same }
 }
 
 function chunkSnapshots(snapshots: UsageSnapshot[], size: number) {
@@ -477,6 +647,7 @@ async function fetchWithRetries<T>(
   parseResponse: (response: Response) => Promise<T>
 ) {
   let lastError: unknown
+  let retryAfterFloorMs: number | undefined
   for (let attempt = 0; attempt < transientFetchAttempts; attempt += 1) {
     try {
       const result = await runWithinRequestDeadline(fetcher, url, init, async (response) => {
@@ -494,8 +665,14 @@ async function fetchWithRetries<T>(
           throw new ResponseParsingError(error)
         }
       })
+      if (!result.parsed) {
+        // Across attempts the strictest report wins (the maximum): the server's recovery
+        // instant can move forward but must not be pulled back by a smaller header.
+        const floor = readRetryAfterFloorMs(result.response)
+        if (floor !== undefined) retryAfterFloorMs = Math.max(floor, retryAfterFloorMs ?? 0)
+      }
       if (result.parsed || attempt === transientFetchAttempts - 1) {
-        return result
+        return { ...result, retryAfterMs: result.parsed ? undefined : retryAfterFloorMs }
       }
       await wait(readRetryDelayMs(result.response, attempt))
     } catch (error) {
@@ -506,6 +683,11 @@ async function fetchWithRetries<T>(
       }
     }
   }
+  // A run that ended on a transport error still learned a floor from an earlier
+  // rate-limited attempt; dropping it would let the scheduled chain retry before the
+  // server asked. The message and type stay the transport error's — only the symbol is
+  // added, so transient classification is unchanged.
+  if (lastError instanceof Error) attachUploadRetryAfter(lastError, retryAfterFloorMs)
   throw lastError
 }
 
@@ -599,11 +781,67 @@ function isExistingSnapshotHash(value: unknown): value is ExistingSnapshotHash {
   )
 }
 
-function parseUploadResponse(value: unknown) {
+export type UploadCounts = {
+  received: number
+  written: number
+  same: number
+  protected: number
+  stale: number
+  unknown: number
+}
+
+type ParsedUploadResponse = {
+  upserted: number
+  // Every row the server reported as not written, addressed by its index in the posted
+  // array — or undefined from an old server that does not emit `outcomes` at all.
+  outcomes: Array<{ index: number; status: string }> | undefined
+  // Per-status tallies (never `skipped`: that word is the client-side /check pre-filter).
+  // Undefined from a server that predates them.
+  counts: UploadCounts | undefined
+}
+
+// The outcomes that mean "the server already holds this measurement": `same` — the row's
+// hash matches the stored one; `protected` — the stored row is a superset (Codex guard).
+// Everything else — stale, unknown, a status a newer server adds — keeps the row pending.
+const deliveredOutcomeStatuses = new Set(['same', 'protected'])
+
+function parseUploadResponse(value: unknown): ParsedUploadResponse {
   if (!isRecord(value) || !isNonNegativeInteger(value.upserted)) {
     throw new Error('Upload returned invalid response')
   }
-  return value.upserted
+  const counts = parseUploadCounts(value.counts)
+  // Old servers omit `outcomes` entirely; that is not a contract breakage. Our field
+  // shape checks happen here; the index checks need the posted array and live in
+  // uploadSnapshotBatch.
+  if (value.outcomes === undefined) return { upserted: value.upserted, outcomes: undefined, counts }
+  if (!Array.isArray(value.outcomes)) throw new Error('Upload returned invalid response')
+  const outcomes: Array<{ index: number; status: string }> = []
+  for (const outcome of value.outcomes) {
+    if (
+      !isRecord(outcome) ||
+      !isNonNegativeInteger(outcome.index) ||
+      typeof outcome.status !== 'string' ||
+      outcome.status === ''
+    ) {
+      throw new Error('Upload returned invalid response')
+    }
+    outcomes.push({ index: outcome.index, status: outcome.status })
+  }
+  return { upserted: value.upserted, outcomes, counts }
+}
+
+// `counts` is optional: absent from old servers, and its agreement with the posted batch
+// is checked in uploadSnapshotBatch, where the array is known.
+function parseUploadCounts(value: unknown): UploadCounts | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new Error('Upload returned invalid response')
+  const fields = ['received', 'written', 'same', 'protected', 'stale', 'unknown'] as const
+  const counts = {} as UploadCounts
+  for (const field of fields) {
+    if (!isNonNegativeInteger(value[field])) throw new Error('Upload returned invalid response')
+    counts[field] = value[field]
+  }
+  return counts
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -657,6 +895,27 @@ function readRetryAfterMs(response: Response | undefined) {
     return Math.min(maxRetryDelayMs, Math.max(0, dateMs - Date.now()))
   }
   return null
+}
+
+// The same header, uncapped (within the sanity cap): what the server asked for, not what
+// the in-process retry is willing to sleep.
+function readRetryAfterFloorMs(response: Response | undefined) {
+  const header = response?.headers?.get?.('retry-after')
+  if (header) {
+    const seconds = Number.parseFloat(header)
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(maxDeferralRetryAfterMs, seconds * 1000)
+    }
+    const dateMs = Date.parse(header)
+    if (!Number.isNaN(dateMs)) {
+      return Math.min(maxDeferralRetryAfterMs, Math.max(0, dateMs - Date.now()))
+    }
+  }
+  // A rate-limit response without the header still names a window: the server's own
+  // ingest limiter advertises one, so a bare 429 is the quota case the retry chain has
+  // to back off from, not retry at once.
+  if (response?.status === 429) return defaultRateLimitDeferralMs
+  return undefined
 }
 
 function readDefaultRetryDelayMs(attempt: number) {

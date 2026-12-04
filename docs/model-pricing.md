@@ -108,9 +108,16 @@ relies on the ETag to turn each revalidation into a `304`. Its Worker cache entr
 separately under `public, max-age=300` so an edge hit does not reach D1; `server.ts` splits the
 two the same way for the usage cards. A request answered from that Worker cache entry returns
 before the endpoint's 120/60s IP ceiling runs, so a cache hit is not charged against it; every
-miss — including a novel `cursor`, which cannot match an entry — is charged. The collector is
-unaffected either way: it reads
-`/api/v1/model-pricing`, which is not matched by the rule and keeps `max-age=60`.
+miss — including a novel `cursor`, which cannot match an entry — is charged, counted by a
+Workers Rate Limiting binding (`RATE_LIMIT_120`): the count is per Cloudflare location and
+approximate, which is what the ceiling is for — bounding the D1 reads one location can be
+driven to make. A refused request is HTTP 429 with `Retry-After: 60` (the binding reports no
+reset instant, so the whole window is advertised, matching the collector's bare-429
+assumption). Deployments without the binding keep the exact `api_rate_limits` D1 counter, and
+so do every 15-minute-window policy and the write-side ceilings (per-upload-token ingest and
+ingest check, the per-user notifications form) — those are abuse guards whose exact, global
+counts matter more than the D1 round trips they cost. The collector is unaffected either way:
+it reads `/api/v1/model-pricing`, which is not matched by the rule and keeps `max-age=60`.
 An invalid, expired, or filter-mismatched cursor or limit returns HTTP 400 with an explicit API
 error; discard that cursor and restart from the first page. Keep the same `provider`,
 `includeInactive`, and active generation (implicitly carried by the cursor) when following a
@@ -208,7 +215,20 @@ The catalogue cache is `TOKENBOARD_STATE_DIR/model-pricing-cache.json`, is writt
 has a 24-hour TTL. A regular or manual sync refreshes an expired cache with ETag support. Hook mode
 does not make network requests: it uses a fresh or stale last-successful cache, then the bundled
 static config. A failed refresh never blocks token collection. Diagnostics identify the selected
-source and refresh failure. A model with no TokenBoard override is not by itself a problem —
+source and refresh failure.
+
+The Go client records a failed refresh in `TOKENBOARD_STATE_DIR/model-pricing-refresh.json` and skips
+the next network attempt for ten minutes (`internal/pricing/RefreshFailureBackoff`): the cache file
+only records successes, so without the marker one failing endpoint is re-fetched by the second
+provider prepare in the same run (Claude Code and Codex are the only network-capable sources) and
+again by every later run that day. A successful refresh clears the marker; a malformed marker, one
+for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The file
+is Go-only state — the TypeScript collector keeps its behaviour, and both clients still share the
+cache file. The two clients therefore print a different number of "refresh failed" lines during an
+outage; the resolved catalogue is identical while the failure persists. The one visible
+divergence is a recovery inside the ten-minute backoff: the Go side keeps serving the cached
+catalogue for up to one more window where the TypeScript collector would already fetch. A model
+with no TokenBoard override is not by itself a problem —
 `ccusage` prices it from its own builtin catalogue — so the warning is emitted only for a model
 that came back with real usage and zero cost, which is what an unpriced model actually looks like.
 

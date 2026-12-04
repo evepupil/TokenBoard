@@ -14,6 +14,7 @@ import {
   writeSync
 } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { isMainModule } from './is-main.mjs'
 import {
@@ -45,6 +46,7 @@ import { runScheduledRetry, transientSyncExitCode } from './scheduled-retry.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
 import { writeScheduledSyncState } from './scheduled-sync-state.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
+import { ensureLauncher } from './launcher.mjs'
 
 const defaultSyncLockTimeoutMs = 60_000
 
@@ -89,12 +91,35 @@ if (isMain()) {
       process.exit(1)
     }
   }
+  // A scheduled tick that still uses the legacy entry migrates the schedule onto
+  // the launcher for the *next* tick. Failures here must never block this sync:
+  // the migration is a convenience, and this run already works.
+  if (process.argv.slice(2).includes('--scheduled')) {
+    try {
+      ensureLauncherForScheduledEntry()
+    } catch (error) {
+      try {
+        process.stderr.write(`TokenBoard launcher migration skipped: ${redactUrlCredentials(errorMessage(error))}\n`)
+      } catch {
+        // stderr closed; the sync below still matters more.
+      }
+    }
+  }
   runCli()
     .then((code) => process.exit(code))
     .catch((error) => {
       console.error(`TokenBoard sync failed: ${redactUrlCredentials(errorMessage(error))}`)
       process.exit(1)
     })
+}
+
+// Installs the launcher (idempotent) so the schedule's next regeneration and the
+// handlers point at it. Reads the config dir the same way the rest of sync does.
+function ensureLauncherForScheduledEntry() {
+  const homeDir = homedir()
+  const stateDir = configDirFromInvocation({ env: process.env }, homeDir)
+  const sourceDir = dirname(fileURLToPath(import.meta.url))
+  return ensureLauncher({ configDir: stateDir, sourceDir, platform: process.platform })
 }
 
 async function runCli() {
@@ -273,6 +298,13 @@ export async function runSyncInvocation({
     console.error('TokenBoard scheduled sync deferred because another scheduled retry is active.')
   } else if (result.exhausted) {
     console.error(`TokenBoard scheduled sync retry exhausted after ${result.attempts} attempts.`)
+  } else if (result.deferredByServer) {
+    // The collector recorded the server's own floor (Retry-After) on the failed upload and
+    // the chain will not hold the process for it: the next natural trigger retries, with
+    // the snapshots still queued in the cursor.
+    console.error(
+      `TokenBoard scheduled sync deferred: the server asked for uploads to resume no earlier than ${result.nextRetryAt ?? 'its next window'}.`
+    )
   }
   const exitCode = Number.isSafeInteger(result.exitCode) ? result.exitCode : 1
   // `skipped` means another scheduled retry already holds the lock: this run handed the
@@ -282,21 +314,28 @@ export async function runSyncInvocation({
   // above and the `deferred` row the retry loop itself had written. A skip has no exit
   // code to report, so none is recorded.
   const skipped = result.skipped === true
-  const status = skipped ? 'deferred' : result.exhausted || exitCode !== 0 ? 'failed' : 'success'
-  // 75 is an internal contract with the retry loop, not something the state file — which
-  // `status.mjs` prints verbatim — should carry: a reader has no way to know it means
-  // "the collector was busy". An exhausted budget is a recorded failure, with the cause
-  // kept in the error text so the distinction is not lost.
-  const recordedExitCode = result.exhausted ? 1 : exitCode
+  const deferredByServer = result.deferredByServer === true
+  const status = skipped || deferredByServer ? 'deferred' : result.exhausted || exitCode !== 0 ? 'failed' : 'success'
+  // A server-deferred run is like a skip: the chain handed the retry to the next natural
+  // trigger and nothing was uploaded, so it exits 0 — the OS scheduler must not record a
+  // failure the user cannot act on — while the state file still says `deferred`.
+  const recordedExitCode = result.exhausted ? 1 : deferredByServer ? 0 : exitCode
   const recordedError =
     result.error ??
     (result.exhausted && exitCode === transientSyncExitCode
       ? `sync exited with transient code ${transientSyncExitCode} through ${result.attempts} attempts; snapshots remain queued`
       : undefined)
   recordState(status, {
-    ...(skipped ? {} : { exitCode: recordedExitCode }),
-    ...(recordedError ? { error: recordedError } : {})
+    ...(skipped || deferredByServer ? {} : { exitCode: recordedExitCode }),
+    ...(recordedError ? { error: recordedError } : {}),
+    ...(deferredByServer && !recordedError && result.nextRetryAt
+      ? { error: `server asked for uploads to resume no earlier than ${result.nextRetryAt}` }
+      : {})
   })
+  // 75 is an internal contract with the retry loop, not something the state file — which
+  // `status.mjs` prints verbatim — should carry: a reader has no way to know it means
+  // "the collector was busy". An exhausted budget is a recorded failure, with the cause
+  // kept in the error text so the distinction is not lost.
   return recordedExitCode
 }
 
@@ -797,7 +836,7 @@ export function buildSyncInvocation({
   const repoDir = config.collectorDir || collectorDir()
   const clientType = resolveClientForSource({ flags, env, config, source })
   const packageManager = readPackageManager(flags, config)
-  const since = readSince({ flags, config, env })
+  const { since, auto: sinceAuto } = readSince({ flags, config, env })
   const delimiter = platform === 'win32' ? ';' : ':'
   // The coordinator-lock flag and token are this process's state, not the
   // collector's. The collector's own held-lock flag is the opposite: it must
@@ -838,6 +877,12 @@ export function buildSyncInvocation({
     ...(until !== undefined ? { TOKENBOARD_UNTIL: until } : {}),
     TOKENBOARD_SINCE: since,
     TOKENBOARD_DEFAULT_SINCE: since,
+    // Set only when `since` is this script's own rolling default: the collector
+    // may then widen it from the delivered watermark (up to thirty days). An
+    // explicit --since / TOKENBOARD_SINCE / config.since is honoured verbatim.
+    // The empty string actively clears an inherited value, so an AUTO exported
+    // by an outer call can never override an explicit window passed to this one.
+    TOKENBOARD_SINCE_AUTO: sinceAuto ? '1' : '',
     // The feed this client was installed from, recorded at install time. The
     // Go client's `self-update` reads both variables, so carrying them through
     // the shared env keeps an automatic update pointed at that feed instead of

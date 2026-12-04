@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -167,6 +168,150 @@ func TestUploadRetriesTransientStatusThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestRetryableFailureCarriesTheServerRetryAfterFloor(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 429 failure")
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != time.Second {
+		t.Fatalf("retry-after %v ok=%v, want 1s", retryAfter, ok)
+	}
+}
+
+func TestRateLimitWithoutHeaderDefaultsToOneMinute(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 429 failure")
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != time.Minute {
+		t.Fatalf("retry-after %v ok=%v, want 1m", retryAfter, ok)
+	}
+}
+
+func TestReadRetryAfterIgnoresNonRetryableFailures(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 401 failure")
+	}
+	if retryAfter, ok := ReadRetryAfter(err); ok {
+		t.Fatalf("non-retryable failure carried %v", retryAfter)
+	}
+}
+
+func TestRetryFloorKeepsTheStrictestAcrossAttempts(t *testing.T) {
+	headers := []string{"3", "2", "1"}
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		index := int(attempts.Add(1)) - 1
+		w.Header().Set("Retry-After", headers[min(index, len(headers)-1)])
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a 429 failure")
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != 3*time.Second {
+		t.Fatalf("retry-after %v ok=%v, want the strictest (3s) floor", retryAfter, ok)
+	}
+}
+
+func TestRetryFloorSurvivesATransportFailureThatEndsTheRun(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		// A dropped connection: the transport error that ends the run.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.RetryDelayMs = 1
+	_, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("want a transport failure")
+	}
+	// Match the status phrase, not a bare number: the httptest server listens on a
+	// random port, and "127.0.0.1:42931" contains "429" — a real flake seen in CI.
+	if strings.Contains(err.Error(), "failed with status 429") {
+		t.Fatalf("the terminal error must stay the transport error's: %v", err)
+	}
+	retryAfter, ok := ReadRetryAfter(err)
+	if !ok || retryAfter != time.Second {
+		t.Fatalf("retry-after %v ok=%v, want the earlier 1s floor", retryAfter, ok)
+	}
+}
+
+func TestRetryAfterFloorCapsAbsurdValuesAndReadsBothFormats(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	response := func(header string, status int) *http.Response {
+		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{header}}}
+	}
+	if got := retryAfterFloor(response("999999999", http.StatusServiceUnavailable), now); got != maxDeferralRetryAfter {
+		t.Errorf("absurd seconds %v, want the one-day cap", got)
+	}
+	if got := retryAfterFloor(response("120", http.StatusTooManyRequests), now); got != 120*time.Second {
+		t.Errorf("seconds %v, want 2m uncapped", got)
+	}
+	if got := retryAfterFloor(response("Sun, 29 Nov 2026 10:05:00 GMT", http.StatusServiceUnavailable), now); got != 5*time.Minute {
+		t.Errorf("http date %v, want 5m", got)
+	}
+	if got := retryAfterFloor(response("", http.StatusTooManyRequests), now); got != defaultRateLimitDeferral {
+		t.Errorf("bare 429 %v, want the one-minute default", got)
+	}
+	if got := retryAfterFloor(response("", http.StatusServiceUnavailable), now); got != 0 {
+		t.Errorf("bare 503 %v, want no floor", got)
+	}
+}
+
 func TestUploadFailsAfterExhaustingRetries(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/check") {
@@ -178,7 +323,7 @@ func TestUploadFailsAfterExhaustingRetries(t *testing.T) {
 	defer server.Close()
 
 	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
-	if err == nil || !strings.Contains(err.Error(), "502") {
+	if err == nil || !strings.Contains(err.Error(), "failed with status 502") {
 		t.Fatalf("want 502 failure, got %v", err)
 	}
 }
@@ -196,7 +341,7 @@ func TestUploadDoesNotRetryNonTransient4xx(t *testing.T) {
 	defer server.Close()
 
 	_, err := UploadSnapshots(t.Context(), testConfig(server.URL), []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
-	if err == nil || !strings.Contains(err.Error(), "401") {
+	if err == nil || !strings.Contains(err.Error(), "failed with status 401") {
 		t.Fatalf("want 401 failure, got %v", err)
 	}
 	if attempts.Load() != 1 {
@@ -220,10 +365,196 @@ func TestUploadRejectsMalformedResponses(t *testing.T) {
 	}
 }
 
-func TestUploadChunksAtThirty(t *testing.T) {
-	var batchSizes []int
+func TestUploadSkipSnapshotCheckPostsEveryRowAndCountsSame(t *testing.T) {
+	checkCalls := 0
+	ingestBodies := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/check") {
+			checkCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		ingestBodies++
+		var body struct {
+			Snapshots []contract.Snapshot `json:"snapshots"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		outcomes := make([]map[string]any, 0, len(body.Snapshots))
+		for index := range body.Snapshots {
+			outcomes = append(outcomes, map[string]any{"index": index, "status": "same"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": outcomes,
+			"counts": map[string]any{
+				"received": len(body.Snapshots), "written": 0, "same": len(body.Snapshots),
+				"protected": 0, "stale": 0, "unknown": 0,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{
+		baseSnapshot("gpt-5", 17), baseSnapshot("gpt-5.6-sol", 42),
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No /check at all; the ingest response's `same` count is what the skipped
+	// number reports, so sync output keeps its meaning without the pre-filter.
+	if checkCalls != 0 || ingestBodies != 1 {
+		t.Errorf("checkCalls=%d ingestBodies=%d, want 0 and 1", checkCalls, ingestBodies)
+	}
+	if result.Upserted != 0 || result.Skipped != 2 {
+		t.Errorf("result %+v, want upserted 0 skipped 2", result)
+	}
+}
+
+func TestUploadSkipSnapshotCheckWithholdsStaleRows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": []map[string]any{{"index": 0, "status": "stale"}},
+			"counts": map[string]any{
+				"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 1, "unknown": 0,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	snapshot := baseSnapshot("gpt-5", 17)
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{snapshot}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Withheld) != 1 || len(result.Delivered) != 0 {
+		t.Errorf("withheld=%d delivered=%d, want 1 and 0", len(result.Withheld), len(result.Delivered))
+	}
+}
+
+func TestUploadRejectsContradictoryCounts(t *testing.T) {
+	cases := []map[string]any{
+		// received disagrees with the one posted row
+		{"received": 2, "written": 0, "same": 2, "protected": 0, "stale": 0, "unknown": 0},
+		// written disagrees with `upserted` (0)
+		{"received": 1, "written": 1, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
+		// the tallies do not add up to received
+		{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
+	}
+	for _, counts := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upserted": 0,
+				"outcomes": []map[string]any{{"index": 0, "status": "same"}},
+				"counts":   counts,
+			})
+		}))
+		config := testConfig(server.URL)
+		config.SkipSnapshotCheck = true
+		_, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+		server.Close()
+		if err == nil {
+			t.Errorf("counts %v must be rejected", counts)
+		}
+	}
+}
+
+func TestUploadRejectsATallyThatDisagreesWithOutcomes(t *testing.T) {
+	// Self-consistent totals, but the row is reported stale while the counts call it
+	// same: accepting both would withhold the row and count it as skipped at once.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": []map[string]any{{"index": 0, "status": "stale"}},
+			"counts": map[string]any{
+				"received": 1, "written": 0, "same": 1, "protected": 0, "stale": 0, "unknown": 0,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	_, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err == nil {
+		t.Fatal("a tally disagreeing with the outcomes must be rejected")
+	}
+}
+
+func TestUploadCountsWithoutOutcomesAreFailClosedForUnwrittenRows(t *testing.T) {
+	// No outcomes means no row can be named. Written/same/protected rows are still
+	// deliverable, but acknowledging a stale/unknown tally would discard the
+	// measurement, so that response is refused and the batch stays pending.
+	cases := []struct {
+		name     string
+		counts   map[string]any
+		accepted bool
+	}{
+		{
+			name:     "same rows are delivered",
+			counts:   map[string]any{"received": 1, "written": 0, "same": 1, "protected": 0, "stale": 0, "unknown": 0},
+			accepted: true,
+		},
+		{
+			name:   "a stale tally is refused",
+			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 1, "unknown": 0},
+		},
+		{
+			name:   "an unknown tally is refused",
+			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 1},
+		},
+	}
+	for _, tc := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 0, "counts": tc.counts})
+		}))
+		config := testConfig(server.URL)
+		config.SkipSnapshotCheck = true
+		result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+		server.Close()
+		if tc.accepted {
+			if err != nil || result.Skipped != 1 {
+				t.Errorf("%s: result %+v err %v, want skipped 1", tc.name, result, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: response must be refused", tc.name)
+		}
+	}
+}
+
+func TestUploadSkipSnapshotCheckToleratesAServerWithoutCounts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Upserted != 1 || result.Skipped != 0 {
+		t.Errorf("result %+v, want upserted 1 skipped 0", result)
+	}
+}
+
+func TestUploadChunksAtTwoHundred(t *testing.T) {
+	var batchSizes []int
+	var checkSizes []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			var body struct {
+				Keys []map[string]string `json:"keys"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			checkSizes = append(checkSizes, len(body.Keys))
 			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
 			return
 		}
@@ -236,7 +567,7 @@ func TestUploadChunksAtThirty(t *testing.T) {
 	}))
 	defer server.Close()
 
-	snapshots := make([]contract.Snapshot, 65)
+	snapshots := make([]contract.Snapshot, 450)
 	for i := range snapshots {
 		snapshots[i] = baseSnapshot("model-"+string(rune('a'+i%26)), int64(10+i))
 	}
@@ -244,10 +575,10 @@ func TestUploadChunksAtThirty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Upserted != 65 {
+	if result.Upserted != 450 {
 		t.Errorf("upserted %d", result.Upserted)
 	}
-	want := []int{30, 30, 5}
+	want := []int{200, 200, 50}
 	if len(batchSizes) != len(want) {
 		t.Fatalf("batches %v, want %v", batchSizes, want)
 	}
@@ -255,6 +586,26 @@ func TestUploadChunksAtThirty(t *testing.T) {
 		if batchSizes[i] != want[i] {
 			t.Errorf("batch %d size %d, want %d", i, batchSizes[i], want[i])
 		}
+	}
+	// The check pre-pass must ride the same width; a drift there would silently
+	// revert the round-trip win without failing any ingest-size assertion.
+	if len(checkSizes) != len(want) {
+		t.Fatalf("check batches %v, want %v", checkSizes, want)
+	}
+	for i := range want {
+		if checkSizes[i] != want[i] {
+			t.Errorf("check %d size %d, want %d", i, checkSizes[i], want[i])
+		}
+	}
+}
+
+// The server rejects an array larger than 500 outright, and its array-level
+// detail carries no row index — every client parser would find zero nameable
+// rejects and the batch would fail forever. The width must stay under the cap.
+func TestSnapshotBatchSizeStaysUnderServerCap(t *testing.T) {
+	const serverMaxIngestSnapshotBatchSize = 500
+	if snapshotBatchSize > serverMaxIngestSnapshotBatchSize {
+		t.Fatalf("snapshotBatchSize %d exceeds server cap %d", snapshotBatchSize, serverMaxIngestSnapshotBatchSize)
 	}
 }
 
@@ -305,6 +656,27 @@ func TestBackoffSuccessClearsState(t *testing.T) {
 	}
 	if _, paused := IsPaused(dir, "codex", now); paused {
 		t.Error("cleared state must not pause")
+	}
+}
+
+// A clear that fails must be reported: the leftover count would pause the
+// source on its next non-transient failure even though this upload succeeded.
+// A read-only state directory is the portable way to make the removal fail;
+// Windows does not express permissions that way, so the test stays on POSIX.
+func TestRecordSuccessReportsAClearFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("read-only directory permissions are POSIX-specific")
+	}
+	dir := t.TempDir()
+	if _, err := RecordFailure(dir, "codex", os.ErrPermission, time.Now().UTC()); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := RecordSuccess(dir, "codex"); err == nil {
+		t.Fatal("expected the removal failure to be reported")
 	}
 }
 
@@ -666,7 +1038,7 @@ func TestUploadRefusesRedirectsRatherThanForwardingTheToken(t *testing.T) {
 	if err == nil {
 		t.Fatal("a redirect must be reported, not followed")
 	}
-	if !strings.Contains(err.Error(), "307") && !strings.Contains(err.Error(), "308") {
+	if !strings.Contains(err.Error(), "failed with status 307") && !strings.Contains(err.Error(), "failed with status 308") {
 		t.Fatalf("err = %v, want the redirect status named", err)
 	}
 	if leaked != "" {

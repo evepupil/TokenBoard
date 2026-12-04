@@ -728,6 +728,8 @@ describe('Wrangler deploy config', () => {
       expect(generated).toContain('"TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS": "90"')
       expect(generated).toContain('"TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE": "5"')
       expect(generated).toContain('"database_id": "11111111-1111-4111-8111-111111111111"')
+      expect(generated).toContain('"RATE_LIMIT_120"')
+      expect(generated).toContain('"RATE_LIMIT_300"')
       expect(generated).not.toContain('<your-tokenboard-domain>')
       expect(generated).not.toContain('<your-d1-database-id>')
       expect(generated).not.toContain('<tokenboard-daily-report-history-days>')
@@ -994,6 +996,39 @@ describe('Wrangler deploy config', () => {
     }
   }, 60_000)
 
+  // The self-heal limit has no placeholder in the example config, so it is injected the same
+  // way an operator would add it. The runtime (selfheal.ts) already throws on an out-of-range
+  // value, but only when the daily maintenance window first runs; a deploy-time rejection is
+  // what keeps a typo from shipping.
+  test('production config checker rejects an out-of-range self-heal limit', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-bad-selfheal-config-'))
+
+    try {
+      for (const value of ['0', '2001']) {
+        const outputFile = join(tempDir, `wrangler.production.selfheal-${value}.jsonc`)
+        const content = filledProductionExample().replace(
+          '"BETTER_AUTH_URL": "https://tokenboard.example.com",',
+          `"BETTER_AUTH_URL": "https://tokenboard.example.com",\n    "TOKENBOARD_USAGE_SELFHEAL_LIMIT": "${value}",`
+        )
+        writeFileSync(outputFile, content)
+
+        const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+          cwd: packageDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            TOKENBOARD_WRANGLER_CONFIG: outputFile
+          }
+        })
+
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toContain('vars.TOKENBOARD_USAGE_SELFHEAL_LIMIT must be an integer from 1 to 2000')
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
   test('production config checker rejects secrets placed in vars', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-inline-secret-config-'))
 
@@ -1231,6 +1266,108 @@ describe('Wrangler deploy config', () => {
     }
   })
 
+  test('production config checker rejects a production config without the rate limit bindings', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-no-ratelimits-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.no-ratelimits.jsonc')
+
+    try {
+      const content = filledProductionExample().replace(/\s+"ratelimits":\s*\[[\s\S]*?\],/, '')
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('missing the RATE_LIMIT_120 rate limit binding')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config checker rejects a drifted rate limit binding', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-drifted-ratelimit-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.drifted-ratelimit.jsonc')
+
+    try {
+      const content = filledProductionExample().replace(
+        '"name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 }',
+        '"name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 30, "period": 60 }'
+      )
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('RATE_LIMIT_300 must limit 300 requests per 60s')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config checker rejects an extra rate limit binding', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-extra-ratelimit-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.extra-ratelimit.jsonc')
+
+    try {
+      const content = filledProductionExample().replace(
+        '    { "name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 } }',
+        '    { "name": "RATE_LIMIT_300", "namespace_id": "910300", "simple": { "limit": 300, "period": 60 } },\n    { "name": "RATE_LIMIT_999", "namespace_id": "910999", "simple": { "limit": 999, "period": 60 } }'
+      )
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('unexpected rate limit binding RATE_LIMIT_999')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config checker rejects a reused rate limit namespace', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-shared-namespace-config-'))
+    const outputFile = join(tempDir, 'wrangler.production.shared-namespace.jsonc')
+
+    try {
+      const content = filledProductionExample().replace('"namespace_id": "910300"', '"namespace_id": "910120"')
+      writeFileSync(outputFile, content)
+
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('reuses ratelimits namespace_id 910120')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('production config checker rejects production config without cron triggers', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-no-cron-config-'))
     const outputFile = join(tempDir, 'wrangler.production.no-cron.jsonc')
@@ -1339,7 +1476,7 @@ describe('Wrangler deploy config', () => {
       expect(generatorResult.status).not.toBe(0)
       expect(generatorResult.stderr).toContain('custom domain host')
     }
-  })
+  }, 60_000)
 
   test('production config generator rejects private, credentialed, and port-bearing auth URLs', () => {
     for (const betterAuthUrl of [
@@ -1371,7 +1508,7 @@ describe('Wrangler deploy config', () => {
       expect(result.status).toBe(1)
       expect(result.stderr).toContain('public hostname without credentials or an explicit port')
     }
-  })
+  }, 60_000)
 
   test('production config checker rejects private and port-bearing auth URLs and routes', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-unsafe-production-config-'))

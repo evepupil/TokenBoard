@@ -32,12 +32,17 @@ import {
   readUploadBlocked,
   readUploadDelivered,
   readUploadRejected,
+  readUploadRetryAfter,
+  readUploadWithheld,
   uploadSnapshots,
   type BlockedUploadSnapshot,
-  type RejectedUploadSnapshot
+  type RejectedUploadSnapshot,
+  type WithheldUploadSnapshot
 } from './upload'
+import { clearUploadDeferral, recordUploadDeferral } from './upload-deferral'
 import { assertValidTimeZone } from './timezone'
 import { isAllDateFilter } from './iso-calendar-date'
+import { effectiveSince, recordDeliveredWatermark, tokenFingerprint } from './delivered-watermark'
 
 // Derived from the shared enum so a new source cannot exist in usage-core without the collector
 // accepting it as a CLI source; a hand-maintained copy here drifted silently before.
@@ -130,13 +135,14 @@ export async function runCollectorCli(
   const pricingDiagnostics = createPricingDiagnosticSink(deps.stderr)
   const collectorDeps: CliDeps = { ...deps, stderr: pricingDiagnostics.stderr }
   try {
-    const options = parseArgs(args, env)
+    let options = parseArgs(args, env)
     command = options.command
     if (deps.withCursorLock && env.TOKENBOARD_COLLECTOR_LOCK_HELD !== '1') {
       return await deps.withCursorLock(join(resolveStateDir(env), 'collector-run'), () =>
         runCollectorCli(args, { ...env, TOKENBOARD_COLLECTOR_LOCK_HELD: '1' }, deps)
       )
     }
+    options = await applyAutoSince(options, env)
     const startedAtMs = Date.now()
 
     if (options.command === 'warm-hooks') {
@@ -214,6 +220,7 @@ export async function runCollectorCli(
     let delivered = collection.snapshots
     let rejected: RejectedUploadSnapshot[] | undefined
     let blocked: BlockedUploadSnapshot[] | undefined
+    let withheld: WithheldUploadSnapshot[] | undefined
     let result: unknown
     try {
       result = await timePhase(timings, 'upload', () =>
@@ -225,15 +232,40 @@ export async function runCollectorCli(
           },
           collection.snapshots,
           undefined,
-          { stderr: collectorDeps.stderr }
+          {
+            stderr: collectorDeps.stderr,
+            // Opt-in, and off until the server-side row outcomes have a week of delivery
+            // evidence: /check is skipped, every row is posted, and the ingest response's
+            // `same` count keeps the skipped-number reporting identical.
+            skipSnapshotCheck: env.TOKENBOARD_SKIP_SNAPSHOT_CHECK === '1'
+          }
         )
       )
       delivered = readUploadDelivered(result) ?? collection.snapshots
       rejected = readUploadRejected(result)
       blocked = readUploadBlocked(result)
+      withheld = readUploadWithheld(result)
       uploadSucceeded = true
     } catch (error) {
       uploadError = error
+      // The server's own floor outlives this run: the in-process retry only slept five
+      // seconds of it. The scheduled runner reads the record before re-collecting, so a
+      // rate-limited server is not hit again on the 60s retry cadence. Recording is
+      // best-effort — a failed write must not replace the upload error itself.
+      const retryAfterMs = readUploadRetryAfter(error)
+      if (retryAfterMs !== undefined) {
+        try {
+          const deferral = await recordUploadDeferral(uploadStateDir, options.source, {
+            retryAfterMs,
+            reason: summarize(error)
+          })
+          collectorDeps.stderr(
+            `TokenBoard upload: server asked for a retry no earlier than ${deferral.resumeNotBefore}`
+          )
+        } catch (deferralError) {
+          collectorDeps.stderr(`TokenBoard upload deferral could not be recorded: ${summarize(deferralError)}`)
+        }
+      }
       if (!isTransientNetworkError(error)) {
         // The backoff bookkeeping must not replace the original upload error: if
         // recording the failure itself throws (disk full, permissions), swallow that
@@ -250,7 +282,14 @@ export async function runCollectorCli(
       }
       throw error
     }
-    if (uploadSucceeded) await recordUploadSuccess(uploadStateDir, options.source)
+    if (uploadSucceeded) {
+      await recordUploadSuccess(uploadStateDir, options.source)
+      try {
+        await clearUploadDeferral(uploadStateDir, options.source)
+      } catch (error) {
+        collectorDeps.stderr(`TokenBoard upload deferral could not be cleared: ${summarize(error)}`)
+      }
+    }
 
     // Rows we may acknowledge away: the delivered set plus any row dropped for a
     // reason that can never change (an invalid or before-window usageDate). Those
@@ -274,12 +313,40 @@ export async function runCollectorCli(
         `TokenBoard upload: ${blocked.length} snapshot(s) blocked by server validation: ${summary}; they stay pending`
       )
     }
+    // A withheld row reached the server but was not written, and nothing on the row says
+    // it is already there: it stays pending like a blocked row. `stale` specifically means
+    // the server holds a *newer* measurement for the key, which on a working clock cannot
+    // happen — say so, because a silently re-queued row is a clock fault, not a retry.
+    if (withheld !== undefined && withheld.length > 0) {
+      const counts = new Map<string, number>()
+      // `status` is a server-supplied string (an unrecognized future value is
+      // kept verbatim), so strip anything that could forge log lines before it
+      // reaches the sync log.
+      for (const entry of withheld) {
+        const status = entry.status.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 32)
+        counts.set(status, (counts.get(status) ?? 0) + 1)
+      }
+      const summary = [...counts.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([status, count]) => `${status} x${count}`)
+        .join(', ')
+      collectorDeps.stderr(
+        `TokenBoard upload: ${withheld.length} snapshot(s) not written by the server: ${summary}; they stay pending`
+      )
+      if (counts.has('stale')) {
+        collectorDeps.stderr(
+          "TokenBoard upload: the server holds newer measurements for these rows — check this machine's clock and timezone settings"
+        )
+      }
+    }
     // A blocked row was not delivered, so the group rule already withholds it; the
     // Codex file-level rule must also step aside or it retires a row it cannot name.
+    // A withheld row is the same trap: it was posted, but never landed in the table.
     const codexFutureRejected =
       (rejected !== undefined &&
         rejected.some((entry) => entry.snapshot.source === 'codex' && entry.issue === 'too-far-future')) ||
-      (blocked !== undefined && blocked.length > 0)
+      (blocked !== undefined && blocked.length > 0) ||
+      (withheld !== undefined && withheld.length > 0)
     await timePhase(timings, 'cursorAck', () =>
       ackUploadCursors({
         collectedSources: collection.collectedSources,
@@ -292,6 +359,26 @@ export async function runCollectorCli(
         env
       })
     )
+    // A failure here only costs the wider recovery window, never the sync: the
+    // default seven-day window still applies on the next run.
+    try {
+      await recordDeliveredWatermarks({
+        stateDir: uploadStateDir,
+        collectedSources: collection.collectedSources,
+        // Never the blank default: the watermark may only advance from an
+        // explicit delivery report, because "collected" says nothing about a
+        // row the server rejected without naming.
+        delivered: readUploadDelivered(result),
+        rejected,
+        blocked,
+        withheld,
+        endpoint: options.endpoint,
+        uploadToken: options.uploadToken,
+        timezone: options.timezone
+      })
+    } catch (error) {
+      collectorDeps.stderr(`TokenBoard delivery watermark could not be recorded: ${summarize(error)}`)
+    }
     await warmHookCursors(collection.collectedSources, deps, env, collectionStartedAtMs, options.since, options.until)
     const timingsSnapshot = timings?.snapshot() ?? {}
     const uploadResult = result
@@ -419,6 +506,76 @@ function supportsUntil(input: { command: CliCommand; source: CliSource; hookMode
   return (
     input.command !== 'warm-hooks' && !input.hookMode && (input.source === 'claude-code' || input.source === 'codex')
   )
+}
+
+// Replaces the default since with a watermark-derived one when the skill asked
+// for it (TOKENBOARD_SINCE_AUTO). Hook runs keep their existing windows: their
+// cursors already bound the scan, and widening them would rescan files a hook
+// event does not need. A missing token or endpoint keeps the injected value.
+async function applyAutoSince(options: ReturnType<typeof parseArgs>, env: CliEnv) {
+  if (env.TOKENBOARD_SINCE_AUTO !== '1' || env.TOKENBOARD_HOOK_MODE === '1') return options
+  const tokenHash = tokenFingerprint(options.uploadToken)
+  if (!tokenHash) return options
+  const sources = options.source === 'all' ? [...usageSources] : [options.source]
+  const since = await effectiveSince({
+    stateDir: resolveStateDir(env),
+    sources,
+    endpoint: options.endpoint,
+    tokenHash,
+    now: new Date(),
+    timeZone: options.timezone
+  })
+  return since === undefined ? options : { ...options, since }
+}
+
+// Advances each collected source's watermark to the latest usage date this run
+// actually delivered or permanently rejected. A source with a blocked row or a
+// too-far-future drop is skipped entirely: one of its dates is still pending,
+// and advancing past it would lose that date for good. The write happens only
+// on the success path (after the cursor acknowledgement), so a paused or failed
+// upload never moves the watermark, and only when the uploader named what it
+// delivered: without that report there is no honest date to advance to.
+async function recordDeliveredWatermarks(input: {
+  stateDir: string
+  collectedSources: CliSource[]
+  delivered: UsageSnapshot[] | undefined
+  rejected: RejectedUploadSnapshot[] | undefined
+  blocked: BlockedUploadSnapshot[] | undefined
+  withheld: WithheldUploadSnapshot[] | undefined
+  endpoint: string
+  uploadToken: string
+  timezone: string
+  now?: Date
+}) {
+  const tokenHash = tokenFingerprint(input.uploadToken)
+  if (!tokenHash || input.delivered === undefined) return
+  const blockedSources = new Set((input.blocked ?? []).map((entry) => entry.snapshot.source))
+  // A withheld row is still pending for its source, exactly like a blocked one: advancing
+  // that source's watermark past it would retire the date the row still lives in.
+  for (const entry of input.withheld ?? []) blockedSources.add(entry.snapshot.source)
+  const tooFarFutureSources = new Set(
+    (input.rejected ?? []).filter((entry) => entry.issue === 'too-far-future').map((entry) => entry.snapshot.source)
+  )
+  const advances: Record<string, string> = {}
+  const consider = (snapshot: UsageSnapshot) => {
+    if (blockedSources.has(snapshot.source) || tooFarFutureSources.has(snapshot.source)) return
+    const current = advances[snapshot.source]
+    if (current === undefined || snapshot.usageDate > current) advances[snapshot.source] = snapshot.usageDate
+  }
+  for (const snapshot of input.delivered) consider(snapshot)
+  for (const entry of input.rejected ?? []) consider(entry.snapshot)
+  const collected = new Set<string>(input.collectedSources.filter((source) => source !== 'all'))
+  for (const source of Object.keys(advances)) {
+    if (!collected.has(source)) delete advances[source]
+  }
+  await recordDeliveredWatermark({
+    stateDir: input.stateDir,
+    endpoint: input.endpoint,
+    tokenHash,
+    advances,
+    now: input.now ?? new Date(),
+    timeZone: input.timezone
+  })
 }
 
 async function collectSnapshots(source: CliSource, context: CollectionContext) {

@@ -24,7 +24,7 @@ import type { Bindings } from './lib/db'
 import { ApiError } from './lib/errors'
 import {
   clientIpRateLimitSubject,
-  enforceRateLimit,
+  enforceRequestRateLimit,
   pruneExpiredRateLimits,
   readRateLimitPolicies
 } from './lib/rate-limit'
@@ -100,7 +100,7 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
         requestHeaders: request.headers,
         waitUntil: ctx.waitUntil.bind(ctx),
         rateLimit: () =>
-          enforceRateLimit(env.DB, {
+          enforceRequestRateLimit(env, {
             policy: readRateLimitPolicies.publicModelPricingRead,
             subject: clientIpRateLimitSubject(request.headers)
           })
@@ -121,7 +121,7 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
       // its answer is `no-store` so it is never cached. Charge that guess before rethrowing:
       // an unauthenticated scanner walking slugs must still spend the ceiling.
       if (error instanceof ApiError && error.status === 404) {
-        await enforceRateLimit(env.DB, {
+        await enforceRequestRateLimit(env, {
           policy: readRateLimitPolicies.publicCardRead,
           subject: clientIpRateLimitSubject(request.headers)
         })
@@ -135,7 +135,7 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
       // through proxies such as GitHub's camo, whose readers share one egress IP: charging
       // hits meant a popular card turned into images broken by a 429 body at exactly the
       // traffic the cache exists for. A hit costs the single slug-visibility read above and
-      // no counter write; misses below still pay the ceiling before the aggregate reads it
+      // no counter work; misses below still pay the ceiling before the aggregate reads it
       // exists to bound. That visibility read is a constant-cost MAX via
       // daily_usage_summary_user_updated_idx (migration 0039), so exempting hits does not
       // open an unbounded per-user scan.
@@ -145,9 +145,10 @@ async function handlePublicApiRequest(request: Request, env: Bindings, ctx: Exec
     // This entrypoint answers before the HonoX route does, so the ceiling has to live here as
     // well; capping only the route would guard a path the worker never reaches. Charging only
     // the miss keeps the counter honest: it counts requests that reach the aggregate reads,
-    // and past the ceiling the counter read is the only *additional* D1 work a request does
-    // (the slug-visibility lookup that keys the cache already ran above).
-    await enforceRateLimit(env.DB, {
+    // and past the ceiling the counter costs no D1 work at all when the edge binding answers
+    // (app/lib/rate-limit.ts); only a deployment without the binding falls back to the D1
+    // counter upsert here (the slug-visibility lookup that keys the cache already ran above).
+    await enforceRequestRateLimit(env, {
       policy: readRateLimitPolicies.publicCardRead,
       subject: clientIpRateLimitSubject(request.headers)
     })

@@ -46,6 +46,17 @@ const MaxResponseBytes = 16 * 1024 * 1024
 // CacheFileName is the pricing cache file inside the state directory.
 const CacheFileName = "model-pricing-cache.json"
 
+// RefreshMarkerFileName records the last failed catalogue refresh. The cache file only
+// records successes, so without this marker a failing endpoint is retried by every
+// provider prepare in the run and by every later run. The marker is Go-only state: the
+// TS collector keeps its own behaviour, and the shared input is still the cache file.
+const RefreshMarkerFileName = "model-pricing-refresh.json"
+
+// RefreshFailureBackoff is how long a failed refresh suppresses the next network attempt.
+// Short enough that a recovered endpoint is picked up by the next scheduled run, long
+// enough that a run's second provider prepare and back-to-back runs do not re-hit it.
+const RefreshFailureBackoff = 10 * time.Minute
+
 // DynamicConfigFileName is the generated ccusage config inside the state
 // directory.
 const DynamicConfigFileName = "ccusage.dynamic.json"
@@ -204,9 +215,36 @@ func LoadCatalogue(input LoadInput) (Catalogue, error) {
 		return StaticCatalogue(now)
 	}
 
+	// A refresh that failed recently is not retried yet: the cache (or the bundled
+	// fallback) is what the failed attempt would have finished with anyway.
+	if remaining, recent := recentRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin, now); recent {
+		if hasCached {
+			stderr(fmt.Sprintf(
+				"TokenBoard model pricing: refresh failed recently; not retrying for another %s; using last successful cache (%d models)",
+				remaining.Round(time.Second), len(cached.Models)))
+			cached.Source = "cache"
+			return cached, nil
+		}
+		stderr(fmt.Sprintf(
+			"TokenBoard model pricing: refresh failed recently; not retrying for another %s; using bundled static pricing",
+			remaining.Round(time.Second)))
+		return StaticCatalogue(now)
+	}
+
 	fetched, err := FetchCatalogue(endpointOrigin, cached, hasCached, now, input.Fetcher)
 	if err != nil {
 		detail := err.Error()
+		// Time the window from the failure, not the request start: a refresh that spent
+		// minutes paging before failing must not record a marker that is already expired.
+		// An injected clock (tests) stays authoritative.
+		failureTime := time.Now()
+		if !input.Now.IsZero() {
+			failureTime = input.Now
+		}
+		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin, failureTime); markerErr != nil {
+			stderr(fmt.Sprintf(
+				"TokenBoard model pricing: refresh backoff could not be recorded (%s)", markerErr.Error()))
+		}
 		if hasCached {
 			stderr(fmt.Sprintf(
 				"TokenBoard model pricing: refresh failed (%s); using last successful cache (%d models)",
@@ -219,6 +257,12 @@ func LoadCatalogue(input LoadInput) (Catalogue, error) {
 		return StaticCatalogue(now)
 	}
 
+	// A success clears the marker before anything else can serve a stale fallback.
+	if err := os.Remove(filepath.Join(stateDir, RefreshMarkerFileName)); err != nil && !os.IsNotExist(err) {
+		stderr(fmt.Sprintf(
+			"TokenBoard model pricing: refresh backoff could not be cleared (%s)", err.Error()))
+	}
+
 	if err := writePricingCache(cachePath, fetched); err != nil {
 		stderr(fmt.Sprintf(
 			"TokenBoard model pricing: cache write failed (%s); using fetched catalogue (%d models)",
@@ -227,6 +271,49 @@ func LoadCatalogue(input LoadInput) (Catalogue, error) {
 	stderr(fmt.Sprintf("TokenBoard model pricing: refreshed catalogue (%d models)", len(fetched.Models)))
 	fetched.Source = "network"
 	return fetched, nil
+}
+
+// refreshMarker is the on-disk shape of the failed-refresh record.
+type refreshMarker struct {
+	Version        int    `json:"version"`
+	EndpointOrigin string `json:"endpointOrigin"`
+	FailedAt       string `json:"failedAt"`
+}
+
+// recentRefreshFailure reports the remaining backoff window when the marker records a
+// failure for this endpoint inside the window. Anything unreadable, malformed, for
+// another endpoint, or outside the window counts as no marker — the refresh attempt
+// proceeds, which is the pre-marker behaviour.
+func recentRefreshFailure(path, endpointOrigin string, now time.Time) (time.Duration, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	var marker refreshMarker
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return 0, false
+	}
+	if marker.Version != CacheSchemaVersion || marker.EndpointOrigin != endpointOrigin {
+		return 0, false
+	}
+	failedAt, err := time.Parse(time.RFC3339, marker.FailedAt)
+	if err != nil {
+		return 0, false
+	}
+	elapsed := now.Sub(failedAt)
+	if elapsed < 0 || elapsed >= RefreshFailureBackoff {
+		return 0, false
+	}
+	return RefreshFailureBackoff - elapsed, true
+}
+
+func writeRefreshFailure(path, endpointOrigin string, now time.Time) error {
+	marker := refreshMarker{
+		Version:        CacheSchemaVersion,
+		EndpointOrigin: endpointOrigin,
+		FailedAt:       now.UTC().Format(time.RFC3339Nano),
+	}
+	return writeJSONAtomically(path, marker, 0o600)
 }
 
 func isCacheFresh(catalogue Catalogue, now time.Time) bool {

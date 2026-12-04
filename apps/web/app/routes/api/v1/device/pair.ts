@@ -3,11 +3,11 @@ import { D1DevicePairingRepository } from '../../../../features/device/repositor
 import { devicePairRequestSchema } from '../../../../features/device/schema'
 import { createPairDeviceDeps, pairDevice } from '../../../../features/device/service'
 import { jsonError } from '../../../../lib/http'
-import { clientIpRateLimitSubject, enforceRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 
 export const POST = createRoute(async (c) => {
   try {
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.devicePair,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })

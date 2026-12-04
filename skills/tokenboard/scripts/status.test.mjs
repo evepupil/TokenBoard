@@ -774,6 +774,25 @@ test('status surfaces an active upload pause and omits an absent one', () => {
   assert.deepEqual(paused.uploadBackoff, { pausedUntil: '2026-10-15T00:00:00.000Z', consecutiveFailures: 5 })
 })
 
+test('status surfaces an active server retry floor and omits an absent one', () => {
+  const base = { activeServer: 'https://tokenboard.example', timezone: 'Asia/Shanghai', source: 'all' }
+  const withoutDeferral = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: base,
+    uploadDeferral: null
+  })
+  assert.equal('uploadDeferral' in withoutDeferral, false)
+
+  const deferred = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: base,
+    uploadDeferral: { all: { resumeNotBefore: '2026-11-29T10:05:00.000Z' } }
+  })
+  assert.deepEqual(deferred.uploadDeferral, {
+    all: { resumeNotBefore: '2026-11-29T10:05:00.000Z' }
+  })
+})
+
 // The notify worker runs detached with stdio ignored; a fatal error there used
 // to be invisible. Status reports the recorded messages so an operator can see
 // why hooks stopped dispatching.

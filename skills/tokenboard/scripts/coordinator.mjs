@@ -14,11 +14,20 @@ import {
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { acquireLock, releaseLock, waitForLock } from './coordinator-lock.mjs'
-import { acknowledgeSignalSource, appendSignal, drainSignalSources, readSignalSources } from './coordinator-signal.mjs'
+import {
+  acknowledgeCoveredSignalSource,
+  acknowledgeSignalSource,
+  hasQueuedSignalEntry,
+  appendSignal,
+  drainSignalSources,
+  readSignalRequestTimes,
+  readSignalSources
+} from './coordinator-signal.mjs'
+import { cleanStateDirPath } from './config.mjs'
 import { errorMessage } from './error-message.mjs'
 import { currentProcessStartIdentity, probeProcessStartIdentity } from './process-liveness.mjs'
-import { isWithinScheduleWindow } from './schedule.mjs'
-import { cleanStateDirPath } from './config.mjs'
+import { sourceCoveredByScheduledRun as scheduledRunCoversSource } from './scheduled-coverage.mjs'
+import { isWithinScheduleWindow, scheduleDayCandidate } from './schedule.mjs'
 
 const defaultLockTimeoutMs = 60_000
 const defaultLockTimeoutRetryDelayMs = 60_000
@@ -146,9 +155,89 @@ function runCoordinator(trigger, runtime, result) {
       return { ...result, waitedForLock: true, skippedSync: true }
     }
     let syncSources = mergeSources(pendingSources, [trigger.source])
+    // A scheduled run that finished after the request already collected a source — whether
+    // the hook trigger now lands inside the window or in a trailing worker after it. Drop
+    // those sources from everything below (the skip paths would otherwise re-queue them
+    // from `pendingSources`); a duplicate scan costs a multi-GB ccusage run for nothing.
+    const coveredSet = new Set()
+    // The request time a source was judged on. A source already covered is not judged
+    // again for the *same* request, but a newer request is a different question: a hook
+    // can queue one between the gate's read and its exit, and the source name alone must
+    // not stand in for the request identity.
+    const judgedAt = new Map()
+    for (let pass = 0; ; pass += 1) {
+      const requestTimes = readSignalRequestTimes(runtime)
+      for (const source of [...syncSources]) {
+        // A canonical entry that reappears after an earlier pass was written after the
+        // claim that removed it: it is a new request whatever its timestamp says, and a
+        // backward clock step must not be able to make it look covered.
+        if (pass > 0 && hasQueuedSignalEntry(runtime, source)) {
+          coveredSet.delete(source)
+          judgedAt.delete(source)
+          continue
+        }
+        const judgedMs = judgedAt.get(source)
+        if (judgedMs !== undefined) {
+          const currentMs = Date.parse(requestTimes.get(source))
+          // An entry that carries no parseable time — or a source that reappeared only
+          // through its recovery journal or a retained legacy drain file, with no dated
+          // active entry left — is a request whose age is unknown. The first judgement
+          // never treats an undatable request as covered; the re-read must not quietly
+          // reinstate coverage it would have refused.
+          if (!Number.isFinite(currentMs)) {
+            coveredSet.delete(source)
+            judgedAt.delete(source)
+            continue
+          }
+          if (currentMs <= judgedMs) continue
+          coveredSet.delete(source)
+          judgedAt.delete(source)
+        }
+        const requestedAt = requestTimes.get(source)
+        if (!sourceCoveredByScheduledRun(runtime, source, requestedAt)) continue
+        // Drop the queue entry too: the gate runs before `runLockedCycles`, whose drain
+        // re-reads the queue and would otherwise scan the covered source anyway. The claim is
+        // atomic, so a hook that replaced the entry meanwhile keeps its newer request — and
+        // that source is then *not* covered for this run.
+        const disposition = acknowledgeCoveredSignalSource(runtime, source, requestedAt)
+        if (disposition === 'kept') continue
+        coveredSet.add(source)
+        judgedAt.set(source, Date.parse(requestedAt))
+        const index = pendingSources.indexOf(source)
+        if (index >= 0) pendingSources.splice(index, 1)
+      }
+      syncSources = syncSources.filter((source) => !coveredSet.has(source))
+      if (syncSources.length > 0) break
+      // A hook that enqueued while the gate ran saw this worker holding the dispatch lock
+      // and did not spawn its own, so exiting here would strand that signal until the next
+      // external trigger — the freshness the hook exists for. Re-read the queue (bounded)
+      // and judge the late arrivals rather than exiting on the first empty answer. The
+      // re-read is not filtered by `coveredSet`: a source judged covered may have queued a
+      // *newer* request since, and the fresh request time decides that (the claim is atomic,
+      // so a stale entry cannot masquerade as the new one).
+      if (pass >= 2) break
+      const lateSources = readSignalSources(runtime)
+      if (lateSources.length === 0) break
+      for (const source of lateSources) if (!pendingSources.includes(source)) pendingSources.push(source)
+      syncSources = lateSources
+    }
+    if (syncSources.length === 0) {
+      // A hook landing between this read and the lock release is not scanned by this run;
+      // its signal stays queued for the next hook-triggered worker (any source's hook
+      // merges the whole queue). Its data is never at risk — hook signals carry only the
+      // source name. A later hook landing inside a scheduled window books a window retry
+      // for it (this exit books nothing); if a scheduled run has covered the request by
+      // then, that retry's gate claims it — one extra wake, no rescan.
+      return {
+        ...result,
+        waitedForLock: lock.waited,
+        skippedSync: true,
+        skippedReason: 'scheduled-covered'
+      }
+    }
     const remainingMs = cooldownRemainingMs(runtime)
     if (remainingMs > 0) {
-      return skipForCooldown({ trigger, runtime, result, pendingSources, syncSources, remainingMs, lock })
+      return skipForCooldown({ trigger, runtime, result, pendingSources, syncSources, remainingMs, lock, coveredSet })
     }
     // Checked after the cooldown because it is the same decision: a skipped
     // trigger has to leave its source queued, and that is what `keepCooldownTrigger`
@@ -156,9 +245,13 @@ function runCoordinator(trigger, runtime, result) {
     // collects the same usage the skipped hook would have; the queued signal is left
     // for the next hook run to acknowledge. Skipping here only avoids a second full
     // ccusage scan minutes before or after the scheduled one.
-    if (isInsideScheduledWindow(runtime)) {
-      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources)
-      return { ...result, waitedForLock: lock.waited, skippedSync: true, skippedReason: 'scheduled-window' }
+    // One clock reading for both the window test and the deadline: two reads can straddle
+    // the window's right edge (12:29:59.999 inside, 12:30:00.000 outside) and then the
+    // deadline finds no containing span and books nothing, stranding the signal.
+    const nowMs = runtime.now()
+    if (isInsideScheduledWindow(runtime, nowMs)) {
+      const trailingSources = keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
+      return skippedForScheduledWindow({ trigger, runtime, result, lock, trailingSources, now: nowMs })
     }
     // A scan costs 4.6-7.6 GB of resident memory. On a machine that is already out of memory
     // or swapping, it runs many times longer and can still fail on the way out (2026-11-24:
@@ -169,7 +262,7 @@ function runCoordinator(trigger, runtime, result) {
     // next real trigger re-evaluates anyway.
     const pressure = runtime.resourcePressure ? runtime.resourcePressure() : null
     if (pressure?.pressured) {
-      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources)
+      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
       return {
         ...result,
         waitedForLock: lock.waited,
@@ -188,7 +281,7 @@ function runCoordinator(trigger, runtime, result) {
     // rather than re-scanning a source that just failed permanently.
     const failureRemainingMs = failureBackoffRemainingMs(runtime)
     if (failureRemainingMs > 0) {
-      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources)
+      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
       return {
         ...result,
         waitedForLock: lock.waited,
@@ -282,11 +375,11 @@ function acquireCoordinatorLock(lockPath, trigger, runtime, result) {
   }
 }
 
-function skipForCooldown({ trigger, runtime, result, pendingSources, syncSources, remainingMs, lock }) {
+function skipForCooldown({ trigger, runtime, result, pendingSources, syncSources, remainingMs, lock, coveredSet }) {
   if (pendingSources.length === 0 && runtime.trailingProcess) {
     return cooldownResult({ result, lock, remainingMs, trailingScheduled: false, trailingSources: [] })
   }
-  const trailingSources = keepCooldownTrigger(trigger, runtime, pendingSources, syncSources)
+  const trailingSources = keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
   return cooldownResult({
     result,
     lock,
@@ -296,7 +389,89 @@ function skipForCooldown({ trigger, runtime, result, pendingSources, syncSources
   })
 }
 
-function keepCooldownTrigger(trigger, runtime, pendingSources, syncSources) {
+// Sources that reach this point are the ones the coverage gate did not drop: no scheduled
+// run has finished after their request. Book one trailing retry at a deadline the window
+// itself defines — the scheduled run is still expected to finish before then, and that
+// run's own state file (checked as the worker's gate) is what stops the retry from
+// re-scanning a source it covered.
+function skippedForScheduledWindow({ trigger, runtime, result, lock, trailingSources, now }) {
+  const delayMs = scheduleWindowTrailingDelayMs(runtime, now)
+  // A zero deadline means there is no gap to wake into (an all-day merged window or no
+  // usable clock): booking a retry at 0 ms would land immediately inside the same window.
+  const scheduled =
+    trailingSources.length > 0 &&
+    delayMs > 0 &&
+    runtime.scheduleTrailing({ ...trigger, source: trailingSources[0] }, delayMs)
+  return {
+    ...result,
+    waitedForLock: lock.waited,
+    skippedSync: true,
+    skippedReason: 'scheduled-window',
+    ...(scheduled ? { trailingScheduled: true, trailingDelayMs: delayMs } : {}),
+    trailingSources
+  }
+}
+
+// Wait until the window closes before re-scanning what the scheduled run might have
+// missed. The deadline is the end of the (possibly merged) window span containing now:
+// 12:05 in the 12:00 window wakes at 12:30, 8:45 wakes at 9:30, and a 23:50 trigger wakes
+// at 00:30. Spans are built on their own local calendar day and merged, which keeps the
+// wall-clock time right across daylight-saving switches and collapses overlapping
+// configured windows.
+function scheduleWindowTrailingDelayMs(runtime, now = runtime.now()) {
+  const window = runtime.scheduleWindow
+  if (!window?.times?.length || !Number.isFinite(window.windowMs) || window.windowMs <= 0) return 0
+  const current = new Date(now)
+  const spans = []
+  for (const time of window.times) {
+    const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(time).trim())
+    if (!match) continue
+    // Look well past the transition: a clock shift can make the days around it look
+    // contiguous while a real gap appears a few days on (a 13-hour half-width window under
+    // Antarctica/Casey's three-hour shift opens one three days out), and the horizon test
+    // below is only honest when the gap would have shown up inside the enumeration.
+    for (let dayOffset = -3; dayOffset <= 10; dayOffset += 1) {
+      const scheduled = scheduleDayCandidate(now, dayOffset)
+      scheduled.setHours(Number(match[1]), Number(match[2]), 0, 0)
+      spans.push([scheduled.getTime() - window.windowMs, scheduled.getTime() + window.windowMs])
+    }
+  }
+  spans.sort((left, right) => left[0] - right[0])
+  const merged = []
+  for (const span of spans) {
+    const previous = merged[merged.length - 1]
+    if (previous && span[0] <= previous[1]) previous[1] = Math.max(previous[1], span[1])
+    else merged.push([...span])
+  }
+  const containing = merged.find(([start, end]) => now >= start && now < end)
+  if (!containing) return 0
+  // A containing span that has merged into the last enumerated one runs on past the
+  // horizon (the configuration repeats daily), so there is no gap to wake into inside it.
+  // Booking its end would land in the next window and re-arm the chain forever. This is a
+  // horizon test, not a span-length test: hourly slots with a real daily gap also produce
+  // a >24h span (across a 23-hour daylight-saving day the gap can vanish entirely), and
+  // those still deserve their wake-up at the gap.
+  if (containing === merged[merged.length - 1]) return 0
+  return Math.max(0, containing[1] - now)
+}
+
+// The request time rides on the queue entry, not on the trigger: a trailing worker is
+// spawned from a skip, and the signal it is retrying may have been queued long before.
+function sourceCoveredByScheduledRun(runtime, source, requestedAt) {
+  return scheduledRunCoversSource({
+    stateDir: runtime.stateDir,
+    source,
+    requestedAt,
+    now: runtime.now,
+    readFile: runtime.readFile
+  })
+}
+
+// A source the coverage gate just judged covered must not be re-queued by a skip path —
+// re-appending it would stamp it with the current time and hand it a fresh scan the gate
+// had just ruled out.
+function keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet = new Set()) {
+  if (coveredSet.has(trigger.source)) return syncSources
   if (pendingSources.length === 0) {
     appendSignal(runtime, trigger)
     return syncSources
@@ -620,10 +795,10 @@ function cooldownRemainingMs(runtime) {
   return Math.max(0, runtime.cooldownMs - elapsedMs)
 }
 
-function isInsideScheduledWindow(runtime) {
+function isInsideScheduledWindow(runtime, now = runtime.now()) {
   const window = runtime.scheduleWindow
   if (!window) return false
-  return isWithinScheduleWindow({ times: window.times, windowMs: window.windowMs, now: runtime.now() })
+  return isWithinScheduleWindow({ times: window.times, windowMs: window.windowMs, now })
 }
 
 // Mirrors `cooldownRemainingMs` for the other direction: how long to wait after a run that

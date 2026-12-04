@@ -10,6 +10,7 @@ import {
   upsertUsageSnapshots,
   type IngestRecord
 } from './repository'
+import { expectedIngestResult } from './expected-result.test-helper'
 
 function makeRecord(overrides: Partial<IngestRecord> = {}): IngestRecord {
   return {
@@ -64,7 +65,7 @@ describe('upsertUsageSnapshots', () => {
 
     const result = await upsertUsageSnapshots(db, [makeRecord(), makeRecord({ model: 'claude-opus-4-5' })])
 
-    expect(result).toEqual({ upserted: 2 })
+    expect(result).toEqual(expectedIngestResult(2, []))
     const usageUpsertSql = sqlStatements.find((sql) => sql.includes('INSERT INTO daily_usage')) ?? ''
     expect(usageUpsertSql).toContain('ON CONFLICT(user_id, device_id, source, usage_date, model) DO UPDATE SET')
     expect(usageUpsertSql).toContain('daily_usage.snapshot_hash IS NULL')
@@ -135,7 +136,7 @@ describe('upsertUsageSnapshots', () => {
 
     const result = await upsertUsageSnapshots(db, records)
 
-    expect(result).toEqual({ upserted: 501 })
+    expect(result).toEqual(expectedIngestResult(501, []))
     expect(batches).toHaveLength(34)
     expect(batches.every((batch) => batch.length <= 100)).toBe(true)
     expect(batches.flat()).toHaveLength(1019)
@@ -261,7 +262,14 @@ describe('upsertUsageSnapshots', () => {
 
     const result = await upsertUsageSnapshots(db, [makeRecord(), makeRecord({ model: 'claude-opus-4-5' })])
 
-    expect(result).toEqual({ upserted: 0 })
+    // The fixture keeps no stored rows, so nothing explains the skip and both rows report the
+    // fail-closed `unknown` — a real skip always finds its stored row (same, protected or stale).
+    expect(result).toEqual(
+      expectedIngestResult(0, [
+        { index: 0, status: 'unknown' },
+        { index: 1, status: 'unknown' }
+      ])
+    )
     expect(sqlStatements.some((sql) => sql.includes('expected_summary'))).toBe(true)
     expect(sqlStatements.some((sql) => sql.includes('expected_totals'))).toBe(false)
     expect(batches).toHaveLength(1)
@@ -316,7 +324,7 @@ describe('upsertUsageSnapshots', () => {
 
     const result = await upsertUsageSnapshots(db, [makeRecord()])
 
-    expect(result).toEqual({ upserted: 0 })
+    expect(result).toEqual(expectedIngestResult(0, [{ index: 0, status: 'unknown' }]))
     expect(sqlStatements.some((sql) => sql.includes('expected_summary'))).toBe(true)
     expect(sqlStatements.some((sql) => sql.includes('expected_totals'))).toBe(false)
     expect(sqlStatements.filter((sql) => sql.includes('INSERT INTO daily_usage_summary'))).toHaveLength(1)

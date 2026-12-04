@@ -1,8 +1,19 @@
+// The Workers Rate Limiting binding (wrangler `ratelimits`). Counters are per Cloudflare
+// location and approximate; the binding reports only whether the call is allowed.
+export type RateLimiterBinding = {
+  limit(options: { key: string }): Promise<{ success: boolean }>
+}
+
 export type Bindings = {
   ASSETS?: {
     fetch: typeof fetch
   }
   DB: D1Database
+  // Edge rate limiters for the anonymous cost ceilings (app/lib/rate-limit.ts decides which
+  // policies). Optional so tests — and a deployment whose config predates the bindings — keep
+  // the exact D1 counter instead of running uncapped.
+  RATE_LIMIT_120?: RateLimiterBinding
+  RATE_LIMIT_300?: RateLimiterBinding
   BETTER_AUTH_SECRET?: string
   BETTER_AUTH_URL?: string
   TOKENBOARD_COLLECTOR_REPO_URL?: string
@@ -10,6 +21,9 @@ export type Bindings = {
   TOKENBOARD_DAILY_REPORT_HISTORY_DAYS?: string
   TOKENBOARD_USAGE_SUMMARY_STRICT?: string
   TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT?: string
+  // Optional tuning for the daily aggregate self-heal pass; the default chunk size is applied
+  // when unset, so it needs no wrangler var to work.
+  TOKENBOARD_USAGE_SELFHEAL_LIMIT?: string
   TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS?: string
   TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE?: string
   TOKENBOARD_MODEL_PRICING_SYNC_ENABLED?: string

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { win32 as windowsPath } from 'node:path'
+import { join, win32 as windowsPath } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 import {
@@ -1406,3 +1406,25 @@ function memoryFs(initial = {}) {
     }
   }
 }
+
+test('uninstall removes the launcher and its vendored modules alongside the handler', () => {
+  const paths = createPaths()
+  // The production cleanup joins these names onto the handler's directory, so the seeded keys
+  // must be joined the same way: on Windows `join` yields backslash paths while these path
+  // fixtures are spelled with forward slashes, and a literal key would never be the one
+  // `unlink` is handed.
+  const launcherPath = join(paths.binDir, 'tokenboard-launcher.mjs')
+  const fs = memoryFs({
+    [paths.codexConfigPath]: 'model = "gpt-5"\n',
+    [launcherPath]: '#!/usr/bin/env node\n',
+    [join(paths.binDir, 'launcher-runtime.mjs')]: '// vendored\n',
+    [join(paths.binDir, 'skill-swap-lock.mjs')]: '// vendored\n'
+  })
+  installHooks({ paths, fs, nodePath: '/usr/bin/node', platform: 'linux', flags: { source: 'codex' } })
+  assert.ok(fs.files.has(paths.notifyPath))
+  uninstallHooks({ paths, fs, platform: 'linux', flags: { source: 'codex' } })
+  assert.equal(fs.files.has(paths.notifyPath), false, 'handler removed')
+  assert.equal(fs.files.has(launcherPath), false, 'launcher removed')
+  assert.equal(fs.files.has(join(paths.binDir, 'launcher-runtime.mjs')), false)
+  assert.equal(fs.files.has(join(paths.binDir, 'skill-swap-lock.mjs')), false)
+})

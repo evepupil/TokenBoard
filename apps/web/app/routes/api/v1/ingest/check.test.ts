@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { verifyUploadToken } from '../../../../features/auth/middleware'
 import { ApiError } from '../../../../lib/errors'
-import { clientIpRateLimitSubject, enforceRateLimit } from '../../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit } from '../../../../lib/rate-limit'
 import { POST } from './check'
 
 vi.mock('../../../../features/auth/middleware', () => ({
@@ -13,7 +13,7 @@ vi.mock('../../../../lib/rate-limit', () => ({
     kind: 'ip',
     value: headers.get('cf-connecting-ip') ?? 'unknown'
   })),
-  enforceRateLimit: vi.fn(),
+  enforceRequestRateLimit: vi.fn(),
   writeRateLimitPolicies: {
     ingestCheck: { id: 'ingest-check', maxRequests: 240, windowSeconds: 60 },
     ingestCheckIp: { id: 'ingest-check-ip', maxRequests: 300, windowSeconds: 60 }
@@ -22,13 +22,13 @@ vi.mock('../../../../lib/rate-limit', () => ({
 
 const mockedVerifyUploadToken = vi.mocked(verifyUploadToken)
 const mockedClientIpRateLimitSubject = vi.mocked(clientIpRateLimitSubject)
-const mockedEnforceRateLimit = vi.mocked(enforceRateLimit)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('snapshot check route', () => {
   beforeEach(() => {
     mockedVerifyUploadToken.mockReset()
     mockedClientIpRateLimitSubject.mockClear()
-    mockedEnforceRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
   })
 
   test('rate limits by client IP before upload token lookup', async () => {
@@ -52,7 +52,7 @@ describe('snapshot check route', () => {
       deviceId: null,
       installationId: null
     })
-    mockedEnforceRateLimit.mockRejectedValueOnce(
+    mockedEnforceRequestRateLimit.mockRejectedValueOnce(
       new ApiError('RATE_LIMITED', 'Too many requests. Try again later.', 429)
     )
 

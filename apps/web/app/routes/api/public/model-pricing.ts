@@ -1,7 +1,7 @@
 import { createRoute } from 'honox/factory'
 import { createCachedModelPricingResponse } from '../../../features/model-pricing/http'
 import { jsonError } from '../../../lib/http'
-import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
 
 // The Worker cache only stores 200s, so a request that misses it — a novel `?cursor=`, a
 // rejected limit — reaches D1 every time. The entrypoint (app/server.ts) answers the canonical
@@ -21,7 +21,7 @@ export const GET = createRoute(async (c) => {
       requestHeaders: c.req.raw.headers,
       waitUntil: executionContext?.waitUntil.bind(executionContext),
       rateLimit: () =>
-        enforceRateLimit(c.env.DB, {
+        enforceRequestRateLimit(c.env, {
           policy: readRateLimitPolicies.publicModelPricingRead,
           subject: clientIpRateLimitSubject(c.req.raw.headers)
         })

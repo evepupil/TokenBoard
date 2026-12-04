@@ -307,6 +307,8 @@ func TestProcessStartIdentityMatchesTSFormat(t *testing.T) {
 	// darwin:<seconds>:<microseconds> — matches cursor-process-liveness.ts
 	case len(identity) > 6 && identity[:6] == "linux:":
 	// linux:<boot_id>:<start_ticks> — matches too
+	case len(identity) > 8 && identity[:8] == "windows:":
+	// windows:<ticks> — .NET DateTime ticks, matches the TS PowerShell probe
 	default:
 		t.Errorf("unexpected identity format %q", identity)
 	}

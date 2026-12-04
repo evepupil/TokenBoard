@@ -158,9 +158,10 @@ describe('worker server', () => {
     }
   )
 
-  // The two ceilings must not stack. `enforceRateLimit` charges with one guarded statement, so
-  // counting the `api_rate_limits` statements in one miss is a direct measurement of how many
-  // times the request was charged: two means a single request spent two of the 120, which would
+  // The two ceilings must not stack. Without an edge binding the 120/60s ceiling falls back to
+  // the D1 counter, where a charge is one guarded statement; counting the `api_rate_limits`
+  // statements in one request is a direct measurement of how many times the request was
+  // charged: two means a single request spent two of the 120, which would
   // silently halve the advertised ceiling.
   test.each([
     ['the canonical spelling', '/api/public/model-pricing'],
@@ -199,6 +200,33 @@ describe('worker server', () => {
     expect(overCeiling.status).toBe(200)
     expect(overCeiling.headers.get('x-cache-test')).toBe('hit')
     expect(mockedGetModelPricing).toHaveBeenCalledOnce()
+  })
+
+  // With the binding configured the same request must charge the edge limiter and touch no
+  // counter table at all — the point of the binding is that the ceiling stops costing D1.
+  test('charges the edge limiter instead of the D1 counter when the binding is configured', async () => {
+    mockedGetModelPricing.mockResolvedValue({ state: null, models: [], nextCursor: null })
+    const calls: string[] = []
+    const env = {
+      ...createEnv(),
+      RATE_LIMIT_120: {
+        limit: async ({ key }: { key: string }) => {
+          calls.push(key)
+          return { success: true }
+        }
+      }
+    }
+
+    const response = await worker.fetch(
+      workerRequest('https://tokenboard.example/api/public/model-pricing?limit=2'),
+      env,
+      createExecutionContext()
+    )
+
+    expect(response.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatch(/^rl:v1:public-model-pricing-read:ip:/)
+    expect(env.sqlStatements.filter((sql) => sql.includes('api_rate_limits'))).toHaveLength(0)
   })
 
   // A HEAD that passes the ceiling still answers without a body — the status and headers
@@ -995,6 +1023,28 @@ describe('worker server', () => {
     expect(statements).toContain('DELETE FROM api_rate_limits')
     expect(statements).toContain('DELETE FROM pairing_codes')
     expect(statements).toContain('DELETE FROM audit_logs')
+    // The daily aggregate self-heal also runs here: it is the only repair channel for drift the
+    // incremental totals path cannot see, so it must be part of the maintenance tick. The state
+    // row is addressed by a bound id, not inline SQL text.
+    expect(env.boundValues.some((values) => values.includes('daily-self-heal'))).toBe(true)
+  })
+
+  test('the daily aggregate self-heal stays idle outside the maintenance window', async () => {
+    const env = createEnv({ dueSubscription: false })
+    const ctx = createExecutionContext()
+
+    worker.scheduled?.(
+      {
+        scheduledTime: Date.parse('2026-04-29T10:00:00.000Z'),
+        cron: '*/15 * * * *',
+        noRetry() {}
+      },
+      env,
+      ctx
+    )
+    await Promise.all(ctx.waitUntilPromises)
+
+    expect(env.boundValues.some((values) => values.includes('selfheal'))).toBe(false)
   })
 
   test('the daily maintenance window is skipped on later ticks of the same hour', async () => {

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from './is-main.mjs'
 import {
@@ -18,6 +19,7 @@ import { assertStateDirNotSymlink } from './state-dir.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
 import { hasHelpFlag, printHelpIfRequested } from './cli-help.mjs'
 import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
+import { resolveReleaseTag } from './release-feed.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { scrubbedChildEnv } from './child-env.mjs'
 import { assertSupportedNodeVersion } from './node-version.mjs'
@@ -32,6 +34,55 @@ import {
   runStep,
   samePath
 } from './upgrade-utils.mjs'
+import { acquireSkillSwapLock, releaseSkillSwapLock, skillSwapLockPath } from './skill-swap-lock.mjs'
+import { migrateInstalledSchedule } from './migrate-schedule.mjs'
+
+// Runs `fn` while holding the skill-swap lock, so a launcher's recovery and this
+// upgrade's two-hop rename never interleave. The launcher's own budget is short
+// (1.5s) because it must not delay hook events; the upgrade can afford to wait
+// for a recovery that is already in flight, but not forever.
+const upgradeSwapLockBudgetMs = 60_000
+
+export function withSkillSwapLock({ stateDir, fn, exists = existsSync, log = () => {}, runtime = {} }) {
+  // The lock exists to keep the launcher's recovery from interleaving with this
+  // swap. No state directory means no installed launcher either, so there is
+  // nothing to serialise against — say so rather than failing an upgrade on a
+  // directory that will be created moments later.
+  if (!exists(stateDir)) {
+    log(
+      `TokenBoard state directory ${stateDir} does not exist yet; swapping the skill directory without the launcher lock`
+    )
+    return fn()
+  }
+  const lockPath = skillSwapLockPath(stateDir)
+  const lockRuntime = {
+    pid: process.pid,
+    now: () => Date.now(),
+    writeFile: runtime.writeFile || writeFileSync,
+    readFile: runtime.readFile || readFileSync,
+    rename: runtime.rename || renameSync,
+    unlink: runtime.unlink || ((path) => rmSync(path, { force: true })),
+    sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+    isProcessAlive: (pid) => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch (error) {
+        return error?.code !== 'ESRCH'
+      }
+    },
+    budgetMs: runtime.budgetMs ?? upgradeSwapLockBudgetMs
+  }
+  const owner = acquireSkillSwapLock(lockPath, lockRuntime)
+  if (!owner) {
+    throw new Error(`Another TokenBoard skill-directory swap holds ${lockPath}; retrying on the next upgrade`)
+  }
+  try {
+    return fn()
+  } finally {
+    releaseSkillSwapLock(lockPath, lockRuntime, owner)
+  }
+}
 
 export const defaultRepoUrl = 'https://github.com/evepupil/TokenBoard.git'
 
@@ -52,6 +103,7 @@ export async function migrateToBinaryClient({
   saved = {},
   install = installClientBinary,
   mergeConfigFile = mergeConfig,
+  readSavedConfig = readSavedReleaseConfig,
   log = console.log
 } = {}) {
   // A re-run with no feed flags keeps the recorded feed — the same rule
@@ -61,7 +113,7 @@ export async function migrateToBinaryClient({
   // pins this one install, and persisting it would freeze the client on that
   // version.
   const feed = resolveReleaseFeedForInstall({ flags, env, saved })
-  const tag = trimmedString(flags['release-tag'] || env.TOKENBOARD_RELEASE_TAG) || undefined
+  const tag = resolveReleaseTag({ flags, env })
   const installed = await install({ repo: feed.repo, tag, baseUrl: feed.baseUrl, configDir: configDirectory, log })
   // The switch is recorded so the next sync knows which client to run.
   //
@@ -85,6 +137,22 @@ export async function migrateToBinaryClient({
       'Set clientType back to "git" in the config to return to the checkout install.'
   )
   return { installed, clientType: next.clientType }
+}
+
+// The stored feed decides an unflagged `--to-binary`, exactly as it decides an unflagged
+// binary install in install-collector. A missing config is normal here (the switch may be
+// the first thing a user runs); anything else — a malformed file in particular — must
+// surface rather than silently fall back to the default repository.
+function readSavedReleaseConfig() {
+  try {
+    return readConfig()
+  } catch (error) {
+    // Only a genuinely absent config means "nothing recorded". A permission or I/O error
+    // must surface: treating it as empty would install from the default feed on top of a
+    // config the process simply could not read.
+    if (error?.code === 'ENOENT') return {}
+    throw error
+  }
 }
 
 export function buildUpgradePlan({
@@ -132,26 +200,33 @@ export function buildUpgradePlan({
         : [...buildCloneSteps({ repoUrl, repoRef, dir: collectorDir })]
 
   const collectorSkillDir = joinForPlatform(collectorDir, 'skills', 'tokenboard')
-  if (!samePath(collectorSkillDir, skillDir, platform)) {
-    // A merge copy (`recursive + force`) leaves files the upstream deleted behind forever,
-    // and a failure mid-copy leaves a half-updated skill with no way back. Stage the new
-    // copy beside the target and swap it in with a backup kept until the swap succeeds —
-    // the same replace-with-rollback the archive path applies, so the installed skill
-    // always matches the upstream tree exactly.
-    const skillStagingDir = `${skillDir}.tokenboard-upgrade-staging-${process.pid}`
-    const skillBackupDir = `${skillDir}.tokenboard-upgrade-backup-${process.pid}`
-    steps.push(
-      { command: 'remove', args: [skillStagingDir], options: { recursive: true, force: true } },
-      { command: 'copy', args: [collectorSkillDir, skillStagingDir], options: { recursive: true, force: true } },
-      { command: 'replace', args: [skillStagingDir, skillDir, skillBackupDir], options: {} }
-    )
-  }
-
+  // Install dependencies before the swap, not after: a failed install must leave
+  // the live skill tree exactly as it was, and a swap that already happened would
+  // otherwise be followed by a broken node_modules state the next scheduled run
+  // has to trip over.
   steps.push({
     command: corepackCommand(platform),
     args: ['pnpm', 'install', '--frozen-lockfile'],
     options: { cwd: collectorDir }
   })
+
+  if (!samePath(collectorSkillDir, skillDir, platform)) {
+    // A merge copy (`recursive + force`) leaves files the upstream deleted behind forever,
+    // and a failure mid-copy leaves a half-updated skill with no way back. Stage the new
+    // copy beside the target and swap it in with a backup kept until the swap succeeds —
+    // the same replace-with-rollback the archive path applies, so the installed skill
+    // always matches the upstream tree exactly. The completion marker goes into the
+    // staging tree after the copy and before the swap, so a leftover staging without it
+    // is never promoted by the launcher.
+    const skillStagingDir = `${skillDir}.tokenboard-upgrade-staging-${process.pid}`
+    const skillBackupDir = `${skillDir}.tokenboard-upgrade-backup-${process.pid}`
+    steps.push(
+      { command: 'remove', args: [skillStagingDir], options: { recursive: true, force: true } },
+      { command: 'copy', args: [collectorSkillDir, skillStagingDir], options: { recursive: true, force: true } },
+      { command: 'mark-skill-complete', args: [skillStagingDir], options: {} },
+      { command: 'replace', args: [skillStagingDir, skillDir, skillBackupDir], options: { swapLock: true } }
+    )
+  }
 
   return steps
 }
@@ -215,6 +290,7 @@ function runUpgradeUnlocked({
   readDir = readdirSync,
   remove = rmSync,
   rename = renameSync,
+  writeFile = writeFileSync,
   readConfigFile = readConfig,
   mergeConfigFile = mergeConfig,
   configDirectory = defaultConfigDir(),
@@ -253,6 +329,17 @@ function runUpgradeUnlocked({
   }
 
   try {
+    const stepRuntime = {
+      spawn,
+      copy,
+      remove,
+      rename,
+      mkdir,
+      writeFile,
+      log,
+      platform,
+      withSwapLock: (fn) => withSkillSwapLock({ stateDir: configDirectory, fn, exists, log })
+    }
     for (const step of buildUpgradePlan({
       collectorDir: collector,
       skillDir,
@@ -265,7 +352,7 @@ function runUpgradeUnlocked({
       backupDir,
       platform
     })) {
-      runStep(step, { spawn, copy, remove, rename, log, platform })
+      runStep(step, stepRuntime)
     }
   } catch (error) {
     if (collectorExists && collectorIsGitRepo) {
@@ -285,6 +372,8 @@ function runUpgradeUnlocked({
       readDir,
       remove,
       rename,
+      writeFile,
+      withSwapLock: (fn) => withSkillSwapLock({ stateDir: configDirectory, fn, exists, log }),
       log
     })
   }
@@ -302,6 +391,26 @@ function runUpgradeUnlocked({
       nodePath,
       spawn
     })
+  }
+
+  // Move an already-installed schedule onto the launcher. Only an existing entry
+  // is touched: a machine with no schedule (setup --skip-schedule) must not gain
+  // one from an upgrade. Best-effort — a scheduler hiccup must not fail an
+  // upgrade that already succeeded.
+  try {
+    migrateInstalledSchedule({
+      configDir: configDirectory,
+      skillDir,
+      launcherPath: joinForPlatform(joinForPlatform(configDirectory, 'bin'), 'tokenboard-launcher.mjs'),
+      platform,
+      homeDir: homedir(),
+      env,
+      spawn,
+      exists,
+      log
+    })
+  } catch (error) {
+    log(`TokenBoard upgraded, but migrating the installed schedule failed: ${errorMessage(error)}`)
   }
 
   const previousCommit = config.upgradedCommit ?? null

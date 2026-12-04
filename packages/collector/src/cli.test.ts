@@ -9,7 +9,8 @@ import { usageSources, type UsageSnapshot } from '@tokenboard/usage-core'
 import { runCollectorCli, transientSyncExitCode } from './cli'
 import { attachCodexHookAcknowledgement } from './providers/codex-hook-profiles'
 import { cursorSnapshotGroupKey } from './providers/session-cursor'
-import { uploadDeliveredSymbol, uploadRejectedSymbol } from './upload'
+import { attachUploadRetryAfter, uploadDeliveredSymbol, uploadRejectedSymbol, uploadWithheldSymbol } from './upload'
+import { loadUploadDeferral, recordUploadDeferral } from './upload-deferral'
 
 const claudeSnapshot: UsageSnapshot = {
   source: 'claude-code',
@@ -591,6 +592,37 @@ describe('runCollectorCli', () => {
     })
   })
 
+  test('passes skipSnapshotCheck to the uploader only when the env opts in', async () => {
+    const seen: Array<{ skipSnapshotCheck?: boolean } | undefined> = []
+    const run = (env: Record<string, string>) =>
+      runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai',
+          ...env
+        },
+        {
+          stdout: () => undefined,
+          stderr: () => undefined,
+          collectClaudeCodeUsage: async () => {
+            throw new Error('codex-only test must not collect Claude Code')
+          },
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async (_config, _snapshots, _fetcher, options) => {
+            seen.push(options)
+            return { upserted: 1 }
+          }
+        }
+      )
+
+    expect(await run({})).toBe(0)
+    expect(await run({ TOKENBOARD_SKIP_SNAPSHOT_CHECK: '1' })).toBe(0)
+    expect(seen[0]?.skipSnapshotCheck).toBe(false)
+    expect(seen[1]?.skipSnapshotCheck).toBe(true)
+  })
+
   test('keeps the preview output a bare snapshot array', async () => {
     const stdout: string[] = []
 
@@ -763,6 +795,71 @@ describe('runCollectorCli', () => {
     )
 
     expect(result).toBe(1)
+  })
+
+  test('records the server retry floor when an upload is rate limited', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'collector-deferral-'))
+    try {
+      const stderr: string[] = []
+      const result = await runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_STATE_DIR: stateDir,
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai'
+        },
+        {
+          stdout: () => undefined,
+          stderr: (line) => stderr.push(line),
+          collectClaudeCodeUsage: async () => [],
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async () => {
+            throw attachUploadRetryAfter(new Error('Upload failed with status 429'), 120_000)
+          }
+        }
+      )
+
+      expect(result).toBe(transientSyncExitCode)
+      const deferral = await loadUploadDeferral(stateDir)
+      const resumeNotBefore = Date.parse(deferral?.sources?.codex?.resumeNotBefore ?? '')
+      expect(Number.isFinite(resumeNotBefore)).toBe(true)
+      const remaining = resumeNotBefore - Date.now()
+      expect(remaining).toBeGreaterThan(110_000)
+      expect(remaining).toBeLessThanOrEqual(120_000)
+      expect(deferral?.sources?.codex?.reason).toBe('Upload failed with status 429')
+      expect(stderr).toContainEqual(expect.stringMatching(/server asked for a retry no earlier than/))
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a successful upload clears the recorded retry floor', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'collector-deferral-clear-'))
+    try {
+      await recordUploadDeferral(stateDir, 'codex', { retryAfterMs: 60_000, reason: 'Upload failed with status 429' })
+      const result = await runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_STATE_DIR: stateDir,
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai'
+        },
+        {
+          stdout: () => undefined,
+          stderr: () => undefined,
+          collectClaudeCodeUsage: async () => [],
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async () => undefined
+        }
+      )
+
+      expect(result).toBe(0)
+      expect(await loadUploadDeferral(stateDir)).toBeNull()
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
   })
 
   test('hook sync never reports the deferrable exit code', async () => {
@@ -1258,6 +1355,108 @@ describe('runCollectorCli', () => {
     // The tagged file must not be acknowledged by any cursor whose scope saw the drop.
     expect(calls.every((call) => call.files === undefined)).toBe(true)
     expect(calls.find((call) => call.cursorScope === undefined)?.groups).toEqual([cursorSnapshotGroupKey(delivered)])
+  })
+
+  // A withheld row was posted but not written and not already-present: same trap
+  // as the too-far-future drop — the file-level ack cannot tell which file held
+  // it, so the ack steps aside and only the delivered group clears.
+  test('withholds Codex file acknowledgement when a row was not written by the server', async () => {
+    const calls: Array<{
+      cursorScope: string | undefined
+      files: ReadonlyArray<{ relativePath: string; sha256: string }> | undefined
+      groups: string[] | undefined
+    }> = []
+    const staleRow = { ...codexSnapshot, usageDate: '2026-05-21' }
+    const delivered = attachCodexHookAcknowledgement(
+      [{ ...codexSnapshot }, staleRow],
+      [{ files: [{ relativePath: 'current.jsonl', sha256: 'b'.repeat(64) }] }]
+    )[0]
+    const stderr: string[] = []
+
+    const result = await runCollectorCli(
+      ['sync', '--source', 'codex'],
+      {
+        TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+        TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+        TOKENBOARD_TIMEZONE: 'Asia/Shanghai',
+        TOKENBOARD_HOOK_MODE: '1',
+        TOKENBOARD_STATE_DIR: '/state'
+      },
+      {
+        stdout: () => undefined,
+        stderr: (line) => stderr.push(line),
+        collectClaudeCodeUsage: async () => {
+          throw new Error('codex-only test must not collect Claude Code')
+        },
+        collectCodexUsage: async () => [delivered, staleRow],
+        uploadSnapshots: async () => ({
+          upserted: 1,
+          [uploadDeliveredSymbol]: [delivered],
+          [uploadWithheldSymbol]: [{ snapshot: staleRow, status: 'stale' }]
+        }),
+        clearPendingUploadCursors: async (input) => {
+          calls.push({
+            cursorScope: input.cursorScope,
+            files: input.acknowledgedSnapshotFiles,
+            groups: input.acknowledgedSnapshotGroups
+          })
+        }
+      }
+    )
+
+    expect(result).toBe(0)
+    expect(calls.length).toBeGreaterThan(0)
+    expect(calls.every((call) => call.files === undefined)).toBe(true)
+    expect(calls.find((call) => call.cursorScope === undefined)?.groups).toEqual([cursorSnapshotGroupKey(delivered)])
+    // A stale row means the server holds a newer measurement, which on a working
+    // clock cannot happen — the operator must hear about the clock, not just the count.
+    expect(stderr.some((line) => line.includes('not written by the server: stale x1'))).toBe(true)
+    expect(stderr.some((line) => line.includes('check this machine'))).toBe(true)
+  })
+
+  // An unrecognized status is a server-supplied string kept verbatim in the log line; a
+  // control character in it would forge entries in the sync log, and an unbounded one
+  // would bloat it. Both are neutralized before the message is built.
+  test('sanitizes an unrecognized withheld status before logging it', async () => {
+    const stderr: string[] = []
+    const injected = { ...claudeSnapshot, usageDate: '2026-05-21' }
+    const long = { ...claudeSnapshot, usageDate: '2026-05-22' }
+
+    const result = await runCollectorCli(
+      ['sync', '--source', 'claude-code'],
+      {
+        TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+        TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+        TOKENBOARD_TIMEZONE: 'Asia/Shanghai',
+        TOKENBOARD_HOOK_MODE: '1',
+        TOKENBOARD_STATE_DIR: '/state'
+      },
+      {
+        stdout: () => undefined,
+        stderr: (line) => stderr.push(line),
+        collectClaudeCodeUsage: async () => [injected, long],
+        collectCodexUsage: async () => {
+          throw new Error('claude-code-only test must not collect Codex')
+        },
+        uploadSnapshots: async () => ({
+          upserted: 0,
+          [uploadDeliveredSymbol]: [],
+          [uploadWithheldSymbol]: [
+            { snapshot: injected, status: 'st\nale' },
+            { snapshot: long, status: 'z'.repeat(40) }
+          ]
+        }),
+        clearPendingUploadCursors: async () => undefined
+      }
+    )
+
+    expect(result).toBe(0)
+    expect(stderr.every((line) => !line.includes('\n'))).toBe(true)
+    const summary = stderr.find((line) => line.includes('not written by the server'))
+    expect(summary).toBeDefined()
+    expect(summary).toContain('st_ale x1')
+    expect(summary).toContain(`${'z'.repeat(32)} x1`)
+    expect(summary).not.toContain('z'.repeat(33))
   })
 
   test('acknowledges a row the upload can never accept so it is not rescanned forever', async () => {

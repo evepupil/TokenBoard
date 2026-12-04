@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { requireUser } from '../../../../features/auth/middleware'
 import { createPairingCode } from '../../../../features/device/service'
-import { enforceRateLimit } from '../../../../lib/rate-limit'
+import { enforceRequestRateLimit } from '../../../../lib/rate-limit'
 import { POST } from './pairing-codes'
 
 vi.mock('../../../../features/auth/middleware', () => ({
@@ -24,7 +24,7 @@ vi.mock('../../../../features/settings/service', () => ({
 }))
 
 vi.mock('../../../../lib/rate-limit', () => ({
-  enforceRateLimit: vi.fn(),
+  enforceRequestRateLimit: vi.fn(),
   writeRateLimitPolicies: {
     pairingCode: { id: 'pairing-code', maxRequests: 20, windowSeconds: 60 }
   }
@@ -32,13 +32,13 @@ vi.mock('../../../../lib/rate-limit', () => ({
 
 const mockedRequireUser = vi.mocked(requireUser)
 const mockedCreatePairingCode = vi.mocked(createPairingCode)
-const mockedEnforceRateLimit = vi.mocked(enforceRateLimit)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('pairing codes route', () => {
   beforeEach(() => {
     mockedRequireUser.mockReset()
     mockedCreatePairingCode.mockReset()
-    mockedEnforceRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
   })
 
   test('prevents caching one-time pairing code responses', async () => {
@@ -70,7 +70,7 @@ describe('pairing codes route', () => {
       expiresAt: '2026-06-30T10:30:00.000Z',
       baseUrl: 'https://tokenboard.example'
     })
-    expect(mockedEnforceRateLimit).toHaveBeenCalledWith(context.env.DB, {
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalledWith(context.env, {
       policy: { id: 'pairing-code', maxRequests: 20, windowSeconds: 60 },
       subject: { kind: 'user', value: 'user_1' }
     })

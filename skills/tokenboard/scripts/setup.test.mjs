@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import test from 'node:test'
 import { buildInstallCollectorArgs } from './setup-options.mjs'
 
@@ -265,5 +266,302 @@ test('setup honors explicit device-link reconnect over an existing server profil
     assert.match(result.stderr, /TokenBoard device link not found/)
   } finally {
     rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// Pairing consumes the pairing code, so a release flag that will be refused must be
+// refused before setup posts to /api/v1/device/pair — otherwise the retry fails on a
+// code that is already spent.
+test('setup refuses a bad release flag before it pairs the device', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-release-preflight-'))
+  let requests = 0
+  const server = createServer((request, response) => {
+    requests += 1
+    response.setHeader('content-type', 'application/json')
+    response.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const env = { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+  const runSetup = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [fileURLToPath(new URL('./setup.mjs', import.meta.url)), ...args], {
+        env: { NODE_TEST_CONTEXT: '1', ...env },
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      let stderr = ''
+      child.stdout.on('data', () => {})
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk
+      })
+      child.on('close', (status) => resolve({ status, stderr }))
+    })
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`
+    const malformed = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--client',
+      'binary',
+      '--release-tag',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(malformed.status, 1)
+    assert.match(malformed.stderr, /--release-tag requires a value/)
+
+    const wrongClient = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--client',
+      'git',
+      '--release-tag',
+      'v1.0.0',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(wrongClient.status, 1)
+    assert.match(wrongClient.stderr, /only to the binary client/)
+    assert.match(wrongClient.stderr, /--client binary/)
+
+    // A typo'd base URL would otherwise surface while building the download URL, after
+    // the pairing code is spent and the profile is written.
+    const badBaseUrl = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--client',
+      'binary',
+      '--release-base-url',
+      'not-a-url',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(badBaseUrl.status, 1)
+    assert.match(badBaseUrl.stderr, /--release-base-url is not a valid URL/)
+
+    assert.equal(requests, 0)
+    assert.equal(existsSync(join(directory, 'config.json')), false)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+function runSetupCli(args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./setup.mjs', import.meta.url)), ...args], {
+      env: { NODE_TEST_CONTEXT: '1', ...env },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let stderr = ''
+    child.stdout.on('data', () => {})
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk
+    })
+    child.on('close', (status) => resolve({ status, stderr }))
+  })
+}
+
+// The client type that matters is the one this run installs for: the reused profile of
+// the *target* server. Judging by the active profile refused a valid binary install on a
+// second server whose active server runs the git client.
+test('setup judges release flags by the target server profile, not the active one', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-target-client-'))
+  try {
+    writeFileSync(
+      join(directory, 'config.json'),
+      JSON.stringify({
+        activeServer: 'https://git.example.com',
+        servers: {
+          'https://git.example.com': {
+            endpoint: 'https://git.example.com/api/v1/ingest',
+            uploadToken: 'git-token',
+            clientType: 'git'
+          },
+          'https://binary.example.com': {
+            endpoint: 'https://binary.example.com/api/v1/ingest',
+            uploadToken: 'binary-token',
+            clientType: 'binary'
+          }
+        }
+      })
+    )
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        'https://binary.example.com',
+        '--release-repo',
+        'mirror/TokenBoard',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    // The run may still fail later (the target profile's binary is not installed and
+    // --skip-collector leaves it that way); what matters here is that the preflight did
+    // not refuse and the profile was activated.
+    assert.doesNotMatch(result.stderr, /only to the binary client/)
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.equal(config.activeServer, 'https://binary.example.com')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// With no reusable profile for the target server the install will be a git one (unless a
+// flag says otherwise), so a release flag has to be refused before pairing — even when
+// another configured server runs the binary client.
+test('setup refuses release flags for a new server before pairing, regardless of the active client', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-new-server-client-'))
+  writeFileSync(
+    join(directory, 'config.json'),
+    JSON.stringify({
+      activeServer: 'https://binary.example.com',
+      servers: {
+        'https://binary.example.com': {
+          endpoint: 'https://binary.example.com/api/v1/ingest',
+          uploadToken: 'binary-token',
+          clientType: 'binary'
+        }
+      }
+    })
+  )
+  let requests = 0
+  const server = createServer((request, response) => {
+    requests += 1
+    response.setHeader('content-type', 'application/json')
+    response.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--pairing-code',
+        'tb_pair_new_server',
+        '--release-tag',
+        'v1.0.0',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /only to the binary client/)
+    assert.equal(requests, 0)
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.deepEqual(Object.keys(config.servers), ['https://binary.example.com'])
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// An incomplete profile (endpoint but no token — a device that needs re-pairing) is not
+// reusable, so setup pairs again, but the install still judges the client by that saved
+// profile. A release flag or environment value that would be refused after pairing has
+// to be refused before it.
+test('setup refuses a bad release environment even when pairing over an incomplete binary profile', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-incomplete-profile-'))
+  let requests = 0
+  const server = createServer((request, response) => {
+    requests += 1
+    response.setHeader('content-type', 'application/json')
+    response.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const origin = `http://127.0.0.1:${port}`
+  writeFileSync(
+    join(directory, 'config.json'),
+    JSON.stringify({
+      activeServer: 'https://binary.example.com',
+      servers: {
+        'https://binary.example.com': {
+          endpoint: 'https://binary.example.com/api/v1/ingest',
+          uploadToken: 'binary-token',
+          clientType: 'binary'
+        },
+        [origin]: {
+          endpoint: `${origin}/api/v1/ingest`,
+          clientType: 'binary'
+        }
+      }
+    })
+  )
+  try {
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        origin,
+        '--pairing-code',
+        'tb_pair_incomplete',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      {
+        PATH: process.env.PATH,
+        TOKENBOARD_CONFIG_DIR: directory,
+        TOKENBOARD_RELEASE_REPO: '  '
+      }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /--release-repo value is blank/)
+    assert.equal(requests, 0)
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.equal(config.activeServer, 'https://binary.example.com')
+    assert.deepEqual(Object.keys(config.servers).sort(), ['https://binary.example.com', origin].sort())
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// setup has no "dry run": a CLI case that gets past the preflight will really install.
+// Every spawned setup must carry all four skip flags -- a missing one rewrote this host's
+// LaunchAgent with a temp config dir (twice while developing this change), breaking the
+// real scheduled sync. The skip flags are the structural guarantee; the status/request
+// assertions in each case are what prove the refusal itself.
+test('every setup CLI case skips the install phases', () => {
+  const source = readFileSync(new URL('./setup.test.mjs', import.meta.url), 'utf8')
+  const spawnCases = source
+    .split(/^(?=test\()/m)
+    .filter(
+      (chunk) =>
+        !chunk.startsWith("test('every setup CLI case") &&
+        ((chunk.includes('await runSetupCli(') && chunk.includes("'--base-url'")) ||
+          (chunk.includes("new URL('./setup.mjs'") && chunk.includes('process.execPath')))
+    )
+    .map((chunk) => chunk.slice(0, chunk.indexOf('\n})\n') + 3))
+  assert.ok(spawnCases.length >= 6, 'expected the spawning setup cases to be found')
+  for (const chunk of spawnCases) {
+    const name = chunk.slice(6, chunk.indexOf("', "))
+    const invoked = [...chunk.matchAll(/runSetupCli\(\s*\[([\s\S]*?)\]\s*,/g)].map((match) => match[1])
+    const invocations = invoked.length > 0 ? invoked : [chunk]
+    for (const literal of invocations) {
+      for (const flag of ['--skip-collector', '--skip-schedule', '--skip-initial-sync', '--skip-hook']) {
+        assert.ok(literal.includes(`'${flag}'`), `setup CLI case is missing ${flag}: ${name}`)
+      }
+    }
   }
 })

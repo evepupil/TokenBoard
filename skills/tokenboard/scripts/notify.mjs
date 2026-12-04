@@ -6,7 +6,6 @@ import {
   linkSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -324,6 +323,10 @@ export async function runNotifyCli(options = {}) {
       // `env`, so a worker that inherited attempt 1 kept computing 2 on every round and the cap
       // in coordinator.mjs never bit. Tracked here and handed in per round.
       let transientAttempts = readTransientAttempts(env)
+      // The source the next round runs as. A round the coverage gate trimmed down reports
+      // which sources are still open; continuing under the original `--source` would merge
+      // the covered trigger back in and scan it after all.
+      let continuationFlags
       while (true) {
         await wait(delayMs)
         const result = notify({
@@ -336,7 +339,8 @@ export async function runNotifyCli(options = {}) {
           trailingProcess: Boolean(trailingLockPath) || delayMs > 0,
           transientAttempts,
           resourcePressure: options.resourcePressure,
-          version: config.updatedAt || config.createdAt || 'unknown'
+          version: config.updatedAt || config.createdAt || 'unknown',
+          ...(continuationFlags ? { flags: continuationFlags } : {})
         })
         if (result.error) {
           if (!result.trailingScheduled) throw new Error(result.error)
@@ -347,6 +351,9 @@ export async function runNotifyCli(options = {}) {
         }
         const nextDelayMs = trailingContinuationDelay(result, trailingLockPath, runtime)
         if (nextDelayMs === null) break
+        if (Array.isArray(result.trailingSources) && result.trailingSources.length > 0) {
+          continuationFlags = { source: result.trailingSources[0] }
+        }
         delayMs = nextDelayMs
       }
     }
@@ -640,6 +647,14 @@ const expectedDiagnosticPrefixes = [
   /^TokenBoard model pricing[: ]/,
   /^TokenBoard client version (?:not recorded: |\d)/,
   /^TokenBoard (?:self-update|upgrade|binary recovery) skipped: /,
+  // The lookup cache is an optimisation: failing to write or evict it never fails the update,
+  // and the line must not displace a real failure in the terminal slot.
+  /^TokenBoard release check could not be (?:recorded|discarded) \(/,
+  // The upload deferral bookkeeping prints before the upload error it describes. The hint line
+  // and the record/clear failures are diagnostics; the terminal slot belongs to the upload
+  // failure itself.
+  /^TokenBoard upload: server asked for a retry no earlier than /,
+  /^TokenBoard upload deferral could not be (?:recorded|cleared): /,
   // A per-run cloner notice, not a failure: the Codex scope still copies the file it needs.
   // On 2026-11-24 it took the terminal slot and reported a run that had actually failed with a
   // TLS handshake timeout as "copy-on-write clone is unavailable".
@@ -699,7 +714,6 @@ function trailingRuntime(options = {}) {
     nodeVersion: options.nodeVersion || process.versions.node,
     platform: options.platform || process.platform,
     process: processValue,
-    mkdir: options.mkdir || mkdirSync,
     readFile: options.readFile || ((path) => readFileSync(path, 'utf8')),
     runTasklist: options.runTasklist,
     processStartIdentity: options.processStartIdentity || env.TOKENBOARD_NOTIFY_TRAILING_PROCESS_START_IDENTITY,
@@ -709,7 +723,6 @@ function trailingRuntime(options = {}) {
     isTrailingContinuation: Boolean(env.TOKENBOARD_NOTIFY_TRAILING_LOCK_PATH),
     isRealProcess: processValue === process,
     writeFile: options.writeFile || writeFileSync,
-    readdir: options.readdir || readdirSync,
     rename: options.rename || (hasCustomFileOps ? undefined : renameSync),
     link: options.link || (hasCustomFileOps ? undefined : linkSync),
     unlink: options.unlink || unlinkSync

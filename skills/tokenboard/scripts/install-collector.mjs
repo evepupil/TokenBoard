@@ -14,6 +14,7 @@ import {
   readPackageManager
 } from './config.mjs'
 import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
+import { resolveReleaseTag } from './release-feed.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { assertSupportedNodeVersion } from './node-version.mjs'
 import {
@@ -169,10 +170,21 @@ function runCli() {
     // install time is reused unless the caller asked for a feed explicitly —
     // passing the default repository explicitly means "switch back to the
     // default", which must clear the stored override rather than keep it.
-    const feed = resolveReleaseFeedForInstall({ flags, env: process.env, saved })
+    // Both resolvers throw on the bare-flag spellings (`--release-tag` with no
+    // value parses as `true`). The CLI's contract is a one-line error, so a
+    // usage error here is caught and printed like the other input checks.
+    let feed
+    let tag
+    try {
+      feed = resolveReleaseFeedForInstall({ flags, env: process.env, saved })
+      tag = resolveReleaseTag({ flags, env: process.env })
+    } catch (error) {
+      console.error(redactUrlCredentials(errorMessage(error)))
+      process.exit(1)
+    }
     installClientBinary({
       repo: feed.repo,
-      tag: flags['release-tag'] || process.env.TOKENBOARD_RELEASE_TAG || undefined,
+      tag,
       baseUrl: feed.baseUrl,
       configDir: configDir(),
       // The installer's notices (including "a ccusage from an earlier release

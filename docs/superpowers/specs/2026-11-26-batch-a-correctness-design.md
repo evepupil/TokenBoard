@@ -161,17 +161,18 @@
 **启动器行为**：
 
 1. 解析配置/状态目录（复用 `sync.mjs:978-980` 的三级回退）；读取参数：`<launcher> <skill-relative-script> [...args]`。
-2. 健康检查：`<skillDir>/<script>` 存在，且（有完成标记 `<skillDir>/.tokenboard-skill-complete` 或**旧安装无标记**）视为健康。
-3. 健康 → 直接 `spawnSync(process.execPath, [script, ...args], { stdio: 'inherit' })`，透传退出码与信号；不持有同步锁（保持现状）。
-4. 不健康 → 取 `sync.lock`（与升级同一把，`coordinator-lock.mjs`，等待预算 1500ms，超时按 transient 退出）：恢复优先取**最新**的 `<skillDir>.tokenboard-upgrade-backup-*`（backup 由完整目录 rename 产生，天然完整）rename 回 skillDir；没有 backup 时取带 `READY` 标记的 `<skillDir>.tokenboard-upgrade-staging-*` 提升；两者都无 → 打印可诊断错误并退出 transient（hook 与调度各自既有 transient 码）。
+2. 健康检查（实现裁决）：`<skillDir>/<script>` 存在即健康。完成标记**不参与**已安装目录的健康判定——所有早于本 launcher 的安装都没有标记，要求它等于宣布存量安装全部损坏；标记只用于判定**staging 是否可信**（见第 4 条）。
+3. 健康 → 直接 `spawnSync(process.execPath, [script, ...args], { stdio: 'inherit', env })`，透传退出码与信号；不持任何锁（保持现状）。spawn 的 env 固定注入解析出的 `TOKENBOARD_STATE_DIR` 与 `TOKENBOARD_SKILL_DIR`，防止子脚本再按自己的回退 fork 出第二个状态目录。
+4. 不健康 → 取**专用** `<stateDir>/skill-swap.lock`（实现裁决，替代原稿的 `sync.lock`，理由见下；等待预算 1500ms，超时按 transient 退出）：恢复优先取**最新**的 `<skillDir>.tokenboard-upgrade-backup-*`（backup 由完整目录 rename 产生，天然完整）rename 回 skillDir；没有 backup 时取带完成标记的 `<skillDir>.tokenboard-upgrade-staging-*` 提升；两者都无 → 打印可诊断错误并退出 transient（`transientSyncExitCode = 75`，`scheduled-retry.mjs:34`）。
+   **为什么改锁**（对原稿的偏离，实现时确认）：launcher 若争 `sync.lock`，「另一个进程正在长同步」会让恢复直接让路——但同步根本不动 skill 目录，真正与恢复互斥的只有升级交换。用 sync.lock 的代价是 hook 事件被拖到长同步之后（违反时效硬约束，见记忆 [[web-freshness-is-a-hard-requirement]]），收益为零。专用锁让 launcher 只与「另一台正在交换目录的进程」互斥。`coordinator-lock.mjs` 约 700 行（quarantine、cleanup guard、进程身份），无法 vendor 进 `bin/`；锁协议因此独立成 `skill-swap-lock.mjs`（约 120 行、零相对导入），安装时**逐字节 vendor** 到 `<configDir>/bin/`，破损 skillDir 下仍可用。
    **锁的生命周期（必须写死，否则会死锁）**：
-   - 持锁 → **重新检查** skillDir 健康（锁外观察到的不健康可能已被前一个 launcher 修复）→ 已健康则跳过恢复；仍不健康才做恢复 → 清理过期残留 → **释放锁** → 再执行第 3 步。
-   - **绝不持锁 spawn 子脚本**：子脚本是 sync/hook，它们自己会经 `runWithSyncLock` 争同一把锁（`sync.mjs:866-886`），持锁 spawn 会自锁到 60 秒默认超时（`sync.mjs:41` 的 `defaultSyncLockTimeoutMs`）。
-   - 恢复阶段的锁等待预算独立于 60 秒：`stateLockRuntime({ lockTimeoutMs: 1500 })`；与「另一进程正在长同步」并发时，恢复让路并 transient 退出，下一个事件/下一次 tick 重试——不留半恢复状态。
+   - 持锁 → **重新检查** skillDir 健康（锁外观察到的不健康可能已被前一个 launcher 修复）→ 已健康则跳过恢复；仍不健康才做恢复 → **释放锁** → 再执行第 3 步。恢复前若 skillDir 存在但缺脚本（半复制态），先 rename 到 `.tokenboard-launcher-broken-<pid>` 隔离，不删除，保留可检视性。
+   - **绝不持锁 spawn 子脚本**：子脚本是 sync/hook，它们自己会经 `runWithSyncLock` 争 `sync.lock`（`sync.mjs:866-886`），持锁 spawn 会自锁到 60 秒默认超时（`sync.mjs:41` 的 `defaultSyncLockTimeoutMs`）。
+   - 恢复阶段的锁等待预算独立于 60 秒：`skill-swap-lock.mjs` 的 `budgetMs: 1500`；与「另一次交换正在发生」并发时，恢复让路并 transient 退出，下一个事件/下一次 tick 重试——不留半恢复状态。锁带 10分钟租约与持有者存活探测（`isProcessAlive`），被 kill 的持有者不会永久堵死恢复。
    - 第二个 launcher 在锁内复查后会发现已健康，不会按旧观察去找已删除的 backup。
-5. 恢复完成后清理过期 staging/backup（仅当 skillDir 健康时），再执行第 3 步（此时不持锁）。
-6. 所有 rename 走忙重试（见 3.4）。
-7. **手动升级补锁**：`upgrade.mjs` 目前完全不加锁，与 launcher 恢复可能并发交换。第二步要求 `upgrade.mjs` 用 `runWithSyncLock` 包裹整个交换阶段；它本身在 coordinator 的子进程内运行时已继承锁所有权（`TOKENBOARD_COORDINATOR_LOCK_HELD`），`isCoordinatorLockHeld` 会直接放行，不会重入死锁。
+5.恢复后**不**清理其余过期 staging/backup（实现裁决，替代原稿的「launcher 顺手清理」）：launcher 无法可靠判定残留是否仍被一次进行中的升级引用，删除的代价（毁掉回滚材料）远大于留下的代价（磁盘占用）；清理统一放在第二步的升级路径（有版本与自身 pid 归属可查）与 `uninstall.mjs`。
+6. 所有 rename 走忙重试（EPERM/EACCES/EBUSY，指数退避 5 次；见 3.4 与 `launcher-runtime.mjs` 的 `renameWithRetry`）。
+7. **手动升级补锁**（改为同一把专用锁）：`upgrade.mjs` 目前完全不加锁，与 launcher 恢复可能并发交换。第二步要求升级的**目录交换阶段**用 `acquireSkillSwapLock`/`releaseSkillSwapLock` 包裹（不是整场升级——pnpm install 在锁外，1500ms 的等待预算装不下分钟级安装）。
 
 **入口迁移**：
 
@@ -182,29 +183,35 @@
 
 ### 3.3 发版顺序（两步）
 
-1. **第一步（本次 PR 上线即完成）**：launcher + 入口迁移 + 恢复逻辑（恢复只用 backup）。存量安装在第一次自动/手动升级后改为走 launcher；从这一刻起，两跳交换被中断可由 launcher 自愈。
-2. **第二步（随后一个改动）**：归档路径改 staging+rename、git 路径的 `pnpm install` 前置到交换之前、忙重试与超时启用。第二步不改变第一步的行为契约，可独立回滚。
+1. **第一步（本次 PR 上线即完成）**：launcher + 入口迁移 + 恢复逻辑（恢复只用 backup）。从这一刻起，两跳交换被中断可由 launcher 自愈。
+   **入口迁移的实际边界（实现时核实，订正原文「升级后自动改走 launcher」）**：只有 `setup.mjs` 会调用 `install-schedule`，升级流程**不重建调度**（`grep installSchedule` 仅命中 setup）。因此：
+   - 新装 / 重跑 `setup` 的机器：调度、Claude/Codex 的 `notify.cjs`、Antigravity statusline 全部经 launcher；
+   - 存量已装调的机器：`--scheduled` 的 `sync.mjs` 每次 tick 会幂等安装 launcher，但**调度条目仍指向旧的 `sync.mjs`**，要等下次 `setup` 重装调度或第二步在 upgrade 中补调度重写，调度才会真正经 launcher 执行。在迁移完成前，恢复仍会因 launcher 已安装、且旧入口在恢复窗口期失败而受益有限。
+   - 相应地，本步**不**要求在 upgrade 内重写调度；把「upgrade 重建调度」列为第二步的候选。
+2. **第二步（随后的分支 `feat/skill-swap-selfheal`，已于本次实现）**：归档路径改 staging+rename、git 路径的 `pnpm install` 前置到交换之前、忙重试启用、upgrade 在交换阶段持同一把 `skill-swap.lock`，并**新增 `migrate-schedule.mjs`**：升级时把已存在的调度条目改写到 launcher（详见 §3.4 的实现裁决）。第二步不改变第一步的行为契约，可独立回滚。
 
 > 设计取舍：为什么不把 launcher 做成「总是持锁、统一入口」——hook 每次事件都会经过，持 `sync.lock` 会与长同步互相阻塞，改变现有并发语义；只在恢复时持锁影响面最小。
 
 ### 3.4 交换加固（第二步内容）
 
-- **归档路径**：先 `copy(collectorSkillDir → <skillDir>.tokenboard-upgrade-staging-<pid>)`，写 `READY` 标记，再走 `replaceDirectory` 两跳；中断只会留下 staging（无标记则不被恢复提升）。
+- **归档路径**：先 `copy(collectorSkillDir → <skillDir>.tokenboard-upgrade-staging-<pid>)`，写完成标记（`.tokenboard-skill-complete`），再走 `replaceDirectory` 两跳；中断只会留下 staging（无标记则不被恢复提升）。
 - **git 路径**：`pnpm install` 移到 skill 交换**之前**，在 `collectorDir`（完整 workspace）里执行；安装失败时 skillDir 尚未被动过。
 - **忙重试**：`movePath` 在 `rename` 抛 `EPERM`/`EBUSY`/`EACCES`（Windows 占用）时按 50/150/400ms 重试 3 次，与 `client-binary.mjs:706-737` 一致；回滚的 rename 同样走重试。
 - **超时**：`spawnSync` 统一加 timeout——归档下载 300s（curl 加 `--max-time 300`）、解包 120s、`pnpm install` 600s、`git fetch/clone` 300s；超时按步骤失败处理，走既有回滚。
+- **调度迁移（实现裁决，替代原稿「升级重建调度」）**：升级**不重装**调度（会静默给 `--skip-schedule` 的机器装上定时任务，也会覆盖用户自定义的时段）。改为只改写**已存在**且仍指向本安装 `<skillDir>/scripts/sync.mjs` 的条目：把脚本参数换成 launcher 路径 + `scripts/sync.mjs`，保留原调度时段、PATH、包管理器；launchd/systemd 重载为 best-effort；找不到条目或条目指向别的安装 → 原样不动。幂等（第二次运行返回 already-migrated）。
+- **第二步的实现边界**：真实验证覆盖「旧 plist → 升级迁移 → 第一跳中断 → 按迁移后 plist 的参数跑 launcher → 恢复并执行同步」的临时目录演练；`spawnSync` 超时项**未**在本步实施（原稿要求，实现时判断它改的是失败分类而非交换原子性，留下一步单独做并需评估对既有步骤重试语义的影响）。
 - **完成标记**：交换成功后写 `<skillDir>/.tokenboard-skill-complete`（内容：版本 + 时间戳）；`ensureLauncher` 也校验标记。
 
 ### 3.5 验收
 
 - 单测/集成测试（`upgrade.test.mjs`、新增 `launcher.test.mjs`）：
   - **第一跳之后强制终止**（skillDir 已 rename 为 backup、staging 尚未提升），跑 launcher → skillDir 恢复、后续脚本正常执行。只注入第二跳 rename 抛错的用例保留，但不能替代本条。
-  - 归档复制中断（staging 无 READY）→ launcher 不提升残缺 staging，回退 backup。
+  - 归档复制中断（staging 无完成标记）→ launcher 不提升残缺 staging，回退 backup。
   - 目标缺失且无 backup → launcher 报可诊断错误并以 transient 退出。
-  - launcher 与升级并发：升级持 `sync.lock` 时 launcher 等待后让路，不并发交换。
+  - launcher 与升级并发：交换持 `skill-swap.lock` 时 launcher 等待后让路，不并发交换。
   - 忙重试：注入一次 EBUSY 后成功；持续 EBUSY 超预算后按失败处理。
 - 手工验证（本机）：`node <configDir>/bin/tokenboard-launcher.mjs scripts/sync.mjs --mode sync --dry-run` 等价物存在时必须与直接执行一致（stdout/退出码）。
-- 锁生命周期：launcher 恢复期间持锁、恢复后释放再 spawn——用一个「子脚本内尝试取 sync.lock」的桩断言它在 launcher 已释放后拿到锁；另一进程持锁时 launcher 在 1500ms 内 transient 退出且 skillDir 未被改动；两个 launcher 并发、skillDir 已损坏 → 恰好一次恢复，第二个在锁内复查后直接执行。
+- 锁生命周期：launcher 恢复期间持锁、恢复后释放再 spawn——用一个「spawn 时断言锁文件不存在」的桩钉住；另一进程持锁时 launcher 在预算内 transient 退出且 skillDir 未被改动；两个 launcher 并发、skillDir 已损坏 → 恰好一次恢复，第二个在锁内复查后直接执行。
 
 ### 3.6 评审记录（2026-11-26 Codex 只读评审）
 
@@ -234,7 +241,7 @@ Codex 的三个重点回答：(a) 按严格白名单实现不会泄漏输入值�
 
 ### 4.2 状态文件
 
-新增 `<stateDir>/delivered-watermark.json`（Go `internal/state/watermark.go`，TS `packages/collector/src/delivered-watermark.ts`，两侧同格式）：
+新增 `<stateDir>/delivered-watermark.json`（Go `clients/go/internal/watermark/watermark.go`，TS `packages/collector/src/delivered-watermark.ts`，两侧同格式）：
 
 ```json
 {
@@ -243,7 +250,7 @@ Codex 的三个重点回答：(a) 按严格白名单实现不会泄漏输入值�
     "claude-code": {
       "usageDate": "2026-11-24",
       "endpoint": "https://tokenboard.chaosyn.com",
-      "deviceId": "dev_xxx",
+      "tokenHash": "b5645c485ebefb03",
       "updatedAt": "2026-11-25T03:17:00.000Z"
     }
   }
@@ -251,8 +258,9 @@ Codex 的三个重点回答：(a) 按严格白名单实现不会泄漏输入值�
 ```
 
 - 原子写（tmp + rename，0600），与 `upload-backoff` 同风格。
-- `endpoint`/`deviceId` 与当前配置不一致的条目视为「无水位」（换服务器或重配对后不继承旧水位）。
-- 损坏（JSON 解析失败 / 非法日期）→ 整体按无水位处理并打一次告警；**不删除文件**，下次成功写入时覆盖。
+- `endpoint`/`tokenHash` 与当前配置不一致的条目视为「无水位」（换服务器或重配对后不继承旧水位）。
+- 损坏（JSON 解析失败 / 非法日期）→ 整体按无水位处理，**不删除文件**；下次成功写入时用修复后的结构覆盖。
+- **实现裁决（2026-11-26）：用 `tokenHash` 取代原设计的 `deviceId`**。客户端本地都没有 device id（Go 的 device id 只存在于服务端账号体系；TS 没有这个概念），而 `tokenHash` 恰好满足设计里的语义：换服务器靠 `endpoint` 区分，重配对会换上传 token，正好是「不继承旧水位」的条件。取值为 sha256(token) 前 8 字节的 hex（16 字符），两侧各有一条测试钉住同一字面值（Go `TestTokenFingerprintMatchesTheTypeScriptCollector`，TS `fingerprint is the truncated sha256 the Go client writes`）。文件路径相对原设计也落到 Go 的 `internal/watermark` 包而非 `internal/state`，便于与 TS 模块一一对应。
 
 ### 4.3 写入（只在该来源真正投递后推进）
 
@@ -261,18 +269,19 @@ Codex 的三个重点回答：(a) 按严格白名单实现不会泄漏输入值�
   - 取该来源本次 `Delivered ∪ 永久不可上传（invalid / before-history-window）` 的 `usageDate` 最大值作为候选；
   - **只要该来源本次还有 `Blocked`（A1）或 `too-far-future` 未决行，就整源不推进**（存在未投递的日期，推进可能跳过它）；
   - 上传暂停或上传失败时不写；
+  - TS 侧只在上传器显式报告了 `delivered` 集合时才写：A1 之前的上传返回值可能是裸 `{upserted}`，此时「采集到的行」不等于「送达的行」（服务端可能整批吞掉却只回计数），用水位退休这些日期可能跳过真正没送达的那一天。Go 的 `upload.Result.Delivered` 总是被填，不受此影响；
   - 候选日期夹到「不晚于今天」（使用与采集相同的配置时区），防止时钟回拨把水位写到未来。
 - 不参与 ack、不影响 cursor；hook 运行同样写入（hook 走 cursor 增量，但水位对后续 `--source <s>` 的补采仍有用）。
 
 ### 4.4 读取（自动起点）
 
-- `sync-options.mjs`：`readSince`（`sync-options.mjs:3-14`）目前只有一个返回值，无法区分来源。改为返回 `{ since, auto }`（`auto = true` 当且仅当走的是 `buildDefaultSince` 分支），`sync.mjs` 据此在 `sharedEnv`（`sync.mjs:789-790` 附近）额外导出 `TOKENBOARD_SINCE_AUTO=1`，同时仍导出今天的 7 天默认值（旧 collector 行为不变）。**`TOKENBOARD_SINCE_AUTO` 必须与 `TOKENBOARD_SINCE` 走同一处 `sharedEnv` 组装**，否则 coordinator 派发的子进程收不到该标志。
+- `sync-options.mjs`：`readSince`（`sync-options.mjs:3-14`）目前只有一个返回值，无法区分来源。改为返回 `{ since, auto }`（`auto = true` 当且仅当走的是 `buildDefaultSince` 分支），`sync.mjs` 据此在 `sharedEnv`（`sync.mjs:789-790` 附近）额外导出 `TOKENBOARD_SINCE_AUTO=1`，同时仍导出今天的 7 天默认值（旧 collector 行为不变）。`auto=false` 时显式写 `TOKENBOARD_SINCE_AUTO: ''`：空串在两侧都表示「关闭」，用于清掉外层进程继承来的 AUTO，避免它覆盖显式的 `--since`。`shadow-dual-run.mjs` 构造对比子进程 env 时删除继承的 AUTO——双跑为两侧钉死同一个窗口，任一侧被水位放宽都会比出不同数据集。**`TOKENBOARD_SINCE_AUTO` 必须与 `TOKENBOARD_SINCE` 走同一处 `sharedEnv` 组装**，否则 coordinator 派发的子进程收不到该标志。
 - Go `cli.go:804-807` / TS `cli.ts:362`：当 `TOKENBOARD_SINCE_AUTO=1` 时，忽略注入的具体日期，按水位计算：
   `effective(source) = max(today-30, min(today-7, watermark(source)-1))`；
   本次要采集的来源集合取**最早**的 `effective` 作为进程级 since（`all` 运行时是所有来源的最小值）。
 - 显式 `--since`/`TOKENBOARD_SINCE`/`config.since` 仍优先，且不设置 AUTO。
 - **实现落点（顺序很关键）**：`options.Since` 在 `parseOptions` 里先于来源扩展解析（Go `cli.go:807`；`expandSources` 在 `:447` 才被调用）。因此不能把水位计算塞进 `flagOrEnvChain` 那个表达式。做法：保留现有表达式得到「注入值」，并在其后新增一步——仅当 `TOKENBOARD_SINCE_AUTO=1` 且来源解析成功时，把 `options.Since` 替换为按水位算出的进程级最小值；来源解析失败时（用法错误）保持原值让既有错误路径先报。TS 侧在 `cli.ts:362` 之后做同样的两步。
-- 损坏/未来/跨 endpoint/跨 device 的水位按缺失处理，退回「今天的 7 天默认」并打印一条可诊断告警。
+- 损坏/未来/跨 endpoint/跨 token 的水位按缺失处理，退回「今天的 7 天默认」。实现上不额外打告警：损坏文件与「新装机器」在行为上完全一致，下次成功上传会顺手把文件修复成合法结构（§4.2）。
 - `--until`、hook 模式、`warm-hooks` 语义完全不变（AUTO 只影响默认起点）。
 
 **设计取舍（需要评审确认）**：本次保持「一个进程一个 since」，用所有待采来源水位的**最小值**聚合，而不是逐来源 spawn 或给 provider 增加逐源 since。
@@ -286,7 +295,7 @@ Codex 的三个重点回答：(a) 按严格白名单实现不会泄漏输入值�
 - 单来源：水位改到 9 天前 → 默认运行重读 10 天前的快照；改为 40 天前 → 起点被夹在 30 天前；文件损坏/未来日期 → 回退 7 天并告警。
 - 双来源：来源 A 连续失败 9 天（水位不动），来源 B 正常推进；A 恢复后覆盖中断期，B 的水位不受影响。
 - 暂停语义：模拟上传暂停（`pausedUntil` 在未来）跑一次 → 水位不推进；hook 运行不产生暂停时的 transient 语义不变（`cli.go:285-286`）。
-- 跨端：Go 写入的文件能被 TS 读取并正确计算，反之亦然（固定 JSON 用例）。
+- 跨端：Go 写入的文件能被 TS 读取并正确计算，反之亦然。实现为两侧各自钉住固定 JSON：Go `TestReadsTheTypeScriptShape` 读 TS 形态、TS `reads the Go client shape` 读 Go 形态（含纳秒 `updatedAt`），配合同一组日期/时区的同值用例（9 天 → -10、40 天 → 夹 30 天、近期 → 夹 7 天）与同一 `tokenHash` 字面值，任一侧的格式或算法漂移都会报错。
 - 端到端：把水位文件与 `--since` 组合，断言 `since` 优先级（显式 > 环境 > 配置 > 水位自动 > 默认）。
 
 ---

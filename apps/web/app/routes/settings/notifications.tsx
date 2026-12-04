@@ -23,7 +23,7 @@ import {
 } from '../../features/notifications/service'
 import { NotificationFormError, notificationFormErrorMessage } from '../../features/notifications/errors'
 import { jsonError } from '../../lib/http'
-import { enforceRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 
 export { NotificationsPage }
 
@@ -67,7 +67,7 @@ export const POST = createRoute(async (c) => {
     const user = await requireUser(c)
     // The form has a `test` action that sends an outbound webhook request, and every action
     // writes D1 rows. Bound a scripted loop per user before any of it runs.
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.notificationsForm,
       subject: { kind: 'user', value: user.id }
     })

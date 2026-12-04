@@ -183,11 +183,22 @@ export function readConfig() {
 
 function readRawConfig() {
   const file = configPath()
-  if (!existsSync(file)) {
-    throw new Error(`TokenBoard config not found: ${file}`)
+  // Read first and classify the failure: `existsSync` answers false for a file whose
+  // parent directory is unreadable (`EACCES`) or not a directory (`ENOTDIR`), which would
+  // report a permission problem as "config missing" and let callers fall back to defaults
+  // on top of a config they simply could not see.
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      const missing = new Error(`TokenBoard config not found: ${file}`)
+      missing.code = 'ENOENT'
+      throw missing
+    }
+    throw error
   }
-
-  const raw = stripUtf8Bom(readFileSync(file, 'utf8'))
+  const raw = stripUtf8Bom(text)
   try {
     return JSON.parse(raw)
   } catch (error) {
@@ -239,7 +250,8 @@ export function stripUtf8Bom(value) {
 }
 
 export function mergeConfig(patch, options = {}) {
-  const transform = (current) => mergeConfigPatch(current, patch)
+  const removals = configRemovals(options.remove)
+  const transform = (current) => removeConfigFields(mergeConfigPatch(current, patch), removals)
   if (options.lockHeld) {
     const current = existsSync(configPath()) ? readRawConfig() : {}
     const next = transform(current)
@@ -247,6 +259,31 @@ export function mergeConfig(patch, options = {}) {
     return next
   }
   return updateConfig(transform)
+}
+
+// `mergeConfig` is additive by design: a field a patch does not mention keeps its stored
+// value, and `undefined` is filtered out. That leaves no way to remove an override —
+// switching a release feed back to the default needs one, or the old feed is resolved
+// forever. Removals are an explicit, allow-listed list rather than a null sentinel so a
+// stray `null` in a patch can never delete credentials or endpoints.
+const clearableConfigKeys = new Set(['releaseRepo', 'releaseBaseUrl'])
+
+function configRemovals(remove) {
+  if (remove === undefined) return []
+  if (!Array.isArray(remove)) throw new Error('mergeConfig remove must be an array')
+  for (const key of remove) {
+    if (typeof key !== 'string' || !clearableConfigKeys.has(key)) {
+      throw new Error(`mergeConfig cannot remove ${String(key)}`)
+    }
+  }
+  return [...new Set(remove)]
+}
+
+function removeConfigFields(config, removals) {
+  if (removals.length === 0) return config
+  const next = { ...config }
+  for (const key of removals) delete next[key]
+  return next
 }
 
 export function updateConfig(transform) {

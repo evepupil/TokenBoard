@@ -4,7 +4,7 @@ import { D1DevicePairingRepository } from '../../../../features/device/repositor
 import { createPairingCodeDeps, createReconnectPairingCodeFromClaim } from '../../../../features/device/service'
 import { getCanonicalPublicOrigin } from '../../../../features/settings/service'
 import { jsonError } from '../../../../lib/http'
-import { clientIpRateLimitSubject, enforceRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 
 const reconnectPairingCodeRequestSchema = z.object({
   deviceId: z.string().min(1).max(128),
@@ -14,7 +14,7 @@ const reconnectPairingCodeRequestSchema = z.object({
 
 export const POST = createRoute(async (c) => {
   try {
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.pairingCode,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })
