@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { createReconnectPairingCodeFromClaim } from '../../../../features/device/service'
-import { clientIpRateLimitSubject, enforceRateLimit } from '../../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit } from '../../../../lib/rate-limit'
 import { POST } from './reconnect-pairing-codes'
 
 vi.mock('../../../../features/device/repository', () => ({
@@ -19,7 +19,7 @@ vi.mock('../../../../lib/rate-limit', () => ({
     kind: 'ip',
     value: headers.get('cf-connecting-ip') ?? 'unknown'
   })),
-  enforceRateLimit: vi.fn(),
+  enforceRequestRateLimit: vi.fn(),
   writeRateLimitPolicies: {
     pairingCode: { id: 'pairing-code', maxRequests: 20, windowSeconds: 60 }
   }
@@ -27,13 +27,13 @@ vi.mock('../../../../lib/rate-limit', () => ({
 
 const mockedCreateReconnectPairingCodeFromClaim = vi.mocked(createReconnectPairingCodeFromClaim)
 const mockedClientIpRateLimitSubject = vi.mocked(clientIpRateLimitSubject)
-const mockedEnforceRateLimit = vi.mocked(enforceRateLimit)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('reconnect pairing code route', () => {
   beforeEach(() => {
     mockedCreateReconnectPairingCodeFromClaim.mockReset()
     mockedClientIpRateLimitSubject.mockClear()
-    mockedEnforceRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
   })
 
   test('exchanges a device-link claim for a reconnect pairing code without web session auth', async () => {
@@ -71,7 +71,7 @@ describe('reconnect pairing code route', () => {
       baseUrl: 'https://tokenboard.example'
     })
     expect(mockedClientIpRateLimitSubject).toHaveBeenCalledWith(request.headers)
-    expect(mockedEnforceRateLimit).toHaveBeenCalled()
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalled()
     expect(mockedCreateReconnectPairingCodeFromClaim).toHaveBeenCalledWith(
       { kind: 'repository' },
       {

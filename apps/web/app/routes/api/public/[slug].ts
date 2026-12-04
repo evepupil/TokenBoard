@@ -5,7 +5,7 @@ import {
   publicApiErrorResponse
 } from '../../../features/public-card/http'
 import { usageSummaryStrictMode } from '../../../features/usage/deduped-daily-usage'
-import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
 
 export const GET = createRoute(async (c) => {
   try {
@@ -13,7 +13,7 @@ export const GET = createRoute(async (c) => {
     // `no-store` by policy so they can never be served from cache. Capping the
     // anonymous path keeps random-slug traffic from becoming unbounded D1 reads;
     // the ceiling sits far above any real README-card view rate.
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: readRateLimitPolicies.publicCardRead,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })

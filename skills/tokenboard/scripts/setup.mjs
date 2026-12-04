@@ -6,6 +6,7 @@ import {
   configDir,
   configPath,
   parseArgs,
+  readClientType,
   readConfig,
   readPackageManager,
   serverOriginFromEndpoint,
@@ -15,11 +16,13 @@ import {
 import { withCredentialsLock } from './credentials-lock.mjs'
 import { existsSync } from 'node:fs'
 import { readDeviceLink, writeDeviceLink } from './device-link.mjs'
+import { assertReleaseInputs } from './release-feed.mjs'
 import { errorMessage } from './error-message.mjs'
 import { assertSupportedNodeVersion } from './node-version.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { dailyScheduleTimes, parseScheduleTimes } from './schedule.mjs'
+import { ensureLauncher, launcherScriptPath } from './launcher.mjs'
 import {
   buildInitialSyncArgs,
   buildInstallCollectorArgs,
@@ -72,6 +75,44 @@ if (!serverOrigin) {
 }
 const savedProfile = reusableServerProfile(currentConfig, serverOrigin)
 const useDeviceLink = shouldUseDeviceLink(flags)
+// Refuse bad feed input before pairing or any profile write: pairing consumes the
+// pairing code, so failing afterwards would strand the retry on an already-used code.
+// The client type has to be the one this run will install with — the *target* server's
+// saved profile (or the flag/env override) — not the active profile's: with several
+// servers configured, the active one can be a different client than the one being set
+// up. The raw profile is used, not the reusable one: an incomplete profile (endpoint but
+// no token, i.e. a device that needs re-pairing) still decides the client the paired
+// install will run with.
+const targetProfile = currentConfig?.servers?.[serverOrigin]
+try {
+  assertReleaseInputs({
+    flags,
+    clientType: readClientType({
+      flags,
+      env: process.env,
+      config: targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
+    }),
+    env: process.env
+  })
+} catch (error) {
+  console.error(errorMessage(error))
+  process.exit(1)
+}
+// Test-only guard. setup has no dry run, and its CLI tests assert on refusals -- which,
+// if the refusal regressed, would fall through to the real install phases and rewrite
+// the host's LaunchAgent, systemd units or hooks with a temp config directory. Under
+// NODE_TEST_CONTEXT (set by node --test for every test file) setup therefore refuses to
+// run an install phase at all; the tests that must reach one opt in with
+// TOKENBOARD_SETUP_TEST_INSTALL. A --test subprocess is recognized here by the env
+// variable alone because it cannot inherit the parent's skip flags.
+if (
+  process.env.NODE_TEST_CONTEXT !== undefined &&
+  process.env.TOKENBOARD_SETUP_TEST_INSTALL === undefined &&
+  !(flags['skip-collector'] && flags['skip-schedule'] && flags['skip-initial-sync'] && flags['skip-hook'])
+) {
+  console.error('setup: refusing to run under a test runner; see TOKENBOARD_SETUP_TEST_INSTALL')
+  process.exit(1)
+}
 let activeProfile
 // Resolved by whichever branch runs below and reused for the install step.
 // Deliberately kept out of the profile write: `clientType` names a client that
@@ -242,6 +283,12 @@ function scriptPath(name) {
   return fileURLToPath(new URL(name, import.meta.url))
 }
 
+// Where the vendored launcher modules are copied from: this skill's scripts
+// directory, the directory this file lives in.
+function scriptDir() {
+  return fileURLToPath(new URL('.', import.meta.url))
+}
+
 if (!flags['skip-collector']) {
   const installCollector = spawnSync(
     process.execPath,
@@ -259,9 +306,21 @@ if (!flags['skip-collector']) {
 }
 
 if (!flags['skip-schedule']) {
+  // The scheduler must invoke the stable launcher, not this skill tree's sync.mjs:
+  // a tick landing mid-upgrade would otherwise fail on a directory that is being
+  // swapped. ensureLauncher is idempotent and runs before install-schedule so the
+  // launcher file exists when the scheduler starts calling it.
+  const resolvedConfigDir = configDir()
+  ensureLauncher({ configDir: resolvedConfigDir, sourceDir: scriptDir() })
   const schedule = spawnSync(
     process.execPath,
-    [scriptPath('./install-schedule.mjs'), '--schedule-times', scheduleTimes.join(',')],
+    [
+      scriptPath('./install-schedule.mjs'),
+      '--schedule-times',
+      scheduleTimes.join(','),
+      '--launcher-path',
+      launcherScriptPath(resolvedConfigDir)
+    ],
     {
       stdio: 'inherit'
     }

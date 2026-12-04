@@ -105,3 +105,85 @@ func TestRenameStopsOnANonBusyRetryError(t *testing.T) {
 		t.Fatalf("attempts = %d, want 2", attempts)
 	}
 }
+
+func TestRemoveDeletesTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(path); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file still present: %v", err)
+	}
+}
+
+// swapRemove replaces the remove seam for the duration of the test.
+func swapRemove(t *testing.T, fn func(string) error) {
+	t.Helper()
+	previous := removeFunc
+	removeFunc = fn
+	t.Cleanup(func() { removeFunc = previous })
+}
+
+// Two busy collisions clear, and the third attempt lands.
+func TestRemoveRetriesBusyErrorsUntilTheHandleFrees(t *testing.T) {
+	attempts := 0
+	swapRemove(t, func(string) error {
+		attempts++
+		if attempts <= 2 {
+			return testBusyErr
+		}
+		return nil
+	})
+	if err := Remove("p"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+}
+
+// After the budget is spent the last busy error is returned.
+func TestRemoveGivesUpAfterTheRetryBudget(t *testing.T) {
+	attempts := 0
+	swapRemove(t, func(string) error {
+		attempts++
+		return testBusyErr
+	})
+	err := Remove("p")
+	if !errors.Is(err, testBusyErr) {
+		t.Fatalf("err = %v, want the busy error", err)
+	}
+	if want := len(Delays) + 1; attempts != want {
+		t.Fatalf("attempts = %d, want %d (initial + retries)", attempts, want)
+	}
+}
+
+// A file that disappears between attempts is the outcome the caller wanted.
+func TestRemoveTreatsAnAlreadyGoneFileAsSuccessOnRetry(t *testing.T) {
+	attempts := 0
+	swapRemove(t, func(string) error {
+		attempts++
+		if attempts == 1 {
+			return testBusyErr
+		}
+		return os.ErrNotExist
+	})
+	if err := Remove("p"); err != nil {
+		t.Fatalf("err = %v, want nil (gone is success)", err)
+	}
+}
+
+// A non-busy error must come back on the first attempt, not after the backoff.
+func TestRemoveReturnsNonBusyErrorsWithoutRetrying(t *testing.T) {
+	started := time.Now()
+	err := Remove(filepath.Join(t.TempDir(), "missing"))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v, want ENOENT", err)
+	}
+	if elapsed := time.Since(started); elapsed > Delays[0] {
+		t.Fatalf("waited %v for a non-busy error", elapsed)
+	}
+}

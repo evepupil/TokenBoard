@@ -6,7 +6,7 @@ import { leaderboardMetricSchema, leaderboardPeriodSchema } from '../../features
 import { getLeaderboard } from '../../features/leaderboards/service'
 import { leaderboardDocumentTitle } from '../../features/leaderboards/title'
 import { resolveViewerTimezone } from '../../features/leaderboards/viewer-timezone'
-import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } from '../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../lib/rate-limit'
 
 export default createRoute(async (c) => {
   // The board itself is public, but the nav renders the signed-in viewer's email. This route
@@ -23,7 +23,7 @@ export default createRoute(async (c) => {
   // read, and a replayed signed session cookie whose row is gone still costs a D1 lookup on
   // every request (an invalid signature is rejected before D1) — charging every request is
   // what keeps that bounded.
-  await enforceRateLimit(c.env.DB, {
+  await enforceRequestRateLimit(c.env, {
     policy: readRateLimitPolicies.publicLeaderboardRead,
     subject: clientIpRateLimitSubject(c.req.raw.headers)
   })

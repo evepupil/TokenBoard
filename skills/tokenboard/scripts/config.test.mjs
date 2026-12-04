@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import test from 'node:test'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { homedir } from 'node:os'
 import { join, parse } from 'node:path'
@@ -272,6 +272,127 @@ test('normalizes config by mirroring the active server profile', () => {
   assert.equal(config.endpoint, 'https://prod.example.com/api/v1/ingest')
   assert.equal(config.uploadToken, 'prod-token')
   assert.equal(config.installationId, 'inst_prod')
+})
+
+// Switching a release feed back to the default needs removal: `mergeConfig` preserves
+// anything a patch does not mention, so recording nothing would keep resolving the old
+// override forever. Removals are allow-listed — a patch must not be able to delete
+// credentials or endpoints.
+// `existsSync` answers false for a file under an unreadable directory, so a permission
+// problem used to be reported as "config not found" and callers silently used defaults.
+test(
+  'readConfig reports a permission problem instead of a missing config',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  () => {
+    const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+    const parent = mkdtempSync(join(tmpdir(), 'tokenboard-config-denied-'))
+    const directory = join(parent, 'config')
+    mkdirSync(directory)
+    writeFileSync(join(directory, 'config.json'), '{}')
+    chmodSync(directory, 0o000)
+    process.env.TOKENBOARD_CONFIG_DIR = directory
+
+    try {
+      assert.throws(
+        () => readConfig(),
+        (error) => {
+          assert.equal(error.code, 'EACCES')
+          assert.equal(String(error.message).includes('config not found'), false)
+          return true
+        }
+      )
+    } finally {
+      chmodSync(directory, 0o700)
+      if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+      else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+      rmSync(parent, { recursive: true, force: true })
+    }
+  }
+)
+
+test('mergeConfig removes an allow-listed override on request', () => {
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  process.env.TOKENBOARD_CONFIG_DIR = directory
+
+  try {
+    writeConfig({
+      releaseRepo: 'other/TokenBoard',
+      releaseBaseUrl: 'https://github.example',
+      deviceId: 'dev_keep'
+    })
+
+    const next = mergeConfig({ clientType: 'binary' }, { remove: ['releaseRepo', 'releaseBaseUrl'] })
+
+    assert.equal(next.releaseRepo, undefined)
+    assert.equal(next.releaseBaseUrl, undefined)
+    assert.equal(next.clientType, 'binary')
+    assert.equal(next.deviceId, 'dev_keep')
+    const stored = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.equal(stored.releaseRepo, undefined)
+    assert.equal(stored.deviceId, 'dev_keep')
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('mergeConfig removal touches only the root override, not server profiles', () => {
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  process.env.TOKENBOARD_CONFIG_DIR = directory
+
+  try {
+    writeConfig({
+      activeServer: 'https://prod.example.com',
+      servers: {
+        'https://prod.example.com': {
+          endpoint: 'https://prod.example.com/api/v1/ingest',
+          uploadToken: 'prod-token',
+          clientType: 'binary'
+        }
+      },
+      releaseRepo: 'other/TokenBoard',
+      releaseBaseUrl: 'https://github.example'
+    })
+
+    const next = mergeConfig({}, { remove: ['releaseRepo', 'releaseBaseUrl'] })
+
+    assert.equal(next.releaseRepo, undefined)
+    assert.equal(next.releaseBaseUrl, undefined)
+    assert.equal(next.servers['https://prod.example.com'].endpoint, 'https://prod.example.com/api/v1/ingest')
+    assert.equal(next.servers['https://prod.example.com'].uploadToken, 'prod-token')
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('mergeConfig applies removals on the lockHeld path too', () => {
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  process.env.TOKENBOARD_CONFIG_DIR = directory
+
+  try {
+    writeConfig({ releaseRepo: 'other/TokenBoard', deviceId: 'dev_keep' })
+
+    const next = mergeConfig({ clientType: 'binary' }, { remove: ['releaseRepo'], lockHeld: true })
+
+    assert.equal(next.releaseRepo, undefined)
+    assert.equal(next.clientType, 'binary')
+    assert.equal(next.deviceId, 'dev_keep')
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('mergeConfig refuses removals outside the allow-list', () => {
+  assert.throws(() => mergeConfig({}, { remove: ['uploadToken'] }), /cannot remove uploadToken/)
+  assert.throws(() => mergeConfig({}, { remove: 'releaseRepo' }), /must be an array/)
 })
 
 test('mergeConfig updates the active server profile as well as the mirrored root fields', () => {
@@ -695,50 +816,58 @@ test('mergeConfig stores only profile-scoped fields from server patches', () => 
   }
 })
 
-test('writeConfig re-tightens existing config file permissions', { skip: process.platform === 'win32' }, () => {
-  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
-  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-mode-'))
-  process.env.TOKENBOARD_CONFIG_DIR = directory
+test(
+  'writeConfig re-tightens existing config file permissions',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  () => {
+    const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+    const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-mode-'))
+    process.env.TOKENBOARD_CONFIG_DIR = directory
 
-  try {
-    writeConfig({ endpoint: 'https://tokenboard.example/api/v1/ingest' })
-    const file = join(directory, 'config.json')
-    chmodSync(file, 0o644)
-    writeConfig({ endpoint: 'https://tokenboard.example/api/v1/ingest', timezone: 'UTC' })
+    try {
+      writeConfig({ endpoint: 'https://tokenboard.example/api/v1/ingest' })
+      const file = join(directory, 'config.json')
+      chmodSync(file, 0o644)
+      writeConfig({ endpoint: 'https://tokenboard.example/api/v1/ingest', timezone: 'UTC' })
 
-    assert.equal(statSync(file).mode & 0o777, 0o600)
-  } finally {
-    if (previousConfigDir === undefined) {
-      delete process.env.TOKENBOARD_CONFIG_DIR
-    } else {
-      process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+      assert.equal(statSync(file).mode & 0o777, 0o600)
+    } finally {
+      if (previousConfigDir === undefined) {
+        delete process.env.TOKENBOARD_CONFIG_DIR
+      } else {
+        process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+      }
+      rmSync(directory, { recursive: true, force: true })
     }
-    rmSync(directory, { recursive: true, force: true })
   }
-})
+)
 
 // The directory holds the config file, and `mkdirSync`'s mode applies only when it creates the
 // directory — a pre-existing or later-loosened one keeps its own mode. writeConfig tightens it,
 // so the token is never left readable by other users on the machine.
-test('writeConfig re-tightens an existing config directory', { skip: process.platform === 'win32' }, () => {
-  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
-  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-dir-mode-'))
-  process.env.TOKENBOARD_CONFIG_DIR = directory
+test(
+  'writeConfig re-tightens an existing config directory',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  () => {
+    const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+    const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-dir-mode-'))
+    process.env.TOKENBOARD_CONFIG_DIR = directory
 
-  try {
-    chmodSync(directory, 0o777)
-    writeConfig({ endpoint: 'https://tokenboard.example/api/v1/ingest' })
+    try {
+      chmodSync(directory, 0o777)
+      writeConfig({ endpoint: 'https://tokenboard.example/api/v1/ingest' })
 
-    assert.equal(statSync(directory).mode & 0o777, 0o700)
-  } finally {
-    if (previousConfigDir === undefined) {
-      delete process.env.TOKENBOARD_CONFIG_DIR
-    } else {
-      process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+      assert.equal(statSync(directory).mode & 0o777, 0o700)
+    } finally {
+      if (previousConfigDir === undefined) {
+        delete process.env.TOKENBOARD_CONFIG_DIR
+      } else {
+        process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+      }
+      rmSync(directory, { recursive: true, force: true })
     }
-    rmSync(directory, { recursive: true, force: true })
   }
-})
+)
 
 test('mergeConfig preserves concurrent server profile updates across processes', async () => {
   const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR

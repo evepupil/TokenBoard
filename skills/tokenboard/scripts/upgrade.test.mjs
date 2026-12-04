@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -15,8 +16,9 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   assertAutomaticUpgradeBranch,
   buildUpgradePlan,
@@ -24,9 +26,10 @@ import {
   resolveArchiveUrls,
   resolveRepoUrl,
   migrateToBinaryClient,
-  runUpgrade
+  runUpgrade,
+  withSkillSwapLock
 } from './upgrade.mjs'
-import { runArchiveFallback } from './upgrade-archive.mjs'
+import { installSkillFromCopy, runArchiveFallback } from './upgrade-archive.mjs'
 import { buildFetchAndCheckoutRefSteps, errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
@@ -372,6 +375,11 @@ test('updates collector and installed skill from the collector checkout', () => 
         options: { cwd: '/home/user/.tokenboard/TokenBoard' }
       },
       {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
         command: 'remove',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: { recursive: true, force: true }
@@ -385,18 +393,18 @@ test('updates collector and installed skill from the collector checkout', () => 
         options: { recursive: true, force: true }
       },
       {
+        command: 'mark-skill-complete',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
+        options: {}
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
           '/home/user/.codex/skills/tokenboard',
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid
         ],
-        options: {}
-      },
-      {
-        command: 'corepack',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+        options: { swapLock: true }
       }
     ]
   )
@@ -871,6 +879,11 @@ test('clones collector before installing skill when collector is missing', () =>
         options: {}
       },
       {
+        command: 'corepack.cmd',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
         command: 'remove',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: { recursive: true, force: true }
@@ -884,18 +897,18 @@ test('clones collector before installing skill when collector is missing', () =>
         options: { recursive: true, force: true }
       },
       {
+        command: 'mark-skill-complete',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
+        options: {}
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
           '/home/user/.codex/skills/tokenboard',
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid
         ],
-        options: {}
-      },
-      {
-        command: 'corepack.cmd',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+        options: { swapLock: true }
       }
     ]
   )
@@ -933,6 +946,11 @@ test('clones a configured collector ref before installing skill when collector i
         options: { cwd: '/home/user/.tokenboard/TokenBoard' }
       },
       {
+        command: 'corepack.cmd',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
         command: 'remove',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: { recursive: true, force: true }
@@ -946,18 +964,18 @@ test('clones a configured collector ref before installing skill when collector i
         options: { recursive: true, force: true }
       },
       {
+        command: 'mark-skill-complete',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
+        options: {}
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
           '/home/user/.codex/skills/tokenboard',
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid
         ],
-        options: {}
-      },
-      {
-        command: 'corepack.cmd',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+        options: { swapLock: true }
       }
     ]
   )
@@ -999,6 +1017,7 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
         },
         copy: (...args) => calls.push({ command: 'copy', args }),
         mkdir: (...args) => calls.push({ command: 'mkdir', args }),
+        writeFile: (...args) => calls.push({ command: 'writeFile', args }),
         readDir: () => [],
         remove: (...args) => calls.push({ command: 'remove', args }),
         log: () => {}
@@ -1460,6 +1479,11 @@ test('prepares a replacement checkout before touching an existing non-git collec
         options: { recursive: true, force: true }
       },
       {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
         command: 'remove',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: { recursive: true, force: true }
@@ -1473,18 +1497,18 @@ test('prepares a replacement checkout before touching an existing non-git collec
         options: { recursive: true, force: true }
       },
       {
+        command: 'mark-skill-complete',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
+        options: {}
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
           '/home/user/.codex/skills/tokenboard',
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid
         ],
-        options: {}
-      },
-      {
-        command: 'corepack',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+        options: { swapLock: true }
       }
     ]
   )
@@ -1541,6 +1565,11 @@ test('prepares a replacement checkout at the configured ref before touching an e
         options: { recursive: true, force: true }
       },
       {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
         command: 'remove',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: { recursive: true, force: true }
@@ -1554,18 +1583,18 @@ test('prepares a replacement checkout at the configured ref before touching an e
         options: { recursive: true, force: true }
       },
       {
+        command: 'mark-skill-complete',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
+        options: {}
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
           '/home/user/.codex/skills/tokenboard',
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid
         ],
-        options: {}
-      },
-      {
-        command: 'corepack',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+        options: { swapLock: true }
       }
     ]
   )
@@ -1765,6 +1794,7 @@ test('archive fallback also refuses to install the skill into the config directo
         },
         copy: (...args) => calls.push({ command: 'copy', args }),
         mkdir: (...args) => calls.push({ command: 'mkdir', args }),
+        writeFile: (...args) => calls.push({ command: 'writeFile', args }),
         readDir: () => [{ name: 'TokenBoard-main', isDirectory: () => true }],
         remove: (...args) => calls.push({ command: 'remove', args }),
         log: () => {}
@@ -1867,7 +1897,10 @@ test('archive fallback removes a partially installed skill after a first install
             return { status: 0 }
           },
           copy: (source, destination, options) => {
-            if (destination === skillDir) {
+            // The archive path now stages the skill beside the target; the copy
+            // that can fail midway is the staging copy, not a copy into the live
+            // directory.
+            if (destination.startsWith(`${skillDir}.tokenboard-upgrade-staging-`)) {
               mkdirSync(destination, { recursive: true })
               writeFileSync(join(destination, 'partial.txt'), 'partial skill')
               throw new Error('skill copy failed')
@@ -1884,6 +1917,16 @@ test('archive fallback removes a partially installed skill after a first install
 
     assert.equal(existsSync(skillDir), false)
     assert.equal(readFileSync(join(collectorDir, 'sentinel.txt'), 'utf8'), 'old collector')
+    // A leftover staging without the completion marker is exactly what the
+    // launcher refuses to promote, so failing here cannot install a partial skill.
+    const leftovers = readdirSync(root).filter((name) => name.includes('.tokenboard-upgrade-staging-'))
+    for (const name of leftovers) {
+      assert.equal(
+        existsSync(join(root, name, '.tokenboard-skill-complete')),
+        false,
+        'a failed staging copy must not be marked complete'
+      )
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1925,20 +1968,20 @@ test('archive fallback restores an existing skill after a partial replacement fa
             }
             return { status: 0 }
           },
-          copy: (source, destination, options) => {
-            if (destination === skillDir) {
-              mkdirSync(destination, { recursive: true })
-              writeFileSync(join(destination, 'partial.txt'), 'partial skill')
-              throw new Error('skill copy failed')
-            }
-            return cpSync(source, destination, options)
-          },
+          copy: cpSync,
           mkdir: mkdirSync,
           readDir: readdirSync,
           remove: rmSync,
-          rename: renameSync
+          // Fail the second hop of the skill swap: the live tree has already been
+          // renamed to the backup, so this exercises replaceDirectory's rollback.
+          rename: (from, to) => {
+            if (from.includes('.tokenboard-upgrade-staging-') && to === skillDir) {
+              throw new Error('skill swap failed')
+            }
+            return renameSync(from, to)
+          }
         }),
-      /skill copy failed/
+      /skill swap failed/
     )
 
     assert.equal(readFileSync(join(skillDir, 'sentinel.txt'), 'utf8'), 'old skill')
@@ -2332,6 +2375,7 @@ test('archive fallback also refuses to replace the config directory as collector
         },
         copy: (...args) => calls.push({ command: 'copy', args }),
         mkdir: (...args) => calls.push({ command: 'mkdir', args }),
+        writeFile: (...args) => calls.push({ command: 'writeFile', args }),
         readDir: () => [{ name: 'TokenBoard-main', isDirectory: () => true }],
         remove: (...args) => calls.push({ command: 'remove', args }),
         log: () => {}
@@ -2576,6 +2620,7 @@ test('archive fallback retries a short tag ref after branch archive download fai
     },
     copy: (...args) => calls.push({ command: 'copy', args }),
     mkdir: (...args) => calls.push({ command: 'mkdir', args }),
+    writeFile: (...args) => calls.push({ command: 'writeFile', args }),
     readDir: () => [{ name: 'TokenBoard-v1.2.3', isDirectory: () => true }],
     remove: (...args) => calls.push({ command: 'remove', args }),
     rename: (...args) => calls.push({ command: 'rename', args }),
@@ -2616,6 +2661,7 @@ test('archive fallback skips copying the installed skill onto itself', () => {
     },
     copy: (...args) => calls.push({ command: 'copy', args }),
     mkdir: (...args) => calls.push({ command: 'mkdir', args }),
+    writeFile: (...args) => calls.push({ command: 'writeFile', args }),
     readDir: () => [{ name: 'TokenBoard-main', isDirectory: () => true }],
     remove: (...args) => calls.push({ command: 'remove', args }),
     rename: (...args) => calls.push({ command: 'rename', args }),
@@ -2667,6 +2713,7 @@ test('windows archive fallback retries a short tag ref after branch archive down
     },
     copy: (...args) => calls.push({ command: 'copy', args }),
     mkdir: (...args) => calls.push({ command: 'mkdir', args }),
+    writeFile: (...args) => calls.push({ command: 'writeFile', args }),
     readDir: () => [{ name: 'TokenBoard-v1.2.3', isDirectory: () => true }],
     remove: (...args) => calls.push({ command: 'remove', args }),
     rename: (...args) => calls.push({ command: 'rename', args }),
@@ -2764,6 +2811,7 @@ test('migrateToBinaryClient installs the release and flips clientType without to
     flags: {},
     env: {},
     configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
     install: async (options) => {
       installed.push(options)
       return { version: '1.2.3', path: '/home/user/.tokenboard/bin/tokenboard', tag: 'v1.2.3' }
@@ -2801,6 +2849,7 @@ test('migrateToBinaryClient honors an explicit release repo, tag and base URL', 
     },
     env: {},
     configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
     install: async (options) => {
       installed.push(options)
       return { version: '9.9.9', path: '/x/tokenboard', tag: 'v9.9.9' }
@@ -2824,6 +2873,7 @@ test('migrateToBinaryClient records a non-default release source', async () => {
     flags: { 'release-repo': 'other/TokenBoard', 'release-base-url': 'https://github.example' },
     env: {},
     configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
     install: async () => ({ version: '9.9.9', path: '/x/tokenboard', tag: 'v9.9.9' }),
     mergeConfigFile: (patch) => {
       merged.push(patch)
@@ -2901,6 +2951,7 @@ test('migrateToBinaryClient never records the pinned tag', async () => {
     flags: { 'release-tag': 'v9.9.9' },
     env: {},
     configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
     install: async () => ({ version: '9.9.9', path: '/x/tokenboard', tag: 'v9.9.9' }),
     mergeConfigFile: (patch) => {
       merged.push(patch)
@@ -2920,6 +2971,7 @@ test('migrateToBinaryClient leaves clientType alone when the install fails', asy
         flags: {},
         env: {},
         configDirectory: '/home/user/.tokenboard',
+        readSavedConfig: () => ({}),
         install: async () => {
           throw new Error('checksum mismatch for tokenboard_darwin_arm64.tar.gz')
         },
@@ -2961,4 +3013,203 @@ test('runUpgrade refuses a symlinked state directory before writing its lock', (
     /must not be a symbolic link/
   )
   assert.deepEqual(readdirSync(real), [], 'no lock file may be written through the link')
+})
+
+test('migrateToBinaryClient rejects a bare --release-tag', async () => {
+  await assert.rejects(
+    () =>
+      migrateToBinaryClient({
+        flags: { 'release-tag': true },
+        env: {},
+        configDirectory: '/home/user/.tokenboard',
+        readSavedConfig: () => ({}),
+        install: async () => ({ version: '1.2.3', path: '/x/tokenboard', tag: 'v1.2.3' }),
+        mergeConfigFile: (patch) => ({ ...patch }),
+        log: () => {}
+      }),
+    /--release-tag requires a value/
+  )
+})
+
+test('migrateToBinaryClient surfaces a malformed saved config instead of using default feeds', async () => {
+  // The recorded feed must outlive the switch, so an unreadable config is an
+  // error — silently falling back to the default repository would retarget
+  // every later self-update. (A merely absent config is not an error; that is
+  // readSavedReleaseConfig's job and is covered by the default-feed cases.)
+  await assert.rejects(
+    () =>
+      migrateToBinaryClient({
+        flags: {},
+        env: {},
+        configDirectory: '/home/user/.tokenboard',
+        readSavedConfig: () => {
+          throw new Error('Unreadable TokenBoard config')
+        },
+        install: async () => {
+          throw new Error('must not resolve a feed before the saved config is read')
+        },
+        mergeConfigFile: (patch) => ({ ...patch }),
+        log: () => {}
+      }),
+    /Unreadable TokenBoard config/
+  )
+})
+
+test('installs the archive skill through a marked staging swap', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-skill-staging-'))
+  const collectorDir = join(root, 'TokenBoard')
+  const skillDir = join(root, 'skill')
+  try {
+    mkdirSync(join(collectorDir, 'skills', 'tokenboard'), { recursive: true })
+    writeFileSync(join(collectorDir, 'skills', 'tokenboard', 'sentinel.txt'), 'new skill')
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'sentinel.txt'), 'old skill')
+
+    const renames = []
+    installSkillFromCopy({
+      collectorSkillDir: join(collectorDir, 'skills', 'tokenboard'),
+      skillDir,
+      copy: cpSync,
+      remove: rmSync,
+      rename: (from, to) => {
+        renames.push([from, to])
+        renameSync(from, to)
+      }
+    })
+
+    assert.equal(readFileSync(join(skillDir, 'sentinel.txt'), 'utf8'), 'new skill')
+    assert.ok(existsSync(join(skillDir, '.tokenboard-skill-complete')), 'the installed tree is marked complete')
+    // Two hops, in this order: the live tree moves to the backup, then the
+    // staging tree becomes the live tree. Never a direct copy into the target.
+    const hops = renames.map(([from, to]) => [from.replace(/-\d+$/, ''), to.replace(/-\d+$/, '')])
+    assert.equal(hops.length, 2)
+    assert.equal(hops[0][0], skillDir.replace(/-\d+$/, ''))
+    assert.match(hops[0][1], /\.tokenboard-upgrade-backup$/)
+    assert.match(hops[1][0], /\.tokenboard-upgrade-staging$/)
+    assert.equal(hops[1][1], skillDir.replace(/-\d+$/, ''))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the skill swap holds the launcher lock and releases it afterwards', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-'))
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  const lockPath = join(stateDir, 'skill-swap.lock')
+  let lockHeldDuringSwap = null
+  withSkillSwapLock({
+    stateDir,
+    fn: () => {
+      lockHeldDuringSwap = existsSync(lockPath)
+    }
+  })
+  assert.equal(lockHeldDuringSwap, true, 'the swap must run under the launcher lock')
+  assert.equal(existsSync(lockPath), false, 'the lock is released after the swap')
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('the skill swap refuses to run while another holder owns the lock', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-busy-'))
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  writeFileSync(
+    join(stateDir, 'skill-swap.lock'),
+    JSON.stringify({ pid: process.pid, token: 'other', startedAt: new Date().toISOString() })
+  )
+  let ran = false
+  assert.throws(
+    () =>
+      withSkillSwapLock({
+        stateDir,
+        fn: () => {
+          ran = true
+        },
+        runtime: { budgetMs: 0 }
+      }),
+    /Another TokenBoard skill-directory swap/
+  )
+  assert.equal(ran, false)
+  rmSync(root, { recursive: true, force: true })
+})
+
+// A stub that records calls but forgets one fs primitive lets a step write into
+// the real source tree (the staging directories this test was added after). Run
+// the full upgrade suite's sibling helpers and assert nothing appears beside the
+// repository's own skill directory.
+test('running the upgrade plan never writes beside the repository skill directory', () => {
+  const repoSkills = fileURLToPath(new URL('../..', import.meta.url))
+  const before = new Set(readdirSync(repoSkills))
+  const steps = buildUpgradePlan({
+    collectorDir: '/home/user/.tokenboard/TokenBoard',
+    skillDir: join(repoSkills, 'tokenboard'),
+    repoUrl: 'https://github.com/example/TokenBoard.git',
+    packageManager: 'pnpm',
+    collectorExists: true,
+    collectorIsGitRepo: true,
+    skillExists: true,
+    platform: 'linux'
+  })
+  const calls = []
+  const runtime = {
+    spawn: (...args) => (calls.push(['spawn', ...args]), { status: 0 }),
+    copy: (...args) => calls.push(['copy', ...args]),
+    remove: (...args) => calls.push(['remove', ...args]),
+    rename: (...args) => calls.push(['rename', ...args]),
+    mkdir: (...args) => calls.push(['mkdir', ...args]),
+    writeFile: (...args) => calls.push(['writeFile', ...args]),
+    log: () => {},
+    platform: 'linux',
+    withSwapLock: (fn) => fn()
+  }
+  // Steps may fail (the stubs do not model git); what matters is that a failure
+  // still leaves nothing beside the real skill directory.
+  for (const step of steps) {
+    try {
+      runStep(step, runtime)
+    } catch {
+      // expected: the spawn stub returns no git stdout
+    }
+  }
+  const after = new Set(readdirSync(repoSkills))
+  assert.deepEqual(
+    [...after].filter((name) => !before.has(name)),
+    [],
+    'no step may write beside the skill directory'
+  )
+  // And the marker step really did go through the injected writeFile.
+  assert.ok(
+    calls.some(([op]) => op === 'writeFile'),
+    'the completion marker was written through the injected fs'
+  )
+})
+
+test('the skill swap refuses to start when the record was stolen before the swap began', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-lost-'))
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  let ran = false
+  assert.throws(
+    () =>
+      withSkillSwapLock({
+        stateDir,
+        runtime: {
+          // The record this run writes is immediately replaced by a racing
+          // takeover before the ownership re-check reads it back.
+          writeFile: (path, data, options) => {
+            writeFileSync(
+              path,
+              JSON.stringify({ pid: 9999, token: 'stolen', startedAt: new Date().toISOString() }),
+              options
+            )
+          }
+        },
+        fn: () => {
+          ran = true
+        }
+      }),
+    /Lost the TokenBoard skill-directory swap lock/
+  )
+  assert.equal(ran, false, 'the swap must not run on a lock the path no longer shows us holding')
+  rmSync(root, { recursive: true, force: true })
 })

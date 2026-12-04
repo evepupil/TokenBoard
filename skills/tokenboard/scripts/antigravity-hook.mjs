@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
   antigravitySource,
@@ -14,10 +15,22 @@ export function installAntigravityHook({ paths, fs, nodePath = process.execPath,
   const settings = loaded.value || {}
   const statusLine = readStatusLineForWrite(settings)
   const currentCommand = readStatusLineCommand(statusLine)
-  const command = buildAntigravityStatuslineCommand({ paths, nodePath, platform })
+  const command = buildAntigravityStatuslineCommand({ paths, fs, nodePath, platform })
+  const launcherInstalled = launcherIsInstalled({ paths, fs })
 
-  if (isAntigravityStatuslineCommand(currentCommand, paths.statuslineScriptPath)) {
-    if (isStatusLineEnabled(statusLine)) {
+  if (isAntigravityStatuslineCommand(currentCommand, paths)) {
+    // The stored command is ours. The one stale form that must heal is a
+    // launcher-form command whose launcher file is gone (an older uninstall
+    // could remove it, or the file was never written): leaving it alone would
+    // make the status line fail on every render. Any other recognised form —
+    // the direct script with its older flag set, or the direct form once a
+    // launcher appears — is preserved verbatim; re-enabling only flips the
+    // flag and never rewrites what the user's file already holds.
+    const launcherFormStale =
+      !launcherInstalled &&
+      paths.launcherPath &&
+      normalizePathArg(currentCommand).includes(normalizePathArg(paths.launcherPath))
+    if (isStatusLineEnabled(statusLine) && !launcherFormStale) {
       return {
         source: antigravitySource,
         action: 'install',
@@ -29,7 +42,8 @@ export function installAntigravityHook({ paths, fs, nodePath = process.execPath,
       ...settings,
       statusLine: {
         ...statusLine,
-        enabled: true
+        enabled: true,
+        ...(launcherFormStale ? { command } : {})
       }
     }
     const backupPath = writeJsonWithBackup(paths.antigravitySettingsPath, next, loaded.raw, fs)
@@ -37,7 +51,7 @@ export function installAntigravityHook({ paths, fs, nodePath = process.execPath,
       source: antigravitySource,
       action: 'install',
       changed: true,
-      detail: 'Antigravity statusline enabled',
+      detail: isStatusLineEnabled(statusLine) ? 'Antigravity statusline updated' : 'Antigravity statusline enabled',
       backupPath
     }
   }
@@ -69,7 +83,7 @@ export function uninstallAntigravityHook({ paths, fs }) {
 
   const settings = loaded.value
   const statusLine = readStatusLineForWrite(settings)
-  if (!isAntigravityStatuslineCommand(readStatusLineCommand(statusLine), paths.statuslineScriptPath)) {
+  if (!isAntigravityStatuslineCommand(readStatusLineCommand(statusLine), paths)) {
     return { source: antigravitySource, action: 'skip', changed: false, detail: 'Antigravity statusline not installed' }
   }
 
@@ -91,8 +105,7 @@ export function getAntigravityHookStatus({ paths, fs }) {
   if (loaded.status === 'invalid') return 'error'
   try {
     const statusLine = readStatusLineForWrite(loaded.value)
-    return isStatusLineEnabled(statusLine) &&
-      isAntigravityStatuslineCommand(readStatusLineCommand(statusLine), paths.statuslineScriptPath)
+    return isStatusLineEnabled(statusLine) && isAntigravityStatuslineCommand(readStatusLineCommand(statusLine), paths)
       ? 'installed'
       : 'not-installed'
   } catch {
@@ -130,26 +143,49 @@ function isStatusLineEnabled(statusLine) {
   return statusLine.enabled === true
 }
 
-function buildAntigravityStatuslineCommand({ paths, nodePath, platform }) {
-  const args = [
-    paths.statuslineScriptPath,
+function launcherIsInstalled({ paths, fs }) {
+  if (!paths.launcherPath) return false
+  return fs?.exists ? fs.exists(paths.launcherPath) : existsSync(paths.launcherPath)
+}
+
+function buildAntigravityStatuslineCommand({ paths, fs, nodePath, platform }) {
+  // Route through the stable launcher when one is installed so a status line
+  // fired during a skill-directory swap self-heals instead of failing. The
+  // launcher takes `<script-relative> args...`, so the script is named relative
+  // to skillDir rather than by absolute path. "Installed" means the file is
+  // there, not that a path was supplied: `setup --skip-schedule` and a bare
+  // `install-hook.mjs` run never write the launcher, and a status line pointing
+  // at a missing file would print an error on every render until some later
+  // setup/upgrade writes it. Without the file, fall back to the statusline
+  // script directly — the pre-launcher form, which isAntigravityStatuslineCommand
+  // still recognises as ours.
+  const launcherInstalled = launcherIsInstalled({ paths, fs })
+  const head = launcherInstalled
+    ? [paths.launcherPath, 'scripts/antigravity-statusline.mjs']
+    : [paths.statuslineScriptPath]
+  const fullArgs = [
+    ...head,
     '--state-dir',
     paths.stateDir,
     '--original-command-file',
     paths.antigravityOriginalStatuslinePath
   ]
   if (platform === 'win32') {
-    return [nodePath, ...args].map(quoteWindowsCommandArg).join(' ')
+    return [nodePath, ...fullArgs].map(quoteWindowsCommandArg).join(' ')
   }
-  return ['/usr/bin/env', 'node', ...args].map(quoteShellArg).join(' ')
+  return ['/usr/bin/env', 'node', ...fullArgs].map(quoteShellArg).join(' ')
 }
 
-function isAntigravityStatuslineCommand(command, statuslineScriptPath) {
+// Recognises both the pre-launcher command (pointing at the statusline script)
+// and the launcher form (pointing at the launcher), so install/uninstall stay
+// idempotent across the migration.
+function isAntigravityStatuslineCommand(command, paths) {
   if (!command) return false
   const argv = splitCommandArgs(command)
+  const markers = [paths.statuslineScriptPath, paths.launcherPath].filter(Boolean)
   return (
-    argv.some((arg) => samePathArg(arg, statuslineScriptPath)) ||
-    normalizePathArg(command).includes(normalizePathArg(statuslineScriptPath))
+    markers.some((marker) => argv.some((arg) => samePathArg(arg, marker))) ||
+    markers.some((marker) => normalizePathArg(command).includes(normalizePathArg(marker)))
   )
 }
 

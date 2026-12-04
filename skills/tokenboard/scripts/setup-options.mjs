@@ -45,7 +45,9 @@ export function assertSecureSetupBaseUrl(baseUrl) {
   try {
     parsed = new URL(baseUrl)
   } catch {
-    throw new Error(`TokenBoard base URL is not a valid URL: ${baseUrl}`)
+    // The value is not echoed: it can carry userinfo, and this message reaches the
+    // terminal and logs unredacted (same rule as release-feed's base URL error).
+    throw new Error('TokenBoard base URL is not a valid URL')
   }
   if (parsed.protocol === 'https:') return baseUrl
   if (parsed.protocol === 'http:' && loopbackSetupHostnames.has(parsed.hostname)) return baseUrl
@@ -133,20 +135,25 @@ export function buildInstallCollectorArgs({
   }
   // Without these a `setup --release-repo` install silently used the default
   // feed: the flag never reached the installer, so neither the download nor
-  // the recorded release source could honour it.
+  // the recorded release source could honour it. A present-but-empty value is
+  // forwarded inline (`--name=`) instead of dropped: an empty release source is
+  // how the installer is told to clear a stored override, and dropping it would
+  // silently keep the previous mirror. A bare flag is forwarded as-is so the
+  // installer rejects it as a usage error rather than setup reading it as
+  // "not supplied".
   for (const name of ['release-repo', 'release-tag', 'release-base-url']) {
     const value = flags[name]
-    if (typeof value !== 'string') continue
-    if (value === '') {
-      // The inline empty form is meaningful for the feed flags: it clears a
-      // recorded repository or base URL. Forward it as presence — a bare
-      // `--name ''` pair would parse as a missing value instead.
-      args.push(`--${name}=`)
+    if (value === undefined) continue
+    if (typeof value !== 'string') {
+      // A bare flag parses as `true`; forwarding it as-is makes the installer
+      // reject it as a usage error instead of setup silently dropping the typo.
+      args.push(`--${name}`)
       continue
     }
-    if (value.trim()) {
-      args.push(`--${name}`, value)
-    }
+    // The inline empty form is meaningful for the feed flags: it clears a
+    // recorded repository or base URL. Forward it as presence — a bare
+    // `--name ''` pair would parse as a missing value instead.
+    args.push(value === '' ? `--${name}=` : `--${name}`, ...(value === '' ? [] : [value]))
   }
   return args
 }

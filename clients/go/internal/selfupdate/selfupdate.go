@@ -83,7 +83,9 @@ type Input struct {
 	// HTTPClient overrides the client; nil uses the release package's bounded
 	// client (a 15s lookup budget and a 120s per-download budget).
 	HTTPClient *http.Client
-	// Env resolves TOKENBOARD_RELEASE_REPO; nil means none.
+	// Env resolves TOKENBOARD_RELEASE_REPO, and the lookup cache's identity
+	// (STATE_DIR/CONFIG_DIR, release base URL); nil means none — no lookup of
+	// the process environment.
 	Env func(string) string
 	// Stderr receives progress and diagnostics. Nil discards them.
 	Stderr func(line string)
@@ -135,14 +137,24 @@ func Run(input Input) (Result, error) {
 	// default; a caller-supplied one (tests, an operator's proxy client) is
 	// used as-is for both.
 	client := input.HTTPClient
-	assets, err := release.Resolve(release.Options{
-		Repo:       repo,
-		Tag:        input.Tag,
-		Platform:   goos,
-		Arch:       goarch,
-		HTTPClient: client,
-		BaseURL:    envValue(input.Env, "TOKENBOARD_RELEASE_BASE_URL"),
-	})
+	check := newReleaseCheck(input, repo)
+	assets, fromCache, err := resolveAssets(input, check, goos, goarch, client)
+	// The lookup cache is only recorded for a run that finished — an up-to-date
+	// no-op, a downgrade guard or an installed update — and a cached entry is
+	// dropped when the release it names could not be installed. A downloaded
+	// but broken release (yanked, truncated, failing its probe) therefore costs
+	// one failed run, not every run until the TTL lapses.
+	finished := false
+	defer func() {
+		switch {
+		case pinned(input.Tag):
+			// A pinned run neither reads nor writes the lookup cache.
+		case !finished && fromCache:
+			check.drop(stderr)
+		case finished && !fromCache:
+			check.record(assets.Tag, stderr)
+		}
+	}()
 	if err != nil {
 		return Result{}, err
 	}
@@ -161,6 +173,7 @@ func Run(input Input) (Result, error) {
 	if currentVersion == version {
 		// A scheduled run must stay quiet when there is nothing to do: the
 		// log is long-lived and an "already current" line every hour is noise.
+		finished = true
 		return Result{Version: version}, nil
 	}
 	// A feed whose "latest" points below the installed version is not an
@@ -172,6 +185,7 @@ func Run(input Input) (Result, error) {
 		stderr(fmt.Sprintf(
 			"TokenBoard %s is newer than the published release %s; leaving the installed binary in place",
 			currentVersion, version))
+		finished = true
 		return Result{Version: currentVersion}, nil
 	}
 	// Two releases that share a numeric core but carry different suffixes
@@ -237,15 +251,14 @@ func Run(input Input) (Result, error) {
 			version, stalePath))
 	}
 	stderr(fmt.Sprintf("TokenBoard updated to %s (previous binary kept at %s)", version, backup))
+	finished = true
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
 }
 
-// pruneBackups removes the backups beside the installed binary, keeping the
-// one this update just made. Cleanup never fails the update: the new binary is
-// already in place and verified, and a leftover file is not worth reporting an
-// upgrade as failed for.
 // pruneBackups removes the stale backups beside current, keeping the one this
-// update just made.
+// update just made. Cleanup never fails the update: the new binary is already
+// in place and verified, and a leftover file is not worth reporting an upgrade
+// as failed for.
 //
 // The directory is listed and compared by name rather than globbed. A glob
 // pattern has to encode the directory too, and no spelling works on every

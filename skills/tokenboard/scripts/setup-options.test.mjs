@@ -208,7 +208,14 @@ test('setup base url refuses plain http outside loopback', () => {
     () => readSetupBaseUrl({ flags: {}, env: { TOKENBOARD_BASE_URL: 'http://192.0.2.10:8787' } }),
     /must use https/
   )
-  assert.throws(() => readSetupBaseUrl({ flags: { 'base-url': 'not-a-url' } }), /not a valid URL/)
+  assert.throws(
+    () => readSetupBaseUrl({ flags: { 'base-url': 'not-a-url' } }),
+    (error) => error.message === 'TokenBoard base URL is not a valid URL'
+  )
+  assert.throws(
+    () => readSetupBaseUrl({ flags: { 'base-url': 'https//user:s3cr3t@mirror.example' } }),
+    (error) => !error.message.includes('s3cr3t') && error.message === 'TokenBoard base URL is not a valid URL'
+  )
 })
 
 test('device-link reconnect setup is explicit opt-in', () => {
@@ -552,6 +559,36 @@ test('setup passes repo-url override to install collector', () => {
       '--repo-ref',
       'research/agy-token-support-plan'
     ]
+  )
+})
+
+// A release flag the user actually typed must reach the installer even when its value
+// is empty: an empty source is how a stored feed override is cleared, and dropping the
+// flag would silently keep the previous mirror. A bare flag is forwarded so the
+// installer rejects it instead of setup treating it as absent.
+test('setup forwards explicit and empty release flags to the installer', () => {
+  assert.deepEqual(
+    buildInstallCollectorArgs({
+      flags: { 'release-base-url': '', 'release-repo': 'other/TokenBoard' },
+      clientType: 'binary',
+      installCollectorScript: '/repo/i.mjs'
+    }),
+    ['/repo/i.mjs', '--client', 'binary', '--release-repo', 'other/TokenBoard', '--release-base-url=']
+  )
+
+  assert.deepEqual(
+    buildInstallCollectorArgs({
+      flags: { 'release-repo': true },
+      clientType: 'binary',
+      installCollectorScript: '/repo/i.mjs'
+    }),
+    ['/repo/i.mjs', '--client', 'binary', '--release-repo']
+  )
+
+  // Absent flags stay absent, so a plain setup leaves the stored feed alone.
+  assert.deepEqual(
+    buildInstallCollectorArgs({ flags: {}, clientType: 'binary', installCollectorScript: '/repo/i.mjs' }),
+    ['/repo/i.mjs', '--client', 'binary']
   )
 })
 

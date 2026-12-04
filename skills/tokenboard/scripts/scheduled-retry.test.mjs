@@ -871,6 +871,140 @@ test('scheduled retry reports exhaustion after the transient budget is spent', a
   assert.match(state.error, /transient code 75/)
 })
 
+// The collector records the server's own `Retry-After` floor after a rate-limited upload
+// (upload-deferral.json, shared with the Go client). The retry chain has to honour it
+// instead of re-collecting on its fixed cadence.
+test('scheduled retry waits out a short server floor before re-collecting', async () => {
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: { all: { resumeNotBefore: '2026-07-29T00:00:30.000Z', reason: 'Upload failed with status 429' } }
+    })
+  })
+  let calls = 0
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'all',
+    runtime: fs.runtime,
+    maxAttempts: 2,
+    delayMs: 60_000,
+    runAttempt: () => {
+      calls += 1
+      return 0
+    }
+  })
+
+  assert.deepEqual(result, { exitCode: 0, skipped: false, attempts: 1 })
+  assert.equal(calls, 1)
+  assert.deepEqual(fs.sleeps, [30_000])
+  assert.equal(JSON.parse(fs.files.get(scheduledRetryStatePath('/state'))).status, 'completed')
+})
+
+test('scheduled retry leaves a long server floor to the next trigger', async () => {
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: { all: { resumeNotBefore: '2026-07-29T00:10:00.000Z', reason: 'Upload failed with status 429' } }
+    })
+  })
+  let calls = 0
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'all',
+    runtime: fs.runtime,
+    maxAttempts: 3,
+    delayMs: 60_000,
+    runAttempt: () => {
+      calls += 1
+      return 0
+    }
+  })
+
+  assert.deepEqual(result, {
+    exitCode: transientSyncExitCode,
+    skipped: false,
+    attempts: 0,
+    deferredByServer: true,
+    nextRetryAt: '2026-07-29T00:10:00.000Z'
+  })
+  assert.equal(calls, 0)
+  assert.deepEqual(fs.sleeps, [])
+  const state = JSON.parse(fs.files.get(scheduledRetryStatePath('/state')))
+  assert.equal(state.status, 'deferred')
+  assert.equal(state.retryAttempt, 0)
+  assert.equal(state.nextRetryAt, '2026-07-29T00:10:00.000Z')
+  assert.match(state.error, /no earlier than/)
+  assert.equal(fs.files.has(scheduledRetryLockPath('/state')), false)
+  assert.equal(fs.files.has(scheduledRetryTransitionLockPath('/state')), false)
+})
+
+test('scheduled retry honours an injected wait cap', async () => {
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: { all: { resumeNotBefore: '2026-07-29T00:00:30.000Z' } }
+    })
+  })
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'all',
+    runtime: fs.runtime,
+    maxAttempts: 2,
+    delayMs: 60_000,
+    maxServerWaitMs: 10_000,
+    runAttempt: () => {
+      throw new Error('a floor past the cap must not run an attempt')
+    }
+  })
+
+  assert.equal(result.deferredByServer, true)
+  assert.deepEqual(fs.sleeps, [])
+})
+
+test('an expired server floor leaves the chain on its own schedule', async () => {
+  const fs = memoryRuntime({
+    '/state/upload-deferral.json': JSON.stringify({
+      version: 1,
+      sources: { all: { resumeNotBefore: '2026-07-28T23:00:00.000Z', reason: 'old' } }
+    })
+  })
+  let calls = 0
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'all',
+    runtime: fs.runtime,
+    maxAttempts: 3,
+    delayMs: 100,
+    runAttempt: () => {
+      calls += 1
+      return calls === 1 ? transientSyncExitCode : 0
+    }
+  })
+
+  assert.deepEqual(result, { exitCode: 0, skipped: false, attempts: 2 })
+  assert.deepEqual(fs.sleeps, [100])
+})
+
+test('a malformed deferral file does not break the chain', async () => {
+  const fs = memoryRuntime({ '/state/upload-deferral.json': '{"version":1,"sources":' })
+
+  const result = await runScheduledRetry({
+    stateDir: '/state',
+    source: 'all',
+    runtime: fs.runtime,
+    maxAttempts: 2,
+    delayMs: 100,
+    runAttempt: () => 0
+  })
+
+  assert.deepEqual(result, { exitCode: 0, skipped: false, attempts: 1 })
+  assert.deepEqual(fs.sleeps, [])
+})
+
 test('scheduled retry still stops immediately on a non-transient collector failure', async () => {
   const fs = memoryRuntime()
 
@@ -909,6 +1043,36 @@ test('sync invocation defers a transient collector exit code and retries it', as
   assert.equal(retries.length, 1)
   assert.equal(retries[0].stateDir, '/state')
   assert.equal(retries[0].source, 'all')
+})
+
+test('sync invocation records a server-deferred retry as deferred without the internal code', async () => {
+  const states = []
+
+  const exitCode = await runSyncInvocation({
+    flags: { mode: 'sync', scheduled: true },
+    invocation: { source: 'all', env: { TOKENBOARD_CONFIG_DIR: '/config' } },
+    stateDir: '/state',
+    runWithLock: () => transientSyncExitCode,
+    runRetry: async () => ({
+      exitCode: transientSyncExitCode,
+      skipped: false,
+      attempts: 0,
+      deferredByServer: true,
+      nextRetryAt: '2026-07-29T00:10:00.000Z'
+    }),
+    writeState: (state) => states.push(state)
+  })
+
+  // Like a skip: deferred, exit 0 — the OS scheduler must not log a failure for a wait
+  // the client cannot act on; the state file carries the reason instead.
+  assert.equal(exitCode, 0)
+  assert.equal(states[0].status, 'running')
+  assert.equal(states[1].status, 'deferred')
+  assert.equal('exitCode' in states[1], false)
+  assert.match(states[1].error, /transient code 75/)
+  assert.equal(states[2].status, 'deferred')
+  assert.equal(states[2].exitCode, undefined)
+  assert.match(states[2].error, /no earlier than 2026-07-29T00:10:00.000Z/)
 })
 
 test('sync invocation reports a plain failure when an unscheduled run exits transiently', async () => {

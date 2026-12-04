@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { pairDevice } from '../../../../features/device/service'
-import { clientIpRateLimitSubject, enforceRateLimit } from '../../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit } from '../../../../lib/rate-limit'
 import { ApiError } from '../../../../lib/errors'
 import { POST } from './pair'
 
@@ -20,7 +20,7 @@ vi.mock('../../../../lib/rate-limit', () => ({
     kind: 'ip',
     value: headers.get('cf-connecting-ip') ?? 'unknown'
   })),
-  enforceRateLimit: vi.fn(),
+  enforceRequestRateLimit: vi.fn(),
   writeRateLimitPolicies: {
     devicePair: { id: 'device-pair', maxRequests: 20, windowSeconds: 60 }
   }
@@ -28,13 +28,13 @@ vi.mock('../../../../lib/rate-limit', () => ({
 
 const mockedPairDevice = vi.mocked(pairDevice)
 const mockedClientIpRateLimitSubject = vi.mocked(clientIpRateLimitSubject)
-const mockedEnforceRateLimit = vi.mocked(enforceRateLimit)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('device pair route', () => {
   beforeEach(() => {
     mockedPairDevice.mockReset()
     mockedClientIpRateLimitSubject.mockClear()
-    mockedEnforceRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
   })
 
   test('prevents caching one-time upload token and install claim responses', async () => {
@@ -75,7 +75,7 @@ describe('device pair route', () => {
       installClaim: 'tb_install_secret'
     })
     expect(mockedClientIpRateLimitSubject).toHaveBeenCalledWith(request.headers)
-    expect(mockedEnforceRateLimit).toHaveBeenCalled()
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalled()
     expect(mockedPairDevice).toHaveBeenCalledWith(
       { kind: 'repository' },
       {

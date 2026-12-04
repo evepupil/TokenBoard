@@ -1,7 +1,7 @@
 import { createRoute } from 'honox/factory'
 import { createModelPricingResponse } from '../../../features/model-pricing/http'
 import { jsonError } from '../../../lib/http'
-import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
 
 // Keep the versioned path as a stable compatibility alias for collectors.
 // The public route owns the Worker Cache API; collectors must read the current
@@ -10,7 +10,7 @@ import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } fro
 // read the catalogue at most once per cache period, well under it.
 export const GET = createRoute(async (c) => {
   try {
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: readRateLimitPolicies.modelPricingRead,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })

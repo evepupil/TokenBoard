@@ -205,13 +205,22 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 
 - **凭据不得进入第三方子进程环境**（TS `command.ts` 经 `childProcessEnv`，Go `ccusage.ScrubCredentialEnv`；Go 客户端已不再 spawn ccusage，该函数现在只被 `selfupdate` 的探测与 dev-only 的 `cmd/parity` 使用，名单本身仍是三处对照的契约）。`npx`/`pnpm dlx` 会下载执行第三方包，`TOKENBOARD_UPLOAD_TOKEN`/`TOKENBOARD_PAIRING_CODE`/`TOKENBOARD_RELEASE_BASE_URL`/`TOKENBOARD_REPO_URL`/`TOKENBOARD_ARCHIVE_URL` 不得出现在其 env 里；新增 provider 时不要绕过这个过滤。skill 侧的同一名单在 `skills/tokenboard/scripts/child-env.mjs`（`upgrade-utils.mjs` 的 `spawnRedacted` 用它保护 `git clone`/`pnpm install` 子进程，后者会执行依赖的 lifecycle 脚本），三处名单由 `skills/tokenboard/scripts/child-env.test.mjs` 与 Go/TS 各自测试对照，改动需同步。
 - **Codex 静态费率用运行时除法**：`internal/collect/providers/codex/context_pricing.go` 的 `codexDivisor` 是 `var` 而非 `const`——Go 对无类型常量表达式精确求值后舍入一次，JS 是 double 除法再舍入一次，`0.2/1e6` 一类字面量两边差 1 ULP，会让 `snapshotHash` 分叉、shadow 报 diff。`TestStaticRatesMatchTheJavaScriptDoubles` 钉住位模式。
-- **公开端点 `/api/public/model-pricing` 有 IP 限流**（`publicModelPricingRead` 120/60s），**Worker Cache 命中不计费**（命中零 D1 读，限流在缓存查询之后、读 D1 之前执行；公开卡片同此放置）。Worker Cache 只存 200，所以带随机 `cursor` 的请求每次都直达 D1，不能撤掉这道闸。
+- **公开端点 `/api/public/model-pricing` 有 IP 限流**（`publicModelPricingRead` 120/60s），**Worker Cache 命中不计费**（命中零 D1 读，限流在缓存查询之后、读 D1 之前执行；公开卡片同此放置）。Worker Cache 只存 200，所以带随机 `cursor` 的请求每次都直达 D1，不能撤掉这道闸。匿名成本上限（五个公开读策略 + `ingestIp`/`ingestCheckIp` 两个 IP 盾）由 Workers Rate Limiting binding（`wrangler*.jsonc` 的 `ratelimits`，计数按 Cloudflare location 近似）承载；token/用户级写入上限（`ingest`/`ingestCheck`/`notificationsForm`）与 15 分钟窗口策略保留 `api_rate_limits` D1 精确计数。`app/lib/rate-limit.ts` 的 `enforceRequestRateLimit` 是所有路由的唯一入口，按策略 id 选择后端；binding 缺失时回落 D1。新增/调整策略时同步改 `scripts/check-production-config.mjs` 的期望集合（部署前 fail-fast）。
 - **上传端点强制 https**，loopback（`localhost`/`127.0.0.1`/`::1`）例外（TS `endpoint.ts`，Go `cli/endpoint.go`）。上传请求一律 `redirect: 'manual'` / `CheckRedirect`（Go 同 host 异 port 会带 Authorization 转发）。
-- **上传前过滤 usageDate 越界行**（usage-core `uploadIsoDateIssue`，Go `contract.UploadIsoDateIssue`）。服务端对整批 fail-closed，一行坏日期会把同批 30 行全堵死并触发 24h 上传暂停。
+- **上传前过滤 usageDate 越界行**（usage-core `uploadIsoDateIssue`，Go `contract.UploadIsoDateIssue`）。服务端对整批 fail-closed，一行坏日期会把同批最多 200 行全堵死并触发 24h 上传暂停。
 - **cursor 确认集 = 已送达行 ∪ 永久不可上传行**（TS `cli.ts` 的 `ackSnapshots`，Go `cli.go` 的 `acknowledgeUploadCursors`）。`invalid`/`before-history-window` 的日期永远不会变成可上传，确认掉以免每轮重扫并重复告警；`too-far-future` 必须保留 pending 以便时钟追上后重试。Codex 文件级确认无法辨识被丢行来自哪个文件，因此本轮出现 `too-far-future` 时跳过整文件确认、退回按组确认（组规则不会过度确认）。改 ack 逻辑必须两侧同步并跑 `clients/go` 与 `packages/collector` 的 ack 测试。
+- **上传延后文件是共享协议**：`upload-deferral.json` 由 TS collector（`upload-deferral.ts`）与 Go 客户端（`internal/upload/deferral.go`）写、由 skill 的 `upload-deferral.mjs` 读（调度器与 `status.mjs`）。服务端 `Retry-After`（含 429 的 60s 默认窗口）按"不截到进程内 5s"的口径记录在这里（上限 1 天），调度器据此避免按固定 60s 空转重采；上传成功即清除。改结构必须三处同时改。
 - **cursor 条目在「所有根都解析成功且未见于本次扫描」时回收**（TS `preserveMissingCursorEntries` 的 `allRootsResolved`，Go 同名参数）。pending 条目永不回收；根解析失败时全部保留。
 - **状态目录两侧用同一 Clean 语义并拒绝链接**（TS `skills/tokenboard/scripts/config.mjs` 的 `cleanStateDirPath`，Go `state.EnsurePrivateDir` 的 `filepath.Clean`）。`link/` 与 `link/.` 都会解析到最终链接，检查必须基于清洗后的路径；Go 用 `os.Lstat` 返回的 `Win32FileAttributeData.FileAttributes` 拒绝 junction，TS 用 lstat 的 `isSymbolicLink`（libuv 把 junction 报成链接）。会在任何 sync 守卫之前写 `self-update.lock` 的入口（`upgrade.mjs`、`client-binary.mjs`）必须在 mkdir 前后各自检查。盘符相对路径（`TOKENBOARD_STATE_DIR=C:`）在合同外：两侧 Clean 与 join 的组合会命名不同目录。改任一侧的清洗逻辑必须同步另一侧，并跑 `skills/tokenboard/scripts/state-dir.test.mjs` 与 `clients/go/internal/state` 的测试。
 - **ccusage 折叠语义是双向后缀剥离**，比 `foldToBaseModelId` 宽得多；两端实现必须保持同序同次数（见 `docs/model-pricing.md` 的「Known limitation」一节）。
+
+### 版本兼容与迁移规则（2026-11-30 自 D1 优化方案 §四补录）
+
+三条升级期规则，违反后果都是「新旧代码并存时静默出错」：
+
+- **服务端先宽化、后收紧**：新语义先在服务端接受旧请求（可选字段的默认口径必须让旧端忽略该字段后仍能正确交付），再按已知客户端版本或显式能力启用收紧；禁止以「强制最低客户端版本」代替这条（方案 §三将它与 G1「非日期类 400 让整批失败并计入 24h 暂停」并列为会制造死循环的同类做法：旧客户端不升级就一直被拒。计划同步会在采集前独立执行升级，能自愈；但仅 hook 运行、没有计划同步的安装从不升级，会永久卡死）。新 usage 来源同样先部署服务端接受、再发布发送它的客户端。
+- **cursor 字段演进**：给 `*-cursor.json` 加字段不改 `version`，但**两侧都没有「扫描后原样保留未知字段」的保证**：TS `session-cursor.ts:77` 与 Go `scan.go:166` 的扫描路径都从空状态**重建** `next`（TS 只带 `version`/`source`/`codexHookProfileHash`/`files`，外加每次扫描无条件写回的 `lastScanHighWaterMs`；Go 只复制 profileHash 与 highWater），未知**顶层**字段在首次「有变化」的写回时即丢失（TS、Go 都以状态相等短路跳过写回，无变化时字段暂时留在盘上）。唯一的保留路径是 Read→Write 直通（Go `cursor.go` 的 `extra` 合并回写，如 antigravity 的 `cloneState`），不能依赖它。**entry 级**还有一层不对称：Go 解码进 `Entry`/`Snapshot` 结构体即丢未建模字段（`cursor.go:54-58` 自述边界）；TS 只丢被重写条目的字段，未触碰条目经 `{ ...prior }` / `prior` 原样携带。因此加字段必须两侧同时改携带逻辑（顶层加进重建语句，entry 级加进结构体/类型），若新字段要进比较短路还须同步扩两处 `cursorStatesEqual`/`CursorStatesEqual` 的比较集（否则它单独变化会被判「无变化」而不写回），覆盖扫描路径往返测试，并验证「旧写者扫描后字段仍可恢复」。升 `version` 时先两端交付「双读」，继续写 v1，待旧写者退出再切写版本。
+- **迁移 expand-contract**：`wrangler d1 migrations apply` 与 Worker publish 之间存在「旧 Worker 跑新 schema」的窗口（部署脚本顺序见 `apps/web/scripts/deploy.mjs`），migration 必须向后兼容；验收方式为迁移后同时运行当前 Worker 与拟回滚版本的关键 SQL。部署脚本**没有自动数据库回滚**，回滚 Worker 不撤销 schema。
 
 ### 新增 usage 来源的检查单
 

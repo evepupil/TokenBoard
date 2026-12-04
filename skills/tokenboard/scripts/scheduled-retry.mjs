@@ -19,6 +19,7 @@ import {
   prepareLegacyRetryFenceForAll,
   releaseLegacyRetryFence
 } from './scheduled-retry-legacy-fence.mjs'
+import { maxServerDeferralWaitMs, readServerDeferral } from './upload-deferral.mjs'
 import { usageSources } from './usage-sources.mjs'
 
 export const scheduledRetryStateFileName = 'scheduled-sync-retry.json'
@@ -50,6 +51,19 @@ export async function runScheduledRetry(options = {}) {
   const source = readRequiredString(options.source, 'TokenBoard scheduled retry source is required')
   const maxAttempts = readMaxAttempts(options.maxAttempts)
   const delayMs = readDelayMs(options.delayMs)
+  const maxServerWaitMs = readServerWaitMs(options.maxServerWaitMs)
+  // The collector records the server's own floor (`Retry-After`) after a rate-limited
+  // upload; this chain honours it instead of re-collecting on the fixed delay. Injected
+  // by tests; the default reads the shared state file through the runtime.
+  const readDeferral =
+    options.readDeferral ||
+    (() =>
+      readServerDeferral({
+        stateDir: runtime.stateDir,
+        source,
+        now: runtime.now,
+        readFile: runtime.readFile
+      }))
   const lockPath = scheduledRetryLockPath(runtime.stateDir, source)
   runtime.mkdir(runtime.stateDir, { recursive: true })
   const prepared = prepareRetryLocks({ source, runtime, lockPath })
@@ -66,6 +80,8 @@ export async function runScheduledRetry(options = {}) {
       source,
       maxAttempts,
       delayMs,
+      maxServerWaitMs,
+      readDeferral,
       runAttempt: options.runAttempt,
       runtime,
       progress
@@ -137,7 +153,16 @@ export async function runScheduledRetry(options = {}) {
   return result
 }
 
-async function executeScheduledRetry({ source, maxAttempts, delayMs, runAttempt, runtime, progress }) {
+async function executeScheduledRetry({
+  source,
+  maxAttempts,
+  delayMs,
+  maxServerWaitMs,
+  readDeferral,
+  runAttempt,
+  runtime,
+  progress
+}) {
   writeRetryState(
     retryState({
       source,
@@ -152,6 +177,47 @@ async function executeScheduledRetry({ source, maxAttempts, delayMs, runAttempt,
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     progress.retryAttempt = attempt
+    // The collector recorded the server's own floor (Retry-After) on the failed sync.
+    // A floor longer than this chain is willing to sleep is not argued with: hand the
+    // retry to the next natural trigger, with the snapshots still queued in the cursor.
+    // A shorter one is slept out here, in place of the fixed delay.
+    const serverWait = deferralWait(readDeferral)
+    if (serverWait && serverWait.remainingMs > maxServerWaitMs) {
+      writeRetryState(
+        retryState({
+          source,
+          status: 'deferred',
+          retryAttempt: attempt - 1,
+          maxAttempts,
+          now: runtime.now(),
+          nextRetryAt: serverWait.resumeNotBefore,
+          error: `server asked for uploads to resume no earlier than ${serverWait.resumeNotBefore}`
+        }),
+        runtime
+      )
+      return {
+        exitCode: transientSyncExitCode,
+        skipped: false,
+        attempts: attempt - 1,
+        deferredByServer: true,
+        nextRetryAt: serverWait.resumeNotBefore
+      }
+    }
+    if (serverWait) {
+      writeRetryState(
+        retryState({
+          source,
+          status: 'deferred',
+          retryAttempt: attempt - 1,
+          maxAttempts,
+          now: runtime.now(),
+          nextRetryAt: serverWait.resumeNotBefore,
+          error: `server asked for uploads to resume no earlier than ${serverWait.resumeNotBefore}`
+        }),
+        runtime
+      )
+      runtime.sleep(serverWait.remainingMs)
+    }
     writeRetryState(
       retryState({
         source,
@@ -502,6 +568,27 @@ function readDelayMs(value) {
     throw new Error('TokenBoard scheduled retry delayMs must be a nonnegative integer')
   }
   return value
+}
+
+function readServerWaitMs(value) {
+  if (value === undefined) return maxServerDeferralWaitMs
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error('TokenBoard scheduled retry maxServerWaitMs must be a nonnegative integer')
+  }
+  return value
+}
+
+// A broken deferral read must not turn a retry chain into a failure: the file is an
+// advisory hint, and the chain's own schedule is the fallback it always had.
+function deferralWait(readDeferral) {
+  try {
+    const wait = readDeferral()
+    if (!wait || !Number.isSafeInteger(wait.remainingMs) || wait.remainingMs <= 0) return null
+    if (typeof wait.resumeNotBefore !== 'string' || !Number.isFinite(Date.parse(wait.resumeNotBefore))) return null
+    return wait
+  } catch {
+    return null
+  }
 }
 
 function readRequiredString(value, message) {

@@ -8,7 +8,7 @@ import {
   verifyPricingSyncToken
 } from '../../../../features/model-pricing/service'
 import { POST } from './sync'
-import { assertRateLimitAvailable, enforceRateLimit } from '../../../../lib/rate-limit'
+import { assertRateLimitAvailable, enforceRequestRateLimit } from '../../../../lib/rate-limit'
 import { ApiError } from '../../../../lib/errors'
 
 vi.mock('../../../../features/model-pricing/service', () => ({
@@ -27,12 +27,12 @@ const mockedRun = vi.mocked(runModelPricingSync)
 const mockedVerify = vi.mocked(verifyPricingSyncToken)
 const mockedState = vi.mocked(readModelPricingSyncState)
 const mockedRateLimitAvailable = vi.mocked(assertRateLimitAvailable)
-const mockedRateLimit = vi.mocked(enforceRateLimit)
+const mockedRateLimit = vi.mocked(enforceRequestRateLimit)
 
 vi.mock('../../../../lib/rate-limit', () => ({
   clientIpRateLimitSubject: vi.fn(() => ({ kind: 'ip', value: 'test-ip' })),
   assertRateLimitAvailable: vi.fn(),
-  enforceRateLimit: vi.fn(),
+  enforceRequestRateLimit: vi.fn(),
   writeRateLimitPolicies: {
     modelPricingSyncInvalidIp: { id: 'model-pricing-sync-invalid-ip', maxRequests: 30, windowSeconds: 900 },
     modelPricingSyncToken: { id: 'model-pricing-sync-token', maxRequests: 5, windowSeconds: 900 }

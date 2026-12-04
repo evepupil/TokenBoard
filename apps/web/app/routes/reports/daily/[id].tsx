@@ -3,7 +3,7 @@ import { getOptionalUser } from '../../../features/auth/middleware'
 import { getDailyReportHistoryById, isDailyReportId } from '../../../features/notifications/report-share'
 import { dailyReportHistoryRetentionDays } from '../../../features/notifications/report-history'
 import { MissingDailyReportPage, SharedDailyReportPage } from '../../../features/notifications/report-page'
-import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../../lib/rate-limit'
 import { markRouteRenderedNotFound } from '../../../lib/not-found'
 
 export const GET = createRoute(async (c) => {
@@ -22,7 +22,7 @@ export const GET = createRoute(async (c) => {
   // The report lookup is a D1 query every request, and the page is `no-store`, so a random
   // (well-formed) id is an anonymous read. Malformed ids never reach here, so the ceiling sits
   // exactly where the read starts — the same placement as the other anonymous read paths.
-  await enforceRateLimit(c.env.DB, {
+  await enforceRequestRateLimit(c.env, {
     policy: readRateLimitPolicies.publicReportRead,
     subject: clientIpRateLimitSubject(c.req.raw.headers)
   })

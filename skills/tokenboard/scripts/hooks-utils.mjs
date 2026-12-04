@@ -6,9 +6,15 @@ export { antigravitySource, claudeSource, codexSource, readSources, readUninstal
 
 export function removeNotifyHandler({ paths, fs }) {
   const text = readOptional(paths.notifyPath, fs)
-  if (text === null || !isTokenBoardNotifyHandler(text)) return false
-  fs.unlink(paths.notifyPath)
-  return true
+  if (text === null) return false
+  const removed = isTokenBoardNotifyHandler(text)
+  if (removed) fs.unlink(paths.notifyPath)
+  // The launcher and its vendored modules are deliberately left in place: an
+  // installed schedule may still invoke them (`uninstall --remove-hook` keeps
+  // the schedule), and deleting the launcher would leave every scheduled tick
+  // failing with a missing module. They are inert without a caller, and a full
+  // uninstall removes the config directory that holds them.
+  return removed
 }
 
 export function isTokenBoardNotifyHandler(text) {

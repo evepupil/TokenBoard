@@ -4,12 +4,12 @@ import { D1DevicePairingRepository } from '../../../../features/device/repositor
 import { createPairingCode, createPairingCodeDeps } from '../../../../features/device/service'
 import { getCanonicalPublicOrigin } from '../../../../features/settings/service'
 import { jsonError } from '../../../../lib/http'
-import { enforceRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 
 export const POST = createRoute(async (c) => {
   try {
     const user = await requireUser(c)
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: writeRateLimitPolicies.pairingCode,
       subject: { kind: 'user', value: user.id }
     })

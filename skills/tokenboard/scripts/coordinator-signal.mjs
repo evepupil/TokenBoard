@@ -73,6 +73,159 @@ export function readSignalSources(runtime) {
   )
 }
 
+// When the queued signals for each source were last requested. `readSignalSources` only
+// says *that* a source is waiting; the window decision needs to know whether a scheduled
+// run that finished after the request has covered it. An unparseable timestamp
+// is reported as such (null, not 0): an unknown age must never let a request be treated as
+// already covered. Recovery-journal entries and drained files are not inspected — after a
+// drain they carry no record of when the request was made, and the active queue copy
+// normally holds it.
+export function readSignalRequestTimes(runtime) {
+  const times = new Map()
+  const undatable = new Set()
+  const record = (source, line) => {
+    const requestedAt = parseSignalRequestedAt(line)
+    // An entry without a parseable time cannot be ordered against anything, and it may
+    // well be the newest request for the source — so it dominates a datable one. The
+    // source then reports "unknown age", which no coverage decision may treat as covered.
+    if (requestedAt === null) {
+      undatable.add(source)
+      return
+    }
+    const requestedMs = Date.parse(requestedAt)
+    const previous = times.get(source)
+    // Compare instants, not strings: `12:01+01:00` sorts after `11:30Z` as text but is
+    // the earlier instant.
+    if (previous === undefined || !(Date.parse(previous) >= requestedMs)) times.set(source, requestedAt)
+  }
+  const inspect = (text) => {
+    for (const line of text.split(/\r?\n/)) {
+      const source = parseSignalSource(line)
+      if (source) record(source, line)
+    }
+  }
+  const readIfPresent = (path) => {
+    try {
+      inspect(runtime.readFile(path))
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  if (typeof runtime.readdir === 'function') {
+    let names = []
+    try {
+      names = readQueueEntries(runtime)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    // Only active entries: a drained file is in-flight work for a run that is already
+    // consuming it, not a request still waiting for a scheduled run.
+    for (const name of names) if (!isDrainedSignalEntry(name)) readIfPresent(join(signalQueueDir(runtime), name))
+  }
+  readIfPresent(signalPath(runtime))
+  for (const source of undatable) times.set(source, null)
+  return times
+}
+
+// Removes the active queue entry for a source a scheduled run has covered. The claim is
+// atomic: the file is renamed aside before it is read, so a hook that replaces the entry
+// between the gate's read and this call can never have its newer request deleted. The
+// claim name is an ordinary per-event queue file, so an interruption anywhere in here
+// leaves a file every reader and drain already consumes — a crash cannot strand the
+// request under a name nothing looks at. A claimed entry that is not entirely the judged
+// request — a newer timestamp, or another source sharing the file — is left in place
+// under that same name: the request survives as a queued signal, and the caller must
+// treat the source as not covered this run.
+//
+// Recovery-journal records are deliberately left alone. They carry no timestamp, so a
+// record can describe a request newer than the one judged (a run drained it and then
+// died before scanning); only a real scan is evidence enough to acknowledge it.
+//
+// Returns `'removed'` when the judged entry is gone, `'kept'` when a newer request
+// survived (the caller must treat the source as not covered this run), and `'absent'`
+// when there was nothing to claim.
+export function acknowledgeCoveredSignalSource(runtime, source, judgedRequestedAt) {
+  if (typeof runtime.rename !== 'function' || typeof runtime.readdir !== 'function') return 'absent'
+  const judgedMs = Date.parse(judgedRequestedAt)
+  if (!Number.isFinite(judgedMs)) return 'absent'
+  const path = join(signalQueueDir(runtime), `${signalSourceName(source)}.json`)
+  const dir = signalQueueDir(runtime)
+  let claimPath
+  for (let attempt = 0; ; attempt += 1) {
+    claimPath = join(dir, perEventSignalName(runtime))
+    // `rename` overwrites its target: a name collision would silently destroy a claim this
+    // run left in place for a newer request. The suffix is 64 random bits; this check makes
+    // even that moot for same-process claims created within one millisecond.
+    if (runtime.exists && runtime.exists(claimPath) && attempt < 3) continue
+    break
+  }
+  try {
+    runtime.rename(path, claimPath)
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'absent'
+    throw error
+  }
+  let text
+  try {
+    text = runtime.readFile(claimPath)
+  } catch {
+    // Unreadable is not evidence of anything; the claim is already a queue entry, so
+    // leaving it is lossless and the source reports not covered.
+    return 'kept'
+  }
+  const entries = text.split(/\r?\n/).filter((line) => parseSignalSource(line))
+  const judgedOnly =
+    entries.length > 0 &&
+    entries.every((line) => {
+      const requestedAt = parseSignalRequestedAt(line)
+      return (
+        parseSignalSource(line) === signalSourceName(source) &&
+        requestedAt !== null &&
+        Date.parse(requestedAt) <= judgedMs
+      )
+    })
+  if (!judgedOnly) return 'kept'
+  try {
+    runtime.unlink(claimPath)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  return 'removed'
+}
+
+// Does the source have a live canonical queue entry? The claim removes exactly this file
+// when it judges a request covered, so its presence after that judgement means a newer
+// write landed — an ordering witness that does not depend on the wall clock (a backward
+// clock step can make a brand-new request look older than the scheduled run).
+export function hasQueuedSignalEntry(runtime, source) {
+  if (typeof runtime.exists !== 'function') return false
+  return Boolean(runtime.exists(join(signalQueueDir(runtime), `${signalSourceName(source)}.json`)))
+}
+
+// The same shape `hooks.mjs` and `appendSignal` use for per-event queue files, so the
+// claim is a first-class queue entry from the moment it exists.
+function perEventSignalName(runtime) {
+  const pid = runtime.process?.pid
+  const owner = Number.isSafeInteger(pid) && pid > 0 ? pid : 0
+  const nowMs = typeof runtime.now === 'function' ? runtime.now() : Date.now()
+  return `${nowMs}-${owner}-${randomBytes(8).toString('hex')}.json`
+}
+
+// `appendSignal` writes the full object, but the signal file is also appended to by hand and
+// by older versions: a bare source name or an object without `requestedAt` yields null, the
+// "unknown age" answer.
+function parseSignalRequestedAt(line) {
+  const value = line.trim()
+  if (!value || !value.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(value)
+    const requestedAt = parsed?.requestedAt
+    return typeof requestedAt === 'string' && Number.isFinite(Date.parse(requestedAt)) ? requestedAt : null
+  } catch {
+    return null
+  }
+}
+
 function readLegacySignalSources(runtime) {
   const sources = readRetainedLegacySignalSources(runtime)
   try {

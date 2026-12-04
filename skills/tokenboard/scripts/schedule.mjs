@@ -67,7 +67,15 @@ export function buildWindowsStartWhenAvailableArgs(taskName) {
   return ['-NoProfile', '-NonInteractive', '-Command', script]
 }
 
-export function buildWindowsTaskScript({ nodePath, scriptPath, packageManager, pathEnv, homeDir, configDir }) {
+export function buildWindowsTaskScript({
+  nodePath,
+  scriptPath,
+  packageManager,
+  pathEnv,
+  homeDir,
+  configDir,
+  entryScript
+}) {
   const normalizedPath = normalizePathEnv({ pathEnv, homeDir, nodePath, delimiter: ';' })
   const stateDir = configDir || tokenboardDirForDelimiter(homeDir, ';')
   const logDir = joinForDelimiter(stateDir, 'logs', '', ';').replace(/[\\/]$/, '')
@@ -80,7 +88,10 @@ export function buildWindowsTaskScript({ nodePath, scriptPath, packageManager, p
   // `echo [C:\Tools\100%node\node.exe]` prints `[C:\Tools\100node\node.exe]` — the unmatched
   // `%` is swallowed — while `100%%node` prints `100%node`. A checkout under a `%` path would
   // otherwise point the task at a file that does not exist.
-  const syncCommand = `${quoteWindowsArg(escapeWindowsCmdValue(nodePath))} ${quoteWindowsArg(escapeWindowsCmdValue(scriptPath))} --mode sync --scheduled`
+  // When scriptPath is the stable launcher, it needs the skill-relative entry as
+  // its first argument; the launcher resolves it against the recovered skillDir.
+  const entryArg = entryScript ? ` ${quoteWindowsArg(escapeWindowsCmdValue(entryScript))}` : ''
+  const syncCommand = `${quoteWindowsArg(escapeWindowsCmdValue(nodePath))} ${quoteWindowsArg(escapeWindowsCmdValue(scriptPath))}${entryArg} --mode sync --scheduled`
   return [
     '@echo off',
     `set "TOKENBOARD_CONFIG_DIR=${escapeWindowsCmdValue(stateDir)}"`,
@@ -101,6 +112,7 @@ export function buildMacLaunchAgentPlist({
   homeDir,
   configDir,
   logDir,
+  entryScript,
   scheduleTimes = dailyScheduleTimes
 }) {
   const normalizedPath = normalizePathEnv({ pathEnv, homeDir, nodePath })
@@ -112,7 +124,7 @@ export function buildMacLaunchAgentPlist({
 ${buildMacEnvironment({ normalizedPath, stateDir, packageManager, logDir })}
 \t<key>Label</key>
 \t<string>${launchAgentLabel}</string>
-${buildMacProgramArguments({ nodePath, scriptPath })}
+${buildMacProgramArguments({ nodePath, scriptPath, entryScript })}
 \t<key>RunAtLoad</key>
 \t<false/>
 \t<key>Umask</key>
@@ -146,11 +158,12 @@ function buildMacEnvironment({ normalizedPath, stateDir, packageManager, logDir 
 \t</dict>`
 }
 
-function buildMacProgramArguments({ nodePath, scriptPath }) {
+function buildMacProgramArguments({ nodePath, scriptPath, entryScript }) {
+  const entry = entryScript ? `\n\t\t<string>${escapeXml(entryScript)}</string>` : ''
   return `\t<key>ProgramArguments</key>
 \t<array>
 \t\t<string>${escapeXml(nodePath)}</string>
-\t\t<string>${escapeXml(scriptPath)}</string>
+\t\t<string>${escapeXml(scriptPath)}</string>${entry}
 \t\t<string>--mode</string>
 \t\t<string>sync</string>
 \t\t<string>--scheduled</string>
@@ -179,6 +192,7 @@ export function buildLinuxSystemdUnits({
   homeDir,
   configDir,
   timezone,
+  entryScript,
   scheduleTimes = dailyScheduleTimes
 }) {
   const normalizedPath = normalizePathEnv({ pathEnv, homeDir, nodePath })
@@ -196,7 +210,7 @@ Environment=${quoteSystemdValue(`TOKENBOARD_PACKAGE_MANAGER=${packageManager}`)}
 Environment=${quoteSystemdValue('TOKENBOARD_SCHEDULED_SYNC=1')}
 Environment=${quoteSystemdValue(`TOKENBOARD_LOG_DIR=${stateDir}/logs`)}
 Environment=${quoteSystemdValue(`PATH=${normalizedPath}`)}
-ExecStart=${quoteSystemdArg(nodePath)} ${quoteSystemdArg(scriptPath)} --mode sync --scheduled
+ExecStart=${quoteSystemdArg(nodePath)} ${quoteSystemdArg(scriptPath)}${entryScript ? ` ${quoteSystemdArg(entryScript)}` : ''} --mode sync --scheduled
 `,
     timer: `[Unit]
 Description=Run TokenBoard daily sync
@@ -236,23 +250,39 @@ export function windowsTaskName(startTime) {
 // the Windows task scheduler all fire on local wall-clock time — so the window
 // has to be evaluated the same way. A UTC comparison would put the window on
 // the wrong hours entirely for anyone east or west of Greenwich.
+// The window is the half-open interval `[T - windowMs, T + windowMs)` in milliseconds.
+// Millisecond precision, not minute buckets, is what lets the coordinator's trailing
+// retry use the same boundary as its deadline: a retry woken exactly at `T + windowMs`
+// must fall outside (a minute-bucketed check kept 12:30:00.2 inside the 12:00 window, so
+// the retry landed on itself — `trailingDelayMs: 0` — and the source was never scanned).
+// A scheduled run's wall-clock time on a given local calendar day. The candidate starts
+// from noon of that day, not from the current time: `setDate` on a base time that does not
+// exist on the target day renormalises across the date boundary (America/Nuuk, 2026-03-27
+// 23:45 + 1 day lands on 03-29 00:45), which silently loses the day's own window. The
+// coordinator's deadline builds its spans with this same helper, so the window test and
+// the deadline can never disagree about which day a candidate belongs to.
+export function scheduleDayCandidate(now, dayOffset) {
+  const base = new Date(now)
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, 12, 0, 0, 0)
+}
+
+// Each candidate is built on its own local calendar day, so a daylight-saving switch
+// between the day offsets moves the wall-clock time, not the absolute one.
 export function isWithinScheduleWindow({ times, windowMs, now = Date.now() } = {}) {
   if (!Array.isArray(times) || times.length === 0) return false
   if (!Number.isFinite(windowMs) || windowMs <= 0) return false
 
-  const windowMinutes = windowMs / 60_000
-  const local = new Date(now)
-  const currentMinutes = local.getHours() * 60 + local.getMinutes()
-
   for (const time of times) {
     const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(time).trim())
     if (!match) continue
-    const scheduledMinutes = Number.parseInt(match[1], 10) * 60 + Number.parseInt(match[2], 10)
-    // The distance wraps around midnight: a 23:50 trigger is ten minutes
-    // before a 00:00 schedule, not twenty-three hours and ten minutes after it.
-    const direct = Math.abs(currentMinutes - scheduledMinutes)
-    const distance = Math.min(direct, 24 * 60 - direct)
-    if (distance <= windowMinutes) return true
+    for (const dayOffset of [-1, 0, 1]) {
+      const scheduled = scheduleDayCandidate(now, dayOffset)
+      scheduled.setHours(Number(match[1]), Number(match[2]), 0, 0)
+      const delta = now - scheduled.getTime()
+      // The wrap around midnight falls out of the day offsets: a 23:50 trigger is ten
+      // minutes before a 00:00 schedule through the `+1` day candidate.
+      if (delta >= -windowMs && delta < windowMs) return true
+    }
   }
   return false
 }

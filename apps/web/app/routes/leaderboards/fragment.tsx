@@ -5,7 +5,7 @@ import { getLeaderboard } from '../../features/leaderboards/service'
 import { resolveViewerTimezone } from '../../features/leaderboards/viewer-timezone'
 import { getOptionalUser } from '../../features/auth/middleware'
 import { jsonError } from '../../lib/http'
-import { clientIpRateLimitSubject, enforceRateLimit, readRateLimitPolicies } from '../../lib/rate-limit'
+import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../lib/rate-limit'
 
 export const GET = createRoute(async (c) => {
   // The panel's day boundaries depend on the viewer's zone, so the rendered board is
@@ -16,7 +16,7 @@ export const GET = createRoute(async (c) => {
   try {
     // The fragment builds the same aggregate the full page does, so it is the same anonymous
     // read amplifier: cap it at the same ceiling the page now applies.
-    await enforceRateLimit(c.env.DB, {
+    await enforceRequestRateLimit(c.env, {
       policy: readRateLimitPolicies.publicLeaderboardRead,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })

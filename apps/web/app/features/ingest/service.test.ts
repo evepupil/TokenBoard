@@ -6,6 +6,7 @@ import { describe, expect, test } from 'vitest'
 import type { AuthenticatedUser } from '../auth/middleware'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
 import { checkExistingSnapshots, ingestSnapshots } from './service'
+import { expectedIngestResult } from './expected-result.test-helper'
 
 const legacyUser: AuthenticatedUser = {
   id: 'user_legacy',
@@ -70,7 +71,7 @@ describe('ingest service', () => {
 
     const result = await ingestSnapshots(db, legacyUser, [makeSnapshot()], '2026-05-22T09:00:00.000Z')
 
-    expect(result).toEqual({ upserted: 1 })
+    expect(result).toEqual(expectedIngestResult(1, []))
     expect(batches).toHaveLength(3)
     expect(batches[0]).toHaveLength(1)
     expect(batches[1]).toHaveLength(2)

@@ -1630,7 +1630,12 @@ test('pre-collect warnings never own the terminal failure line', () => {
     'TokenBoard client version 0.3.0 (was 0.2.0)',
     'TokenBoard binary recovery skipped: EBUSY',
     'TokenBoard self-update skipped: fetch failed',
-    'TokenBoard upgrade skipped: Refusing to upgrade a collector checkout with uncommitted changes'
+    'TokenBoard upgrade skipped: Refusing to upgrade a collector checkout with uncommitted changes',
+    'TokenBoard release check could not be recorded (permission denied)',
+    'TokenBoard release check could not be discarded (permission denied)',
+    'TokenBoard upload: server asked for a retry no earlier than 2026-11-29T10:01:00.000Z',
+    'TokenBoard upload deferral could not be recorded: EACCES',
+    'TokenBoard upload deferral could not be cleared: EACCES'
   ]
   for (const warning of warnings) {
     assert.throws(
@@ -1791,12 +1796,69 @@ test('the trailing loop advances the transient attempt across its own rounds', a
   assert.deepEqual(attempts, [1, 2, 3])
 })
 
+// The coverage gate can trim a round down to the sources a scheduled run has not covered,
+// and the loop re-enters the coordinator with the worker's original argv. Continuing under
+// the original `--source` merges the covered trigger straight back in and scans it after
+// all — the duplicate scan C4 exists to prevent. The loop has to run the sources the gate
+// left open.
+test('the trailing loop continues as the sources the gate left open', async () => {
+  const stateDir = '/state'
+  const trailingLockPath = join(stateDir, 'trailing.lock')
+  const files = memoryFileMap([
+    [join(stateDir, 'last-success.json'), '2026-05-22T10:00:00.000Z'],
+    [trailingLockPath, JSON.stringify({ pid: 802, token: 'owner-a' })]
+  ])
+  const rounds = []
+  const runtime = {
+    stateDir,
+    configDir: stateDir,
+    now: () => Date.parse('2026-05-22T10:00:05.000Z'),
+    process: { pid: 802, kill: () => true },
+    ownerToken: 'owner-a',
+    readFile: memoryFileOps(files).readFile,
+    writeFile: (path, value) => files.set(path, String(value)),
+    unlink: (path) => files.delete(path),
+    rename: memoryFileOps(files).rename,
+    link: memoryFileOps(files).link
+  }
+
+  await runNotifyCli({
+    env: {
+      TOKENBOARD_CONFIG_DIR: stateDir,
+      TOKENBOARD_STATE_DIR: stateDir,
+      TOKENBOARD_NOTIFY_TRAILING_LOCK_PATH: trailingLockPath,
+      TOKENBOARD_NOTIFY_TRAILING_LOCK_TOKEN: 'owner-a',
+      TOKENBOARD_NOTIFY_TRAILING_DELAY_MS: '0'
+    },
+    readConfig: () => ({ updatedAt: 'test-version' }),
+    configDir: () => stateDir,
+    trailingRuntime: runtime,
+    waitTrailingDelay: async () => {},
+    runNotify: (options) => {
+      rounds.push(options.flags)
+      if (rounds.length >= 2) return { source: 'claude-code', exitCode: 0 }
+      return {
+        source: 'codex',
+        exitCode: 0,
+        trailingScheduled: true,
+        trailingDelayMs: 1,
+        trailingSources: ['claude-code']
+      }
+    }
+  })
+
+  assert.equal(rounds.length, 2)
+  assert.equal(rounds[0], undefined, 'the first round runs the worker argv as spawned')
+  assert.deepEqual(rounds[1], { source: 'claude-code' })
+})
+
 // A single `setTimeout(delayMs)` for a long trailing delay owns no absolute deadline: the
 // timer's clock is suspended while the host sleeps and is not re-anchored when it wakes or
 // when the wall clock is stepped, so a worker can sit past its wake time for hours with an
 // idle event loop (observed on a loaded macOS host: 34 minutes late with 0.23s of CPU). The
 // wait has to be sliced against a deadline taken from the wall clock, so each slice is short
 // enough to be re-evaluated and the total is bounded by real elapsed time, not by one timer.
+
 test('trailing wait slices a long delay so each sleep is bounded', async () => {
   const sleeps = []
   let nowMs = 0
@@ -1818,6 +1880,43 @@ test('trailing wait slices a long delay so each sleep is bounded', async () => {
     sleeps.reduce((sum, ms) => sum + ms, 0),
     3 * 60 * 60 * 1000
   )
+})
+
+// A covered exit ends the worker. A signal that lands after the gate's last re-read while
+// the worker still holds its locks waits for the next trigger; its data is safe because
+// hook signals carry only the source name. A regression reintroducing an in-process
+// resume would re-read the planted queued file and run a second round. The fixture carries
+// the old resume gate's `coveredAcks` so reviving that implementation fails the order
+// assertion instead of silently declining to resume.
+test('a covered exit runs one round and releases the dispatch lock', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-notify-covered-single-round-'))
+  const rounds = []
+  const order = []
+  try {
+    await mkdir(join(root, 'notify.signal.d'), { recursive: true })
+    await writeFile(
+      join(root, 'notify.signal.d', 'codex.json'),
+      `${JSON.stringify({ source: 'codex', requestedAt: '2026-05-22T10:00:00.000Z' })}\n`
+    )
+    const exitCode = await runNotifyCli({
+      env: { TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: root },
+      readConfig: () => ({ updatedAt: 'test-version' }),
+      configDir: () => root,
+      runNotify: (options) => {
+        rounds.push(options)
+        order.push(`round-${rounds.length}`)
+        return { source: 'codex', exitCode: 0, skippedReason: 'scheduled-covered', coveredAcks: 1 }
+      },
+      releaseDispatchLock: () => {
+        order.push('release-dispatch')
+        return true
+      }
+    })
+    assert.equal(exitCode, 0)
+    assert.deepEqual(order, ['round-1', 'release-dispatch'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('trailing wait ends on the wall clock even when a slice overruns', async () => {

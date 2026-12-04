@@ -30,6 +30,7 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/state"
 	"github.com/MisonL/TokenBoard/clients/go/internal/upload"
 	"github.com/MisonL/TokenBoard/clients/go/internal/urlorigin"
+	"github.com/MisonL/TokenBoard/clients/go/internal/watermark"
 )
 
 // Exit codes. 75 is the "retry later" contract: a transient failure the
@@ -139,6 +140,11 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 		return ExitFailure
 	}
 	stateDir := state.ResolveDir(env, home)
+	// The skill sets TOKENBOARD_SINCE_AUTO=1 only when it injected no date of its
+	// own (no --since, env or config value). With the flag set, the persisted
+	// delivery watermark replaces options.Since unconditionally — an explicit
+	// user-supplied date keeps the flag unset, which is what makes it win.
+	options = applyAutoSince(options, env, stateDir, startedAt)
 	// The collector takes collector-run.lock itself through withRunLock below;
 	// this flag is set by the *client's own recursion* (the skill's sync wrapper
 	// passes it through, and the TS CLI sets it the same way when it re-enters
@@ -248,6 +254,26 @@ func runSync(
 	})
 }
 
+// uploadConfigFor builds the uploader configuration. Kept as one function so the
+// env-to-Config wiring is pinned by a test: deleting the switch here used to keep
+// every test green because the helper and the uploader were each tested alone.
+func uploadConfigFor(options Options, env Env) upload.Config {
+	return upload.Config{
+		Endpoint:    options.Endpoint,
+		UploadToken: options.UploadToken,
+		// Opt-in, and off until the server-side row outcomes have a week of
+		// delivery evidence: /check is skipped, every row is posted, and the
+		// ingest response's `same` count keeps the skipped reporting identical.
+		SkipSnapshotCheck: skipSnapshotCheckEnv(env),
+	}
+}
+
+// skipSnapshotCheckEnv reads the opt-in switch once, so the env name and the
+// exact value live in one place the tests can pin.
+func skipSnapshotCheckEnv(env Env) bool {
+	return env("TOKENBOARD_SKIP_SNAPSHOT_CHECK") == "1"
+}
+
 func syncLocked(
 	ctx context.Context, options Options, env Env, stateDir string,
 	startedAt time.Time, stdout, stderr io.Writer,
@@ -289,13 +315,30 @@ func syncLocked(
 		return ExitOK
 	}
 
-	config := upload.Config{Endpoint: options.Endpoint, UploadToken: options.UploadToken}
+	config := uploadConfigFor(options, env)
 	phaseStarted = time.Now()
 	result, uploadErr := upload.UploadSnapshots(ctx, config, outcome.snapshots, nil)
 	timings["upload"] = elapsedMillis(phaseStarted)
 	if uploadErr == nil {
-		upload.RecordSuccess(stateDir, options.Source)
+		if err := upload.RecordSuccess(stateDir, options.Source); err != nil {
+			fmt.Fprintf(stderr, "TokenBoard upload backoff could not be cleared: %s\n", upload.Summarize(err))
+		}
+		// The recorded server floor covers this source no more: a delivered upload is
+		// the recovery signal, and leaving the entry would keep the retry chain waiting
+		// for a window that has already reopened.
+		if err := upload.ClearDeferral(stateDir, options.Source); err != nil {
+			fmt.Fprintf(stderr, "TokenBoard upload deferral could not be cleared: %s\n", upload.Summarize(err))
+		}
 	} else {
+		// The server's own floor outlives this run: the in-process retry only slept five
+		// seconds of it. Recording is best-effort and never replaces the upload error.
+		if retryAfter, ok := upload.ReadRetryAfter(uploadErr); ok {
+			if recorded, deferralErr := upload.RecordDeferral(stateDir, options.Source, retryAfter, upload.Summarize(uploadErr), time.Now()); deferralErr != nil {
+				fmt.Fprintf(stderr, "TokenBoard upload deferral could not be recorded: %s\n", upload.Summarize(deferralErr))
+			} else {
+				fmt.Fprintf(stderr, "TokenBoard upload: server asked for a retry no earlier than %s\n", recorded.ResumeNotBefore)
+			}
+		}
 		if !collect.IsTransientNetworkError(uploadErr) {
 			// The backoff bookkeeping must not replace the original upload error:
 			// if recording the failure itself fails (disk full, permissions), say
@@ -327,6 +370,12 @@ func syncLocked(
 		return ExitFailure
 	}
 	timings["cursorAck"] = elapsedMillis(phaseStarted)
+	// Advance the delivery watermark after the acknowledgement: the snapshots it
+	// is derived from are the ones that reached the server. A failed write only
+	// costs the next run a wider window, so it is reported, not fatal.
+	if err := recordDeliveredWatermarks(stateDir, outcome, result, options, time.Now()); err != nil {
+		fmt.Fprintf(stderr, "TokenBoard delivery watermark could not be recorded: %v\n", err)
+	}
 	// The high-water mark claims a full scan covered everything up to the run's
 	// start; only the runs that actually did (unbounded, not hook mode) may
 	// advance it.
@@ -374,6 +423,15 @@ func syncLocked(
 		fmt.Fprintf(stderr, "TokenBoard upload: %d snapshot(s) blocked by server validation: %s; they stay pending\n",
 			len(result.Blocked), strings.Join(parts, ", "))
 	}
+	// A withheld row reached the server but was not written, and nothing on the
+	// row says it is already there: it stays pending like a blocked row. `stale`
+	// specifically means the server holds a *newer* measurement for the key,
+	// which on a working clock cannot happen — say so, because a silently
+	// re-queued row is a clock fault, not a retry. Statuses only: the values
+	// belong to the local session files.
+	if len(result.Withheld) > 0 {
+		reportWithheldOutcomes(stderr, result.Withheld)
+	}
 	payloadFields := map[string]any{
 		"upserted": result.Upserted,
 		"skipped":  result.Skipped,
@@ -399,6 +457,54 @@ func elapsedMillis(start time.Time) int64 {
 		return 0
 	}
 	return elapsed
+}
+
+// reportWithheldOutcomes narrates the rows the server did not write. Statuses only:
+// the values belong to the local session files.
+func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot) {
+	counts := map[string]int{}
+	// Status is a server-supplied string (an unrecognized future value is kept
+	// verbatim), so strip anything that could forge log lines before it reaches
+	// the sync log.
+	for _, row := range withheld {
+		counts[sanitizeOutcomeStatus(row.Status)]++
+	}
+	statuses := make([]string, 0, len(counts))
+	for status := range counts {
+		statuses = append(statuses, status)
+	}
+	sort.Strings(statuses)
+	parts := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		parts = append(parts, fmt.Sprintf("%s x%d", status, counts[status]))
+	}
+	fmt.Fprintf(stderr, "TokenBoard upload: %d snapshot(s) not written by the server: %s; they stay pending\n",
+		len(withheld), strings.Join(parts, ", "))
+	if counts["stale"] > 0 {
+		fmt.Fprintf(stderr, "TokenBoard upload: the server holds newer measurements for these rows — check this machine's clock and timezone settings\n")
+	}
+}
+
+// sanitizeOutcomeStatus mirrors the TS collector's filter: an outcome status is a
+// server-supplied string (unrecognized future values are kept verbatim), and a
+// control character in it would forge lines in the sync log.
+func sanitizeOutcomeStatus(status string) string {
+	cleaned := make([]rune, 0, len(status))
+	for _, character := range status {
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= 'A' && character <= 'Z',
+			character >= '0' && character <= '9',
+			character == '_', character == '.', character == '-':
+			cleaned = append(cleaned, character)
+		default:
+			cleaned = append(cleaned, '_')
+		}
+		if len(cleaned) == 32 {
+			break
+		}
+	}
+	return string(cleaned)
 }
 
 // classifyFailure applies the exit-code contract: only a non-hook sync run
@@ -642,6 +748,104 @@ func isAntigravityMetadataLimitMessage(message string) bool {
 func isAntigravityInvalidMetadataMessage(message string) bool {
 	return strings.Contains(message, "Invalid Antigravity") ||
 		strings.Contains(message, "Antigravity metadata request returned invalid JSON for ")
+}
+
+// applyAutoSince replaces the default since with a watermark-derived one when
+// the skill asked for it. Hook and warm runs keep their existing windows: their
+// cursors already bound the scan, and widening them would rescan files a hook
+// event does not need. An unknown source keeps the injected value so the
+// existing "not implemented" path reports it, and an unresolvable timezone
+// keeps it too (parseOptions has already validated it for a real run).
+func applyAutoSince(options Options, env Env, stateDir string, now time.Time) Options {
+	if env("TOKENBOARD_SINCE_AUTO") != "1" || options.HookMode {
+		return options
+	}
+	if options.Source != "all" && !contract.IsValidSource(options.Source) {
+		return options
+	}
+	location, err := contract.LoadLocation(options.Timezone)
+	if err != nil {
+		return options
+	}
+	tokenHash := watermark.TokenFingerprint(options.UploadToken)
+	if tokenHash == "" {
+		return options
+	}
+	sources := expandSources(options.Source, false)
+	names := make([]string, 0, len(sources))
+	for _, source := range sources {
+		names = append(names, string(source))
+	}
+	since, ok := watermark.EffectiveSince(stateDir, names, options.Endpoint, tokenHash, now, location)
+	if !ok {
+		return options
+	}
+	options.Since = since
+	return options
+}
+
+// recordDeliveredWatermarks advances each collected source's watermark to the
+// latest usage date this run actually delivered or permanently rejected. A
+// source with a blocked or withheld row, or a too-far-future drop, is skipped
+// entirely: one of its dates is still pending, and advancing past it would lose
+// that date for good. The write happens only on the success path (after the
+// cursor acknowledgement), so a paused or failed upload never moves the
+// watermark.
+func recordDeliveredWatermarks(
+	stateDir string, outcome collection, result upload.Result, options Options, now time.Time,
+) error {
+	tokenHash := watermark.TokenFingerprint(options.UploadToken)
+	if tokenHash == "" {
+		return nil
+	}
+	location, err := contract.LoadLocation(options.Timezone)
+	if err != nil {
+		return nil
+	}
+	blocked := map[contract.Source]bool{}
+	for _, row := range result.Blocked {
+		blocked[row.Snapshot.Source] = true
+	}
+	// A withheld row is still pending for its source, exactly like a blocked one:
+	// advancing that source's watermark past it would retire the date the row
+	// still lives in.
+	for _, row := range result.Withheld {
+		blocked[row.Snapshot.Source] = true
+	}
+	tooFarFuture := map[contract.Source]bool{}
+	for _, row := range result.Rejected {
+		if row.Issue == "too-far-future" {
+			tooFarFuture[row.Snapshot.Source] = true
+		}
+	}
+	advances := map[string]string{}
+	consider := func(snapshot contract.Snapshot) {
+		if blocked[snapshot.Source] || tooFarFuture[snapshot.Source] {
+			return
+		}
+		if snapshot.UsageDate > advances[string(snapshot.Source)] {
+			advances[string(snapshot.Source)] = snapshot.UsageDate
+		}
+	}
+	for _, snapshot := range result.Delivered {
+		consider(snapshot)
+	}
+	for _, row := range result.Rejected {
+		consider(row.Snapshot)
+	}
+	collected := map[contract.Source]bool{}
+	for _, source := range outcome.collectedSources {
+		collected[source] = true
+	}
+	for source := range advances {
+		if !collected[contract.Source(source)] {
+			delete(advances, source)
+		}
+	}
+	if len(advances) == 0 {
+		return nil
+	}
+	return watermark.Record(stateDir, options.Endpoint, tokenHash, advances, now, location)
 }
 
 func expandSources(source string, hookMode bool) []contract.Source {
@@ -1203,8 +1407,10 @@ func acknowledgeUploadCursors(
 	}
 	// A row the server blocked this run is not in Delivered, so group
 	// acknowledgement already withholds it — but the Codex file-level rule
-	// would still clear the file and retire a blocked row it cannot name.
-	codexSkipFileAck = codexSkipFileAck || len(delivered.Blocked) > 0
+	// would still clear the file and retire a blocked row it cannot name. The
+	// same trap exists for withheld rows: they were posted, but never landed in
+	// the table, and the file revision says nothing about which file held them.
+	codexSkipFileAck = codexSkipFileAck || len(delivered.Blocked) > 0 || len(delivered.Withheld) > 0
 	for _, source := range outcome.collectedSources {
 		acknowledged := map[string]bool{}
 		for _, snapshot := range delivered.Delivered {
