@@ -197,7 +197,8 @@ describe('skipSnapshotCheck', () => {
       { counts: sameCounts(2) },
       // written disagrees with `upserted`
       { counts: { ...sameCounts(1), written: 1, same: 0 }, upserted: 0 },
-      // the tallies do not add up to `received`
+      // the tallies sum short of `received`, and the shortfall is not explained by the
+      // outcomes: caught as a disagreement with the row-level tallies
       { counts: { received: 1, written: 0, same: 0, protected: 0, stale: 0, unknown: 0 } }
     ]
     for (const { counts, upserted = 0 } of cases) {
@@ -206,6 +207,27 @@ describe('skipSnapshotCheck', () => {
         /invalid response/
       )
     }
+  })
+
+  test('accepts a status this client does not know when the outcomes name the row', async () => {
+    // Forward compatibility: a newer server may classify rows with a status this client
+    // has never heard of. The counts then sum short of `received`, but `outcomes` still
+    // names every row, so the unknown row is withheld (pending) instead of acked — and
+    // the response as a whole must not be rejected, or every sync against that server
+    // would fail until the client ships an update.
+    const snapshots = largeSnapshotSet().slice(0, 1)
+    const fetch = async () =>
+      jsonResponse({
+        upserted: 0,
+        outcomes: [{ index: 0, status: 'duplicate' }],
+        counts: { received: 1, written: 0, same: 0, protected: 0, stale: 0, unknown: 0, duplicate: 1 }
+      })
+
+    const result = await uploadSnapshots(config, snapshots, fetch, { skipSnapshotCheck: true })
+    expect(result).toEqual({ upserted: 0, skipped: 0 })
+    const withheld = readUploadWithheld(result)
+    expect(withheld).toHaveLength(1)
+    expect(withheld?.[0]?.status).toBe('duplicate')
   })
 
   test('rejects a tally that disagrees with the row-level outcomes', async () => {
@@ -229,6 +251,21 @@ describe('skipSnapshotCheck', () => {
     await expect(uploadSnapshots(config, snapshots, bad, { skipSnapshotCheck: true })).rejects.toThrow(
       /invalid response/
     )
+    // A bare shortfall (no stale/unknown tally explaining it) and a status this
+    // client does not know are both refused here: without outcomes no row can be
+    // named, so the strict sum identity is what keeps an unaccounted tally from
+    // being acked — unlike the outcomes branch, where such rows are named and
+    // withheld. These two cases turn red if this branch ever relaxes to an
+    // over-count check like the outcomes branch did.
+    for (const counts of [
+      { received: 1, written: 0, same: 0, protected: 0, stale: 0, unknown: 0 },
+      { received: 1, written: 0, same: 0, protected: 0, stale: 0, unknown: 0, duplicate: 1 }
+    ]) {
+      const short = async () => jsonResponse({ upserted: 0, counts })
+      await expect(uploadSnapshots(config, snapshots, short, { skipSnapshotCheck: true })).rejects.toThrow(
+        /invalid response/
+      )
+    }
     const good = async () => jsonResponse({ upserted: 0, counts: sameCounts(1) })
     const result = await uploadSnapshots(config, snapshots, good, { skipSnapshotCheck: true })
     expect(result).toEqual({ upserted: 0, skipped: 1 })

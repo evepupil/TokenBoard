@@ -140,10 +140,10 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 		return ExitFailure
 	}
 	stateDir := state.ResolveDir(env, home)
-	// The skill sets TOKENBOARD_SINCE_AUTO=1 when the since came from its default
-	// path (no --since/env/config value). Only then may the persisted delivery
-	// watermark widen the window; an explicit since always wins. This runs after
-	// parseOptions because the AUTO flag must not override an injected date.
+	// The skill sets TOKENBOARD_SINCE_AUTO=1 only when it injected no date of its
+	// own (no --since, env or config value). With the flag set, the persisted
+	// delivery watermark replaces options.Since unconditionally — an explicit
+	// user-supplied date keeps the flag unset, which is what makes it win.
 	options = applyAutoSince(options, env, stateDir, startedAt)
 	// The collector takes collector-run.lock itself through withRunLock below;
 	// this flag is set by the *client's own recursion* (the skill's sync wrapper

@@ -572,7 +572,9 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
     // (the Go client enforces the same rule); only an absent `counts` is skipped over.
     // Without outcomes no row can be named, so a tally of stale/unknown rows cannot be
     // withheld precisely — acknowledging them would discard those measurements, and the
-    // only fail-closed answer is to refuse the response and retry the batch.
+    // only fail-closed answer is to refuse the response and retry the batch. For the same
+    // reason a sum short of `received` is refused here even for a status this client does
+    // not know (the outcomes branch tolerates that, because there the rows are named).
     if (parsed.counts !== undefined) {
       const counts = parsed.counts
       if (
@@ -606,19 +608,26 @@ async function uploadSnapshotBatch(config: CollectorConfig, snapshots: UsageSnap
   }
   // `counts`, when present, must describe the batch this call posted and agree with the
   // row-level outcomes — a tally that is self-consistent but names other statuses than
-  // the outcomes would let one row count both as withheld and as skipped.
+  // the outcomes would let one row count both as withheld and as skipped. The known
+  // statuses may sum to less than `received` when a newer server reports a status this
+  // client does not know yet: those rows are still named by `outcomes`, withheld below,
+  // and retried, so only an over-count is contradictory here. (The counts-only branch
+  // above stays strict: without outcomes no row can be named, so a tally the client
+  // cannot account for must refuse the response.)
   let same = 0
   if (parsed.counts !== undefined) {
     const counts = parsed.counts
     if (
       counts.received !== snapshots.length ||
       counts.written !== parsed.upserted ||
-      counts.written + counts.same + counts.protected + counts.stale + counts.unknown !== counts.received
+      counts.written + counts.same + counts.protected + counts.stale + counts.unknown > counts.received
     ) {
       throw new Error('Upload returned invalid response')
     }
     const tallies = { same: 0, protected: 0, stale: 0, unknown: 0 }
-    for (const entry of parsed.outcomes) tallies[entry.status as keyof typeof tallies] += 1
+    for (const entry of parsed.outcomes) {
+      if (entry.status in tallies) tallies[entry.status as keyof typeof tallies] += 1
+    }
     if (
       counts.same !== tallies.same ||
       counts.protected !== tallies.protected ||

@@ -442,7 +442,8 @@ func TestUploadRejectsContradictoryCounts(t *testing.T) {
 		{"received": 2, "written": 0, "same": 2, "protected": 0, "stale": 0, "unknown": 0},
 		// written disagrees with `upserted` (0)
 		{"received": 1, "written": 1, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
-		// the tallies do not add up to received
+		// the known-status tallies sum short of `received` and the shortfall disagrees
+		// with the row-level outcomes (caught by the tally comparison)
 		{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
 	}
 	for _, counts := range cases {
@@ -506,6 +507,21 @@ func TestUploadCountsWithoutOutcomesAreFailClosedForUnwrittenRows(t *testing.T) 
 		{
 			name:   "an unknown tally is refused",
 			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 1},
+		},
+		{
+			// A newer server's extra status field: the known tallies sum short of
+			// received and no outcome names the row, so the response must still be
+			// refused here (the outcomes branch is where unknown statuses are
+			// tolerated and withheld by row).
+			name:   "a status this client does not know is refused without outcomes",
+			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 0, "duplicate": 1},
+		},
+		{
+			// The strict sum identity is the only check that catches a bare shortfall;
+			// this case turns red if validateCountsWithoutOutcomes ever relaxes to an
+			// over-count check like the outcomes branch.
+			name:   "a tally shortfall with no named withheld row is refused",
+			counts: map[string]any{"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 0},
 		},
 	}
 	for _, tc := range cases {
@@ -1043,5 +1059,37 @@ func TestUploadRefusesRedirectsRatherThanForwardingTheToken(t *testing.T) {
 	}
 	if leaked != "" {
 		t.Fatalf("redirect target received Authorization=%q; the token must never cross a redirect", leaked)
+	}
+}
+
+func TestUploadAcceptsUnknownStatusFromANewerServer(t *testing.T) {
+	// Forward compatibility: a newer server may classify rows with a status this
+	// client has never heard of. The counts then sum short of `received`, but the
+	// outcomes still name every row, so the unknown row is withheld (pending)
+	// instead of acked — and the response as a whole must not be rejected, or
+	// every sync against that server would fail until the client ships an update.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"upserted": 0,
+			"outcomes": []map[string]any{{"index": 0, "status": "duplicate"}},
+			"counts": map[string]any{
+				"received": 1, "written": 0, "same": 0, "protected": 0, "stale": 0, "unknown": 0,
+				"duplicate": 1,
+			},
+		})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.SkipSnapshotCheck = true
+	result, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 17)}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Withheld) != 1 || result.Withheld[0].Status != "duplicate" {
+		t.Errorf("withheld=%+v, want the one duplicate row", result.Withheld)
+	}
+	if len(result.Delivered) != 0 || result.Upserted != 0 {
+		t.Errorf("delivered=%d upserted=%d, want 0 and 0", len(result.Delivered), result.Upserted)
 	}
 }

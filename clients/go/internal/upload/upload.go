@@ -558,8 +558,10 @@ func uploadBatch(
 // validateCountsWithoutOutcomes checks counts from a response that named no rows.
 // Written/same/protected rows are deliverable, but a stale/unknown tally cannot be
 // withheld precisely -- no outcome names the row -- so acknowledging it would discard
-// that measurement; refusing the response keeps the batch pending instead. The TS
-// collector applies the same rule.
+// that measurement; refusing the response keeps the batch pending instead. The sum
+// identity stays strict here for the same reason: a shortfall, whether from a known
+// withheld status or one this client does not know, means rows this response cannot
+// name. The TS collector applies the same rule.
 func validateCountsWithoutOutcomes(response parsedResponse, posted int) (int, error) {
 	if !response.countsPresent {
 		return 0, nil
@@ -578,6 +580,12 @@ func validateCountsWithoutOutcomes(response parsedResponse, posted int) (int, er
 // validateCounts checks the optional per-status tallies against the batch it
 // describes. A contradictory tally is as untrustworthy as a contradictory
 // outcome; an absent one is an old server and reports zero already-present rows.
+// The known statuses may sum to less than `received` when a newer server reports
+// a status this client does not know yet: those rows are still named by the
+// outcomes, withheld by the caller, and retried, so only an over-count is
+// contradictory here. (validateCountsWithoutOutcomes stays strict: without
+// outcomes no row can be named, so any unaccounted tally must refuse the
+// response.)
 func validateCounts(response parsedResponse, posted int, outcomes []rowOutcome) (int, error) {
 	if !response.countsPresent {
 		return 0, nil
@@ -585,7 +593,7 @@ func validateCounts(response parsedResponse, posted int, outcomes []rowOutcome) 
 	counts := response.counts
 	if counts.received != posted ||
 		counts.written != response.upserted ||
-		counts.written+counts.same+counts.protected+counts.stale+counts.unknown != counts.received {
+		counts.written+counts.same+counts.protected+counts.stale+counts.unknown > counts.received {
 		return 0, fmt.Errorf("Upload returned invalid response")
 	}
 	// The tallies must name the same statuses the row-level outcomes do. A tally that

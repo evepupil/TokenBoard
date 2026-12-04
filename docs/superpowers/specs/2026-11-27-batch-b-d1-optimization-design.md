@@ -503,6 +503,10 @@ stale, unknown }`。`received` = 本次请求行数，恒等于 `written` + 四�
   `/check`、整批直传，`counts.same` 计入 `skipped`，报告口径不变。`counts` 为可选字段：
   缺省即旧服务端，`skipped` 归零；出现时校验 `received == 本次批宽`、`written ==
 upserted`、四项之和 == `received`，矛盾响应按无效响应拒绝（Go 侧另拒绝大小写别名）。
+  2026-12-04 修订：`outcomes` 在场的分支放宽为只拒绝「已知状态之和超过 `received`」——
+  新服务端可能新增旧客户端不认识的 status，该行由 `outcomes` 点名并 withheld、保持
+  pending；`counts` 缺失 `outcomes` 的分支仍保持上面的严格等式（没有行可点名，任何
+  解释不了的计数都只能拒绝整批）。
   skip 模式下 `stale`/`unknown` 行仍 withheld（不 ack、保持 pending），与 `/check`
   路径一致。`outcomes` 缺失而 `counts` 存在时（真实服务端恒发 `outcomes`，属代理剥字段的
   防御）两端统一语义：总量必须自洽，`stale`/`unknown` 非零即拒绝整批（没有 outcomes 就
