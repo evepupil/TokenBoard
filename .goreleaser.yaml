@@ -113,6 +113,10 @@ release:
     and roll back with `--tag`.
 
 changelog:
+  # These auto-notes are only the appendix of the Release body. The user-facing
+  # section is the tag's entry in CHANGELOG.md, prepended with `gh release edit`
+  # after the workflow (see AGENTS.md "发版顺序"); the filters below just trim
+  # the commit list under it.
   use: github
   sort: asc
   filters:

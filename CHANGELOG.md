@@ -1,0 +1,89 @@
+# Changelog
+
+本仓库的 release（`v*` tag）只发布 Go 客户端（6 平台 tarball + checksums）；Web/API 经
+`pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干分发、二进制经
+`tokenboard self-update` 更新，两者按同一版本号记录。
+
+格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
+[SemVer](https://semver.org/lang/zh-CN/)。项目仍在 0.x：API 与本地状态格式可能随
+MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
+（代码内），不使用截短写法。
+
+## [Unreleased]
+
+## [0.4.0] - 2026-12-05
+
+### Added
+
+- 已投递水位（`delivered-watermark.json`）：服务端已写入的行不再重复上传，批次更小、
+  重试更少。
+- `TOKENBOARD_SKIP_SNAPSHOT_CHECK=1`：跳过上传前的 /check 预检直接上传（默认关闭，
+  需显式开启）。
+- 上传批量提升到 200 行；服务端 400 点名的行按来源隔离重试，退避按来源分别记账。
+- `self-update` 的 release 查找结果缓存 6 小时，定时升级不再每轮请求 GitHub。
+- 动态定价目录刷新失败后退避 10 分钟再试。
+- Windows 运行锁记录进程启动身份，避免 PID 复用误判他进程。
+
+### Changed
+
+- 上传确认语义对齐服务端 outcomes：不再确认服务端未写入的行；counts 必须与 outcomes
+  点名同一组状态。
+- 接受新服务端引入的行状态（前向兼容，旧客户端不受影响）；跨轮尊重服务端
+  `Retry-After` 的退避下限。
+- Codex 会话作用域改用 clonefile 复制，大文件不再整份拷贝。
+
+### Fixed
+
+- 计划任务不再被自身 sync 触发的 reload 踢出（launchd 自 bootout 守卫）。
+- 通知 hook 在符号链接路径下能正确识别自我转发链。
+- skill 换装锁改用隔离协议：stale/release 竞争不再丢锁，释放前校验持有者。
+- 状态目录拒绝 symlink/junction；`self-update` 只在安装成功后记录查找缓存。
+- hook/statusline 安装按 launcher 文件存在性回退，失效的 launcher 形式自动重写；
+  卸载不再删除仍在使用的 launcher。
+- 成功上传后清理延迟文件；凭据环境变量名单按大小写不敏感匹配。
+
+## [0.3.0] - 2026-11-24
+
+### Added
+
+- skill 记录已安装客户端的版本与变更时间；双跑日志记录差异字段名。
+
+### Fixed
+
+- 扫描预算修复：claude、copilot、droid、antigravity 的读取统一受运行预算约束，
+  超长扫描不再溢出预算。
+- arm64 上的时间戳与 codex 金额拆分移出 FMA 融合路径，与 TS 侧逐位一致。
+- claude 按报告作用域分别计价，接受带偏移的时区。
+- DeepSeek Harness 事件要求真实 JSON number，字符串数字不再被静默接受。
+- 工具类来源的读取受调用预算约束；不可读文件显式报告而不丢弃。
+- antigravity 的应用缺失报告为 unavailable，不再计为来源失败。
+- 上传确认规则与 TS 侧对齐；裸 `--hook=false` 直接拒绝。
+- 安全：拒绝 https→http 的 release 重定向与跨主机查找；凭据不进入第三方子进程
+  环境（含 `TOKENBOARD_ARCHIVE_URL`）；stderr 逐行脱敏；以 go1.27.4 重建
+  （GO-2026-6859）。
+- `self-update` 在 Windows 的换装/备份语义：备份名大小写不敏感、busy rename 重试、
+  暂存版本不可读时保留已知备份。
+- 计划任务卸载与 setup 拒绝回报真实结果；面向操作者的消息不再带本地路径。
+
+## [0.2.0] - 2026-11-12
+
+### Added
+
+- 21 个来源全部改为客户端进程内采集：Claude Code、Codex、Antigravity CLI/GUI/IDE、
+  OpenCode、Pi、Grok Build、DeepSeek Harness，以及 amp、droid、codebuff、hermes、
+  goose、kilo、copilot、gemini-cli、kimi、qwen、openclaw、zcode 十二个工具来源
+  （S1–S5）。
+- 原生定价引擎：冻结 ccusage 费率语料、三级查找与别名、camelCase override、
+  above-200k 分档，结果与 ccusage 逐位一致。
+- Copilot 原生适配器（OTel exporter 行、session-state 快照、credit-gap 对账）。
+- parity 与 benchmark 两个内部对照工具。
+
+### Changed
+
+- **BREAKING（0.x 内的不兼容变化）**：客户端不再获取、执行或随包分发 ccusage，
+  归档中不再包含它，全部来源在进程内完成采集。
+
+## [0.1.0] - 2026-10-23
+
+首个 Go 客户端 release（M0–M6）：JSON Schema 契约与金样本、上传与退避、运行锁、
+CLI、全部来源采集、动态定价目录、GoReleaser 与 `self-update` 升级通道。

@@ -8,8 +8,9 @@
 // - `clientVersion` is the newest **published** TokenBoard client (collector) release —
 //   the build a user can actually download today. It tracks the release channel's
 //   `gh release list`, not a local or unreleased build: the footer says "客户端 v0.4.0"
-//   only while v0.4.0 is the newest non-draft release. It is bumped when a client release
-//   is published, never when the Worker deploys. The default release channel is upstream
+//   only while v0.4.0 is the newest non-draft release. It moves in the commit that cuts
+//   a release — landed before the tag so the tag's tree already reports the new version —
+//   never in an ordinary Worker deploy. The default release channel is upstream
 //   `evepupil/TokenBoard`, whose first release (v0.3.0, 2026-11-24) superseded the fork
 //   channel's v0.2.0; the constant follows whichever channel the skill's default feed
 //   points at. (A locally built client newer than the published one is a per-user state;
@@ -19,5 +20,5 @@
 // deployment identifier, commit hash or anything environment-specific here. A per-device
 // client version (what a user actually has installed) comes from `device_installations`,
 // not from this constant.
-export const serverVersion = '0.2.0'
+export const serverVersion = '0.2.1'
 export const clientVersion = '0.4.0'
