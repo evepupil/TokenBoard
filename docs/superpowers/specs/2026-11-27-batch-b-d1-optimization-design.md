@@ -1,7 +1,7 @@
 # 批次 B 实现记录：D1 读写优化（B1–B6）
 
 - 日期：2026-11-27
-- 状态：六项全部实现并提交；批次 B/C/D 终版已部署私人 CF（`tokenboard-independent` / tokenboard.431695.xyz，最近版本 `0481927f`，见 §4.17），真实 D1 端到端验证通过；生产 chaosyn 未部署
+- 状态：六项全部实现并提交；批次 B/C/D 终版已部署私人 CF（`tokenboard-independent` / tokenboard.431695.xyz，最近版本 `0481927f`，见 §4.17），真实 D1 端到端验证通过。**2026-12-04 更新：生产 chaosyn 已随 PR #40 部署全部批次（`serverVersion` 0.2.0），此前「生产 chaosyn 未部署」的表述作废。**
 - 分支：`feat/skill-swap-selfheal`
 - 方案出处：`docs/research/2026-11-25-optimization-final-plan.md` §二·批次 B
 - 依据探针：`docs/research/2026-11-25-d1-write-probe/`（写入成本、索引删除、差值正确性）
