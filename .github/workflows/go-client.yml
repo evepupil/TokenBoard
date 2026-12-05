@@ -581,15 +581,17 @@ jobs:
           # either fails or produces an empty one.
           fetch-depth: 0
 
-      # The client's downgrade guard compares dotted numeric versions; a tag
-      # outside that shape (`v2`, `release-2.0.0`) would publish a release the
-      # updater cannot order, so the shape is checked before anything is built.
+      # The client's downgrade guard compares dotted numeric versions, and the
+      # release identity surfaces (clientVersion, README badges, SKILL.md,
+      # CHANGELOG) carry the bare X.Y.Z spelling only, so prerelease/build
+      # suffixes are rejected too: a tag outside this shape would publish a
+      # release the updater cannot order and the surfaces cannot report.
       - name: Verify the tag names a release version
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
-            echo "::error::tag $TAG is not a vMAJOR.MINOR.PATCH release version"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag $TAG is not a bare vMAJOR.MINOR.PATCH release version"
             exit 1
           fi
 
