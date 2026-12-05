@@ -2,7 +2,8 @@
 
 本仓库的 release（`v*` tag）只发布 Go 客户端（6 平台 tarball + checksums）；Web/API 经
 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干分发、二进制经
-`tokenboard self-update` 更新，两者按同一版本号记录。
+`tokenboard self-update` 更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
+（`MisonL/TokenBoard`），v0.3.0 起发布在上游 `evepupil/TokenBoard`。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [SemVer](https://semver.org/lang/zh-CN/)。项目仍在 0.x：API 与本地状态格式可能随
@@ -50,8 +51,8 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Fixed
 
-- 扫描预算修复：claude、copilot、droid、antigravity 的读取统一受运行预算约束，
-  超长扫描不再溢出预算。
+- 扫描预算修复：claude、copilot、droid 的读取统一受运行预算约束，超长扫描不再
+  溢出预算（antigravity 的读取预算在此前版本已有）。
 - arm64 上的时间戳与 codex 金额拆分移出 FMA 融合路径，与 TS 侧逐位一致。
 - claude 按报告作用域分别计价，接受带偏移的时区。
 - DeepSeek Harness 事件要求真实 JSON number，字符串数字不再被静默接受。
@@ -74,7 +75,8 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   goose、kilo、copilot、gemini-cli、kimi、qwen、openclaw、zcode 十二个工具来源
   （S1–S5）。
 - 原生定价引擎：冻结 ccusage 费率语料、三级查找与别名、camelCase override、
-  above-200k 分档，结果与 ccusage 逐位一致。
+  above-200k 分档，经金样本钉住与 ccusage 一致（arm64 上的 FMA 浮点偏差在
+  0.3.0 修复）。
 - Copilot 原生适配器（OTel exporter 行、session-state 快照、credit-gap 对账）。
 - parity 与 benchmark 两个内部对照工具。
 
@@ -83,7 +85,16 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 - **BREAKING（0.x 内的不兼容变化）**：客户端不再获取、执行或随包分发 ccusage，
   归档中不再包含它，全部来源在进程内完成采集。
 
+### Fixed
+
+- 上传路径加固：强制 https、禁止跟随重定向、上传前过滤越界日期行。
+- 凭据从第三方子进程环境剥离，并限制 ccusage 子进程输出。
+- 超大会话行跳过而非丢弃整个文件。
+- 会话解析器产出的每个 snapshot 都经过校验。
+
 ## [0.1.0] - 2026-10-23
 
-首个 Go 客户端 release（M0–M6）：JSON Schema 契约与金样本、上传与退避、运行锁、
-CLI、全部来源采集、动态定价目录、GoReleaser 与 `self-update` 升级通道。
+首个 Go 客户端 release（tag 注记口径 M0–M7）：契约层与金样本、上传与退避、
+运行锁、CLI、当时九个来源的采集（Claude Code、Codex、Antigravity 三源、OpenCode、
+Pi、Grok Build、DeepSeek Harness）、动态定价目录、GoReleaser 与 `self-update`
+升级通道。
