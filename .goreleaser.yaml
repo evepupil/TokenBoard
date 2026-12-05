@@ -117,10 +117,12 @@ changelog:
   sort: asc
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"
-      - Merge pull request
-      - Merge branch
+      # Conventional-commit prefixes, with or without a scope: `docs:` and
+      # `docs(skill):` must both stay out of the notes. `ci` is excluded for
+      # the same reason as `chore` — it is machinery, not client behaviour.
+      - "^(docs|test|chore|ci)(\\(|:)"
+      # Merge commits (pull requests, local merges, upstream syncs) name no
+      # behaviour of their own.
+      - "^Merge "
 
 # No brew/scoop/winget yet (spec §8: package managers are a later phase).
