@@ -27,4 +27,21 @@ describe('version constants', () => {
     const readme = readFileSync(fileURLToPath(new URL('../../../../README.md', import.meta.url)), 'utf8')
     expect(readme).toContain(`badge/Server-v${serverVersion}-`)
   })
+
+  // SKILL.md advertises the newest release to skill users and CHANGELOG.md is the
+  // release's user-facing record; both move in the same release-cut commit as this
+  // constant (AGENTS.md 发版顺序). That commit always touches version.ts, which is
+  // what makes web.yml run this file as the pre-tag guard for all three surfaces.
+  test('the SKILL.md latest release line matches clientVersion', () => {
+    const skill = readFileSync(
+      fileURLToPath(new URL('../../../../skills/tokenboard/SKILL.md', import.meta.url)),
+      'utf8'
+    )
+    expect(skill).toContain(`v${clientVersion} (`)
+  })
+
+  test('the CHANGELOG has a section for clientVersion', () => {
+    const changelog = readFileSync(fileURLToPath(new URL('../../../../CHANGELOG.md', import.meta.url)), 'utf8')
+    expect(changelog).toContain(`## [${clientVersion}]`)
+  })
 })
