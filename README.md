@@ -11,7 +11,7 @@
 [![Live Demo](https://img.shields.io/badge/Live-tokenboard.chaosyn.com-6C50F6?style=flat-square&labelColor=121116)](https://tokenboard.chaosyn.com/)
 [![Sources](https://img.shields.io/badge/AI%20Tools-21%20Sources-E2492C?style=flat-square&labelColor=121116)](#21-个工具源适配矩阵)
 [![Stack](https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-C04BD9?style=flat-square&labelColor=121116)](#架构与原理)
-[![Server](https://img.shields.io/badge/Server-v0.2.1-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
+[![Server](https://img.shields.io/badge/Server-v0.2.2-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
 [![Client](https://img.shields.io/badge/Client-v0.4.0-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Prompt%20Upload-121116?style=flat-square&labelColor=E8E6EF)](#隐私与安全护栏)
 
@@ -322,7 +322,7 @@ pnpm --filter @tokenboard/web run deploy
 | `TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS` | `90` | Webhook 投递日志保留天数（`1`–`365`） |
 | `TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE` | `5` | 每次 Cron 最多投递条数（`1`–`50`） |
 | `TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT` | `50` | 每次 Cron 最多回填的 summary key 数（`1`–`500`） |
-| `TOKENBOARD_USAGE_SUMMARY_STRICT` | `false` | 仅在历史 summary 回填完成后设为 `true` |
+| `TOKENBOARD_USAGE_SUMMARY_STRICT` | `false` | 仅在历史 summary 回填完成后设为 `true`。chaosyn 生产已于 2026-12-05 在 `wrangler.jsonc` 置 `true`；本地 `pnpm preview` 读同一配置会跟随，需要旧读法时用 `.dev.vars` 覆盖为 `false` |
 | `TOKENBOARD_MODEL_PRICING_SYNC_ENABLED` | `true` | 是否启用每日 `models.dev` 定价同步至 D1 |
 | `TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS` | `24` | 定时定价同步间隔小时数（`1`–`168`） |
 | `TOKENBOARD_MODEL_PRICING_SOURCE_URL` | `https://models.dev/api.json` | 模型定价目录源地址，详见 [动态模型定价说明](docs/model-pricing.md) |

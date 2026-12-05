@@ -38,7 +38,7 @@
 - `2026-11-25-d1-read-optimization-research.md` — 读量优化调研（含三期探针执行记录）。
 - `2026-11-25-upgrade-robustness-idempotency-audit.md` — 升级发版、端到端幂等与链路鲁棒性评估（v2）。
 - `2026-11-25-d1-write-probe/` — 写路径探针脚本（delta 正确性、索引删除、写探针）。
-- `2026-11-25-optimization-final-plan.md` — 汇总定稿；§五 仍保留两项待拍板（C1 strict 切换窗口、冷却时长），其余已结案。
+- `2026-11-25-optimization-final-plan.md` — 汇总定稿；§五 全部结案（C1 strict 2026-12-05 由本仓库翻转、三期与冷却/C5 同日收口），详见该节 2026-12-05 状态。
 
 ## 客户端形态调研
 

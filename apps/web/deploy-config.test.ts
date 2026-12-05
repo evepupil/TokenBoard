@@ -48,7 +48,7 @@ describe('Wrangler deploy config', () => {
     expect(config).toContain('"TOKENBOARD_COLLECTOR_REF"')
     expect(config).toContain('"TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "30"')
     expect(config).toContain('"TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT": "50"')
-    expect(config).toContain('"TOKENBOARD_USAGE_SUMMARY_STRICT": "false"')
+    expect(config).toContain('"TOKENBOARD_USAGE_SUMMARY_STRICT": "true"')
     expect(config).toContain('"TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS": "90"')
     expect(config).toContain('"TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE": "5"')
     expect(config).toContain('"TOKENBOARD_MODEL_PRICING_SYNC_ENABLED": "true"')

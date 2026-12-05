@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | `2026-11-03-native-usage-sources-design.md` | draft（实现已按后续 spec/记录落地） | 用 Go 原生实现取代 ccusage 的总体设计（G1–G2 判据、D6–D8 决策）。 |
 | `2026-11-26-batch-a-correctness-design.md` | 已评审并实现（PR #34 等） | 批次 A：可诊断的 400、skill 换装自愈、已投递水位（A1–A3）。 |
-| `2026-11-27-batch-b-d1-optimization-design.md` | 已实现并上线生产（PR #32/#40，2026-12-04 部署 chaosyn） | 批次 B/C/D：D1 读写优化（增量 totals、行值核对、自愈、边缘限流、outcomes/counts、deferral 等）。 |
+| `2026-11-27-batch-b-d1-optimization-design.md` | 已实现并上线生产（PR #32/#40，2026-12-04 部署 chaosyn；C1 strict 读模式随 2026-12-05 的合并部署切换） | 批次 B/C/D：D1 读写优化（增量 totals、行值核对、自愈、边缘限流、outcomes/counts、deferral 等）。 |
 
 ## 相关索引
 
