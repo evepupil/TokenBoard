@@ -291,7 +291,7 @@ pnpm run deploy
 pnpm --filter @tokenboard/web run deploy
 ```
 
-> **注意**：必须执行 `pnpm run deploy`（直接写 `pnpm deploy` 会被 pnpm 内置命令拦截）。当存在未应用的 D1 migration 时，**严禁直接运行裸 `wrangler deploy`**；仓库刻意未启用 Cloudflare Workers Builds 或 GitHub Actions 自动部署，以保证每次上线均按「配置校验 → 构建 → 执行远端 D1 Migration → 校验关键表结构 → 发布 Worker」的严格顺序推进。
+> **注意**：必须执行 `pnpm run deploy`（直接写 `pnpm deploy` 会被 pnpm 内置命令拦截）。当存在未应用的 D1 migration 时，**严禁直接运行裸 `wrangler deploy`**。chaosyn 生产由 Cloudflare Workers Builds 在 master 合并提交上自动部署，不经过 `deploy.mjs` 的 migration 与校验序列；因此带 schema 变更的合并必须先按 expand-contract 把向后兼容的 migration 应用到库上再合并（旧代码必须能跑在新 schema 上）。`pnpm run deploy` 的严格顺序（配置校验 → 构建 → 执行远端 D1 Migration → 校验关键表结构 → 发布 Worker）继续用于需要手动控制的发布（如私人 Cloudflare 测试目标）。
 
 #### 必需的 Worker Secrets
 

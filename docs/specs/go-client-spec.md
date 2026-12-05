@@ -101,7 +101,7 @@ clients/go/
 - 定时升级路径改调 `self-update --scheduled`，**解耦 git 工作树状态**（消解「安装目录=开发仓库→脏树→升级永久跳过」死结）。
 - 现存 git-clone 用户：upgrade.mjs 迁移分支——装二进制 + `config.clientType:'binary'`，不删旧 checkout；`clientType` 缺省 `'git'` 保持兼容。
 - 包管理器（brew/scoop/winget）：二期，检测到包管理器安装时 self-update 提示改用之，避免双头更新。
-- 发版顺序与 changelog：tag 前先落发版提交——`CHANGELOG.md`（Keep a Changelog）的 Unreleased 段改成版本号+日期，`clientVersion`、README 徽章、SKILL.md latest release 行同步更新；tag 指向该提交，校验方式为 `git show <tag>:apps/web/app/lib/version.ts` 与 `git show <tag>:CHANGELOG.md` 均已含新版本。Release 说明以 changelog 段开头，goreleaser 自动提交列表只作附录（v0.4.0 起执行；该 tag 之前的版本号提交晚于 tag，属历史事实，不回改已发布 tag）。
+- 发版顺序与 changelog：tag 前先落发版提交——`CHANGELOG.md`（Keep a Changelog）的 Unreleased 段改成版本号+日期，`clientVersion`、README 徽章、SKILL.md latest release 行同步更新；tag 指向该提交，人工校验 `git show <tag>:apps/web/app/lib/version.ts`、`git show <tag>:skills/tokenboard/SKILL.md`、`git show <tag>:CHANGELOG.md` 均已含新版本（三处一致性另由 `version.test.ts` 在 PR 阶段钉住）。Release 说明以 changelog 段开头：`gh release view <tag> --json body` 取原 body → 与 changelog 段拼接 → `gh release edit <tag> --notes-file` 写回（`--notes` 是整段替换，必须先保留原 body 作附录）。该顺序自 v0.4.0 之后的下一个 release 起执行；v0.4.0 的 tag 早于版本面提交与 CHANGELOG（历史例外，其 Release 说明已回填），v0.3.0 时尚无 version.ts；已发布 tag 一律不回改。
 
 ## 9. 里程碑（出口可验证）
 
