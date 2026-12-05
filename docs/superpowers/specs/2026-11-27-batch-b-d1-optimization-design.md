@@ -415,6 +415,16 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
   公开卡片与公开 API 的翻转前后对比 + 一次 ingest 实跑验收；dashboard（需登录）与逐行
   raw-summary 对照（需 chaosyn D1 读权限）本机不可达，记录为残余项，按用户决定不再等待
   外部配合。
+  **翻转验证结果（2026-12-06）**：合并 `5d122c06` 后 Workers Builds 部署成功（completed
+  00:35:50 CST），health 与 `/api/public/version` 均报 0.2.2；chaosyn `/leaderboards`
+  翻转前（fallback，00:33 抓取，存档 `/tmp/lb-premerge.html`，行值 3,490,790,520 /
+  1,327,939,071）与翻转后（strict，00:36，`/tmp/lb-postflip.html`）对比：除页脚服务端
+  版本号 v0.2.1→v0.2.2 的 1 字节外逐字节一致（各 20456 bytes，行数据区完全相同）——
+  公开用户在 chaosyn 的 summary 无明显缺行，strict/fallback 输出一致；另跑一次 codex 源
+  ingest 实跑（非 skip 模式）：upload 1662ms、upserted 2，运行回显 exit 0，读路径切换
+  不影响写链路。公开卡片与公开 API 未单独做前后对比（与排行榜共用同一
+  `effective_daily_usage_summary` CTE 读路径），归入残余；dashboard（需登录）与逐行
+  raw-summary 对照（需 chaosyn D1 读权限）本机不可达。
 
 ### 4.5 C6 feed 切换显式写入/清除
 
