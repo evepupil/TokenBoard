@@ -1,0 +1,25 @@
+# docs/specs 索引
+
+本目录存放跨端契约与实施规格（规范）。过程证据与研究记录见 `docs/research/`，
+设计/评审记录见 `docs/superpowers/specs/`，评审台账见 `docs/reviews/`。
+
+本索引给出每份 spec 的一句话定位、状态与关联链接，供新任务先查后写。
+
+## 实施规格
+
+| Spec | 状态 | 一句话定位 |
+| --- | --- | --- |
+| `go-client-spec.md` | implemented（上游已合并并发布，客户端 v0.4.0） | Go 客户端（`clients/go`）M0–M7 实施契约：契约层、上传、状态锁、21 源采集、原生定价、自更新发布通道；S1–S5 原生采集取代 ccusage。 |
+
+## 设计记录（`docs/superpowers/specs/`）
+
+| 设计 | 状态 | 一句话定位 |
+| --- | --- | --- |
+| `2026-11-03-native-usage-sources-design.md` | draft（实现已按后续 spec/记录落地） | 用 Go 原生实现取代 ccusage 的总体设计（G1–G2 判据、D6–D8 决策）。 |
+| `2026-11-26-batch-a-correctness-design.md` | 已评审并实现（PR #34 等） | 批次 A：可诊断的 400、skill 换装自愈、已投递水位（A1–A3）。 |
+| `2026-11-27-batch-b-d1-optimization-design.md` | 已实现并上线生产（PR #32/#40，2026-12-04 部署 chaosyn） | 批次 B/C/D：D1 读写优化（增量 totals、行值核对、自愈、边缘限流、outcomes/counts、deferral 等）。 |
+
+## 相关索引
+
+- `docs/research/README.md` — 过程证据与研究记录索引。
+- 根目录 `AGENTS.md` — 仓库级执行指南与跨端协议不变量。
