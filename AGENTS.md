@@ -126,6 +126,7 @@ TokenBoard 是一个面向多用户的 AI token 使用统计平台，而不是�
 - Model pricing is sourced from `https://models.dev/api.json`, synchronized into D1, and exposed at `/api/public/model-pricing`; `/api/v1/model-pricing` is the collector compatibility alias.
 - The public `model-pricing` slug is reserved. Fixed API routes must take precedence over user slugs, and migration `0032_reserved_model_pricing_slug.sql` must be applied before deployment.
 - 版本面：`apps/web/app/lib/version.ts` 的 `serverVersion` 在每次改变用户可见行为的部署 bump（修复 bump patch，新面 bump minor）；`clientVersion` 只在客户端发布新 release 时 bump 到该 release 版本，不在 Worker 部署时改。README 的 Server/Client 徽章由 `apps/web/app/lib/version.test.ts` 钉住，`.github/workflows/web.yml` 在 `apps/web/**` 或 `README.md` 变更时都会跑它——漏改徽章会在 PR 上红。
+- 发版顺序（全局 §14「发布、版本和包」）：CI 绿 → `CHANGELOG.md` 与版本号在**同一个发版提交**里落地（`clientVersion`、README 徽章、SKILL.md latest release 行、changelog 的 Unreleased 段改成版本号+日期）→ 打 annotated tag → 构建发布 → 从 release 装一遍验证 → 把该版本 changelog 段放到 GitHub Release 说明开头（`gh release edit`），goreleaser 自动提交列表只作附录。`CHANGELOG.md` 按 Keep a Changelog 维护，客户端与 skill 的变更都记在对应版本下；已发布的 tag 不得移动或删除（v0.3.0 是上游历史遗留的轻量 tag，保持原样）。
 
 ## 架构原则
 
