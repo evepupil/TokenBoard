@@ -393,6 +393,28 @@ view` 读取版本配置确认）；仓库内 `apps/web/wrangler.jsonc` 的生�
   仍由 B6 每轮自愈收敛。chaosyn 当前配置值未知，翻转与回滚 SLA 由 yeton 执行。
 - 未覆盖：chaosyn 以 strict 运行的真实观察与回滚演练；private CF 上实际修复量（日志未
   持久化，只能从后续轮次的 `completed_at` 与数据观察推断）。
+- **二期落地（2026-12-05，本仓库执行，不再依赖 yeton）**：按用户决定「不用上游」，chaosyn
+  的翻转改由本仓库发布执行——`apps/web/wrangler.jsonc` 的
+  `TOKENBOARD_USAGE_SUMMARY_STRICT` 由 `false` 翻为 `true`，合入 master 即由 Workers
+  Builds 部署到 chaosyn（serverVersion 0.2.2）。依据：PR #39 的 strict cutover 对照测试
+  （缺行/错行/部分提交 + 一轮自愈后与 raw 重新一致，变异验证）、私人 CF 2026-11-28 零漂移
+  观测（929 行、列错 0、缺行 0、legacy 冲突 0）、B6 自愈代码自 2026-12-04 随 PR #40 在
+  chaosyn 上线且 backfill 自 2026-12-01 起每 15 分钟运行。**目标环境限制**：本机 wrangler
+  账号对 chaosyn D1 无读权限（2026-12-05 以 `wrangler d1 execute --remote` 探测确认），
+  无法复核 chaosyn 上的自愈周期与逐行漂移——C1 门槛中「有覆盖量、有差异计数的自愈周期」
+  在私人 CF 已履行，chaosyn 侧以翻转后同页对比作验收。回滚口径不变：该值置回 `false`
+  合入即恢复 fallback 读法（分钟级），已存在的错值仍由 B6 收敛。**翻转前后对比**：
+  2026-12-05 预抓 chaosyn `/leaderboards`（daily 视图）首屏行值 3,338,266,545 与
+  1,246,125,748（存档 `/tmp/lb-before.html`，日切前基线）；正式对比在合并翻转的低峰窗口
+  （2026-12-06 凌晨、09:00 定时同步前）按同页重抓基线后分钟内完成——summary 健康时两模式
+  输出应一致，结果回填本节。**配置链闭合**：Workers Builds 从仓库构建，仓库内唯一含
+  chaosyn 路由与生产 D1 绑定的配置就是 `apps/web/wrangler.jsonc`（`wrangler.production.jsonc`
+  是本地私有、不入库，生成器默认 `false` 只服务手动部署路径）；本 session 多次合并部署
+  （0.1.3→0.2.0→0.2.1 的 version.ts 变更均随合并生效）证明该配置链在生效。手动部署路径
+  默认不变；私人 CF 自 2026-11-27 已显式置 `true`。**验收范围与残余**：合并后以排行榜页、
+  公开卡片与公开 API 的翻转前后对比 + 一次 ingest 实跑验收；dashboard（需登录）与逐行
+  raw-summary 对照（需 chaosyn D1 读权限）本机不可达，记录为残余项，按用户决定不再等待
+  外部配合。
 
 ### 4.5 C6 feed 切换显式写入/清除
 
