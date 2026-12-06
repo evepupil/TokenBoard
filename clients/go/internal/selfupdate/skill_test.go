@@ -321,3 +321,101 @@ func TestSelfUpdateSkillInstallsIntoAMissingDirectory(t *testing.T) {
 		t.Fatalf("skill tree missing after first install: %q, %v", installed, err)
 	}
 }
+
+// The repair variant exists for one case: the binary already runs the latest
+// version but the skill tree is missing or damaged. It must reinstall then,
+// and must still refuse to walk the feed backwards.
+func TestSelfUpdateSkillRepairSameVersionReinstalls(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asset := skillsFixture(t)
+	server := skillsReleaseServer(t, "v1.2.3", asset, skillsChecksums(asset))
+	SetCurrentVersion("1.2.3")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	result, err := SelfUpdateSkillRepair(skillsInput(server, filepath.Join(dir, "tokenboard")), old)
+	if err != nil || !result.Updated {
+		t.Fatalf("repair at the current version must reinstall: %+v, %v", result, err)
+	}
+	installed, err := os.ReadFile(filepath.Join(old, "SKILL.md"))
+	if err != nil || !strings.Contains(string(installed), "TokenBoard") {
+		t.Fatalf("skill tree not replaced: %q, %v", installed, err)
+	}
+}
+
+func TestSelfUpdateSkillRepairStillRefusesADowngrade(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "SKILL.md"), []byte("newer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asset := skillsFixture(t)
+	server := skillsReleaseServer(t, "v1.2.3", asset, skillsChecksums(asset))
+	SetCurrentVersion("2.0.0")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	result, err := SelfUpdateSkillRepair(skillsInput(server, filepath.Join(dir, "tokenboard")), old)
+	if err != nil {
+		t.Fatalf("SelfUpdateSkillRepair: %v", err)
+	}
+	if result.Updated {
+		t.Fatal("repair must not install an older release over a newer binary")
+	}
+	installed, err := os.ReadFile(filepath.Join(old, "SKILL.md"))
+	if err != nil || string(installed) != "newer\n" {
+		t.Fatalf("a refused downgrade must leave the tree alone: %q, %v", installed, err)
+	}
+}
+
+// Backups are full directory copies: keeping one per update piles up forever
+// beside the install. Only the newest survives.
+func TestSelfUpdateSkillPrunesOlderBackups(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	makeServer := func(tag string, body string) *httptest.Server {
+		asset := buildTarballWithFiles(t, map[string][]byte{
+			"tokenboard/SKILL.md": []byte(body),
+		})
+		return skillsReleaseServer(t, tag, asset, skillsChecksums(asset))
+	}
+	first := makeServer("v1.2.3", "v2\n")
+	input := skillsInput(first, filepath.Join(dir, "tokenboard"))
+	input.Tag = "v1.2.3"
+	if _, err := SelfUpdateSkill(input, skillDir); err != nil {
+		t.Fatalf("first update: %v", err)
+	}
+	second := makeServer("v1.2.4", "v3\n")
+	input = skillsInput(second, filepath.Join(dir, "tokenboard"))
+	input.Tag = "v1.2.4"
+	if _, err := SelfUpdateSkillRepair(input, skillDir); err != nil {
+		t.Fatalf("second update: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backups []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "skill.tokenboard-skill-backup-") {
+			backups = append(backups, entry.Name())
+		}
+	}
+	if len(backups) != 1 {
+		t.Fatalf("backups after two updates = %v, want exactly one", backups)
+	}
+}

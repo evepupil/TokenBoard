@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { isMainModule } from './is-main.mjs'
-import { configPath, readConfig } from './config.mjs'
+import { collectorDir, configPath, readConfig } from './config.mjs'
 import { binaryFileName, readVersion } from './client-binary.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { errorMessage } from './error-message.mjs'
@@ -28,9 +28,13 @@ const shadowDualRunWindowDays = 7
 // effectiveClientType mirrors sync.mjs's rule: a recorded clientType is the
 // operator's choice, and an unrecorded install with a checkout is a legacy
 // git install that sync still runs on git (and migrates explicitly later).
-export function effectiveClientType(config, exists = existsSync) {
+export function effectiveClientType(config, exists = existsSync, resolveDir = collectorDir) {
   if (config?.clientType === 'git' || config?.clientType === 'binary') return config.clientType
-  if (config?.collectorDir && exists(join(config.collectorDir, '.git'))) return 'git'
+  // Same fallback sync.mjs uses: a recorded collectorDir, then the default
+  // install location. Without it a legacy install that never recorded
+  // collectorDir would be reported as binary while sync runs its checkout.
+  const dir = config?.collectorDir || resolveDir()
+  if (exists(join(dir, '.git'))) return 'git'
   return 'binary'
 }
 

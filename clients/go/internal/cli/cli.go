@@ -1376,16 +1376,29 @@ func runSelfUpdate(args []string, env Env, stdout, stderr io.Writer) int {
 }
 
 func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
-	flags, err := readFlags(args)
+	// --force is a bare boolean; the value-requiring flag parser would reject
+	// it, so it is pulled out first, the way --scheduled is on the parent.
+	force := false
+	rest := make([]string, 0, len(args))
+	for _, arg := range args {
+		switch arg {
+		case "--force":
+			force = true
+		case "--scheduled":
+			fmt.Fprintln(stderr, "self-update skill: --scheduled is not accepted here; pass it before the subcommand")
+			return ExitUsage
+		default:
+			if strings.HasPrefix(arg, "--scheduled=") {
+				fmt.Fprintln(stderr, "self-update skill: --scheduled is not accepted here; pass it before the subcommand")
+				return ExitUsage
+			}
+			rest = append(rest, arg)
+		}
+	}
+	flags, err := readFlags(rest)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
 		return ExitUsage
-	}
-	for _, arg := range args {
-		if arg == "--scheduled" || strings.HasPrefix(arg, "--scheduled=") {
-			fmt.Fprintln(stderr, "self-update skill: --scheduled is not accepted here; pass it before the subcommand")
-			return ExitUsage
-		}
 	}
 	home, homeErr := os.UserHomeDir()
 	if homeErr != nil {
@@ -1395,6 +1408,14 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 	skillDir := firstNonEmpty(strings.TrimSpace(flags["skill-dir"]), strings.TrimSpace(env("TOKENBOARD_SKILL_DIR")),
 		filepath.Join(configDir, "TokenBoard", "skills", "tokenboard"))
 	selfupdate.SetCurrentVersion(Version)
+	// Replacing a skill tree that belongs to a git checkout leaves deleted and
+	// untracked files behind, and the upgrade path refuses a dirty worktree —
+	// a careless repair would quietly stop future upgrades. The explicit
+	// command may still do it, but only when asked for by name.
+	if !force && selfupdate.InsideGitWorktree(skillDir) {
+		fmt.Fprintf(stderr, "TokenBoard skill directory %s is inside a git checkout; replacing it would leave the worktree dirty and block future upgrades. Commit or revert first, or pass --force to do it anyway\n", skillDir)
+		return ExitFailure
+	}
 	// The explicit subcommand is the repair channel: it re-installs the skill
 	// tree even when the binary already runs that version (a missing or
 	// damaged tree must be recoverable without bumping the client).

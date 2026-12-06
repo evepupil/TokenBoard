@@ -151,6 +151,31 @@ func TestSelfUpdateSkillCommandInstallsTheSkillTree(t *testing.T) {
 	}
 }
 
+func TestSelfUpdateSkillCommandRefusesACheckoutTreeWithoutForce(t *testing.T) {
+	dir := t.TempDir()
+	checkout := filepath.Join(dir, "TokenBoard")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := RunWithEnv(context.Background(), []string{"self-update", "skill"}, func(key string) string {
+		if key == "TOKENBOARD_CONFIG_DIR" {
+			return dir
+		}
+		return ""
+	}, &stdout, &stderr)
+	if code != ExitFailure {
+		t.Fatalf("exit = %d, want failure; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "inside a git checkout") || !strings.Contains(stderr.String(), "--force") {
+		t.Fatalf("stderr does not explain the checkout gate: %s", stderr.String())
+	}
+}
+
 func TestSelfUpdateSkillCommandRefusesAScheduledAfterTheSubcommand(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := RunWithEnv(context.Background(), []string{"self-update", "skill", "--scheduled"}, func(string) string {

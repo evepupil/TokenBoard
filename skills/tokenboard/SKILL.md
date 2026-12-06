@@ -257,6 +257,8 @@ Check local config and installed schedule metadata:
 node scripts/status.mjs
 ```
 
+If the binary is already current but the skill tree is missing or damaged, the automatic refresh has nothing to trigger: run `tokenboard self-update skill` explicitly (add `--tag` to pin a release). It refuses a skill tree inside a git checkout unless `--force` is passed, because the swap would leave that worktree dirty and block future upgrades.
+
 The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
 
 When the dual-run log exists it also reports a `shadowDualRun` block: the last 50 records condensed into per-outcome counts (`match`, `empty`, `diff`, `notInstalled`, `busy`, `error`), the span they cover, and `lastDiffAt`/`lastErrorAt` when present. It is the same window `shadow-dual-run.mjs --summary` prints, read through the harness's own summarizer, and it carries counts and timestamps only — record messages can hold client error text with local paths, which status never prints. The block is omitted when no comparison has run.

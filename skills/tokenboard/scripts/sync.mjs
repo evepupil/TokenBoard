@@ -905,7 +905,9 @@ export function buildSyncInvocation({
       'TOKENBOARD_SKILL_DIR',
       config.skillDir ||
         join(
-          env.TOKENBOARD_STATE_DIR || env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard'),
+          (env.TOKENBOARD_STATE_DIR || '').trim() ||
+            (env.TOKENBOARD_CONFIG_DIR || '').trim() ||
+            join(homeDir, '.tokenboard'),
           'TokenBoard',
           'skills',
           'tokenboard'

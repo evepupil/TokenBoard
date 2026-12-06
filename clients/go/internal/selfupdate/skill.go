@@ -113,7 +113,7 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 		finished = true
 		return Result{Version: version}, nil
 	}
-	if !repair && !pinned(input.Tag) && compareReleaseVersions(version, release.Version(CurrentVersion())) < 0 {
+	if !pinned(input.Tag) && compareReleaseVersions(version, release.Version(CurrentVersion())) < 0 {
 		finished = true
 		return Result{Version: release.Version(CurrentVersion())}, nil
 	}
@@ -227,13 +227,26 @@ func skillBackupDir(skillDir string, now func() time.Time) string {
 	if now != nil {
 		stamp = now().UTC().Format("20060102T150405Z")
 	}
-	return fmt.Sprintf("%s.tokenboard-skill-backup-%s-%d", skillDir, stamp, os.Getpid())
+	// A second update in the same second (a repair right after an automatic
+	// refresh) would collide on the timestamp alone; rename over an existing
+	// directory fails. Probe for a free suffix instead of trusting the clock.
+	base := fmt.Sprintf("%s.tokenboard-skill-backup-%s-%d", skillDir, stamp, os.Getpid())
+	candidate := base
+	for seq := 2; pathExists(candidate); seq++ {
+		candidate = fmt.Sprintf("%s-%d", base, seq)
+	}
+	return candidate
 }
 
 func skillSwap(staged, current, backup string) error {
 	// A directory rename on Windows can hit the same transient busy-handle
 	// window as a file rename (Defender, OneDrive, a backup tool). The retry
 	// helper is the one the binary swap and the TS state writes use.
+	//
+	// This swap does NOT take the skill's skill-swap.lock (the launcher's
+	// recovery and the TS upgrade use it). The two writers each carry their
+	// own rollback, so an unlucky overlap loses the newer tree to a rerun,
+	// never the only copy; serialising against that lock is a known gap.
 	//
 	// A first install has nothing to move aside: the skill directory may not
 	// exist yet, and asking rename for a missing source would fail the whole
@@ -276,7 +289,7 @@ func pruneSkillBackups(skillDir, keep string) {
 		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+		if !strings.HasPrefix(entry.Name(), prefix) {
 			continue
 		}
 		path := filepath.Join(parent, entry.Name())

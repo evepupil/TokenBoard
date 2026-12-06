@@ -324,6 +324,12 @@ func syncSkillAfterBinaryUpdate(input Input, version string, stderr func(string)
 	}
 }
 
+// InsideGitWorktree reports whether dir sits inside a git checkout. The
+// automatic sync refuses to replace such a skill tree; the explicit
+// subcommand requires --force to do the same, because the swap would dirty a
+// worktree the operator may depend on.
+func InsideGitWorktree(dir string) bool { return insideGitWorktree(dir) }
+
 // insideGitWorktree reports whether any ancestor of dir (including dir
 // itself) holds a .git entry. Walking ancestors means a skill nested several
 // levels below the checkout root is caught too; the walk stops at the
