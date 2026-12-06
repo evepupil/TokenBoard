@@ -365,9 +365,13 @@ export async function runUpgrade(options = {}) {
   // machine to a client that no longer needs it.
   if (upgraded && !upgraded.skipped) {
     try {
-      upgraded.migration = await options.autoMigrate?.({ collectDir: upgraded.collectorDir })
+      // Call the destructured binding, not options.autoMigrate: the default
+      // lives on the binding, and options.autoMigrate is undefined for every
+      // caller that does not pass one — which silently skipped the GA
+      // migration in production until a probe caught it.
+      upgraded.migration = await autoMigrate({ collectDir: upgraded.collectorDir })
     } catch (error) {
-      options.log?.(`TokenBoard Go client migration skipped: ${errorMessage(error)}`)
+      log(`TokenBoard Go client migration skipped: ${errorMessage(error)}`)
     }
   }
   return upgraded

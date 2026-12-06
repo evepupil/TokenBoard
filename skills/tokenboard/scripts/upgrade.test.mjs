@@ -18,6 +18,7 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test from 'node:test'
+import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import {
   assertAutomaticUpgradeBranch,
@@ -2874,6 +2875,56 @@ test('runUpgrade migrates only after releasing the self-update lock', async () =
   })
   assert.equal(migrated, true)
   assert.equal(lockHeldDuringMigration, false, 'the bootstrap install retakes this lock and would deadlock')
+})
+
+test('runUpgrade runs the default migration callback when none is injected', async () => {
+  const stateDir = scratchDir('tokenboard-migrate-default-')
+  const checkout = scratchDir('tokenboard-migrate-default-checkout-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  mkdirSync(join(checkout, 'skills', 'tokenboard'), { recursive: true })
+  writeFileSync(join(checkout, 'skills', 'tokenboard', 'SKILL.md'), 'x')
+  writeFileSync(
+    join(stateDir, 'config.json'),
+    JSON.stringify({
+      collectorDir: checkout,
+      repoUrl: 'https://github.com/evepupil/TokenBoard.git',
+      packageManager: 'pnpm'
+    })
+  )
+  const server = createServer((request, response) => {
+    response.statusCode = 404
+    response.end('no releases here')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const logs = []
+  let result
+  try {
+    // No autoMigrate: the production default must fire. The custom base URL
+    // in the environment makes the guard refuse the migration (returns null
+    // and lands in result.migration); an absent callback would leave the
+    // key undefined instead.
+    result = await runUpgrade({
+      flags: { 'repo-ref': 'master', 'skill-dir': join(checkout, 'skills', 'tokenboard') },
+      env: {
+        TOKENBOARD_STATE_DIR: stateDir,
+        TOKENBOARD_CONFIG_DIR: stateDir,
+        TOKENBOARD_RELEASE_BASE_URL: `http://127.0.0.1:${server.address().port}`
+      },
+      readConfigFile: () => ({
+        collectorDir: checkout,
+        repoUrl: 'https://github.com/evepupil/TokenBoard.git',
+        packageManager: 'pnpm'
+      }),
+      mergeConfigFile: () => {},
+      exists: (path) => path === checkout || path === join(checkout, '.git'),
+      spawn: () => ({ status: 0, stdout: '' }),
+      log: (line) => logs.push(line)
+    })
+  } finally {
+    server.close()
+  }
+  assert.ok('migration' in result, 'the default migration callback never ran')
+  assert.equal(result.migration, null)
 })
 
 test('maybeMigrateToBinaryAfterUpgrade migrates a default-feed git install', async () => {
