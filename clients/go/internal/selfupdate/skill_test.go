@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/release"
 )
@@ -417,5 +418,27 @@ func TestSelfUpdateSkillPrunesOlderBackups(t *testing.T) {
 	}
 	if len(backups) != 1 {
 		t.Fatalf("backups after two updates = %v, want exactly one", backups)
+	}
+}
+
+// Two updates at the same instant (same clock stamp) must still get distinct
+// backup directories; the second rename would otherwise land on the first.
+func TestSkillBackupDirProbesForAFreeName(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixed := func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) }
+	first := skillBackupDir(skillDir, fixed)
+	if err := os.MkdirAll(first, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	second := skillBackupDir(skillDir, fixed)
+	if second == first {
+		t.Fatalf("second backup name %q collides with the first", second)
+	}
+	if !strings.HasSuffix(second, "-2") {
+		t.Fatalf("second backup name = %q, want a -2 suffix", second)
 	}
 }
