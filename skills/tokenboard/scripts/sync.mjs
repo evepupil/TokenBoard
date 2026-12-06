@@ -841,7 +841,7 @@ export function buildSyncInvocation({
   // (no checkout) take the binary default.
   const legacyCheckout = !flags.client && !env.TOKENBOARD_CLIENT &&
     !config.clientType && !(config.perSource && Object.keys(config.perSource).length > 0) &&
-    (source === 'all' || source === undefined) && fileExists(join(repoDir, '.git'))
+    fileExists(join(repoDir, '.git'))
   const clientType = legacyCheckout ? 'git' : resolveClientForSource({ flags, env, config, source })
   const packageManager = readPackageManager(flags, config)
   const { since, auto: sinceAuto } = readSince({ flags, config, env })
@@ -903,7 +903,13 @@ export function buildSyncInvocation({
     // config.skillDir) on the same directory the launcher executes.
     ...onlyWhenUnset(
       'TOKENBOARD_SKILL_DIR',
-      config.skillDir || join(env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard'), 'TokenBoard', 'skills', 'tokenboard')
+      config.skillDir ||
+        join(
+          env.TOKENBOARD_STATE_DIR || env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard'),
+          'TokenBoard',
+          'skills',
+          'tokenboard'
+        )
     ),
     ...(flags.scheduled === true ? onlyWhenUnset('TOKENBOARD_FAIL_ON_SOURCE_ERROR', '1') : {}),
     ...(flags.hook === true

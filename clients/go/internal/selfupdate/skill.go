@@ -47,6 +47,18 @@ func (i Input) stderr() func(string) {
 // untouched. skillDir is the directory to replace. On success the previous
 // tree is kept beside it as a rollback, named like the binary backup.
 func SelfUpdateSkill(input Input, skillDir string) (Result, error) {
+	return selfUpdateSkill(input, skillDir, false)
+}
+
+// SelfUpdateSkillRepair is the explicit `self-update skill` variant: it skips
+// the binary-version equality gate so an operator can rebuild a missing or
+// damaged skill tree at the version the binary already runs. The automatic
+// caller never uses it — there, equality really does mean "nothing to do".
+func SelfUpdateSkillRepair(input Input, skillDir string) (Result, error) {
+	return selfUpdateSkill(input, skillDir, true)
+}
+
+func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) {
 	if strings.TrimSpace(skillDir) == "" {
 		return Result{}, fmt.Errorf("TokenBoard skill directory is empty")
 	}
@@ -97,11 +109,11 @@ func SelfUpdateSkill(input Input, skillDir string) (Result, error) {
 	if version == "" {
 		return Result{}, fmt.Errorf("TokenBoard release %s has no usable version", assets.Tag)
 	}
-	if release.Version(CurrentVersion()) == version && !pinned(input.Tag) {
+	if release.Version(CurrentVersion()) == version && !pinned(input.Tag) && !repair {
 		finished = true
 		return Result{Version: version}, nil
 	}
-	if !pinned(input.Tag) && compareReleaseVersions(version, release.Version(CurrentVersion())) < 0 {
+	if !repair && !pinned(input.Tag) && compareReleaseVersions(version, release.Version(CurrentVersion())) < 0 {
 		finished = true
 		return Result{Version: release.Version(CurrentVersion())}, nil
 	}
@@ -215,25 +227,42 @@ func skillBackupDir(skillDir string, now func() time.Time) string {
 	if now != nil {
 		stamp = now().UTC().Format("20060102T150405Z")
 	}
-	return fmt.Sprintf("%s.tokenboard-skill-backup-%s", skillDir, stamp)
+	return fmt.Sprintf("%s.tokenboard-skill-backup-%s-%d", skillDir, stamp, os.Getpid())
 }
 
 func skillSwap(staged, current, backup string) error {
 	// A directory rename on Windows can hit the same transient busy-handle
 	// window as a file rename (Defender, OneDrive, a backup tool). The retry
 	// helper is the one the binary swap and the TS state writes use.
-	if err := renameatomic.Rename(current, backup); err != nil {
-		return fmt.Errorf("cannot move the installed skill aside: %w", err)
+	//
+	// A first install has nothing to move aside: the skill directory may not
+	// exist yet, and asking rename for a missing source would fail the whole
+	// install.
+	haveCurrent := pathExists(current)
+	if haveCurrent {
+		if err := renameatomic.Rename(current, backup); err != nil {
+			return fmt.Errorf("cannot move the installed skill aside: %w", err)
+		}
 	}
 	if err := renameatomic.Rename(staged, current); err != nil {
 		// Restore the live tree first: a failed promotion must not leave the
 		// machine with no skill at all.
-		if restoreErr := renameatomic.Rename(backup, current); restoreErr != nil {
-			return fmt.Errorf("cannot install the new skill (%v) or restore the old one (%w)", err, restoreErr)
+		if haveCurrent {
+			if restoreErr := renameatomic.Rename(backup, current); restoreErr != nil {
+				return fmt.Errorf("cannot install the new skill (%v) or restore the old one (%w)", err, restoreErr)
+			}
 		}
 		return fmt.Errorf("cannot install the new skill: %w", err)
 	}
 	return nil
+}
+
+// pathExists reports any filesystem entry (file or directory) at path.
+// fileExists is deliberately regular-file-only for the binary probes; the
+// skill tree is a directory.
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 // pruneSkillBackups keeps only the backup this update just made. Older trees

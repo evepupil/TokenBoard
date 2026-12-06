@@ -25,6 +25,15 @@ const shadowDualRunWindow = 50
 // no longer runs (see collectShadowDualRunSummary).
 const shadowDualRunWindowDays = 7
 
+// effectiveClientType mirrors sync.mjs's rule: a recorded clientType is the
+// operator's choice, and an unrecorded install with a checkout is a legacy
+// git install that sync still runs on git (and migrates explicitly later).
+export function effectiveClientType(config, exists = existsSync) {
+  if (config?.clientType === 'git' || config?.clientType === 'binary') return config.clientType
+  if (config?.collectorDir && exists(join(config.collectorDir, '.git'))) return 'git'
+  return 'binary'
+}
+
 export function buildStatus({
   configPath,
   config,
@@ -48,7 +57,7 @@ export function buildStatus({
     deviceLinkPresent: deviceLink.present === true,
     timezone: config.timezone,
     source: config.source,
-    clientType: config.clientType === 'git' ? 'git' : 'binary',
+    clientType: effectiveClientType(config),
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.
     ...(config.perSource && typeof config.perSource === 'object' && !Array.isArray(config.perSource)
@@ -290,7 +299,7 @@ function runCli() {
         uploadDeferral: listServerDeferrals({ stateDir }),
         notifyWorkerErrors: readNotifyWorkerErrors(stateDir),
         client:
-          config.clientType === 'binary'
+          effectiveClientType(config) === 'binary'
             ? readClientStatus({ configDir: process.env.TOKENBOARD_CONFIG_DIR?.trim() || dirname(file) })
             : undefined,
         clientVersion: readClientVersionNotice(stateDir),

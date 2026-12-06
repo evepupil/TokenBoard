@@ -1215,3 +1215,12 @@ test('status reports no upload pause when every entry expired', () => {
     rmSync(stateDir, { recursive: true, force: true })
   }
 })
+
+test('status reports a legacy checkout as git, matching what sync runs', async () => {
+  const { effectiveClientType } = await import('./status.mjs')
+  const fakeExists = (path) => path === join('/home/user/.tokenboard/TokenBoard', '.git')
+  assert.equal(effectiveClientType({ collectorDir: '/home/user/.tokenboard/TokenBoard' }, fakeExists), 'git')
+  assert.equal(effectiveClientType({}, fakeExists), 'binary')
+  assert.equal(effectiveClientType({ clientType: 'binary', collectorDir: '/x' }, fakeExists), 'binary')
+  assert.equal(effectiveClientType({ clientType: 'git' }, fakeExists), 'git')
+})

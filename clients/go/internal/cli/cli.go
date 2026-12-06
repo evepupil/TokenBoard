@@ -1395,7 +1395,10 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 	skillDir := firstNonEmpty(strings.TrimSpace(flags["skill-dir"]), strings.TrimSpace(env("TOKENBOARD_SKILL_DIR")),
 		filepath.Join(configDir, "TokenBoard", "skills", "tokenboard"))
 	selfupdate.SetCurrentVersion(Version)
-	result, err := selfupdate.SelfUpdateSkill(selfupdate.Input{
+	// The explicit subcommand is the repair channel: it re-installs the skill
+	// tree even when the binary already runs that version (a missing or
+	// damaged tree must be recoverable without bumping the client).
+	result, err := selfupdate.SelfUpdateSkillRepair(selfupdate.Input{
 		Repo: firstNonEmpty(strings.TrimSpace(flags["repo"]), strings.TrimSpace(env("TOKENBOARD_RELEASE_REPO"))),
 		Tag:  firstNonEmpty(strings.TrimSpace(flags["tag"]), strings.TrimSpace(env("TOKENBOARD_RELEASE_TAG"))),
 		Env:  env,

@@ -299,3 +299,25 @@ func TestSelfUpdateSkillPinnedRepairAtTheSameVersion(t *testing.T) {
 		t.Fatalf("pinned repair should reinstall: %+v, %v", result, err)
 	}
 }
+
+// A first install has no tree to move aside: the skill directory may not
+// exist at all, and the swap must create it rather than fail on a missing
+// source rename.
+func TestSelfUpdateSkillInstallsIntoAMissingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "not-yet-installed")
+	asset := skillsFixture(t)
+	server := skillsReleaseServer(t, "v1.2.3", asset, skillsChecksums(asset))
+
+	result, err := SelfUpdateSkillRepair(skillsInput(server, filepath.Join(dir, "tokenboard")), missing)
+	if err != nil {
+		t.Fatalf("SelfUpdateSkillRepair: %v", err)
+	}
+	if !result.Updated {
+		t.Fatalf("result = %+v, want updated", result)
+	}
+	installed, err := os.ReadFile(filepath.Join(missing, "SKILL.md"))
+	if err != nil || !strings.Contains(string(installed), "TokenBoard") {
+		t.Fatalf("skill tree missing after first install: %q, %v", installed, err)
+	}
+}

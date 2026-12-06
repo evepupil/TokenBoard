@@ -531,7 +531,9 @@ jobs:
           # name and verifies it against this manifest.
           grep -q '  tokenboard_skills.tar.gz$' checksums.txt
           test "$(wc -l < checksums.txt)" -eq 7
-          for archive in ./*.tar.gz; do
+          # The top-level tokenboard_skills.tar.gz is a release asset, not a
+          # platform archive; only the six platform tarballs carry the client.
+          for archive in ./tokenboard_darwin_*.tar.gz ./tokenboard_linux_*.tar.gz ./tokenboard_windows_*.tar.gz; do
             entries=$(tar -tzf "$archive")
             case "$archive" in
               *windows*) binary=tokenboard.exe ;;
