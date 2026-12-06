@@ -316,11 +316,29 @@ export async function runUpgrade(options = {}) {
     env = process.env,
     automatic = false,
     log = (line) => console.log(redactUrlCredentials(line)),
+    // The migration must read exactly the config this run upgraded against:
+    // readConfig() resolves through process.env, which a caller that injected
+    // its own env (tests, an embedder) does not control — it would read the
+    // machine's real config instead.
+    readConfigFile = readConfig,
     // Injected by tests; production migrates a default-feed git install once
     // the checkout upgrade has finished and the self-update lock is free.
     autoMigrate = async ({ collectDir }) => {
-      const config = existsSync(join(resolveStateDir(env), 'config.json')) ? readConfig() : {}
-      return maybeMigrateToBinaryAfterUpgrade({ env, config, collectDir, configDirectory: resolveStateDir(env) })
+      let config = {}
+      try {
+        config = readConfigFile()
+      } catch (error) {
+        // A missing config is a normal state (the switch may be the first
+        // thing anyone runs); an unreadable one must surface.
+        if (error?.code !== 'ENOENT') throw error
+      }
+      return maybeMigrateToBinaryAfterUpgrade({
+        env,
+        config,
+        collectDir,
+        configDirectory: resolveStateDir(env),
+        readSavedConfig: () => config
+      })
     }
   } = options
   const lockDir = resolveStateDir(env)
