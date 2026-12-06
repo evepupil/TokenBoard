@@ -839,8 +839,11 @@ export function buildSyncInvocation({
   // binary that was never installed: they stay on the checkout they have,
   // and the checkout upgrade path migrates them explicitly. Fresh installs
   // (no checkout) take the binary default.
-  const legacyCheckout = !flags.client && !env.TOKENBOARD_CLIENT &&
-    !config.clientType && !(config.perSource && Object.keys(config.perSource).length > 0) &&
+  const legacyCheckout =
+    !flags.client &&
+    !env.TOKENBOARD_CLIENT &&
+    !config.clientType &&
+    !(config.perSource && Object.keys(config.perSource).length > 0) &&
     fileExists(join(repoDir, '.git'))
   const clientType = legacyCheckout ? 'git' : resolveClientForSource({ flags, env, config, source })
   const packageManager = readPackageManager(flags, config)

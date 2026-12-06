@@ -461,7 +461,10 @@ test('the default client type is binary; a recorded git install stays on git', (
   })
 
   assert.equal(invocation.clientType, 'binary')
-  assert.equal(invocation.command, clientBinaryPath({ configDir: join(homedir(), '.tokenboard'), platform: process.platform }))
+  assert.equal(
+    invocation.command,
+    clientBinaryPath({ configDir: join(homedir(), '.tokenboard'), platform: process.platform })
+  )
 
   const recorded = buildSyncInvocation({
     flags: {},

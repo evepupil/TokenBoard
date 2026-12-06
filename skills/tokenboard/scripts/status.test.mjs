@@ -1226,7 +1226,11 @@ test('status reports a legacy checkout as git, matching what sync runs', async (
   // No recorded collectorDir: the default install location decides.
   const defaultCheckout = join('/home/user/.tokenboard', 'TokenBoard')
   assert.equal(
-    effectiveClientType({}, (path) => path === join(defaultCheckout, '.git'), () => defaultCheckout),
+    effectiveClientType(
+      {},
+      (path) => path === join(defaultCheckout, '.git'),
+      () => defaultCheckout
+    ),
     'git'
   )
 })

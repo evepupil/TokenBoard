@@ -973,14 +973,25 @@ test('resolveClientForSource lets a named source follow its map entry', () => {
   )
   // An unmapped source keeps the machine-wide client.
   assert.equal(
-    resolveClientForSource({ flags: {}, env: {}, config: { clientType: 'git', perSource: { pi: 'go' } }, source: 'codex' }),
+    resolveClientForSource({
+      flags: {},
+      env: {},
+      config: { clientType: 'git', perSource: { pi: 'go' } },
+      source: 'codex'
+    }),
     'git'
   )
 })
 
 test('resolveClientForSource refuses an all-source run that would split clients', () => {
   assert.throws(
-    () => resolveClientForSource({ flags: {}, env: {}, config: { clientType: 'git', perSource: { pi: 'go' } }, source: 'all' }),
+    () =>
+      resolveClientForSource({
+        flags: {},
+        env: {},
+        config: { clientType: 'git', perSource: { pi: 'go' } },
+        source: 'all'
+      }),
     /perSource/
   )
   // A map that agrees with the machine client is fine.
