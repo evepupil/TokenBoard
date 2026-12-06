@@ -35,7 +35,9 @@ var (
 // normalized, because Windows paths are either). The running executable is
 // symlink-resolved by targetPath before this runs, so a shim such as
 // /opt/homebrew/bin/tokenboard is classified by the keg it points at; an
-// explicit Input.Target is resolved the same way.
+// explicit Input.Target is resolved the same way. Resolution is best-effort:
+// Go's EvalSymlinks errors on Windows junctions, and the pattern's
+// version-or-"current" segment still covers that unresolved form.
 func packageManagerForPath(path string) string {
 	slashed := strings.ToLower(strings.ReplaceAll(path, `\`, "/"))
 	switch {

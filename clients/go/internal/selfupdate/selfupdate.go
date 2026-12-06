@@ -463,9 +463,11 @@ func targetPath(explicit string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
 		path := filepath.Clean(explicit)
 		// Resolution is best-effort, exactly as for the running binary below:
-		// a target handed in as a shim (Homebrew's opt links, Scoop's
-		// current junction) must be classified — and replaced — by the file
-		// behind the link, not the link itself.
+		// a target handed in as a shim (Homebrew's opt links) must be
+		// classified — and replaced — by the file behind the link, not the
+		// link itself. When resolution fails (Go reports Windows junctions
+		// as errors), the original path stands and the detection patterns
+		// still accept both the version directory and "current".
 		if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
 			path = resolved
 		}
