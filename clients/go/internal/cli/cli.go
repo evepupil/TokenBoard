@@ -1348,11 +1348,27 @@ func runSelfUpdate(args []string, env Env, stdout, stderr io.Writer) int {
 		}
 		return ExitFailure
 	}
-	payload, _ := json.MarshalIndent(map[string]any{
+	payload := map[string]any{
 		"version": result.Version,
 		"updated": result.Updated,
-	}, "", "  ")
-	fmt.Fprintln(stdout, string(payload))
+	}
+	if result.ManagedBy != "" {
+		// Not an error: the package manager owns the file and will update it
+		// on its own schedule. Exit 0 so the scheduler does not record a
+		// failure every run. The scheduled channel stays quiet (its log is
+		// long-lived; the JSON field still records the manager), while a
+		// manual run spells out the command to use instead.
+		if !scheduled {
+			hint := selfupdate.UpgradeHint(result.ManagedBy)
+			if hint == "" {
+				hint = "the package manager's upgrade command"
+			}
+			fmt.Fprintf(stderr, "TokenBoard is managed by %s; update it with %s instead of self-update\n", result.ManagedBy, hint)
+		}
+		payload["managedBy"] = result.ManagedBy
+	}
+	encoded, _ := json.MarshalIndent(payload, "", "  ")
+	fmt.Fprintln(stdout, string(encoded))
 	return ExitOK
 }
 

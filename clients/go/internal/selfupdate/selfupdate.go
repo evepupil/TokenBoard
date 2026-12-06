@@ -101,6 +101,11 @@ type Result struct {
 	// BackupPath names the previous binary, kept as the rollback until the
 	// next successful update replaces it.
 	BackupPath string
+	// ManagedBy names the package manager that owns the target binary
+	// (PackageManagerHomebrew or PackageManagerScoop). Non-empty means Run
+	// refused to swap it — the update has to go through the manager — and
+	// Version reports the installed version with Updated left false.
+	ManagedBy string
 }
 
 // Run performs one update: resolve, download, verify, swap.
@@ -109,6 +114,18 @@ func Run(input Input) (Result, error) {
 	if stderr == nil {
 		stderr = func(string) {}
 	}
+	// Resolve and classify the target first: a package-manager install is not
+	// self-update's to replace, and that answer stands even when the release
+	// configuration (platform, repo) would not — a bad TOKENBOARD_RELEASE_REPO
+	// must not mask the managed refusal behind a config error.
+	current, err := targetPath(input.Target)
+	if err != nil {
+		return Result{}, err
+	}
+	if manager := packageManagerForPath(current); manager != "" {
+		return Result{Version: release.Version(CurrentVersion()), ManagedBy: manager}, nil
+	}
+
 	goos := input.Platform
 	if goos == "" {
 		goos = runtime.GOOS
@@ -123,10 +140,6 @@ func Run(input Input) (Result, error) {
 		return Result{}, fmt.Errorf("TokenBoard has no release for %s/%s", goos, goarch)
 	}
 	repo, err := release.Repo(input.Repo)
-	if err != nil {
-		return Result{}, err
-	}
-	current, err := targetPath(input.Target)
 	if err != nil {
 		return Result{}, err
 	}
@@ -448,7 +461,15 @@ func CurrentVersion() string { return currentVersionValue }
 
 func targetPath(explicit string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
-		return filepath.Clean(explicit), nil
+		path := filepath.Clean(explicit)
+		// Resolution is best-effort, exactly as for the running binary below:
+		// a target handed in as a shim (Homebrew's opt links, Scoop's
+		// current junction) must be classified — and replaced — by the file
+		// behind the link, not the link itself.
+		if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+			path = resolved
+		}
+		return path, nil
 	}
 	path, err := os.Executable()
 	if err != nil {
