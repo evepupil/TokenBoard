@@ -5,11 +5,20 @@
 #   - six platform builds (3 OS × 2 arch), archive
 #     `tokenboard_<os>_<arch>.tar.gz` (`Platform()` in that package validates
 #     the same six pairs),
-#   - a `checksums.txt` manifest of sha256 digests (`Checksums()`),
+#   - a `checksums.txt` manifest of sha256 digests (`Checksums()`), covering
+#     the skill tree asset `tokenboard_skills.tar.gz` as well,
 #   - the binary inside the archive named `tokenboard` (`tokenboard.exe`
 #     on Windows), which `extractBinary()` looks up by base name.
 # A change to any of these three must be mirrored there in the same change.
 version: 2
+
+# The skill's Node orchestration layer ships as a nested tarball asset so a
+# binary client can refresh it with `tokenboard self-update skill` without a
+# git checkout. It is built once before the archives are assembled; every
+# platform archive carries the same bytes, and checksums.txt vouches for it.
+before:
+  hooks:
+    - sh ./scripts/build-skills-archive.sh
 
 project_name: tokenboard
 
@@ -50,6 +59,10 @@ archives:
       # The consumer extracts the binary by name and ignores everything else,
       # so the readme travels with it without changing that lookup.
       - README.md
+      # The skill tree for `self-update skill`. Extracted verbatim by the Go
+      # client, which verifies this file's digest from checksums.txt first.
+      - src: skills-archive.tar.gz
+        dst: tokenboard_skills.tar.gz
       # No ccusage: since S5 (2026-11-10) every source collects in process, so
       # the archive carries the client alone. A client that still finds a copy
       # from an earlier release reports it and leaves it in place.
@@ -57,6 +70,13 @@ archives:
 checksum:
   name_template: "checksums.txt"
   algorithm: sha256
+  # Archive members are not release assets, so the skill tarball needs to be
+  # named here explicitly for `self-update skill` to verify its digest against
+  # the same checksums.txt the binary update uses. Keep the name in sync with
+  # selfupdate.SkillsArchiveName().
+  extra_files:
+    - glob: skills-archive.tar.gz
+      name_template: tokenboard_skills.tar.gz
 
 release:
   # Releases are cut on the upstream repository, which is also the client's
@@ -64,6 +84,11 @@ release:
   # goreleaser publishes to whichever repository the version tag is pushed to.
   draft: false
   prerelease: auto
+  # Publish the skill tree as its own asset as well as inside each platform
+  # archive: a checksummed top-level asset is what the Go client downloads.
+  extra_files:
+    - glob: skills-archive.tar.gz
+      name_template: tokenboard_skills.tar.gz
   # A bare commit list does not tell an operator what a tag does or does not
   # ship. The header states the version mapping the self-update channel
   # depends on (`release.Version` strips the `v`, the binary reports the rest)

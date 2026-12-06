@@ -69,7 +69,7 @@ export function resolveSetupInstallOptions({
     repoUrl: flags['repo-url'] || env.TOKENBOARD_REPO_URL || profile.repoUrl,
     repoRef: flags['repo-ref'] || env.TOKENBOARD_REPO_REF || profile.repoRef,
     packageManager: flags['package-manager'] || env.TOKENBOARD_PACKAGE_MANAGER || profile.packageManager || 'pnpm',
-    clientType: flags.client || env.TOKENBOARD_CLIENT || profile.clientType || 'git',
+    clientType: flags.client || env.TOKENBOARD_CLIENT || profile.clientType || 'binary',
     scheduleTimesInput: Array.isArray(scheduleTimes) ? scheduleTimes.join(',') : scheduleTimes,
     ...(codexSymlinkRoots === undefined ? {} : { codexSymlinkRoots })
   }

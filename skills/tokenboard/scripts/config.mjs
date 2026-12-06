@@ -81,13 +81,13 @@ export function readPackageManager(flags = {}, config = {}) {
   throw new Error(`Unsupported package manager: ${value}. Expected pnpm, bun, or npm.`)
 }
 
-// Which collector implementation this machine runs: the git checkout (the
-// original install, and still the default) or the released Go binary. The
-// default is 'git' so every existing install keeps working untouched; a
-// machine only moves to 'binary' when the user asks for it, and moving back is
-// the same flag.
+// Which collector implementation this machine runs: the released Go binary
+// (the default since the client went GA) or the legacy git checkout. Existing
+// installs carry a recorded clientType and keep their choice; a recorded
+// 'git' is an explicit legacy choice, not a missing value. New installs default
+// to 'binary' and --client git stays available as the rollback.
 export function readClientType({ flags = {}, env = process.env, config = {} } = {}) {
-  const value = flags.client || env.TOKENBOARD_CLIENT || config.clientType || 'git'
+  const value = flags.client || env.TOKENBOARD_CLIENT || config.clientType || 'binary'
   if (value === 'git' || value === 'binary') {
     return value
   }

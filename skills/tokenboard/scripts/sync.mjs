@@ -363,7 +363,7 @@ export async function runSyncInvocation({
 // A failure on either path is a warning, never a sync failure: an offline
 // machine is a normal state, and the collector keeps working on the version it
 // has.
-export function runPreCollectUpgrade({
+export async function runPreCollectUpgrade({
   flags = {},
   invocation,
   logs,
@@ -425,7 +425,7 @@ export function runPreCollectUpgrade({
     return
   }
   try {
-    upgrade({ flags, automatic: true, log })
+    await upgrade({ flags, automatic: true, log })
   } catch (error) {
     warn(`TokenBoard upgrade skipped: ${redactUrlCredentials(errorMessage(error))}`)
   }
@@ -493,7 +493,7 @@ export function recordClientVersionForInvocation({
 // path in place, so the version present after the upgrade is exactly the one
 // the collector is about to spawn; recording first would report the change a
 // run late and stamp `since` at the old version's start.
-export function upgradeThenRecordVersion({
+export async function upgradeThenRecordVersion({
   flags,
   invocation,
   logs,
@@ -502,7 +502,7 @@ export function upgradeThenRecordVersion({
   write = writeSync,
   warn = createUpgradeWarn(logs)
 } = {}) {
-  upgrade({ flags, invocation, logs, warn })
+  await upgrade({ flags, invocation, logs, warn })
   const changed = record({ invocation, warn })
   if (!changed?.changed) return changed
   const from = changed.previous ? ` (was ${changed.previous})` : ''
@@ -516,7 +516,7 @@ export function upgradeThenRecordVersion({
 }
 
 async function runSync({ flags, invocation, logs }) {
-  upgradeThenRecordVersion({ flags, invocation, logs })
+  await upgradeThenRecordVersion({ flags, invocation, logs })
 
   const effectiveInvocation = refreshBundledCcusageConfig(invocation)
 
@@ -834,7 +834,15 @@ export function buildSyncInvocation({
   const mode = flags.mode || 'sync'
   const source = flags.source || config.source || 'all'
   const repoDir = config.collectorDir || collectorDir()
-  const clientType = resolveClientForSource({ flags, env, config, source })
+  // Installs predating the recorded clientType have a checkout but no
+  // `clientType` key. The GA default (binary) must not strand them on a
+  // binary that was never installed: they stay on the checkout they have,
+  // and the checkout upgrade path migrates them explicitly. Fresh installs
+  // (no checkout) take the binary default.
+  const legacyCheckout = !flags.client && !env.TOKENBOARD_CLIENT &&
+    !config.clientType && !(config.perSource && Object.keys(config.perSource).length > 0) &&
+    (source === 'all' || source === undefined) && fileExists(join(repoDir, '.git'))
+  const clientType = legacyCheckout ? 'git' : resolveClientForSource({ flags, env, config, source })
   const packageManager = readPackageManager(flags, config)
   const { since, auto: sinceAuto } = readSince({ flags, config, env })
   const delimiter = platform === 'win32' ? ';' : ':'
@@ -889,6 +897,14 @@ export function buildSyncInvocation({
     // the compiled-in default repository.
     ...(config.releaseRepo ? onlyWhenUnset('TOKENBOARD_RELEASE_REPO', config.releaseRepo) : {}),
     ...(config.releaseBaseUrl ? onlyWhenUnset('TOKENBOARD_RELEASE_BASE_URL', config.releaseBaseUrl) : {}),
+    // The Go client refreshes this skill tree after a successful self-update.
+    // launcher-runtime resolves the same path from the installed launcher;
+    // passing it explicitly keeps a binary-only install (no checkout, no
+    // config.skillDir) on the same directory the launcher executes.
+    ...onlyWhenUnset(
+      'TOKENBOARD_SKILL_DIR',
+      config.skillDir || join(env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard'), 'TokenBoard', 'skills', 'tokenboard')
+    ),
     ...(flags.scheduled === true ? onlyWhenUnset('TOKENBOARD_FAIL_ON_SOURCE_ERROR', '1') : {}),
     ...(flags.hook === true
       ? {

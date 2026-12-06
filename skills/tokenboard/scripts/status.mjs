@@ -48,7 +48,7 @@ export function buildStatus({
     deviceLinkPresent: deviceLink.present === true,
     timezone: config.timezone,
     source: config.source,
-    clientType: config.clientType === 'binary' ? 'binary' : 'git',
+    clientType: config.clientType === 'git' ? 'git' : 'binary',
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.
     ...(config.perSource && typeof config.perSource === 'object' && !Array.isArray(config.perSource)
