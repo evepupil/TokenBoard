@@ -14,7 +14,7 @@ import {
   symlinkSync,
   writeFileSync
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -34,6 +34,7 @@ import {
   writeRedactedOutput
 } from './sync.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
+import { clientBinaryPath } from './client-binary.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
 import { normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 
@@ -254,7 +255,8 @@ test('refreshes the bundled ccusage configuration after automatic upgrade', () =
       endpoint: 'https://tokenboard.example.com/api/v1/ingest',
       uploadToken: 'test-upload-token',
       timezone: 'Asia/Shanghai',
-      collectorDir: '/repo'
+      collectorDir: '/repo',
+      clientType: 'git'
     },
     fileExists: () => false
   })
@@ -445,7 +447,7 @@ test('a binary client invocation keeps the git argument shape for until and sour
   assert.equal(invocation.env.TOKENBOARD_UNTIL, '20260810')
 })
 
-test('the default client type stays git for an existing install', () => {
+test('the default client type is binary; a recorded git install stays on git', () => {
   const invocation = buildSyncInvocation({
     flags: {},
     env: {},
@@ -458,10 +460,39 @@ test('the default client type stays git for an existing install', () => {
     fileExists: () => false
   })
 
+  assert.equal(invocation.clientType, 'binary')
+  assert.equal(invocation.command, clientBinaryPath({ configDir: join(homedir(), '.tokenboard'), platform: process.platform }))
+
+  const recorded = buildSyncInvocation({
+    flags: {},
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      clientType: 'git'
+    },
+    fileExists: () => false
+  })
+  assert.equal(recorded.clientType, 'git')
+  assert.equal(recorded.command, process.execPath)
+})
+
+test('a legacy checkout with no recorded clientType keeps running on git', () => {
+  const invocation = buildSyncInvocation({
+    flags: {},
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo'
+    },
+    fileExists: (path) => path === join('/repo', '.git')
+  })
   assert.equal(invocation.clientType, 'git')
-  // The command is the running node itself (not the Go binary); `node.exe` on Windows.
   assert.equal(invocation.command, process.execPath)
-  assert.deepEqual(invocation.args.slice(0, 3), ['--import', 'tsx', 'src/cli.ts'])
 })
 
 test('the binary client flag wins over the config value', () => {
@@ -1170,6 +1201,7 @@ test('scheduled sync runs the real top-level entry without a temporal dead zone'
         endpoint: 'http://127.0.0.1:1',
         uploadToken: 'entry-guard-token',
         timezone: 'Asia/Shanghai',
+        clientType: 'git',
         source: 'claude-code',
         packageManager: 'pnpm',
         collectorDir
@@ -1229,6 +1261,7 @@ test('a scheduled sync continues without logs when the log directory cannot be c
         endpoint: 'http://127.0.0.1:1',
         uploadToken: 'log-fallback-token',
         timezone: 'Asia/Shanghai',
+        clientType: 'git',
         source: 'claude-code',
         packageManager: 'pnpm',
         collectorDir
@@ -2120,7 +2153,7 @@ test('the version is recorded after the upgrade step, not before', async () => {
   const { upgradeThenRecordVersion } = await import('./sync.mjs')
   const order = []
   const logs = []
-  const result = upgradeThenRecordVersion({
+  const result = await upgradeThenRecordVersion({
     flags: {},
     invocation: { clientType: 'binary', command: '/x/tokenboard', env: {} },
     logs: { stdoutFd: 7 },
@@ -2149,7 +2182,7 @@ test('upgradeThenRecordVersion routes its default warning sink to the scheduled 
   const stderrFd = openSync(fdPath, 'w')
   try {
     let warning
-    upgradeThenRecordVersion({
+    await upgradeThenRecordVersion({
       flags: {},
       invocation: { clientType: 'binary', command: '/x/tokenboard', env: {} },
       logs: { stdoutFd: 7, stderrFd },
@@ -2170,7 +2203,7 @@ test('upgradeThenRecordVersion routes its default warning sink to the scheduled 
 test('a version change without a log file goes to the warning sink', async () => {
   const { upgradeThenRecordVersion } = await import('./sync.mjs')
   const warnings = []
-  upgradeThenRecordVersion({
+  await upgradeThenRecordVersion({
     flags: {},
     invocation: { clientType: 'binary', command: '/x/tokenboard', env: {} },
     logs: null,
@@ -2222,7 +2255,7 @@ test('upgrade warnings fall back to stderr when the scheduled log write fails', 
 test('an unchanged version writes no line', async () => {
   const { upgradeThenRecordVersion } = await import('./sync.mjs')
   const written = []
-  upgradeThenRecordVersion({
+  await upgradeThenRecordVersion({
     flags: {},
     invocation: { clientType: 'binary', command: '/x/tokenboard', env: {} },
     logs: { stdoutFd: 7 },

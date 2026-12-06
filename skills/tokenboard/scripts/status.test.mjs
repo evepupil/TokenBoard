@@ -27,6 +27,7 @@ test('status reports health without exposing local configuration identities or p
       installationId: 'inst_123',
       timezone: 'Asia/Shanghai',
       source: 'all',
+      clientType: 'git',
       packageManager: 'bun',
       collectorDir: '/home/user/.tokenboard/TokenBoard',
       scheduleTimes: ['06:00', '09:00']

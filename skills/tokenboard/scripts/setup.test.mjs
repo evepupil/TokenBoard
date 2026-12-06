@@ -422,10 +422,10 @@ test('setup judges release flags by the target server profile, not the active on
   }
 })
 
-// With no reusable profile for the target server the install will be a git one (unless a
-// flag says otherwise), so a release flag has to be refused before pairing — even when
-// another configured server runs the binary client.
-test('setup refuses release flags for a new server before pairing, regardless of the active client', async () => {
+// A new server has no recorded clientType, so the default is binary and a
+// release flag is legal. The preflight still refuses the flag when the caller
+// explicitly asks for --client git.
+test('setup refuses release flags for a new server when the caller asks for git', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-new-server-client-'))
   writeFileSync(
     join(directory, 'config.json'),
@@ -455,6 +455,8 @@ test('setup refuses release flags for a new server before pairing, regardless of
         `http://127.0.0.1:${port}`,
         '--pairing-code',
         'tb_pair_new_server',
+        '--client',
+        'git',
         '--release-tag',
         'v1.0.0',
         '--skip-collector',
