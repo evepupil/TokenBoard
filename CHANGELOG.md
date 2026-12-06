@@ -14,6 +14,8 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Added
 
+- Go 客户端成为缺省客户端：新装直接安装 release 二进制（不再要求 git checkout 与 `pnpm install`）；存量 git 安装在下次 checkout 升级成功后自动迁移到 Go 客户端，旧 checkout 保留作回滚（`--client git` 可切回）。自定义 release 源与 `perSource` 混合安装不自动迁移。
+- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。
 - `self-update` 检测包管理器安装（`Cellar/tokenboard/<版本>/bin/tokenboard` 与
   `apps/tokenboard/<版本|current>/tokenboard[.exe]` 布局，含自定义 Homebrew 前缀与
   `SCOOP`/`SCOOP_GLOBAL` 根目录）：不再替换包管理器持有的二进制，输出 `managedBy`

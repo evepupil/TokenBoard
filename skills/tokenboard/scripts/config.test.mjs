@@ -120,8 +120,9 @@ test('cleanStateDirPath matches Go filepath.Clean without touching legal POSIX n
   }
 })
 
-test('readClientType defaults to git so an existing install is untouched', () => {
-  assert.equal(readClientType({ flags: {}, env: {}, config: {} }), 'git')
+test('readClientType defaults to binary; recorded config and explicit git still win', () => {
+  assert.equal(readClientType({ flags: {}, env: {}, config: {} }), 'binary')
+  assert.equal(readClientType({ flags: {}, env: {}, config: { clientType: 'git' } }), 'git')
   assert.equal(readClientType({ flags: {}, env: {}, config: { clientType: 'binary' } }), 'binary')
   assert.equal(readClientType({ flags: { client: 'binary' }, env: {}, config: {} }), 'binary')
   assert.equal(readClientType({ flags: {}, env: { TOKENBOARD_CLIENT: 'binary' }, config: {} }), 'binary')
@@ -972,14 +973,25 @@ test('resolveClientForSource lets a named source follow its map entry', () => {
   )
   // An unmapped source keeps the machine-wide client.
   assert.equal(
-    resolveClientForSource({ flags: {}, env: {}, config: { perSource: { pi: 'go' } }, source: 'codex' }),
+    resolveClientForSource({
+      flags: {},
+      env: {},
+      config: { clientType: 'git', perSource: { pi: 'go' } },
+      source: 'codex'
+    }),
     'git'
   )
 })
 
 test('resolveClientForSource refuses an all-source run that would split clients', () => {
   assert.throws(
-    () => resolveClientForSource({ flags: {}, env: {}, config: { perSource: { pi: 'go' } }, source: 'all' }),
+    () =>
+      resolveClientForSource({
+        flags: {},
+        env: {},
+        config: { clientType: 'git', perSource: { pi: 'go' } },
+        source: 'all'
+      }),
     /perSource/
   )
   // A map that agrees with the machine client is fine.

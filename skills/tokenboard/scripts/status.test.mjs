@@ -27,6 +27,7 @@ test('status reports health without exposing local configuration identities or p
       installationId: 'inst_123',
       timezone: 'Asia/Shanghai',
       source: 'all',
+      clientType: 'git',
       packageManager: 'bun',
       collectorDir: '/home/user/.tokenboard/TokenBoard',
       scheduleTimes: ['06:00', '09:00']
@@ -1213,4 +1214,23 @@ test('status reports no upload pause when every entry expired', () => {
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
   }
+})
+
+test('status reports a legacy checkout as git, matching what sync runs', async () => {
+  const { effectiveClientType } = await import('./status.mjs')
+  const fakeExists = (path) => path === join('/home/user/.tokenboard/TokenBoard', '.git')
+  assert.equal(effectiveClientType({ collectorDir: '/home/user/.tokenboard/TokenBoard' }, fakeExists), 'git')
+  assert.equal(effectiveClientType({}, fakeExists), 'binary')
+  assert.equal(effectiveClientType({ clientType: 'binary', collectorDir: '/x' }, fakeExists), 'binary')
+  assert.equal(effectiveClientType({ clientType: 'git' }, fakeExists), 'git')
+  // No recorded collectorDir: the default install location decides.
+  const defaultCheckout = join('/home/user/.tokenboard', 'TokenBoard')
+  assert.equal(
+    effectiveClientType(
+      {},
+      (path) => path === join(defaultCheckout, '.git'),
+      () => defaultCheckout
+    ),
+    'git'
+  )
 })

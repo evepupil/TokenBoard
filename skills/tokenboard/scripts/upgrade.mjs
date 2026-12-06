@@ -117,9 +117,10 @@ export const defaultRepoUrl = 'https://github.com/evepupil/TokenBoard.git'
 // rollback (set `clientType` back to 'git'), and the skill keeps updating
 // itself from the checkout until it is gone.
 //
-// This is explicit opt-in (`--to-binary`): the release feed and the git
-// default branch are published from different places on purpose, and flipping
-// the default would silently retarget every existing install.
+// `--to-binary` remains the explicit manual entrypoint. The automatic
+// GA migration is separate and deliberately narrow (see
+// maybeMigrateToBinaryAfterUpgrade): it never overrides a recorded client
+// choice, including a rollback to git.
 export async function migrateToBinaryClient({
   flags = {},
   env = process.env,
@@ -162,6 +163,53 @@ export async function migrateToBinaryClient({
       'Set clientType back to "git" in the config to return to the checkout install.'
   )
   return { installed, clientType: next.clientType }
+}
+
+// maybeMigrateToBinaryAfterUpgrade is the GA trigger for existing git
+// installs: once the checkout upgrade has brought the skill scripts up to
+// this version, a default-feed install moves to the released Go client. The
+// checkout stays on disk, so setting clientType back to "git" is the rollback;
+// nothing is deleted and no feed override is read from a custom mirror.
+//
+// Deliberately narrow: a non-default releaseRepo, a perSource map (the
+// operator is staged/mixed on purpose), an explicit --client git, or any
+// recorded clientType (including a rollback to git) are all left alone. Only
+// an install with no clientType on record — the legacy shape this migration
+// exists for — is switched, once. A failed install throws and the caller's
+// warning path keeps this run on git for the next sync to retry.
+export async function maybeMigrateToBinaryAfterUpgrade({
+  flags = {},
+  env = process.env,
+  config = {},
+  collectDir,
+  configDirectory = defaultConfigDir(),
+  install = installClientBinary,
+  mergeConfigFile = mergeConfig,
+  readSavedConfig = readSavedReleaseConfig,
+  log = () => {}
+} = {}) {
+  if (config.clientType === 'binary') return null
+  // A recorded 'git' is an explicit choice (including a rollback from an
+  // earlier migration): never silently flip it back.
+  if (config.clientType === 'git') return null
+  if (flags.client === 'git' || env.TOKENBOARD_CLIENT === 'git') return null
+  if (config.perSource && Object.keys(config.perSource).length > 0) return null
+  const saved = readSavedConfig()
+  if (saved.clientType === 'binary' || saved.clientType === 'git') return null
+  const feed = resolveReleaseFeedForInstall({ flags, env, saved })
+  if (feed.explicitRepo || saved.releaseRepo || saved.releaseBaseUrl || feed.baseUrl) return null
+  if (feed.repo !== defaultReleaseRepo) return null
+  const dir = collectDir || config.collectorDir || defaultCollectorDir()
+  if (!existsSync(join(dir, '.git'))) return null
+  return migrateToBinaryClient({
+    flags,
+    env,
+    configDirectory,
+    saved,
+    install,
+    mergeConfigFile,
+    log
+  })
 }
 
 // The stored feed decides an unflagged `--to-binary`, exactly as it decides an unflagged
@@ -263,8 +311,36 @@ export function buildUpgradePlan({
 // the binary the sync was about to spawn. The automatic path also reaches
 // here, already holding sync.lock; this second lock only excludes the other
 // update entrypoints, so it is taken after that and released first.
-export function runUpgrade(options = {}) {
-  const { env = process.env, automatic = false, log = (line) => console.log(redactUrlCredentials(line)) } = options
+export async function runUpgrade(options = {}) {
+  const {
+    env = process.env,
+    automatic = false,
+    log = (line) => console.log(redactUrlCredentials(line)),
+    // The migration must read exactly the config this run upgraded against:
+    // readConfig() resolves through process.env, which a caller that injected
+    // its own env (tests, an embedder) does not control — it would read the
+    // machine's real config instead.
+    readConfigFile = readConfig,
+    // Injected by tests; production migrates a default-feed git install once
+    // the checkout upgrade has finished and the self-update lock is free.
+    autoMigrate = async ({ collectDir }) => {
+      let config = {}
+      try {
+        config = readConfigFile()
+      } catch (error) {
+        // A missing config is a normal state (the switch may be the first
+        // thing anyone runs); an unreadable one must surface.
+        if (error?.code !== 'ENOENT') throw error
+      }
+      return maybeMigrateToBinaryAfterUpgrade({
+        env,
+        config,
+        collectDir,
+        configDirectory: resolveStateDir(env),
+        readSavedConfig: () => config
+      })
+    }
+  } = options
   const lockDir = resolveStateDir(env)
   const lockPath = join(lockDir, selfUpdateLockFileName)
   const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
@@ -295,14 +371,31 @@ export function runUpgrade(options = {}) {
     }
     throw new Error(`another TokenBoard update is running (${lockPath}); try again when it finishes`)
   }
+  let upgraded
   try {
-    return runUpgradeUnlocked(options)
+    upgraded = await runUpgradeUnlocked(options)
   } finally {
     releaseLock(lockPath, lockRuntime, lock)
   }
+  // The Go client's bootstrap install takes this same self-update.lock, so
+  // migration can only run after it is released. This is also the right
+  // ordering for the checkout: the upgrade has finished before we switch the
+  // machine to a client that no longer needs it.
+  if (upgraded && !upgraded.skipped) {
+    try {
+      // Call the destructured binding, not options.autoMigrate: the default
+      // lives on the binding, and options.autoMigrate is undefined for every
+      // caller that does not pass one — which silently skipped the GA
+      // migration in production until a probe caught it.
+      upgraded.migration = await autoMigrate({ collectDir: upgraded.collectorDir })
+    } catch (error) {
+      log(`TokenBoard Go client migration skipped: ${errorMessage(error)}`)
+    }
+  }
+  return upgraded
 }
 
-function runUpgradeUnlocked({
+async function runUpgradeUnlocked({
   flags = {},
   env = process.env,
   platform = process.platform,
@@ -708,14 +801,12 @@ function runCli() {
     })
     return
   }
-  try {
-    runUpgrade({ flags })
-  } catch (error) {
+  runUpgrade({ flags }).catch((error) => {
     // The manual path prints to the terminal directly, so redact here too: an error can carry a
     // repo URL with `user:token@host` userinfo, and this sink does not go through `log()`.
     console.error(redactUrlCredentials(errorMessage(error)))
     process.exit(1)
-  }
+  })
 }
 
 if (isMainModule(import.meta.url)) {

@@ -33,15 +33,17 @@ Optional flags:
 --use-device-link
 ```
 
-`--client binary` installs the released Go client instead of a git checkout. The
-default is `git`, and every existing install stays on it; the choice is stored as
-`clientType` in the config and can be changed back at any time. A binary install
-downloads one release tarball into `~/.tokenboard/bin/tokenboard` and needs no
-Node.js, no checkout and no `pnpm install` afterwards. It is the smaller install
-and the one that cannot get stuck on a dirty checkout, but its upgrade channel is
-the release feed rather than the repository branch. Do not switch an install to
-`binary` unless the user asks for it or the release feed is confirmed to be the
-intended source for that machine.
+The released Go client is the default: a new install downloads one release
+tarball into `~/.tokenboard/bin/tokenboard` and needs no git checkout and no
+`pnpm install`. `--client git` installs the legacy TypeScript collector from a
+checkout instead; the choice is stored as `clientType` in the config and can be
+changed at any time (`mergeConfig({ clientType: 'git' })`). Existing installs
+keep their recorded choice. An install on the default release feed with a git
+checkout and no `perSource` map is moved to the Go client automatically after
+the next checkout upgrade; the checkout is left in place as the rollback. A
+custom release feed is never migrated automatically. The Go client's upgrade
+channel is the release feed rather than the repository branch, and it refreshes
+this skill tree from the same release after a successful self-update.
 
 `--base-url` must be `https`; `http` is accepted only for a loopback host
 (`localhost`, `127.0.0.1`, `::1`). The pairing code and the returned upload token
@@ -135,7 +137,7 @@ do not delete the existing cursor or configuration to bypass that check.
 
 Sync runs a lightweight upgrade first by default. It updates the local collector checkout and this installed skill from the configured TokenBoard repo, then continues with collection. Hook syncs do not run this upgrade path; they only enqueue and reconcile usage. The GitHub ZIP archive fallback runs only when the collector directory is missing or not a git repository — a standard git checkout whose fetch fails reports the git error and stops, it never re-clones over the worktree. If upgrade still fails, treat it as a warning unless sync itself fails. For troubleshooting only, skip the upgrade with `--skip-upgrade`, `TOKENBOARD_SKIP_UPGRADE=1`, or `TOKENBOARD_AUTO_UPGRADE=0`.
 
-A `clientType: binary` install upgrades differently: the sync runs the Go client's own `tokenboard self-update`, which downloads the latest release, verifies it against the release's `checksums.txt`, and swaps it in only after the new binary has answered `version`. The git checkout is not involved and may stay dirty or absent. To move an existing git-clone install onto this channel, run `node scripts/upgrade.mjs --to-binary` — it installs the current release and flips `clientType`, keeping the checkout as the rollback (set `clientType` back to `git`). The release feed and the git default branch are published from different places, so migration is explicit opt-in, never a default.
+A `clientType: binary` install upgrades differently: the sync runs the Go client's own `tokenboard self-update`, which downloads the latest release, verifies it against the release's `checksums.txt`, and swaps it in only after the new binary has answered `version`. The git checkout is not involved and may stay dirty or absent. After the binary swap the client installs the release's `tokenboard_skills.tar.gz` over this skill tree (keeping a backup); a failure only warns. To move a git-clone install manually, run `node scripts/upgrade.mjs --to-binary` — it installs the current release and flips `clientType`, keeping the checkout as the rollback (set `clientType` back to `git`). The automatic migration applies only to default-feed installs without a `perSource` map; a custom feed is always an explicit choice.
 
 To move one source at a time, add a `perSource` map to the config instead of flipping `clientType`: `{"perSource": {"pi": "go", "codex": "ts"}}` runs `pi` on the released binary and leaves `codex` on the checkout. Entries accept `go`/`binary` and `ts`/`git`. A named `--source` follows its own entry; an unmapped source keeps the machine-wide `clientType`. An `all` run collects everything with a single client, so it refuses a map that disagrees with `clientType` rather than silently running one client for both — sync each source separately while the map is mixed, and clear it once everything has moved. `status.mjs` prints the map as written.
 
@@ -254,6 +256,8 @@ Check local config and installed schedule metadata:
 ```bash
 node scripts/status.mjs
 ```
+
+If the binary is already current but the skill tree is missing or damaged, the automatic refresh has nothing to trigger: run `tokenboard self-update skill` explicitly (add `--tag` to pin a release). It refuses a skill tree inside a git checkout unless `--force` is passed, because the swap would leave that worktree dirty and block future upgrades.
 
 The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
 

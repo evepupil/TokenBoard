@@ -21,7 +21,8 @@ test('setup install options inherit saved server profile values', () => {
         repoRef: 'release-branch',
         packageManager: 'bun',
         scheduleTimes: ['07:15', '19:45'],
-        codexSymlinkRoots: ['/Volumes/Work/CodexArchive/archived_sessions']
+        codexSymlinkRoots: ['/Volumes/Work/CodexArchive/archived_sessions'],
+        clientType: 'git'
       },
       defaultScheduleTimes: ['00:00']
     }),
@@ -51,7 +52,8 @@ test('explicit setup flags override saved server profile values', () => {
         repoUrl: 'https://github.com/example/private.git',
         repoRef: 'release-branch',
         packageManager: 'bun',
-        scheduleTimes: ['07:15', '19:45']
+        scheduleTimes: ['07:15', '19:45'],
+        clientType: 'git'
       },
       defaultScheduleTimes: ['00:00']
     }),
@@ -603,7 +605,7 @@ test('setup forwards the binary client choice to the collector installer', () =>
     'git'
   ])
   // Omitted clientType leaves the flag off, so install-collector falls back to
-  // its own default (git) rather than receiving an empty value.
+  // its own default (binary) rather than receiving an empty value.
   assert.deepEqual(buildInstallCollectorArgs({ flags: {}, installCollectorScript: '/repo/i.mjs' }), ['/repo/i.mjs'])
 })
 

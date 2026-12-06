@@ -16,6 +16,7 @@ test('builds Windows sync invocation with semicolon PATH delimiter', () => {
       uploadToken: 'token',
       timezone: 'Asia/Shanghai',
       source: 'all',
+      clientType: 'git',
       packageManager: 'pnpm'
     },
     pathEnv: 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
@@ -41,7 +42,8 @@ test('builds Windows npm sync invocation through cmd shim', () => {
       endpoint: 'https://tokenboard.example',
       uploadToken: 'token',
       timezone: 'Asia/Shanghai',
-      source: 'all'
+      source: 'all',
+      clientType: 'git'
     },
     pathEnv: 'C:\\Windows\\System32',
     homeDir: 'C:\\Users\\tokenboard',
@@ -61,7 +63,8 @@ test('builds Windows bun sync invocation with bun executable', async () => {
       endpoint: 'https://tokenboard.example',
       uploadToken: 'token',
       timezone: 'Asia/Shanghai',
-      source: 'all'
+      source: 'all',
+      clientType: 'git'
     },
     pathEnv: 'C:\\Windows\\System32',
     homeDir: 'C:\\Users\\tokenboard',

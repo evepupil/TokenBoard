@@ -106,6 +106,9 @@ func runWithLookup(ctx context.Context, args []string, lookup lookupFunc, stdout
 	}
 	switch args[0] {
 	case "self-update":
+		if len(args) > 1 && args[1] == "skill" {
+			return runSelfUpdateSkill(args[2:], env, stdout, stderr)
+		}
 		return runSelfUpdate(args[1:], env, stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, versionString())
@@ -1372,8 +1375,73 @@ func runSelfUpdate(args []string, env Env, stdout, stderr io.Writer) int {
 	return ExitOK
 }
 
+func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
+	// --force is a bare boolean; the value-requiring flag parser would reject
+	// it, so it is pulled out first, the way --scheduled is on the parent.
+	force := false
+	rest := make([]string, 0, len(args))
+	for _, arg := range args {
+		switch arg {
+		case "--force":
+			force = true
+		case "--scheduled":
+			fmt.Fprintln(stderr, "self-update skill: --scheduled is not accepted here; pass it before the subcommand")
+			return ExitUsage
+		default:
+			if strings.HasPrefix(arg, "--scheduled=") {
+				fmt.Fprintln(stderr, "self-update skill: --scheduled is not accepted here; pass it before the subcommand")
+				return ExitUsage
+			}
+			rest = append(rest, arg)
+		}
+	}
+	flags, err := readFlags(rest)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return ExitUsage
+	}
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ".tokenboard"
+	}
+	configDir := state.ResolveDir(env, home)
+	skillDir := firstNonEmpty(strings.TrimSpace(flags["skill-dir"]), strings.TrimSpace(env("TOKENBOARD_SKILL_DIR")),
+		filepath.Join(configDir, "TokenBoard", "skills", "tokenboard"))
+	selfupdate.SetCurrentVersion(Version)
+	// Replacing a skill tree that belongs to a git checkout leaves deleted and
+	// untracked files behind, and the upgrade path refuses a dirty worktree —
+	// a careless repair would quietly stop future upgrades. The explicit
+	// command may still do it, but only when asked for by name.
+	if !force && selfupdate.InsideGitWorktree(skillDir) {
+		fmt.Fprintf(stderr, "TokenBoard skill directory %s is inside a git checkout; replacing it would leave the worktree dirty and block future upgrades. Commit or revert first, or pass --force to do it anyway\n", skillDir)
+		return ExitFailure
+	}
+	// The explicit subcommand is the repair channel: it re-installs the skill
+	// tree even when the binary already runs that version (a missing or
+	// damaged tree must be recoverable without bumping the client).
+	result, err := selfupdate.SelfUpdateSkillRepair(selfupdate.Input{
+		Repo: firstNonEmpty(strings.TrimSpace(flags["repo"]), strings.TrimSpace(env("TOKENBOARD_RELEASE_REPO"))),
+		Tag:  firstNonEmpty(strings.TrimSpace(flags["tag"]), strings.TrimSpace(env("TOKENBOARD_RELEASE_TAG"))),
+		Env:  env,
+		Stderr: func(line string) {
+			fmt.Fprintln(stderr, upload.RedactURLs(line))
+		},
+	}, skillDir)
+	if err != nil {
+		fmt.Fprintln(stderr, upload.RedactURLs(err.Error()))
+		return ExitFailure
+	}
+	payload := map[string]any{"version": result.Version, "updated": result.Updated}
+	if result.ManagedBy != "" {
+		payload["managedBy"] = result.ManagedBy
+	}
+	encoded, _ := json.MarshalIndent(payload, "", "  ")
+	fmt.Fprintln(stdout, string(encoded))
+	return ExitOK
+}
+
 func usageLine() string {
-	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|shadow|self-update> [--source %s]",
+	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|shadow|self-update|self-update skill> [--source %s]",
 		strings.Join(sourceChoices(), "|"))
 }
 

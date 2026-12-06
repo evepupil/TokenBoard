@@ -44,6 +44,24 @@ func binaryName(goos string) string {
 	return "tokenboard"
 }
 
+// bundledConfigDir resolves the state/config directory the launcher uses.
+func bundledConfigDir(env func(string) string) string {
+	if env == nil {
+		env = os.Getenv
+	}
+	if dir := strings.TrimSpace(env("TOKENBOARD_STATE_DIR")); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(env("TOKENBOARD_CONFIG_DIR")); dir != "" {
+		return dir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".tokenboard"
+	}
+	return filepath.Join(home, ".tokenboard")
+}
+
 // bundledBinDir is where the client keeps binaries beside itself: the config
 // directory's bin when one is configured, ~/.tokenboard/bin otherwise. It is
 // the location earlier releases installed ccusage into.
@@ -265,7 +283,72 @@ func Run(input Input) (Result, error) {
 	}
 	stderr(fmt.Sprintf("TokenBoard updated to %s (previous binary kept at %s)", version, backup))
 	finished = true
+	// The skill's Node orchestration layer ships in the same release. Refresh
+	// it after the binary swap so a new collector never runs with scripts
+	// built for the previous release. A missing asset is normal on releases
+	// predating the skill channel and only draws a warning: the binary update
+	// already succeeded and collection must not be interrupted by it.
+	syncSkillAfterBinaryUpdate(input, version, stderr)
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
+}
+
+// syncSkillAfterBinaryUpdate installs the skill tree from the release the
+// binary just reached. It reuses the updated binary's feed (repo / base URL /
+// pinned tag) and refuses to touch a package-manager install. The skill dir
+// follows the launcher's resolution: TOKENBOARD_SKILL_DIR wins, otherwise
+// <configDir>/TokenBoard/skills/tokenboard. A binary-only install has no
+// checkout, so this is the only path that keeps its scripts current.
+func syncSkillAfterBinaryUpdate(input Input, version string, stderr func(string)) {
+	skillDir := envValue(input.Env, "TOKENBOARD_SKILL_DIR")
+	if strings.TrimSpace(skillDir) == "" {
+		skillDir = filepath.Join(bundledConfigDir(input.Env), "TokenBoard", "skills", "tokenboard")
+	}
+	if !fileExists(filepath.Join(skillDir, "SKILL.md")) {
+		return
+	}
+	// A skill tree inside a git checkout is the checkout's own property:
+	// replacing it wholesale would dirty the worktree the operator keeps as
+	// the rollback and could destroy uncommitted edits. Only an explicit
+	// `self-update skill` may cross that line.
+	if insideGitWorktree(skillDir) {
+		stderr("TokenBoard skill update skipped: the installed skill is inside a git checkout; run 'tokenboard self-update skill' explicitly to replace it")
+		return
+	}
+	result, err := SelfUpdateSkill(input, skillDir)
+	if err != nil {
+		stderr(fmt.Sprintf("TokenBoard skill update skipped: %v", err))
+		return
+	}
+	if result.Updated {
+		stderr(fmt.Sprintf("TokenBoard skill updated to %s", version))
+	}
+}
+
+// InsideGitWorktree reports whether dir sits inside a git checkout. The
+// automatic sync refuses to replace such a skill tree; the explicit
+// subcommand requires --force to do the same, because the swap would dirty a
+// worktree the operator may depend on.
+func InsideGitWorktree(dir string) bool { return insideGitWorktree(dir) }
+
+// insideGitWorktree reports whether any ancestor of dir (including dir
+// itself) holds a .git entry. Walking ancestors means a skill nested several
+// levels below the checkout root is caught too; the walk stops at the
+// filesystem root.
+func insideGitWorktree(dir string) bool {
+	cleaned, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	for {
+		if _, err := os.Lstat(filepath.Join(cleaned, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cleaned)
+		if parent == cleaned {
+			return false
+		}
+		cleaned = parent
+	}
 }
 
 // pruneBackups removes the stale backups beside current, keeping the one this

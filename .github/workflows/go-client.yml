@@ -525,15 +525,21 @@ jobs:
             checksums.txt; do
             test -f "$name" || { echo "missing artifact: $name"; exit 1; }
           done
-          test "$(ls -1 ./*.tar.gz | wc -l)" -eq 6
-          test "$(wc -l < checksums.txt)" -eq 6
-          for archive in ./*.tar.gz; do
+          test "$(ls -1 ./tokenboard_*.tar.gz | wc -l)" -eq 6
+          # The skill tree is a checksummed release asset as well as a member
+          # of every platform archive: the Go client downloads the top-level
+          # name and verifies it against this manifest.
+          grep -q '  tokenboard_skills.tar.gz$' checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 7
+          # The top-level tokenboard_skills.tar.gz is a release asset, not a
+          # platform archive; only the six platform tarballs carry the client.
+          for archive in ./tokenboard_darwin_*.tar.gz ./tokenboard_linux_*.tar.gz ./tokenboard_windows_*.tar.gz; do
             entries=$(tar -tzf "$archive")
             case "$archive" in
               *windows*) binary=tokenboard.exe ;;
               *)         binary=tokenboard ;;
             esac
-            for entry in "$binary" README.md; do
+            for entry in "$binary" README.md tokenboard_skills.tar.gz; do
               echo "$entries" | grep -qx "$entry" \
                 || { echo "$archive is missing $entry"; exit 1; }
             done

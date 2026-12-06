@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { isMainModule } from './is-main.mjs'
-import { configPath, readConfig } from './config.mjs'
+import { collectorDir, configPath, readConfig } from './config.mjs'
 import { binaryFileName, readVersion } from './client-binary.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { errorMessage } from './error-message.mjs'
@@ -24,6 +24,19 @@ const shadowDualRunWindow = 50
 // A trend whose newest record predates this is treated as from a harness that
 // no longer runs (see collectShadowDualRunSummary).
 const shadowDualRunWindowDays = 7
+
+// effectiveClientType mirrors sync.mjs's rule: a recorded clientType is the
+// operator's choice, and an unrecorded install with a checkout is a legacy
+// git install that sync still runs on git (and migrates explicitly later).
+export function effectiveClientType(config, exists = existsSync, resolveDir = collectorDir) {
+  if (config?.clientType === 'git' || config?.clientType === 'binary') return config.clientType
+  // Same fallback sync.mjs uses: a recorded collectorDir, then the default
+  // install location. Without it a legacy install that never recorded
+  // collectorDir would be reported as binary while sync runs its checkout.
+  const dir = config?.collectorDir || resolveDir()
+  if (exists(join(dir, '.git'))) return 'git'
+  return 'binary'
+}
 
 export function buildStatus({
   configPath,
@@ -48,7 +61,7 @@ export function buildStatus({
     deviceLinkPresent: deviceLink.present === true,
     timezone: config.timezone,
     source: config.source,
-    clientType: config.clientType === 'binary' ? 'binary' : 'git',
+    clientType: effectiveClientType(config),
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.
     ...(config.perSource && typeof config.perSource === 'object' && !Array.isArray(config.perSource)
@@ -290,7 +303,7 @@ function runCli() {
         uploadDeferral: listServerDeferrals({ stateDir }),
         notifyWorkerErrors: readNotifyWorkerErrors(stateDir),
         client:
-          config.clientType === 'binary'
+          effectiveClientType(config) === 'binary'
             ? readClientStatus({ configDir: process.env.TOKENBOARD_CONFIG_DIR?.trim() || dirname(file) })
             : undefined,
         clientVersion: readClientVersionNotice(stateDir),

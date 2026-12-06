@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,6 +76,114 @@ func dshHomeFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return home
+}
+
+func buildSkillsTarball(t *testing.T) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	gz := gzip.NewWriter(&buffer)
+	archive := tar.NewWriter(gz)
+	for name, body := range map[string][]byte{
+		"tokenboard/SKILL.md":         []byte("# TokenBoard\n"),
+		"tokenboard/scripts/sync.mjs": []byte("export default 1\n"),
+	} {
+		if err := archive.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archive.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
+}
+
+func TestSelfUpdateSkillCommandInstallsTheSkillTree(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "TokenBoard", "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asset := buildSkillsTarball(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/evepupil/TokenBoard/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/evepupil/TokenBoard/releases/tag/v9.9.9", http.StatusFound)
+	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/tag/v9.9.9", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("tag page"))
+	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/download/v9.9.9/tokenboard_skills.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(asset)
+	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/download/v9.9.9/checksums.txt", func(w http.ResponseWriter, r *http.Request) {
+		sum := sha256.Sum256(asset)
+		_, _ = fmt.Fprintf(w, "%x  tokenboard_skills.tar.gz\n", sum)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	var stdout, stderr bytes.Buffer
+	code := RunWithEnv(context.Background(), []string{"self-update", "skill"}, func(key string) string {
+		switch key {
+		case "TOKENBOARD_CONFIG_DIR":
+			return dir
+		case "TOKENBOARD_RELEASE_BASE_URL":
+			return server.URL
+		}
+		return ""
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("exit %d, stderr: %s", code, stderr.String())
+	}
+	installed, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if err != nil || string(installed) != "# TokenBoard\n" {
+		t.Fatalf("skill tree not installed: %q, %v", installed, err)
+	}
+	if !strings.Contains(stdout.String(), `"updated": true`) {
+		t.Fatalf("JSON payload missing updated: %s", stdout.String())
+	}
+}
+
+func TestSelfUpdateSkillCommandRefusesACheckoutTreeWithoutForce(t *testing.T) {
+	dir := t.TempDir()
+	checkout := filepath.Join(dir, "TokenBoard")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := RunWithEnv(context.Background(), []string{"self-update", "skill"}, func(key string) string {
+		if key == "TOKENBOARD_CONFIG_DIR" {
+			return dir
+		}
+		return ""
+	}, &stdout, &stderr)
+	if code != ExitFailure {
+		t.Fatalf("exit = %d, want failure; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "inside a git checkout") || !strings.Contains(stderr.String(), "--force") {
+		t.Fatalf("stderr does not explain the checkout gate: %s", stderr.String())
+	}
+}
+
+func TestSelfUpdateSkillCommandRefusesAScheduledAfterTheSubcommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := RunWithEnv(context.Background(), []string{"self-update", "skill", "--scheduled"}, func(string) string {
+		return ""
+	}, &stdout, &stderr)
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want usage error; stderr: %s", code, stderr.String())
+	}
 }
 
 func TestVersionExitsOK(t *testing.T) {
