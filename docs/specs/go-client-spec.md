@@ -100,7 +100,7 @@ clients/go/
 - GoReleaser：6 平台 tarball（3 OS × 2 arch）+ checksums.txt；`tokenboard self-update`：查 Releases → 比较 → 下载 → 验 checksum → rename-swap（新版先 `.new` 落地、`--version` 验证后替换、旧版留 backup）。
 - 定时升级路径改调 `self-update --scheduled`，**解耦 git 工作树状态**（消解「安装目录=开发仓库→脏树→升级永久跳过」死结）。
 - 现存 git-clone 用户：upgrade.mjs 迁移分支——装二进制 + `config.clientType:'binary'`，不删旧 checkout；`clientType` 缺省 `'git'` 保持兼容。
-- 包管理器（brew/scoop/winget）：二期，检测到包管理器安装时 self-update 提示改用之，避免双头更新。
+- 包管理器（brew/scoop/winget）：**发布仍延后，客户端检测已实现**（2026-12-06 用户拍板：只做检测、不发包）。检测按目录**结构**匹配（`Cellar/tokenboard/<版本>/bin/tokenboard`、`apps/tokenboard/<版本|current>/tokenboard[.exe]`，大小写不敏感、反斜杠归一，显式 Target 同样解析符号链接后判定），因此自定义 Homebrew 前缀与 `SCOOP`/`SCOOP_GLOBAL` 自定义根目录都能命中，而仅同名目录段不会误报。命中时 `self-update` 不替换二进制，退出 0、手动运行在 stderr 提示改用 `brew upgrade tokenboard` / `scoop update tokenboard`（scheduled 运行保持安静、仅 JSON 带 `managedBy`），stdout JSON 带 `managedBy`（`internal/selfupdate/package_manager.go`）；避免包管理器与 self-update 双头更新。未发布到 winget；winget/choco 布局的检测列入后续。
 - 发版顺序与 changelog：tag 前先落发版提交——`CHANGELOG.md`（Keep a Changelog）的 Unreleased 段改成版本号+日期，`clientVersion`、README 徽章、SKILL.md latest release 行同步更新；tag 指向该提交，人工校验 `git show <tag>:apps/web/app/lib/version.ts`、`git show <tag>:skills/tokenboard/SKILL.md`、`git show <tag>:CHANGELOG.md` 均已含新版本（三处一致性另由 `version.test.ts` 在 PR 阶段钉住）。Release 说明以 changelog 段开头：`gh release view <tag> --json body` 取原 body → 与 changelog 段拼接 → `gh release edit <tag> --notes-file` 写回（`--notes` 是整段替换，必须先保留原 body 作附录）。该顺序自 v0.4.0 之后的下一个 release 起执行；v0.4.0 的 tag 早于版本面提交与 CHANGELOG（历史例外，其 Release 说明已回填），v0.3.0 时尚无 version.ts；已发布 tag 一律不回改。
 
 ## 9. 里程碑（出口可验证）
@@ -287,7 +287,7 @@ clients/go/
     - LICENSE 下载补上 `dist.integrity` 的 sha512 校验，与六个平台包同口径。
     - skill `installClientBinary` 改为**先解包 ccusage、再换入客户端**：畸形条目在机器未被改动前失败（此前会留下「已换入但安装报错」的半成品）。客户端换入后的 ccusage 写入失败只记日志、不报安装失败，与 Go `selfupdate` 一致；`install-collector.mjs` 补传 `log`，否则该警告会被默认空函数吞掉。
     - `version.go` 注释里引用的 `version_test.go` 不存在（实际校验在 `package_runner_test.go` 的 `TestPackageSpecifierMatchesCollectorPackageJSON`），已订正。
-- 未覆盖边界：~~尚未打过真实 tag~~（2026-10-23 由 fork 打出 `v0.1.0`，但**已转为 draft、不对发布**，见下）、brew/scoop/winget（spec §8 列为二期）；~~D8（与上游作者对齐）仍未确认~~（**2026-11-23 上游作者已在 PR #28 认可，见 §11 条件 1 改判记录与上方 D8 项**）。
+- 未覆盖边界：~~尚未打过真实 tag~~（2026-10-23 由 fork 打出 `v0.1.0`，但**已转为 draft、不对发布**，见下）、brew/scoop/winget 发布（spec §8 列为二期；检测逻辑 2026-12-06 已实现，发包延后）；~~D8（与上游作者对齐）仍未确认~~（**2026-11-23 上游作者已在 PR #28 认可，见 §11 条件 1 改判记录与上方 D8 项**）。
 - **发版状态：暂停（2026-10-23）**——客户端开发与测试验证未完成，不发版。
   - **2026-11-12 更新：客户端开发已完成，fork 通道已发布 `v0.2.0`；官方通道仍暂停。**
     S1–S5 全部落地并收拢进上游 PR #28（CI 全绿），「开发与测试验证未完成」这个暂停前提已不成立。

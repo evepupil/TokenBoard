@@ -12,6 +12,13 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+### Added
+
+- `self-update` 检测包管理器安装（`Cellar/tokenboard/<版本>/bin/tokenboard` 与
+  `apps/tokenboard/<版本|current>/tokenboard[.exe]` 布局，含自定义 Homebrew 前缀与
+  `SCOOP`/`SCOOP_GLOBAL` 根目录）：不再替换包管理器持有的二进制，输出 `managedBy`
+  并提示改用 `brew upgrade` / `scoop update`，避免双头更新（发布通道本身仍延后）。
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
