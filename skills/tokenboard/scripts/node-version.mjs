@@ -1,7 +1,8 @@
-// The Node floor this project enforces, in one place: `engines.node` in
-// package.json, the preflight in setup.mjs / sync.mjs / install-collector.mjs,
-// and the troubleshooting text in SKILL.md all have to agree, and a range that
-// drifts between them is worse than no range at all.
+// The Node floor this project recommends, in one place: `engines.node` in
+// package.json, the advisory warning shared by setup.mjs / sync.mjs /
+// install-collector.mjs / upgrade.mjs, and the troubleshooting text in SKILL.md
+// all have to agree, and a range that drifts between them is worse than no
+// range at all.
 //
 // The floor is a security floor, not a functional one. `node:sqlite` needs
 // 22.5 and `zstdDecompress` needs 22.15, so 22.18 was functional — but Node 22
@@ -9,7 +10,10 @@
 // (CVE-2026-111497) and the TLS hostname-verification bypasses, and the
 // collector presents its upload token over TLS. Node 23 and 25 are odd-numbered
 // and already end-of-life, so no release of either is a supported target;
-// `^22.23.4 || ^24.22.1 || >=26.12.1` excludes them by construction.
+// `^22.23.4 || ^24.22.1 || >=26.12.1` excludes them by construction. The floor
+// warns rather than refuses: a machine pinned to an older Node keeps working
+// (binary clients touch no Node-only APIs), and the warning carries the
+// security rationale so operators can decide when to upgrade.
 export const minimumNodeRange = '^22.23.4 || ^24.22.1 || >=26.12.1'
 
 // [major, minor, patch] floors per supported line. Lines above the last entry

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -31,30 +31,26 @@ test('the repository leaves engines advisory so an older Node still installs', (
   const npmrc = readFileSync(join(repoRoot, '.npmrc'), 'utf8')
   assert.doesNotMatch(
     npmrc,
-    /^engine-strict=true$/m,
-    'engine-strict turns an engine mismatch into a hard install failure; the floor warns instead of blocking'
+    /^\s*engine-strict\s*=/m,
+    'engine-strict (any spelling) turns an engine mismatch into a hard install failure; the floor warns instead of blocking'
   )
 })
 
 // The floor warns instead of refusing: a machine pinned to an older Node still
 // syncs, and binary clients run no Node-specific collector APIs at all. The
-// warning must reach stderr and the entry point must keep going past the check.
+// warning must reach stderr and the entry point must keep going. An invalid
+// config makes each entry fail *after* the version check — seeing that error
+// proves the check did not refuse, and it needs no child process, so the proof
+// holds on every platform (a shimmed `git` on PATH does not execute on Windows).
 for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
   test(`${name} warns but keeps running on an unsupported Node`, () => {
     const root = mkdtempSync(join(tmpdir(), 'tokenboard-node-floor-'))
     const preload = join(root, 'pretend-old-node.mjs')
     const stateDir = join(root, 'state')
-    const collectorDir = join(root, 'collector')
-    // Every command the entry point could shell out to (a clone, corepack, the
-    // collector itself) resolves to a shim that records the call and fails. A
-    // recorded call proves the entry point ran past the version check instead of
-    // refusing before any side effect.
-    const shimDir = join(root, 'bin')
-    const markerPath = join(root, 'spawned-commands.log')
-    mkdirSync(shimDir, { recursive: true })
-    for (const command of ['git', 'corepack', 'pnpm', 'npm', 'bun']) {
-      writeFileSync(join(shimDir, command), `#!/bin/sh\necho "$0" >> '${markerPath}'\nexit 1\n`, { mode: 0o755 })
-    }
+    mkdirSync(stateDir, { recursive: true })
+    // The config parser reports this without quoting the file contents (the
+    // config holds the upload token), and it runs after the version check.
+    writeFileSync(join(stateDir, 'config.json'), '{bad')
     // process.versions.node is non-writable but configurable, so a preload can
     // replace it before the entry point reads the floor.
     writeFileSync(
@@ -64,19 +60,14 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
     try {
       // Windows rejects a bare drive path as an ESM specifier ("C:" reads as a
       // protocol), so the preload has to be passed as a file:// URL there.
-      const args = ['--import', pathToFileURL(preload).href, scriptPath(name)]
-      // Pin the git install path so the run reaches a shimmed `git` spawn; the
-      // default binary install would go straight to a release download instead.
-      if (name === 'install-collector.mjs') args.push('--client', 'git')
-      const result = spawnSync(process.execPath, args, {
+      const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, scriptPath(name)], {
         encoding: 'utf8',
         timeout: 20_000,
         env: {
-          PATH: `${shimDir}:/usr/bin:/bin`,
           HOME: root,
           TMPDIR: process.env.TMPDIR || tmpdir(),
           TOKENBOARD_CONFIG_DIR: stateDir,
-          TOKENBOARD_COLLECTOR_DIR: collectorDir,
+          TOKENBOARD_COLLECTOR_DIR: join(root, 'collector'),
           TOKENBOARD_LOG_DIR: join(stateDir, 'logs'),
           TOKENBOARD_BASE_URL: 'http://127.0.0.1:1',
           TOKENBOARD_REPO_URL: 'http://127.0.0.1:1/tokenboard.git',
@@ -88,14 +79,23 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
       assert.match(result.stderr, /\^22\.23\.4/, 'the warning must state the supported floor')
       assert.match(result.stderr, /continuing/i, 'the warning must say the run continues')
       assert.doesNotMatch(result.stderr, /and run the command again/, 'the old refusal must be gone')
-      if (name === 'install-collector.mjs') {
-        assert.equal(existsSync(markerPath), true, `${name} must keep running past the version check`)
-      }
+      assert.match(result.stderr, /config is not valid JSON/, `${name} must keep running past the version check`)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 }
+
+// upgrade.mjs is the fourth entry and the one whose refusal would strand old
+// machines with no upgrade path at all, but it cannot be spawned like the
+// others (a real run would download a release), so its wiring is pinned in the
+// source: the warning and the --help short-circuit must stay in the entry block.
+test('upgrade.mjs wires the version warning in its entry block', () => {
+  const source = readFileSync(scriptPath('upgrade.mjs'), 'utf8')
+  const entry = source.slice(source.indexOf('if (isMainModule(import.meta.url))'))
+  assert.match(entry, /warnUnsupportedNodeVersion\(process\.versions\.node\)/)
+  assert.match(entry, /hasHelpFlag/)
+})
 
 // The floors also live in README.md and SKILL.md's troubleshooting text; no script reads
 // either, so a bump that skips them leaves the docs telling users to install a release with

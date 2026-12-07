@@ -644,6 +644,10 @@ function trailingContinuationDelay(result, lockPath, runtime = trailingRuntime({
 // "client version not recorded". Listing them by kind, not by message, keeps the rule honest —
 // a collector error that happens to start with "TokenBoard " still wins the slot.
 const expectedDiagnosticPrefixes = [
+  // Entry-point advisories print before the collector starts, so they would take the
+  // terminal slot from the error that actually failed the run. The Node-floor warning is
+  // the common case: a machine pinned below the supported range sees it on every run.
+  /^TokenBoard: warning: /,
   /^TokenBoard model pricing[: ]/,
   /^TokenBoard client version (?:not recorded: |\d)/,
   /^TokenBoard (?:self-update|upgrade|binary recovery) skipped: /,
