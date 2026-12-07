@@ -29,8 +29,10 @@ on:
       - 'scripts/clients-go-gen-goldens.mjs'
       - 'scripts/clients-go-gen-pricing-goldens.mts'
       # The release job validates this file; a change to it that never ran the
-      # dry run would be discovered at tag time instead.
+      # dry run would be discovered at tag time instead. The skills archive
+      # builder produces a checksummed release asset the dry run verifies.
       - '.goreleaser.yaml'
+      - 'scripts/build-skills-archive.sh'
       # The skill scripts drive this client and run their own suite below.
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
@@ -54,6 +56,7 @@ on:
       - 'scripts/clients-go-gen-goldens.mjs'
       - 'scripts/clients-go-gen-pricing-goldens.mts'
       - '.goreleaser.yaml'
+      - 'scripts/build-skills-archive.sh'
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
       - 'pnpm-lock.yaml'
@@ -131,7 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -157,7 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -253,7 +256,7 @@ jobs:
 
       # Before setup-node: `cache: pnpm` resolves the store with `pnpm store
       # path`, so pnpm must already be on PATH. Version comes from package.json.
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -396,7 +399,7 @@ jobs:
           go-version-file: clients/go/go.mod
           cache-dependency-path: clients/go/go.sum
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -502,13 +505,13 @@ jobs:
           go-version-file: clients/go/go.mod
           cache-dependency-path: clients/go/go.sum
 
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
           version: v2.12.7
           args: check
 
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
           version: v2.12.7
@@ -531,6 +534,30 @@ jobs:
           # name and verifies it against this manifest.
           grep -q '  tokenboard_skills.tar.gz$' checksums.txt
           test "$(wc -l < checksums.txt)" -eq 7
+          # The Go installer only accepts members under a single `tokenboard/`
+          # root (it refuses `..`, a leading `/`, or any other prefix). A
+          # layout drift here - `./tokenboard/...` from `tar -C stage .`, say -
+          # would still pass every checksum gate and ship an asset no client
+          # can install. Check the source the before-hook builds: snapshot runs
+          # never copy the top-level skills asset into dist (goreleaser only
+          # renames and attaches it at release), so the file to verify is the
+          # repository-root one the checksum and release entries glob. List it
+          # into a file first: in a pipeline a broken tar would leave grep with
+          # nothing to match and the `if` would pass. The digest must equal the
+          # checksums entry too - `self-update skill` rejects the downloaded
+          # asset if they disagree.
+          test -f ../skills-archive.tar.gz || { echo "skills-archive.tar.gz was not built"; exit 1; }
+          tar -tzf ../skills-archive.tar.gz > "$RUNNER_TEMP/skills-members.txt"
+          if grep -v '^tokenboard/' "$RUNNER_TEMP/skills-members.txt" | grep -q .; then
+            echo "skills-archive.tar.gz carries members outside the tokenboard/ root"
+            exit 1
+          fi
+          expected_skills_sum=$(grep '  tokenboard_skills.tar.gz$' checksums.txt | awk '{print $1}')
+          actual_skills_sum=$(sha256sum ../skills-archive.tar.gz | awk '{print $1}')
+          test -n "$expected_skills_sum" && test "$expected_skills_sum" = "$actual_skills_sum" || {
+            echo "checksums.txt does not describe skills-archive.tar.gz"
+            exit 1
+          }
           # The top-level tokenboard_skills.tar.gz is a release asset, not a
           # platform archive; only the six platform tarballs carry the client.
           for archive in ./tokenboard_darwin_*.tar.gz ./tokenboard_linux_*.tar.gz ./tokenboard_windows_*.tar.gz; do
@@ -609,7 +636,7 @@ jobs:
       # Pinned rather than `~> v2`: the config's archive and checksum names are
       # a contract with `internal/release`, and a template change across
       # GoReleaser minors must be a deliberate, tested bump.
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
           version: v2.12.7

@@ -21,6 +21,23 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   `SCOOP`/`SCOOP_GLOBAL` 根目录）：不再替换包管理器持有的二进制，输出 `managedBy`
   并提示改用 `brew upgrade` / `scoop update`，避免双头更新（发布通道本身仍延后）。
 
+### Fixed
+
+- binary 客户端保留 git checkout 时继续升级该 checkout：迁移后的 skill 脚本不再冻结在
+  迁移时的提交（官方安装都在 checkout 内运行 setup）；skill 树在 checkout 之外的安装
+  （`TOKENBOARD_SKILL_DIR`）不跑该升级，避免把 release 钉定的树覆盖成默认分支。Go 自动
+  刷新对 checkout 内的 skill 目录不覆盖，改为快进标准 TokenBoard checkout；launcher 认可
+  Go 写的 skill 备份名，Go 换入中断后可被自动恢复（恢复前延迟复检，不会撞进正在进行的
+  换入）；skill 换入后补目录 fsync、清理遗留暂存树。
+- GA 自动迁移守卫补齐：默认迁移回调转发 `--client git` 等运行参数、按 CONFIG_DIR 语义
+  安装二进制（不再误用 STATE_DIR）、跳过记录了 fork `repoUrl` 或 `repoRef` 的 checkout；
+  `install-collector` 与 `setup` 的裸重跑按 `perSource` 映射的共识选择缺省客户端
+  （checkout 向保持 git，binary 向维持 binary），不再把存量安装翻到与映射相反的一侧，
+  避免 `--source all` 因映射不一致而 fail-closed；具名 source 仍按映射。
+- `self-update skill`：`--force=true/false` 被正确解析（此前静默按未强制处理）、
+  `self-update --force skill` 按用法错误拒绝、显式修复与自动更新共用 self-update.lock
+  互斥、修复版本高于运行中二进制时告警并提示 `--tag` 钉版。
+
 ### Changed
 
 - 低于支持范围（`^22.23.4 || ^24.22.1 || >=26.12.1`）的 Node.js 不再被硬拒：

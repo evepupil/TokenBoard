@@ -5,7 +5,12 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildBinaryInstallConfig, buildInstallCollectorPlan, resolveGitInstallOptions } from './install-collector.mjs'
+import {
+  buildBinaryInstallConfig,
+  buildInstallCollectorPlan,
+  resolveGitInstallOptions,
+  resolveInstallClientType
+} from './install-collector.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
 
 const collectorScript = fileURLToPath(new URL('./install-collector.mjs', import.meta.url))
@@ -17,6 +22,36 @@ function runCollector(args, configDir = '/nonexistent-tokenboard-collector-test'
   })
   return { status: result.status, stderr: result.stderr, stdout: result.stdout }
 }
+
+// A staged perSource install must not be flipped to the GA binary default by
+// a bare re-run: its all-source runs would start failing the
+// mapping-consistency check, and no automatic migration repairs it. The guard
+// follows the map's consensus — a uniform go map keeps the binary default,
+// since forcing git would break its all runs the other way around.
+test('a bare re-run keeps a staged checkout perSource install on the checkout', () => {
+  const saved = { perSource: { pi: 'ts' } }
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved }), 'git')
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { perSource: { pi: 'ts', codex: 'git' } } }),
+    'git'
+  )
+  assert.equal(resolveInstallClientType({ flags: { client: 'binary' }, env: {}, saved }), 'binary')
+  assert.equal(resolveInstallClientType({ flags: {}, env: { TOKENBOARD_CLIENT: 'binary' }, saved }), 'binary')
+  // A uniform go map agrees with the binary default; a mixed map cannot run
+  // `all` under either client, so it gives no signal and the default stands.
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { perSource: { pi: 'go' } } }), 'binary')
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { perSource: { pi: 'go', codex: 'ts' } } }),
+    'binary'
+  )
+  // A recorded machine-wide client outranks the staging heuristic; the GA
+  // default for everything else stays binary.
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { clientType: 'binary', perSource: { pi: 'ts' } } }),
+    'binary'
+  )
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: {} }), 'binary')
+})
 
 test('a bare --release-repo fails with one line instead of a stack', () => {
   const result = runCollector(['--client', 'binary', '--release-repo'])

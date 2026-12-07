@@ -1,5 +1,11 @@
 name: Web
 
+# Read-only: the jobs only check out and test. Declared explicitly so a
+# compromised dependency or a stray script cannot ride the default token's
+# wider scopes.
+permissions:
+  contents: read
+
 # The suite that guards every D1 query, rate-limit policy and ingest rule the
 # web app ships. go-client.yml deliberately scopes itself to the client side,
 # so without this workflow an apps/web-only change reaches master with nothing
@@ -46,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:

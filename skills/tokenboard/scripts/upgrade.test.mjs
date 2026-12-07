@@ -26,6 +26,8 @@ import {
   resolveArchiveUrl,
   resolveArchiveUrls,
   resolveRepoUrl,
+  defaultAutoMigrate,
+  defaultRepoUrl,
   maybeMigrateToBinaryAfterUpgrade,
   migrateToBinaryClient,
   runUpgrade,
@@ -2927,6 +2929,39 @@ test('runUpgrade runs the default migration callback when none is injected', asy
   assert.equal(result.migration, null)
 })
 
+// runUpgrade must pass its run bindings into the migration callback: a
+// closure that captured them before destructuring never saw `flags`, so an
+// explicit --client git reached maybeMigrate as {} and the checkout was
+// migrated anyway. A spy callback pins the wiring; the default callback's own
+// guard behavior is pinned by the defaultAutoMigrate tests below.
+test('runUpgrade hands the run flags to the migration callback', async () => {
+  const checkout = scratchDir('tokenboard-migrate-wiring-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  const calls = []
+  const result = await runUpgrade({
+    flags: { client: 'git', 'repo-ref': 'master', 'skill-dir': join(checkout, 'skills', 'tokenboard') },
+    env: { TOKENBOARD_STATE_DIR: checkout, TOKENBOARD_CONFIG_DIR: checkout },
+    readConfigFile: () => ({
+      collectorDir: checkout,
+      repoUrl: defaultRepoUrl,
+      packageManager: 'pnpm'
+    }),
+    mergeConfigFile: (patch) => ({ ...patch }),
+    autoMigrate: async (input) => {
+      calls.push(input)
+      return null
+    },
+    exists: (path) => path === checkout || path === join(checkout, '.git'),
+    spawn: () => ({ status: 0, stdout: '' }),
+    log: () => {},
+    warn: () => {}
+  })
+  assert.ok('migration' in result, 'the migration callback never ran')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].flags.client, 'git')
+  assert.equal(calls[0].env.TOKENBOARD_CONFIG_DIR, checkout)
+})
+
 test('maybeMigrateToBinaryAfterUpgrade migrates a default-feed git install', async () => {
   const calls = []
   const merged = []
@@ -2985,6 +3020,11 @@ test('maybeMigrateToBinaryAfterUpgrade keeps custom feeds and perSource installs
     config,
     collectDir: '/home/user/.tokenboard/TokenBoard',
     configDirectory: '/home/user/.tokenboard',
+    // Inject the saved config: without it this reads the machine's real
+    // config.json, and whichever guard fires first there (a recorded
+    // clientType on a live install, the missing checkout in CI) decides the
+    // result before the recorded-feed guard is ever reached.
+    readSavedConfig: () => config,
     install: async () => {
       installed++
       return { version: '9.9.9' }
@@ -2995,17 +3035,136 @@ test('maybeMigrateToBinaryAfterUpgrade keeps custom feeds and perSource installs
   assert.equal(result, null)
   assert.equal(installed, 0)
 
+  let mixedInstalled = 0
+  const mixedConfig = { collectorDir: '/home/user/.tokenboard/TokenBoard', perSource: { pi: 'ts' } }
   const mixed = await maybeMigrateToBinaryAfterUpgrade({
     flags: {},
     env: {},
-    config: { collectorDir: '/home/user/.tokenboard/TokenBoard', perSource: { pi: 'ts' } },
+    config: mixedConfig,
     collectDir: '/home/user/.tokenboard/TokenBoard',
     configDirectory: '/home/user/.tokenboard',
-    install: async () => ({ version: '9.9.9' }),
+    readSavedConfig: () => mixedConfig,
+    install: async () => {
+      mixedInstalled++
+      return { version: '9.9.9' }
+    },
     mergeConfigFile: () => ({}),
     log: () => {}
   })
   assert.equal(mixed, null)
+  assert.equal(mixedInstalled, 0)
+})
+
+// A recorded checkout source is an explicit choice: a fork's client code is
+// not on the default feed, and a pinned ref is not tracked by it. Migrating
+// either silently moves the collecting code away from what the operator chose.
+test('maybeMigrateToBinaryAfterUpgrade keeps fork checkouts and pinned refs untouched', async () => {
+  const checkout = scratchDir('tokenboard-migrate-source-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const install = async () => {
+    installed++
+    return { version: '9.9.9' }
+  }
+
+  const fork = await maybeMigrateToBinaryAfterUpgrade({
+    flags: {},
+    env: {},
+    config: { collectorDir: checkout, repoUrl: 'https://github.com/someone/fork.git' },
+    collectDir: checkout,
+    configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
+    install,
+    mergeConfigFile: () => ({}),
+    log: () => {}
+  })
+  assert.equal(fork, null)
+
+  const pinned = await maybeMigrateToBinaryAfterUpgrade({
+    flags: {},
+    env: {},
+    config: { collectorDir: checkout, repoRef: 'feat/some-branch' },
+    collectDir: checkout,
+    configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
+    install,
+    mergeConfigFile: () => ({}),
+    log: () => {}
+  })
+  assert.equal(pinned, null)
+  assert.equal(installed, 0)
+
+  // The default URL recorded explicitly is not a choice: the guard must not
+  // over-block the installs the migration exists for.
+  const explicitDefault = await maybeMigrateToBinaryAfterUpgrade({
+    flags: {},
+    env: {},
+    config: { collectorDir: checkout, repoUrl: defaultRepoUrl },
+    collectDir: checkout,
+    configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
+    install,
+    mergeConfigFile: (patch) => ({ ...patch }),
+    log: () => {}
+  })
+  assert.equal(installed, 1)
+  assert.equal(explicitDefault.clientType, 'binary')
+})
+
+test('defaultAutoMigrate forwards the run flags so an explicit --client git blocks the migration', async () => {
+  const checkout = scratchDir('tokenboard-migrate-flags-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const result = await defaultAutoMigrate({
+    flags: { client: 'git' },
+    env: {},
+    collectDir: checkout,
+    readConfigFile: () => ({ collectorDir: checkout }),
+    install: async () => {
+      installed++
+      throw new Error('the migration must not run for an explicit --client git')
+    }
+  })
+  assert.equal(result, null)
+  assert.equal(installed, 0)
+})
+
+test('defaultAutoMigrate installs into the config directory, never the state directory', async () => {
+  const checkout = scratchDir('tokenboard-migrate-dirs-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  const installs = []
+  await assert.rejects(
+    defaultAutoMigrate({
+      env: {
+        TOKENBOARD_STATE_DIR: '/home/user/.state',
+        TOKENBOARD_CONFIG_DIR: '/home/user/.config-root'
+      },
+      collectDir: checkout,
+      readConfigFile: () => ({ collectorDir: checkout }),
+      install: async (options) => {
+        installs.push(options)
+        // Stop before mergeConfigFile would write anything real.
+        throw new Error('sentinel stop')
+      }
+    }),
+    /sentinel stop/
+  )
+  assert.equal(installs.length, 1)
+  assert.equal(installs[0].configDir, '/home/user/.config-root')
+})
+
+test('defaultAutoMigrate reads through the injected config reader', async () => {
+  // readConfig() resolves through process.env; a caller that injected its own
+  // reader must be obeyed. A regression to the process-wide reader would
+  // swallow this sentinel and migrate against the wrong config.
+  await assert.rejects(
+    defaultAutoMigrate({
+      readConfigFile: () => {
+        throw Object.assign(new Error('config reader sentinel'), { code: 'EACCES' })
+      }
+    }),
+    /config reader sentinel/
+  )
 })
 
 test('maybeMigrateToBinaryAfterUpgrade leaves already-binary installs alone', async () => {

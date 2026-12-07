@@ -6,6 +6,7 @@ import { buildPublicCardPreviewInput } from '../../../../features/public-card/pr
 import { renderUsageCardSvg } from '../../../../features/public-card/svg'
 import { ApiError } from '../../../../lib/errors'
 import { jsonError } from '../../../../lib/http'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 
 // The envelope is validated here; the config's own fields are parsed by
 // `parsePublicCardConfig`, which falls back to defaults the same way the stored
@@ -20,7 +21,13 @@ const previewRequestSchema = z.object({
 
 export const POST = createRoute(async (c) => {
   try {
-    await requireSessionUser(c)
+    const user = await requireSessionUser(c)
+    // Each request costs a session lookup, a body parse and a full SVG render.
+    // Interactive editing stays far below this ceiling; a scripted loop does not.
+    await enforceRequestRateLimit(c.env, {
+      policy: writeRateLimitPolicies.publicCardPreview,
+      subject: { kind: 'user', value: user.id }
+    })
     // `c.req.json()` returns `null` for a literal `null` body and throws on malformed JSON.
     // Dereferencing a null body would raise a TypeError that lands on the 500 path; the client
     // sent a bad request, so reject it as one.

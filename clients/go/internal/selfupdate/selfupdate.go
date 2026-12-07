@@ -288,7 +288,7 @@ func Run(input Input) (Result, error) {
 	// built for the previous release. A missing asset is normal on releases
 	// predating the skill channel and only draws a warning: the binary update
 	// already succeeded and collection must not be interrupted by it.
-	syncSkillAfterBinaryUpdate(input, version, stderr)
+	syncSkillAfterBinaryUpdate(input, version, assets.Tag, stderr)
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
 }
 
@@ -298,7 +298,7 @@ func Run(input Input) (Result, error) {
 // follows the launcher's resolution: TOKENBOARD_SKILL_DIR wins, otherwise
 // <configDir>/TokenBoard/skills/tokenboard. A binary-only install has no
 // checkout, so this is the only path that keeps its scripts current.
-func syncSkillAfterBinaryUpdate(input Input, version string, stderr func(string)) {
+func syncSkillAfterBinaryUpdate(input Input, version, tag string, stderr func(string)) {
 	skillDir := envValue(input.Env, "TOKENBOARD_SKILL_DIR")
 	if strings.TrimSpace(skillDir) == "" {
 		skillDir = filepath.Join(bundledConfigDir(input.Env), "TokenBoard", "skills", "tokenboard")
@@ -308,13 +308,26 @@ func syncSkillAfterBinaryUpdate(input Input, version string, stderr func(string)
 	}
 	// A skill tree inside a git checkout is the checkout's own property:
 	// replacing it wholesale would dirty the worktree the operator keeps as
-	// the rollback and could destroy uncommitted edits. Only an explicit
-	// `self-update skill` may cross that line.
+	// the rollback and could destroy uncommitted edits. The checkout is its
+	// update channel instead — every official install clones the repository
+	// and runs setup from it, and after the GA migration nothing else keeps
+	// that checkout moving. Fast-forward it so the scripts follow the
+	// repository; only the TokenBoard checkout itself is touched, never some
+	// other repository the skill directory merely sits inside.
 	if insideGitWorktree(skillDir) {
-		stderr("TokenBoard skill update skipped: the installed skill is inside a git checkout; run 'tokenboard self-update skill' explicitly to replace it")
+		if err := pullTokenBoardCheckout(input, skillDir); err != nil {
+			stderr(fmt.Sprintf(
+				"TokenBoard skill update skipped: the installed skill is inside a git checkout that could not be fast-forwarded (%v); run 'tokenboard self-update skill --force' to replace the tree anyway", err))
+		}
 		return
 	}
-	result, err := SelfUpdateSkill(input, skillDir)
+	// Pin the skill install to the release the binary just reached instead of
+	// resolving "latest" a second time: a release published between the two
+	// resolutions would install scripts built for a newer tag than the binary,
+	// and a transient lookup failure would skip a refresh whose tag is known.
+	skillInput := input
+	skillInput.Tag = tag
+	result, err := SelfUpdateSkill(skillInput, skillDir)
 	if err != nil {
 		stderr(fmt.Sprintf("TokenBoard skill update skipped: %v", err))
 		return
@@ -322,6 +335,74 @@ func syncSkillAfterBinaryUpdate(input Input, version string, stderr func(string)
 	if result.Updated {
 		stderr(fmt.Sprintf("TokenBoard skill updated to %s", version))
 	}
+}
+
+// pullTokenBoardCheckout fast-forwards the checkout the skill tree lives in.
+// It acts only on the standard checkout location (<configDir>/TokenBoard): a
+// skill directory that sits inside some other repository (a dotfiles $HOME,
+// say) must never cause this process to pull that repository. Fast-forward
+// only — a dirty, diverged or detached checkout fails cleanly and the caller
+// warns; nothing is forced.
+func pullTokenBoardCheckout(input Input, skillDir string) error {
+	checkout := filepath.Join(bundledConfigDir(input.Env), "TokenBoard")
+	top, err := gitOutput(skillDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return err
+	}
+	// git answers the canonical path (on macOS /var is a symlink to
+	// /private/var), and the config directory itself may be a symlink too, so
+	// the comparison resolves both sides before deciding they differ.
+	top = strings.TrimSpace(top)
+	if resolved, resolveErr := filepath.EvalSymlinks(top); resolveErr == nil {
+		top = resolved
+	}
+	expected := checkout
+	if resolved, resolveErr := filepath.EvalSymlinks(checkout); resolveErr == nil {
+		expected = resolved
+	}
+	if !sameFileOrPath(top, expected) {
+		return fmt.Errorf("the skill directory is inside the repository at %s, not the TokenBoard checkout %s", top, checkout)
+	}
+	_, err = gitOutput(checkout, "pull", "--ff-only", "--no-rebase", "--quiet")
+	return err
+}
+
+// gitCommandTimeout bounds each git invocation, matching the per-step budget
+// the Node upgrade path gives its git commands. A black-holed network or a
+// credential helper waiting on a prompt must fail the pull, not stall the
+// scheduled sync that holds sync.lock.
+var gitCommandTimeout = 10 * time.Minute
+
+// gitOutput runs one git command and folds a failure into a single line: the
+// message ends up in a scheduled log through sinks that redact URLs, so the
+// full stderr would only add noise.
+func gitOutput(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	// git runs the checkout's hooks and credential helpers, so it counts as a
+	// third party: the upload token and feed variables this process inherited
+	// must not reach it (the same scrub the other child spawns apply). A
+	// terminal prompt would hang a scheduled run with no terminal to answer.
+	cmd.Env = append(ccusage.ScrubCredentialEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
+	cmd.WaitDelay = gitCommandTimeout
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("git %s timed out after %s", strings.Join(args, " "), gitCommandTimeout)
+		}
+		message := strings.TrimSpace(stderr.String())
+		if index := strings.IndexByte(message, '\n'); index >= 0 {
+			message = message[:index]
+		}
+		if message == "" {
+			message = err.Error()
+		}
+		return "", errors.New(message)
+	}
+	return stdout.String(), nil
 }
 
 // InsideGitWorktree reports whether dir sits inside a git checkout. The
@@ -338,6 +419,14 @@ func insideGitWorktree(dir string) bool {
 	cleaned, err := filepath.Abs(dir)
 	if err != nil {
 		return false
+	}
+	// The walk must see the directory the process will actually write to: a
+	// skill path that is (or sits under) a symlink into a checkout would
+	// otherwise walk the link's own ancestors, miss the checkout's .git, and
+	// replace the tree the guard exists to protect. A failed resolution keeps
+	// the literal path, the same way targetPath treats it.
+	if resolved, resolveErr := filepath.EvalSymlinks(cleaned); resolveErr == nil {
+		cleaned = resolved
 	}
 	for {
 		if _, err := os.Lstat(filepath.Join(cleaned, ".git")); err == nil {
@@ -394,6 +483,21 @@ func samePath(left, right string) bool {
 		return strings.EqualFold(left, right)
 	}
 	return left == right
+}
+
+// sameFileOrPath compares two paths by filesystem identity where both exist:
+// os.SameFile sees through macOS's case-insensitive volumes, where
+// EvalSymlinks keeps the spelling the caller used but git reports the on-disk
+// spelling, so a config directory typed with different casing would otherwise
+// be misreported as a foreign repository. Falls back to the platform path
+// comparison when either side cannot be stat'ed.
+func sameFileOrPath(left, right string) bool {
+	leftInfo, leftErr := os.Stat(left)
+	rightInfo, rightErr := os.Stat(right)
+	if leftErr == nil && rightErr == nil {
+		return os.SameFile(leftInfo, rightInfo)
+	}
+	return samePath(left, right)
 }
 
 // fileExists reports whether path is an existing regular file.

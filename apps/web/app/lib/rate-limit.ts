@@ -31,6 +31,11 @@ export const writeRateLimitPolicies = {
   // is far above that while still bounding a scripted loop that would otherwise turn this form
   // into an outbound request amplifier.
   notificationsForm: { id: 'notifications-form', maxRequests: 60, windowSeconds: 60 },
+  // The public-card preview renders a full SVG after a session lookup, and the settings
+  // page fires one for each edit. The client debounces typing at 180ms, so a sustained
+  // edit burst can approach ~330 requests/min; 240/min leaves headroom for realistic
+  // editing while still bounding a scripted loop over the session read and the renderer.
+  publicCardPreview: { id: 'public-card-preview', maxRequests: 240, windowSeconds: 60 },
   modelPricingSyncInvalidIp: { id: 'model-pricing-sync-invalid-ip', maxRequests: 30, windowSeconds: 15 * 60 },
   modelPricingSyncToken: { id: 'model-pricing-sync-token', maxRequests: 5, windowSeconds: 15 * 60 }
 } satisfies Record<string, RateLimitPolicy>
@@ -38,8 +43,14 @@ export const writeRateLimitPolicies = {
 // Read-side policies for the unauthenticated GETs. A cached public response costs
 // nothing to serve, but a cache miss — and every 404/private-slug lookup, which is
 // `no-store` by policy and so never cached — reaches D1. Without a ceiling anyone
-// can turn anonymous traffic into D1 reads; past the ceiling the counter statements
-// (a refused upsert plus one read) are the only queries the request makes.
+// can turn anonymous traffic into unbounded aggregate D1 reads; the ceiling bounds
+// those aggregate queries and the responses. Past it, a policy backed by an edge
+// rate-limit binding refuses at the edge with no D1 work at all; the D1 fallback
+// pays the counter statements (a refused upsert plus one read) per refused request.
+// It deliberately does not bound the
+// constant per-request point lookup some routes make before the ceiling runs:
+// deciding the cache key needs it, and charging cache hits would 429 camo's shared
+// egress IP.
 export const readRateLimitPolicies = {
   modelPricingRead: { id: 'model-pricing-read', maxRequests: 120, windowSeconds: 60 },
   // The public alias of the same catalogue. It answers from the Worker cache when it

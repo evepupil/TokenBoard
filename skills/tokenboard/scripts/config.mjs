@@ -86,8 +86,12 @@ export function readPackageManager(flags = {}, config = {}) {
 // installs carry a recorded clientType and keep their choice; a recorded
 // 'git' is an explicit legacy choice, not a missing value. New installs default
 // to 'binary' and --client git stays available as the rollback.
-export function readClientType({ flags = {}, env = process.env, config = {} } = {}) {
-  const value = flags.client || env.TOKENBOARD_CLIENT || config.clientType || 'binary'
+//
+// machineDefault overrides only the wiring default, never an explicit flag,
+// env or recorded value: sync passes 'git' for a legacy checkout install so the
+// checkout it already has outranks the GA binary default it never installed.
+export function readClientType({ flags = {}, env = process.env, config = {}, machineDefault } = {}) {
+  const value = flags.client || env.TOKENBOARD_CLIENT || config.clientType || machineDefault || 'binary'
   if (value === 'git' || value === 'binary') {
     return value
   }
@@ -136,13 +140,27 @@ export function readPerSource(config = {}) {
   return resolved
 }
 
+// perSourceConsensusClient returns the client a uniform perSource map implies,
+// or null when the map is empty or mixed. Callers use it before defaulting:
+// an install staged on one client must not be silently flipped by a re-run
+// that records the machine-wide default, because an `all` run requires the
+// map to agree with clientType (a mismatch fails every collection). A mixed
+// map cannot run `all` under either client by design, so it gives no signal
+// and the caller's default stands.
+export function perSourceConsensusClient(config = {}) {
+  const perSource = readPerSource(config)
+  const clients = new Set(Object.values(perSource))
+  if (clients.size !== 1) return null
+  return clients.values().next().value
+}
+
 // resolveClientForSource picks the client for one invocation. A named source
 // uses its perSource entry when it has one; 'all' is the case that cannot be
 // split, so it requires every mapped source to agree with the machine-wide
 // client and refuses a mixed map rather than silently running one client for
 // everything.
-export function resolveClientForSource({ flags = {}, env = process.env, config = {}, source }) {
-  const defaultClient = readClientType({ flags, env, config })
+export function resolveClientForSource({ flags = {}, env = process.env, config = {}, source, machineDefault }) {
+  const defaultClient = readClientType({ flags, env, config, machineDefault })
   const perSource = readPerSource(config)
   const mapped = perSource[source]
   if (mapped !== undefined) {

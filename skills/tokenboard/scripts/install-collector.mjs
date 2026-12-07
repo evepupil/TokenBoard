@@ -9,6 +9,7 @@ import {
   configDir,
   mergeConfig,
   parseArgs,
+  perSourceConsensusClient,
   readClientType,
   readConfig,
   readPackageManager
@@ -126,6 +127,30 @@ export function resolveGitInstallOptions({ flags = {}, env = process.env, saved 
   }
 }
 
+// resolveInstallClientType decides which client this run installs. It is
+// readClientType plus one GA guard: a staged `perSource` install predates the
+// switch and never chose the binary. Installing it by default would flip the
+// machine's client out from under the map (its `all` runs require the map to
+// agree with clientType), and this path has none of the guards the automatic
+// migration applies. The guard follows the map's consensus rather than its
+// mere presence: a uniform checkout map keeps the install on git, while a
+// uniform binary map is left on the binary default — forcing git for it would
+// break its `all` runs the other way around. Explicit flags, the environment
+// and a recorded clientType all outrank the staging heuristic as before.
+export function resolveInstallClientType({ flags = {}, env = process.env, saved = {} } = {}) {
+  const clientType = readClientType({ flags, env, config: saved })
+  if (
+    clientType === 'binary' &&
+    !flags.client &&
+    !env.TOKENBOARD_CLIENT &&
+    !saved.clientType &&
+    perSourceConsensusClient(saved) === 'git'
+  ) {
+    return 'git'
+  }
+  return clientType
+}
+
 function runCli() {
   if (
     printHelpIfRequested(
@@ -150,7 +175,7 @@ function runCli() {
     if (existsSync(join(configDir(), 'config.json'))) {
       saved = readConfig()
     }
-    clientType = readClientType({ flags, env: process.env, config: saved })
+    clientType = resolveInstallClientType({ flags, env: process.env, saved })
   } catch (error) {
     console.error(errorMessage(error))
     process.exit(1)

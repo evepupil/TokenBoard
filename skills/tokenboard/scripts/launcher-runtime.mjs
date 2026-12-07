@@ -47,6 +47,10 @@ import {
 export const launcherTransientExitCode = 75
 export const skillCompleteMarkerName = '.tokenboard-skill-complete'
 const swapLockBudgetMs = 1500
+// How long the launcher waits before re-observing an unhealthy skill tree.
+// Long enough for a concurrent swap's two renames to land, short enough that
+// a genuinely broken tree still gets the same run's recovery.
+const recoveryRecheckMs = 100
 const busyRenameRetries = 5
 const busyRenameBaseDelayMs = 40
 
@@ -87,6 +91,17 @@ function newestFirst(candidates) {
 // Backups are produced by a full directory rename and are complete by
 // construction; stagings are only trusted with a completion marker, because a
 // killed copy leaves a plausible-looking but partial tree.
+//
+// Two writers produce backups: this suite's upgrade (`tokenboard-upgrade-
+// backup-`) and the Go client's skill sync (`tokenboard-skill-backup-`). Both
+// are complete by construction, and the Go writer's backup is exactly the tree
+// an interrupted Go swap strands the machine without — recovery has to know
+// both names, or the launcher's whole reason to exist silently skips the Go
+// writer. The Go staging name (`tokenboard-skill-new-`) carries no completion
+// marker, so it is deliberately not trusted here.
+const backupPrefixes = ['tokenboard-upgrade-backup-', 'tokenboard-skill-backup-']
+const stagingPrefix = 'tokenboard-upgrade-staging-'
+
 export function findRecoverySources({ skillDir, fs }) {
   const parent = dirname(skillDir)
   const prefix = `${basename(skillDir)}.`
@@ -109,9 +124,9 @@ export function findRecoverySources({ skillDir, fs }) {
       continue
     }
     if (!stat?.isDirectory?.()) continue
-    if (rest.startsWith('tokenboard-upgrade-backup-')) {
+    if (backupPrefixes.some((candidate) => rest.startsWith(candidate))) {
       backups.push({ path, mtimeMs: Number(stat.mtimeMs) || 0 })
-    } else if (rest.startsWith('tokenboard-upgrade-staging-')) {
+    } else if (rest.startsWith(stagingPrefix)) {
       if (hasCompletionMarker(path, fs)) stagings.push({ path, mtimeMs: Number(stat.mtimeMs) || 0 })
     }
   }
@@ -207,6 +222,15 @@ export function runLauncherCli({ argv = [], env = {}, runtime = defaultLauncherR
   const childEnv = { ...env, TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_SKILL_DIR: skillDir }
 
   let recoveryError = null
+  if (!isSkillHealthy({ skillDir, scriptRelative, fs: runtime.fs })) {
+    // The Go client's swap renames the old tree away and the staged tree in —
+    // two adjacent renames — so the directory is missing for a moment. One
+    // observation cannot tell a live swap from a crashed one, and recovering
+    // into a live swap would move the writer's only backup out from under it.
+    // Sleep a beat and look again: a completed swap makes the tree healthy, a
+    // crashed one still does not.
+    runtime.sleep(recoveryRecheckMs)
+  }
   if (!isSkillHealthy({ skillDir, scriptRelative, fs: runtime.fs })) {
     const lockPath = skillSwapLockPath(configDir)
     const lockRuntime = lockRuntimeFor(runtime)
