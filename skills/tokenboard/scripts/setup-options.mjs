@@ -1,4 +1,22 @@
 import { perSourceConsensusClient } from './config.mjs'
+import { defaultRepoUrl } from './upgrade.mjs'
+
+// resolveSetupClientType resolves the client setup asks install-collector to
+// install. A recorded fork mirror (repoUrl) or pinned ref (repoRef) is an
+// explicit source choice; the GA binary default would silently drop it, so
+// those keep the checkout path exactly like a uniform checkout perSource map.
+export function resolveSetupClientType({ flags = {}, env = process.env, profile = {} } = {}) {
+  const pinnedSource =
+    (typeof profile.repoUrl === 'string' && profile.repoUrl !== '' && profile.repoUrl !== defaultRepoUrl) ||
+    Boolean(profile.repoRef)
+  return (
+    flags.client ||
+    env.TOKENBOARD_CLIENT ||
+    profile.clientType ||
+    (pinnedSource ? 'git' : perSourceConsensusClient(profile)) ||
+    'binary'
+  )
+}
 
 export function buildInitialSyncArgs({ flags = {}, packageManager } = {}) {
   const requestedSince = typeof flags.since === 'string' && flags.since.trim() === 'all' ? 'all' : flags.since
@@ -72,12 +90,11 @@ export function resolveSetupInstallOptions({
     repoRef: flags['repo-ref'] || env.TOKENBOARD_REPO_REF || profile.repoRef,
     packageManager: flags['package-manager'] || env.TOKENBOARD_PACKAGE_MANAGER || profile.packageManager || 'pnpm',
     // A bare re-run forwards this client to install-collector explicitly, so it
-    // outranks the installer's staging guard; the default therefore has to
-    // respect a uniform perSource map itself, or the documented recovery
-    // ("run setup.mjs again") would flip a staged-checkout install to the
-    // binary and break its all-source runs.
-    clientType:
-      flags.client || env.TOKENBOARD_CLIENT || profile.clientType || perSourceConsensusClient(profile) || 'binary',
+    // outranks the installer's guard; the default therefore has to respect a
+    // uniform perSource map and pinned sources itself, or the documented
+    // recovery ("run setup.mjs again") would flip a staged-checkout install to
+    // the binary and break its all-source runs.
+    clientType: resolveSetupClientType({ flags, env, profile }),
     scheduleTimesInput: Array.isArray(scheduleTimes) ? scheduleTimes.join(',') : scheduleTimes,
     ...(codexSymlinkRoots === undefined ? {} : { codexSymlinkRoots })
   }
@@ -200,6 +217,9 @@ export async function createPairingCodeFromDeviceLink({
   const response = await fetcher(`${baseOrigin}/api/v1/device/reconnect-pairing-codes`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    // Same 15s bound as setup's /device/pair call: a half-open connection is a
+    // reportable timeout, not an unbounded wait on undici's 300s default.
+    signal: AbortSignal.timeout(15000),
     // The body carries the install claim, a credential. Following a redirect
     // would hand it to whatever host the answer names; the upload and release
     // paths follow redirects by hand for the same reason.

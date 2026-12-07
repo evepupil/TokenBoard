@@ -109,6 +109,29 @@ test('a bare setup re-run keeps a staged checkout perSource install on the check
       .clientType,
     'binary'
   )
+  // A recorded fork mirror or pinned ref is an explicit source choice too:
+  // the binary default would silently drop it, so the checkout path stays.
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: {},
+      profile: { repoUrl: 'https://github.com/someone/TokenBoard.git' }
+    }).clientType,
+    'git'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { repoRef: 'release-branch' } }).clientType,
+    'git'
+  )
+  // The project-default repoUrl alone is not a pin.
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: {},
+      profile: { repoUrl: 'https://github.com/evepupil/TokenBoard.git' }
+    }).clientType,
+    'binary'
+  )
 })
 
 test('setup rejects malformed or empty Codex symlink root configuration', () => {
@@ -281,6 +304,8 @@ test('device-link reconnect exchanges local claim for a pairing code', async () 
   assert.deepEqual(writes, [])
   assert.equal(requests[0].url, 'https://tokenboard.example.com/api/v1/device/reconnect-pairing-codes')
   assert.equal(requests[0].init.redirect, 'manual')
+  // A half-open connection must fail on a bounded timer, not undici's 300s default.
+  assert.ok(requests[0].init.signal instanceof AbortSignal)
   assert.deepEqual(JSON.parse(requests[0].init.body), {
     deviceId: 'dev_1',
     installationId: 'inst_1',

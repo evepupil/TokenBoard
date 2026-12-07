@@ -53,6 +53,39 @@ test('a bare re-run keeps a staged checkout perSource install on the checkout', 
   assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: {} }), 'binary')
 })
 
+test('a bare re-run keeps a checkout when the config pins a fork or ref', () => {
+  // A recorded fork mirror (repoUrl) or pinned ref (repoRef) is an explicit
+  // source choice; the GA binary default would silently drop it, so the same
+  // guard that protects staged perSource installs covers these too.
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { repoUrl: 'https://github.com/someone/TokenBoard.git' } }),
+    'git'
+  )
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { repoRef: 'release-branch' } }), 'git')
+  // The project-default repoUrl alone is not a pin.
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { repoUrl: 'https://github.com/evepupil/TokenBoard.git' } }),
+    'binary'
+  )
+  // Explicit choices still outrank the pin.
+  assert.equal(
+    resolveInstallClientType({
+      flags: { client: 'binary' },
+      env: {},
+      saved: { repoUrl: 'https://github.com/someone/TokenBoard.git' }
+    }),
+    'binary'
+  )
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: { TOKENBOARD_CLIENT: 'binary' }, saved: { repoRef: 'main' } }),
+    'binary'
+  )
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { clientType: 'binary', repoRef: 'main' } }),
+    'binary'
+  )
+})
+
 test('a bare --release-repo fails with one line instead of a stack', () => {
   const result = runCollector(['--client', 'binary', '--release-repo'])
   assert.equal(result.status, 1)
@@ -214,6 +247,62 @@ test('pins an existing collector checkout to a configured ref', () => {
       {
         command: 'git-fetch-branch-or-ref',
         args: ['research/agy-token-support-plan'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      }
+    ]
+  )
+})
+
+test('anchors local commits before moving an existing checkout onto a configured branch', () => {
+  // `checkout -B` force-moves the branch; a clean worktree can still hold
+  // local commits that exist nowhere else, so the plan must anchor HEAD
+  // before the move, exactly as the upgrade path does.
+  assert.deepEqual(
+    buildInstallCollectorPlan({
+      dir: '/home/user/.tokenboard/TokenBoard',
+      repoUrl: 'https://github.com/example/TokenBoard.git',
+      // Only refs/heads/* is the explicit-branch shape; a bare name goes
+      // through git-fetch-branch-or-ref, which anchors internally.
+      repoRef: 'refs/heads/main',
+      packageManager: 'pnpm',
+      exists: true,
+      isGitRepo: true,
+      platform: 'linux'
+    }),
+    [
+      {
+        command: 'git',
+        args: ['remote', 'set-url', 'origin', 'https://github.com/example/TokenBoard.git'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
+        command: 'git',
+        args: ['fetch', '--depth', '1', 'origin', 'refs/heads/main'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
+        command: 'git-anchor-head',
+        args: ['main'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
+        command: 'git',
+        args: ['checkout', '-B', 'main', 'FETCH_HEAD'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
+        command: 'git',
+        args: ['config', 'branch.main.remote', 'origin'],
+        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
+      },
+      {
+        command: 'git',
+        args: ['config', 'branch.main.merge', 'refs/heads/main'],
         options: { cwd: '/home/user/.tokenboard/TokenBoard' }
       },
       {
