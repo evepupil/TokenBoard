@@ -88,8 +88,14 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
       assert.match(result.stderr, /config is not valid JSON/, `${name} must keep running past the version check`)
       if (name === 'sync.mjs') {
         const errLog = join(stateDir, 'logs', 'daily-sync.err.log')
-        assert.ok(existsSync(errLog), 'a scheduled sync must mirror the warning into the error log')
-        assert.match(readFileSync(errLog, 'utf8'), /outside the supported range/)
+        if (process.platform === 'darwin') {
+          // launchd already redirects the job's stderr into this file, so the mirror is
+          // skipped on macOS; the spawn here has no launchd, so the file must not exist.
+          assert.equal(existsSync(errLog), false, 'macOS relies on the launchd stderr capture, not the mirror')
+        } else {
+          assert.ok(existsSync(errLog), 'a scheduled sync must mirror the warning into the error log')
+          assert.match(readFileSync(errLog, 'utf8'), /outside the supported range/)
+        }
       }
     } finally {
       rmSync(root, { recursive: true, force: true })

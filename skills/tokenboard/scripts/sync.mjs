@@ -87,8 +87,12 @@ if (isMain()) {
     if (warnUnsupportedNodeVersion(process.versions.node)) {
       // Windows Task Scheduler discards the task's stderr, and the old refusal was only
       // visible because it mirrored itself into daily-sync.err.log; keep the warning
-      // equally visible. Outside scheduled runs this is a no-op.
-      recordScheduledFailure(unsupportedNodeVersionWarning(process.versions.node).trimEnd(), process.env)
+      // equally visible. macOS is excluded because launchd already redirects the job's
+      // stderr into that same file (a mirror would duplicate the line); Linux keeps
+      // stderr in the journal. Outside scheduled runs this is a no-op either way.
+      if (process.platform !== 'darwin') {
+        recordScheduledFailure(unsupportedNodeVersionWarning(process.versions.node).trimEnd(), process.env)
+      }
     }
   }
   // A scheduled tick that still uses the legacy entry migrates the schedule onto
