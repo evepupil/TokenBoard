@@ -86,8 +86,12 @@ export function readPackageManager(flags = {}, config = {}) {
 // installs carry a recorded clientType and keep their choice; a recorded
 // 'git' is an explicit legacy choice, not a missing value. New installs default
 // to 'binary' and --client git stays available as the rollback.
-export function readClientType({ flags = {}, env = process.env, config = {} } = {}) {
-  const value = flags.client || env.TOKENBOARD_CLIENT || config.clientType || 'binary'
+//
+// machineDefault overrides only the wiring default, never an explicit flag,
+// env or recorded value: sync passes 'git' for a legacy checkout install so the
+// checkout it already has outranks the GA binary default it never installed.
+export function readClientType({ flags = {}, env = process.env, config = {}, machineDefault } = {}) {
+  const value = flags.client || env.TOKENBOARD_CLIENT || config.clientType || machineDefault || 'binary'
   if (value === 'git' || value === 'binary') {
     return value
   }
@@ -141,8 +145,8 @@ export function readPerSource(config = {}) {
 // split, so it requires every mapped source to agree with the machine-wide
 // client and refuses a mixed map rather than silently running one client for
 // everything.
-export function resolveClientForSource({ flags = {}, env = process.env, config = {}, source }) {
-  const defaultClient = readClientType({ flags, env, config })
+export function resolveClientForSource({ flags = {}, env = process.env, config = {}, source, machineDefault }) {
+  const defaultClient = readClientType({ flags, env, config, machineDefault })
   const perSource = readPerSource(config)
   const mapped = perSource[source]
   if (mapped !== undefined) {

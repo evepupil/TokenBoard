@@ -498,6 +498,45 @@ test('a legacy checkout with no recorded clientType keeps running on git', () =>
   assert.equal(invocation.command, process.execPath)
 })
 
+// A perSource map stages the source choice, not the machine's client. Treating
+// it as a reason to drop the legacy checkout stranded staged installs on the
+// GA binary default their all-source runs then rejected as a mapping conflict —
+// every sync failed, and the automatic migration deliberately skips perSource
+// installs, so nothing repaired it.
+test('a legacy checkout with a perSource map keeps the all-source run on git', () => {
+  const invocation = buildSyncInvocation({
+    flags: {},
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      perSource: { pi: 'ts' }
+    },
+    fileExists: (path) => path === join('/repo', '.git')
+  })
+  assert.equal(invocation.clientType, 'git')
+})
+
+test('a named source still follows its perSource mapping on a legacy checkout', () => {
+  const invocation = buildSyncInvocation({
+    flags: { source: 'pi' },
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      perSource: { pi: 'go' }
+    },
+    homeDir: '/home/user',
+    pathEnv: '/usr/bin',
+    fileExists: () => true
+  })
+  assert.equal(invocation.clientType, 'binary')
+})
+
 test('the binary client flag wins over the config value', () => {
   const invocation = buildSyncInvocation({
     flags: { client: 'binary' },
@@ -907,6 +946,124 @@ test('a binary hook sync never upgrades at all', () => {
   })
 
   assert.deepEqual(selfUpdates, [])
+})
+
+// Every official install clones the repository and runs setup from it, so a
+// binary install almost always keeps a checkout — and that checkout is where
+// its skill scripts live. The binary's archive-based skill sync refuses
+// checkout-resident trees, so skipping the checkout upgrade too would freeze
+// the scripts at the migration commit forever.
+test('a binary client with a retained checkout also updates that checkout', () => {
+  const order = []
+  const upgrades = []
+  runPreCollectUpgrade({
+    flags: { scheduled: true },
+    invocation: {
+      clientType: 'binary',
+      command: '/home/user/.tokenboard/bin/tokenboard',
+      repoDir: '/home/user/.tokenboard/TokenBoard'
+    },
+    checkoutPresent: () => true,
+    selfUpdate: () => order.push('self-update'),
+    upgrade: (options) => {
+      order.push('checkout')
+      upgrades.push(options)
+    },
+    log: () => {},
+    warn: () => {}
+  })
+
+  // The binary is the collector; the checkout only carries the scripts. Both
+  // run automatically.
+  assert.deepEqual(order, ['self-update', 'checkout'])
+  assert.equal(upgrades.length, 1)
+  assert.equal(upgrades[0].automatic, true)
+})
+
+test('a binary client without a checkout never touches the checkout upgrade path', () => {
+  const upgrades = []
+  runPreCollectUpgrade({
+    flags: { scheduled: true },
+    invocation: {
+      clientType: 'binary',
+      command: '/home/user/.tokenboard/bin/tokenboard',
+      repoDir: '/home/user/.tokenboard/TokenBoard'
+    },
+    checkoutPresent: () => false,
+    selfUpdate: () => {},
+    upgrade: (options) => upgrades.push(options),
+    log: () => {},
+    warn: () => {}
+  })
+
+  assert.deepEqual(upgrades, [])
+})
+
+test('an offline self-update does not stop the checkout from refreshing the scripts', () => {
+  const upgrades = []
+  const warnings = []
+  runPreCollectUpgrade({
+    flags: { scheduled: true },
+    invocation: {
+      clientType: 'binary',
+      command: '/home/user/.tokenboard/bin/tokenboard',
+      repoDir: '/home/user/.tokenboard/TokenBoard'
+    },
+    checkoutPresent: () => true,
+    selfUpdate: () => {
+      throw new Error('offline')
+    },
+    upgrade: (options) => upgrades.push(options),
+    log: () => {},
+    warn: (message) => warnings.push(message)
+  })
+
+  assert.equal(upgrades.length, 1)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /self-update skipped/i)
+})
+
+test('a failed checkout upgrade warns instead of failing the binary sync', () => {
+  const warnings = []
+  assert.doesNotThrow(() =>
+    runPreCollectUpgrade({
+      flags: { scheduled: true },
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        repoDir: '/home/user/.tokenboard/TokenBoard'
+      },
+      checkoutPresent: () => true,
+      selfUpdate: () => {},
+      upgrade: () => {
+        throw new Error('dirty worktree')
+      },
+      log: () => {},
+      warn: (message) => warnings.push(message)
+    })
+  )
+
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /checkout upgrade skipped/i)
+})
+
+test('a binary hook sync never updates the retained checkout either', () => {
+  const upgrades = []
+  runPreCollectUpgrade({
+    flags: { hook: true },
+    invocation: {
+      clientType: 'binary',
+      command: '/home/user/.tokenboard/bin/tokenboard',
+      repoDir: '/home/user/.tokenboard/TokenBoard'
+    },
+    checkoutPresent: () => true,
+    selfUpdate: () => {},
+    upgrade: (options) => upgrades.push(options),
+    log: () => {},
+    warn: () => {}
+  })
+
+  assert.deepEqual(upgrades, [])
 })
 
 // A missing target is the recovery case, not a skip case. Recovery now runs

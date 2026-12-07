@@ -351,9 +351,16 @@ export async function runSyncInvocation({
 // upgrade from the git worktree — the checkout no longer has to be clean, or
 // even present, for the client to move forward.
 //
-// A git client keeps the checkout upgrade, unchanged. Hook syncs never
-// upgrade at all: they only enqueue and reconcile usage, and a hook must not
-// make a network request it cannot afford.
+// A git client keeps the checkout upgrade, unchanged. A binary install that
+// kept its checkout still updates that checkout: the skill scripts live inside
+// it (every official install clones the repository and runs setup from it),
+// and the binary's archive-based skill sync deliberately refuses
+// checkout-resident trees so it cannot dirty the worktree — the checkout is
+// the only channel that keeps those scripts current, the model
+// `migrateToBinaryClient` documents when it says the skill keeps updating
+// itself from the checkout until it is gone. Hook syncs never upgrade at all:
+// they only enqueue and reconcile usage, and a hook must not make a network
+// request it cannot afford.
 //
 // Recovery runs before the upgrade gate. Restoring a binary left missing by a
 // swap interrupted between its two renames is a local `rename`, not an upgrade
@@ -376,6 +383,7 @@ export async function runPreCollectUpgrade({
   selfUpdate = runSelfUpdate,
   recover = recoverOrphanedBinary,
   binaryPresent = existsSync,
+  checkoutPresent = (dir) => Boolean(dir) && existsSync(join(dir, '.git')),
   log = createUpgradeLogger(logs),
   warn = (message) => console.error(message)
 } = {}) {
@@ -421,6 +429,16 @@ export async function runPreCollectUpgrade({
       })
     } catch (error) {
       warn(`TokenBoard self-update skipped: ${redactUrlCredentials(errorMessage(error))}`)
+    }
+    // The two channels are independent: an offline self-update must not stop
+    // the checkout from refreshing the scripts, and a broken checkout must not
+    // stop the binary from updating.
+    if (checkoutPresent(invocation.repoDir)) {
+      try {
+        await upgrade({ flags, automatic: true, log })
+      } catch (error) {
+        warn(`TokenBoard checkout upgrade skipped: ${redactUrlCredentials(errorMessage(error))}`)
+      }
     }
     return
   }
@@ -842,14 +860,22 @@ export function buildSyncInvocation({
   // `clientType` key. The GA default (binary) must not strand them on a
   // binary that was never installed: they stay on the checkout they have,
   // and the checkout upgrade path migrates them explicitly. Fresh installs
-  // (no checkout) take the binary default.
+  // (no checkout) take the binary default. A `perSource` map does not change
+  // this: it stages the SOURCE choice, not the machine's client, and treating
+  // it as a reason to drop the checkout stranded staged installs on a binary
+  // default their `all` runs then rejected as a mapping conflict.
   const legacyCheckout =
     !flags.client &&
     !env.TOKENBOARD_CLIENT &&
     !config.clientType &&
-    !(config.perSource && Object.keys(config.perSource).length > 0) &&
     fileExists(join(repoDir, '.git'))
-  const clientType = legacyCheckout ? 'git' : resolveClientForSource({ flags, env, config, source })
+  const clientType = resolveClientForSource({
+    flags,
+    env,
+    config,
+    source,
+    ...(legacyCheckout ? { machineDefault: 'git' } : {})
+  })
   const packageManager = readPackageManager(flags, config)
   const { since, auto: sinceAuto } = readSince({ flags, config, env })
   const delimiter = platform === 'win32' ? ';' : ':'
