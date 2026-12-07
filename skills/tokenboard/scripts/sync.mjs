@@ -865,10 +865,7 @@ export function buildSyncInvocation({
   // it as a reason to drop the checkout stranded staged installs on a binary
   // default their `all` runs then rejected as a mapping conflict.
   const legacyCheckout =
-    !flags.client &&
-    !env.TOKENBOARD_CLIENT &&
-    !config.clientType &&
-    fileExists(join(repoDir, '.git'))
+    !flags.client && !env.TOKENBOARD_CLIENT && !config.clientType && fileExists(join(repoDir, '.git'))
   const clientType = resolveClientForSource({
     flags,
     env,

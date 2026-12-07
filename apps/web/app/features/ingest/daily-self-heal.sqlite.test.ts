@@ -150,7 +150,9 @@ describe('daily usage self-heal', () => {
 
     const tickOne = await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:00:00.000Z') })
     expect(tickOne.summariesHealed).toBe(0)
-    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe('summaries')
+    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe(
+      'summaries'
+    )
 
     const tickTwo = await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:15:00.000Z') })
     expect(tickTwo.summariesHealed).toBe(1)

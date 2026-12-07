@@ -5,7 +5,12 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildBinaryInstallConfig, buildInstallCollectorPlan, resolveGitInstallOptions, resolveInstallClientType } from './install-collector.mjs'
+import {
+  buildBinaryInstallConfig,
+  buildInstallCollectorPlan,
+  resolveGitInstallOptions,
+  resolveInstallClientType
+} from './install-collector.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
 
 const collectorScript = fileURLToPath(new URL('./install-collector.mjs', import.meta.url))
@@ -29,7 +34,10 @@ test('a bare re-run keeps a staged perSource install on the checkout', () => {
   assert.equal(resolveInstallClientType({ flags: {}, env: { TOKENBOARD_CLIENT: 'binary' }, saved }), 'binary')
   // A recorded machine-wide client outranks the staging heuristic; the GA
   // default for everything else stays binary.
-  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { clientType: 'binary', perSource: { pi: 'ts' } } }), 'binary')
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { clientType: 'binary', perSource: { pi: 'ts' } } }),
+    'binary'
+  )
   assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: {} }), 'binary')
 })
 
