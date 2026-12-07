@@ -40,7 +40,7 @@ import { readSince } from './sync-options.mjs'
 import { closeScheduledLogRuntime, createScheduledLogRuntime } from './logs.mjs'
 import { runUpgrade } from './upgrade.mjs'
 import { errorMessage } from './error-message.mjs'
-import { warnUnsupportedNodeVersion } from './node-version.mjs'
+import { unsupportedNodeVersionWarning, warnUnsupportedNodeVersion } from './node-version.mjs'
 import { acquireLock, lockHasToken, releaseLock, waitForLock } from './coordinator-lock.mjs'
 import { runScheduledRetry, transientSyncExitCode } from './scheduled-retry.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
@@ -84,7 +84,12 @@ if (isMain()) {
   // `--help` stays a pure read on any runtime, which is what the CLI contract
   // tests assert.
   if (!hasHelpFlag(process.argv.slice(2))) {
-    warnUnsupportedNodeVersion(process.versions.node)
+    if (warnUnsupportedNodeVersion(process.versions.node)) {
+      // Windows Task Scheduler discards the task's stderr, and the old refusal was only
+      // visible because it mirrored itself into daily-sync.err.log; keep the warning
+      // equally visible. Outside scheduled runs this is a no-op.
+      recordScheduledFailure(unsupportedNodeVersionWarning(process.versions.node).trimEnd(), process.env)
+    }
   }
   // A scheduled tick that still uses the legacy entry migrates the schedule onto
   // the launcher for the *next* tick. Failures here must never block this sync:

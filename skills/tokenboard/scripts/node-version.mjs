@@ -40,14 +40,23 @@ export function isSupportedNodeVersion(version) {
   return parts[0] > newest[0] && compare(parts, newest) >= 0
 }
 
+// The message is shared so callers can mirror it into the scheduled log: on
+// Windows, Task Scheduler discards a command's stderr, and the old refusal was
+// only visible because it wrote itself into daily-sync.err.log.
+export function unsupportedNodeVersionWarning(version, label = 'TokenBoard') {
+  if (isSupportedNodeVersion(version)) return null
+  return (
+    `${label}: warning: this machine runs Node.js ${version || 'unknown'}, outside the supported range ${minimumNodeRange}. ` +
+    'Older releases carry known TLS and decompression vulnerabilities, and sqlite/zstd-backed sources may fail to collect. ' +
+    'Upgrade Node when you can (nvm install --lts, or the installer from nodejs.org); continuing anyway.\n'
+  )
+}
+
 export function warnUnsupportedNodeVersion(version, options = {}) {
   const { label = 'TokenBoard', write = (text) => process.stderr.write(text) } = options
-  if (isSupportedNodeVersion(version)) return false
-  write(
-    `${label}: warning: this machine runs Node.js ${version || 'unknown'}, outside the supported range ${minimumNodeRange}. ` +
-      'Older releases carry known TLS and decompression vulnerabilities, and sqlite/zstd-backed sources may fail to collect. ' +
-      'Upgrade Node when you can (nvm install --lts, or the installer from nodejs.org); continuing anyway.\n'
-  )
+  const warning = unsupportedNodeVersionWarning(version, label)
+  if (warning === null) return false
+  write(warning)
   return true
 }
 

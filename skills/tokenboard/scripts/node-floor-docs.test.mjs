@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -29,10 +29,11 @@ test('every workspace manifest declares the same Node floor', () => {
 
 test('the repository leaves engines advisory so an older Node still installs', () => {
   const npmrc = readFileSync(join(repoRoot, '.npmrc'), 'utf8')
+  // A bare `engine-strict` key on its own line parses as true, so match that too.
   assert.doesNotMatch(
     npmrc,
-    /^\s*engine-strict\s*=/m,
-    'engine-strict (any spelling) turns an engine mismatch into a hard install failure; the floor warns instead of blocking'
+    /^\s*engine-strict\s*(?:=|$)/m,
+    'engine-strict (any spelling, including a bare key) turns an engine mismatch into a hard install failure; the floor warns instead of blocking'
   )
 })
 
@@ -60,6 +61,10 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
     try {
       // Windows rejects a bare drive path as an ESM specifier ("C:" reads as a
       // protocol), so the preload has to be passed as a file:// URL there.
+      // Windows Task Scheduler discards the task's stderr, so a scheduled sync
+      // must also mirror the warning into the log; run the sync case in
+      // scheduled mode and assert the file.
+      const scheduledEnv = name === 'sync.mjs' ? { TOKENBOARD_SCHEDULED_SYNC: '1' } : {}
       const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, scriptPath(name)], {
         encoding: 'utf8',
         timeout: 20_000,
@@ -71,7 +76,8 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
           TOKENBOARD_LOG_DIR: join(stateDir, 'logs'),
           TOKENBOARD_BASE_URL: 'http://127.0.0.1:1',
           TOKENBOARD_REPO_URL: 'http://127.0.0.1:1/tokenboard.git',
-          TOKENBOARD_TRIGGER: 'MCP_TOOL'
+          TOKENBOARD_TRIGGER: 'MCP_TOOL',
+          ...scheduledEnv
         }
       })
 
@@ -80,6 +86,11 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
       assert.match(result.stderr, /continuing/i, 'the warning must say the run continues')
       assert.doesNotMatch(result.stderr, /and run the command again/, 'the old refusal must be gone')
       assert.match(result.stderr, /config is not valid JSON/, `${name} must keep running past the version check`)
+      if (name === 'sync.mjs') {
+        const errLog = join(stateDir, 'logs', 'daily-sync.err.log')
+        assert.ok(existsSync(errLog), 'a scheduled sync must mirror the warning into the error log')
+        assert.match(readFileSync(errLog, 'utf8'), /outside the supported range/)
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
