@@ -126,6 +126,28 @@ export function resolveGitInstallOptions({ flags = {}, env = process.env, saved 
   }
 }
 
+// resolveInstallClientType decides which client this run installs. It is
+// readClientType plus one GA guard: a staged `perSource` install predates the
+// switch and never chose the binary. Installing it by default would flip the
+// machine's client out from under the map (its `all` runs require the map to
+// agree with clientType), and this path has none of the guards the automatic
+// migration applies. Keep the legacy checkout for that shape unless --client
+// or the environment says otherwise.
+export function resolveInstallClientType({ flags = {}, env = process.env, saved = {} } = {}) {
+  const clientType = readClientType({ flags, env, config: saved })
+  if (
+    clientType === 'binary' &&
+    !flags.client &&
+    !env.TOKENBOARD_CLIENT &&
+    !saved.clientType &&
+    saved.perSource &&
+    Object.keys(saved.perSource).length > 0
+  ) {
+    return 'git'
+  }
+  return clientType
+}
+
 function runCli() {
   if (
     printHelpIfRequested(
@@ -150,7 +172,7 @@ function runCli() {
     if (existsSync(join(configDir(), 'config.json'))) {
       saved = readConfig()
     }
-    clientType = readClientType({ flags, env: process.env, config: saved })
+    clientType = resolveInstallClientType({ flags, env: process.env, saved })
   } catch (error) {
     console.error(errorMessage(error))
     process.exit(1)
