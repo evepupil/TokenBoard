@@ -23,7 +23,7 @@ describe('public card preview route', () => {
   beforeEach(() => {
     mockedRequireSessionUser.mockReset()
     mockedEnforceRequestRateLimit.mockReset()
-    mockedEnforceRequestRateLimit.mockResolvedValue({ limit: 120, remaining: 119, resetAt: '2026-04-29T00:01:00.000Z' })
+    mockedEnforceRequestRateLimit.mockResolvedValue({ limit: 240, remaining: 239, resetAt: '2026-04-29T00:01:00.000Z' })
   })
 
   test('renders an authenticated no-store SVG preview without profile writes', async () => {
