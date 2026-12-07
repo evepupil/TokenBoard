@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { requireSessionUser } from '../../../../features/auth/middleware'
 import { ApiError } from '../../../../lib/errors'
-import { enforceRequestRateLimit } from '../../../../lib/rate-limit'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 import { POST } from './preview'
 
 vi.mock('../../../../features/auth/middleware', () => ({
@@ -56,7 +56,7 @@ describe('public card preview route', () => {
 
     expect(mockedRequireSessionUser).toHaveBeenCalledWith(context)
     expect(mockedEnforceRequestRateLimit).toHaveBeenCalledWith(context.env, {
-      policy: expect.objectContaining({ id: 'public-card-preview', maxRequests: 120, windowSeconds: 60 }),
+      policy: expect.objectContaining(writeRateLimitPolicies.publicCardPreview),
       subject: { kind: 'user', value: 'user_1' }
     })
     expect(db.prepare).not.toHaveBeenCalled()

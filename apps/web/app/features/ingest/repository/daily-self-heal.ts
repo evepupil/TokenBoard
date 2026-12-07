@@ -54,10 +54,16 @@ export async function runDailyUsageSelfHeal(input: { db: D1Database; now: Date }
   const stamp = input.now.toISOString()
   const today = stamp.slice(0, 10)
   let state = await readState(input.db)
-  if (!state || !state.updatedAt?.startsWith(today)) {
+  if (!state || (state.phase === 'done' && !state.updatedAt?.startsWith(today))) {
+    // A completed sweep idles until the UTC day rolls over, then starts over from the top
+    // so the new day re-checks everything.
     state = { phase: 'summaries', cursor: null, cursorUserId: null, completedAt: null, updatedAt: null }
+  } else if (state.phase === 'done') {
+    return { summariesHealed: 0, totalsHealed: 0, orphansRemoved: 0 }
   }
-  if (state.phase === 'done') return { summariesHealed: 0, totalsHealed: 0, orphansRemoved: 0 }
+  // A sweep still in progress keeps its cursor across the day boundary. Resetting it at
+  // midnight would re-check page one every day and permanently starve any keyspace larger
+  // than one day's tick budget — including the totals and orphan phases behind it.
 
   if (state.phase === 'summaries') {
     const candidates = await listSummaryPage(input.db, state.cursor, dailySelfHealKeyLimit + 1)

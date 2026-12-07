@@ -254,11 +254,12 @@ async function runScheduledTasks(env: Bindings, now: Date) {
     runScheduledNotifications(env, now),
     dailyMaintenance ? runRateLimitPrune(env, now) : Promise.resolve(),
     dailyMaintenance ? runDeviceRetentionPrune(env, now) : Promise.resolve(),
-    // The self-heal advances one bounded page per call and restarts its sweep on the
-    // first tick of each UTC day. It must run on every tick: gating it on the daily
-    // maintenance window left it with a single call per day, so any keyspace larger
-    // than one page re-checked only its first page forever, and the totals and
-    // orphan phases (reached on a later call) never executed in production at all.
+    // The self-heal advances one bounded page per call; a completed sweep restarts on the
+    // first tick of the next UTC day, and one still in progress carries its cursor across
+    // the boundary. It must run on every tick: gating it on the daily maintenance window
+    // left it with a single call per day, so any keyspace larger than one page re-checked
+    // only its first page forever, and the totals and orphan phases (reached on a later
+    // call) never executed in production at all.
     runDailyUsageSelfHeal({ db: env.DB, now }),
     runScheduledModelPricing(env)
   ])
