@@ -1,16 +1,29 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { requireSessionUser } from '../../../../features/auth/middleware'
+import { ApiError } from '../../../../lib/errors'
+import { enforceRequestRateLimit } from '../../../../lib/rate-limit'
 import { POST } from './preview'
 
 vi.mock('../../../../features/auth/middleware', () => ({
   requireSessionUser: vi.fn()
 }))
 
+// Every request costs a session lookup and a full SVG render, so the route charges a
+// per-user ceiling before reading the body. Without it a signed-in user could drive the
+// renderer unbounded.
+vi.mock('../../../../lib/rate-limit', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../../lib/rate-limit')>()),
+  enforceRequestRateLimit: vi.fn()
+}))
+
 const mockedRequireSessionUser = vi.mocked(requireSessionUser)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('public card preview route', () => {
   beforeEach(() => {
     mockedRequireSessionUser.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
+    mockedEnforceRequestRateLimit.mockResolvedValue({ limit: 120, remaining: 119, resetAt: '2026-04-29T00:01:00.000Z' })
   })
 
   test('renders an authenticated no-store SVG preview without profile writes', async () => {
@@ -42,6 +55,10 @@ describe('public card preview route', () => {
     const svg = await response.text()
 
     expect(mockedRequireSessionUser).toHaveBeenCalledWith(context)
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalledWith(context.env, {
+      policy: expect.objectContaining({ id: 'public-card-preview', maxRequests: 120, windowSeconds: 60 }),
+      subject: { kind: 'user', value: 'user_1' }
+    })
     expect(db.prepare).not.toHaveBeenCalled()
     expect(response.headers.get('content-type')).toBe('image/svg+xml; charset=utf-8')
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -81,5 +98,20 @@ describe('public card preview route', () => {
     const response = (await POST[0](context as never, async () => undefined)) as Response
 
     expect(response.status).toBe(400)
+  })
+  test('rejects a rate-limited user before parsing the body', async () => {
+    const json = vi.fn(async () => ({}))
+    const context = {
+      env: { DB: {} },
+      req: { json },
+      json: vi.fn((body: unknown, status = 200, headers?: HeadersInit) => Response.json(body, { status, headers }))
+    }
+    mockedRequireSessionUser.mockResolvedValue({ id: 'user_1' } as never)
+    mockedEnforceRequestRateLimit.mockRejectedValue(new ApiError('RATE_LIMITED', 'Too many requests', 429))
+
+    const response = (await POST[0](context as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(429)
+    expect(json).not.toHaveBeenCalled()
   })
 })

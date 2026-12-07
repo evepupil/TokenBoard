@@ -12,10 +12,6 @@ const CONFIG_FILE = process.env.TOKENBOARD_WRANGLER_CONFIG?.trim() || DEFAULT_CO
 const EXAMPLE_FILE = 'wrangler.production.example.jsonc'
 const DAILY_REPORT_HISTORY_DAYS_MAX = 31
 const USAGE_SUMMARY_BACKFILL_LIMIT_MAX = 500
-// Mirrors maxSelfHealChunkSize in app/features/ingest/repository/selfheal.ts. The runtime
-// throws on an out-of-range value at the daily maintenance window; validating here moves the
-// rejection to deploy time, where the operator can still see it before the Worker ships.
-const USAGE_SELFHEAL_LIMIT_MAX = 2000
 const WEBHOOK_LOG_RETENTION_DAYS_MAX = 365
 const WEBHOOK_CRON_BATCH_SIZE_MAX = 50
 const MODEL_PRICING_SYNC_INTERVAL_HOURS_MAX = 168
@@ -65,12 +61,6 @@ validateOptionalIntegerString(
   'vars.TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT',
   1,
   USAGE_SUMMARY_BACKFILL_LIMIT_MAX
-)
-validateOptionalIntegerString(
-  config.vars?.TOKENBOARD_USAGE_SELFHEAL_LIMIT,
-  'vars.TOKENBOARD_USAGE_SELFHEAL_LIMIT',
-  1,
-  USAGE_SELFHEAL_LIMIT_MAX
 )
 validateOptionalBooleanString(config.vars?.TOKENBOARD_USAGE_SUMMARY_STRICT, 'vars.TOKENBOARD_USAGE_SUMMARY_STRICT')
 validateOptionalIntegerString(
