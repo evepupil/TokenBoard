@@ -2929,6 +2929,39 @@ test('runUpgrade runs the default migration callback when none is injected', asy
   assert.equal(result.migration, null)
 })
 
+// runUpgrade must pass its run bindings into the migration callback: a
+// closure that captured them before destructuring never saw `flags`, so an
+// explicit --client git reached maybeMigrate as {} and the checkout was
+// migrated anyway. A spy callback pins the wiring; the default callback's own
+// guard behavior is pinned by the defaultAutoMigrate tests below.
+test('runUpgrade hands the run flags to the migration callback', async () => {
+  const checkout = scratchDir('tokenboard-migrate-wiring-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  const calls = []
+  const result = await runUpgrade({
+    flags: { client: 'git', 'repo-ref': 'master', 'skill-dir': join(checkout, 'skills', 'tokenboard') },
+    env: { TOKENBOARD_STATE_DIR: checkout, TOKENBOARD_CONFIG_DIR: checkout },
+    readConfigFile: () => ({
+      collectorDir: checkout,
+      repoUrl: defaultRepoUrl,
+      packageManager: 'pnpm'
+    }),
+    mergeConfigFile: (patch) => ({ ...patch }),
+    autoMigrate: async (input) => {
+      calls.push(input)
+      return null
+    },
+    exists: (path) => path === checkout || path === join(checkout, '.git'),
+    spawn: () => ({ status: 0, stdout: '' }),
+    log: () => {},
+    warn: () => {}
+  })
+  assert.ok('migration' in result, 'the migration callback never ran')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].flags.client, 'git')
+  assert.equal(calls[0].env.TOKENBOARD_CONFIG_DIR, checkout)
+})
+
 test('maybeMigrateToBinaryAfterUpgrade migrates a default-feed git install', async () => {
   const calls = []
   const merged = []
