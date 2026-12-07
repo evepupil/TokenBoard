@@ -1,21 +1,30 @@
 import { perSourceConsensusClient } from './config.mjs'
 import { defaultRepoUrl } from './upgrade.mjs'
+import { hasPinnedSource } from './upgrade-utils.mjs'
 
 // resolveSetupClientType resolves the client setup asks install-collector to
-// install. A recorded fork mirror (repoUrl) or pinned ref (repoRef) is an
-// explicit source choice; the GA binary default would silently drop it, so
-// those keep the checkout path exactly like a uniform checkout perSource map.
+// install. A fork mirror (repoUrl) or pinned ref (repoRef) is an explicit
+// source choice wherever it comes from — the recorded profile, this run's
+// flags, or the environment — and the GA binary default would silently drop
+// it, so those keep the checkout path exactly like a uniform checkout
+// perSource map. Invalid values are refused here, before setup consumes the
+// pairing code: this replaced readClientType, whose validation used to be the
+// pre-pairing gate.
 export function resolveSetupClientType({ flags = {}, env = process.env, profile = {} } = {}) {
   const pinnedSource =
-    (typeof profile.repoUrl === 'string' && profile.repoUrl !== '' && profile.repoUrl !== defaultRepoUrl) ||
-    Boolean(profile.repoRef)
-  return (
+    hasPinnedSource({ repoUrl: flags['repo-url'], repoRef: flags['repo-ref'] }, defaultRepoUrl) ||
+    hasPinnedSource({ repoUrl: env.TOKENBOARD_REPO_URL, repoRef: env.TOKENBOARD_REPO_REF }, defaultRepoUrl) ||
+    hasPinnedSource(profile, defaultRepoUrl)
+  const resolved =
     flags.client ||
     env.TOKENBOARD_CLIENT ||
     profile.clientType ||
     (pinnedSource ? 'git' : perSourceConsensusClient(profile)) ||
     'binary'
-  )
+  if (resolved !== 'git' && resolved !== 'binary') {
+    throw new Error(`Unsupported client type: ${resolved}. Expected git or binary.`)
+  }
+  return resolved
 }
 
 export function buildInitialSyncArgs({ flags = {}, packageManager } = {}) {

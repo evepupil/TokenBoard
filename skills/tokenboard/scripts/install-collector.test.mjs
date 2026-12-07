@@ -62,6 +62,26 @@ test('a bare re-run keeps a checkout when the config pins a fork or ref', () => 
     'git'
   )
   assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { repoRef: 'release-branch' } }), 'git')
+  // A pin carried by this invocation's flags or environment is the same
+  // explicit choice as a recorded one.
+  assert.equal(resolveInstallClientType({ flags: { 'repo-ref': 'release-branch' }, env: {}, saved: {} }), 'git')
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: { TOKENBOARD_REPO_REF: 'release-branch' }, saved: {} }),
+    'git'
+  )
+  assert.equal(
+    resolveInstallClientType({
+      flags: { 'repo-url': 'https://github.com/someone/TokenBoard.git' },
+      env: {},
+      saved: {}
+    }),
+    'git'
+  )
+  // An explicit client flag still wins over the pin.
+  assert.equal(
+    resolveInstallClientType({ flags: { client: 'binary', 'repo-ref': 'release-branch' }, env: {}, saved: {} }),
+    'binary'
+  )
   // The project-default repoUrl alone is not a pin.
   assert.equal(
     resolveInstallClientType({ flags: {}, env: {}, saved: { repoUrl: 'https://github.com/evepupil/TokenBoard.git' } }),

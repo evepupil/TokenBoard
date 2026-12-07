@@ -269,6 +269,14 @@ export function samePath(leftPath, rightPath, platform = process.platform) {
   }
 }
 
+// A repo mirror that differs from the project default, or a pinned ref, is an
+// explicit source choice wherever it comes from (recorded config, this run's
+// flags, or the environment). The GA binary default would silently drop it, so
+// the client-type resolvers keep the checkout path for it.
+export function hasPinnedSource({ repoUrl, repoRef } = {}, defaultRepoUrl) {
+  return (typeof repoUrl === 'string' && repoUrl !== '' && repoUrl !== defaultRepoUrl) || Boolean(repoRef)
+}
+
 export function corepackCommand(platform) {
   return platform === 'win32' ? 'corepack.cmd' : 'corepack'
 }

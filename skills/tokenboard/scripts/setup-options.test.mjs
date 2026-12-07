@@ -132,6 +132,45 @@ test('a bare setup re-run keeps a staged checkout perSource install on the check
     }).clientType,
     'binary'
   )
+  // A pin supplied by this run — flags or environment — is the same explicit
+  // choice: the install prompt passes --repo-ref on a fresh machine, and
+  // SKILL.md promises the collector stays on that ref.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { 'repo-ref': 'release-branch' }, env: {}, profile: {} }).clientType,
+    'git'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_REPO_REF: 'release-branch' }, profile: {} }).clientType,
+    'git'
+  )
+  // The default repoUrl passed explicitly is not a pin.
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: { 'repo-url': 'https://github.com/evepupil/TokenBoard.git' },
+      env: {},
+      profile: {}
+    }).clientType,
+    'binary'
+  )
+})
+
+// This replaced readClientType as the pre-pairing gate, so it must keep its
+// validation: a bare --client parses as true and would otherwise be dropped
+// by the installer's arg builder, silently installing the binary default; an
+// invalid value would spend the pairing code before the installer refuses it.
+test('setup refuses unsupported client values before anything else', () => {
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: { client: 'bogus' }, env: {}, profile: {} }),
+    /Unsupported client type: bogus/
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: { client: true }, env: {}, profile: {} }),
+    /Unsupported client type: true/
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_CLIENT: 'Git' }, profile: {} }),
+    /Unsupported client type: Git/
+  )
 })
 
 test('setup rejects malformed or empty Codex symlink root configuration', () => {

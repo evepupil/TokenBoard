@@ -23,6 +23,7 @@ import {
   buildDefaultBranchPullSteps,
   buildFetchAndCheckoutRefSteps,
   errorMessage,
+  hasPinnedSource,
   runStep,
   samePath
 } from './upgrade-utils.mjs'
@@ -147,8 +148,9 @@ export function resolveGitInstallOptions({ flags = {}, env = process.env, saved 
 export function resolveInstallClientType({ flags = {}, env = process.env, saved = {} } = {}) {
   const clientType = readClientType({ flags, env, config: saved })
   const pinnedSource =
-    (typeof saved.repoUrl === 'string' && saved.repoUrl !== '' && saved.repoUrl !== defaultRepoUrl) ||
-    Boolean(saved.repoRef)
+    hasPinnedSource({ repoUrl: flags['repo-url'], repoRef: flags['repo-ref'] }, defaultRepoUrl) ||
+    hasPinnedSource({ repoUrl: env.TOKENBOARD_REPO_URL, repoRef: env.TOKENBOARD_REPO_REF }, defaultRepoUrl) ||
+    hasPinnedSource(saved, defaultRepoUrl)
   if (
     clientType === 'binary' &&
     !flags.client &&
