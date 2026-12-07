@@ -36,14 +36,15 @@ export function isSupportedNodeVersion(version) {
   return parts[0] > newest[0] && compare(parts, newest) >= 0
 }
 
-export function assertSupportedNodeVersion(version, label = 'TokenBoard') {
-  if (isSupportedNodeVersion(version)) return version
-  throw new Error(
-    `${label} requires Node.js ${minimumNodeRange}. ` +
-      `This machine is running Node.js ${version || 'unknown'}. ` +
-      'Upgrade Node (nvm install --lts, or the installer from nodejs.org) and run the command again — ' +
-      'older releases carry known TLS and decompression vulnerabilities.'
+export function warnUnsupportedNodeVersion(version, options = {}) {
+  const { label = 'TokenBoard', write = (text) => process.stderr.write(text) } = options
+  if (isSupportedNodeVersion(version)) return false
+  write(
+    `${label}: warning: this machine runs Node.js ${version || 'unknown'}, outside the supported range ${minimumNodeRange}. ` +
+      'Older releases carry known TLS and decompression vulnerabilities, and sqlite/zstd-backed sources may fail to collect. ' +
+      'Upgrade Node when you can (nvm install --lts, or the installer from nodejs.org); continuing anyway.\n'
   )
+  return true
 }
 
 function compare(left, right) {

@@ -40,7 +40,7 @@ import { readSince } from './sync-options.mjs'
 import { closeScheduledLogRuntime, createScheduledLogRuntime } from './logs.mjs'
 import { runUpgrade } from './upgrade.mjs'
 import { errorMessage } from './error-message.mjs'
-import { assertSupportedNodeVersion } from './node-version.mjs'
+import { warnUnsupportedNodeVersion } from './node-version.mjs'
 import { acquireLock, lockHasToken, releaseLock, waitForLock } from './coordinator-lock.mjs'
 import { runScheduledRetry, transientSyncExitCode } from './scheduled-retry.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
@@ -78,18 +78,13 @@ export function readHookSyncTimeoutMs(env = process.env) {
 }
 
 if (isMain()) {
-  // Checked before `runCli` reads the config: a scheduled or hook run on an
-  // unsupported Node must fail loudly instead of half-executing a sync. `--help`
-  // stays a pure read on any runtime, which is what the CLI contract tests assert.
+  // A scheduled or hook run on an unsupported Node warns but keeps going: the
+  // warning names the version and the security rationale, and refusing here
+  // would leave installs pinned to an older Node with no working path at all.
+  // `--help` stays a pure read on any runtime, which is what the CLI contract
+  // tests assert.
   if (!hasHelpFlag(process.argv.slice(2))) {
-    try {
-      assertSupportedNodeVersion(process.versions.node)
-    } catch (error) {
-      const message = redactUrlCredentials(errorMessage(error))
-      console.error(message)
-      recordScheduledFailure(message, process.env)
-      process.exit(1)
-    }
+    warnUnsupportedNodeVersion(process.versions.node)
   }
   // A scheduled tick that still uses the legacy entry migrates the schedule onto
   // the launcher for the *next* tick. Failures here must never block this sync:

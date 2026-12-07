@@ -1939,14 +1939,13 @@ test('a startup failure in an unscheduled run does not create scheduled logs', a
 
 // The helper tests above cannot prove the guard calls it: `isMain()` only runs in a real process,
 // and the floor check reads the real `process.versions.node`. Pin the wiring in the entry block so
-// removing the call cannot quietly restore the zero-diagnosis failure.
-test('the Node version guard calls the scheduled-failure recorder', () => {
+// removing the call cannot quietly restore running without the security warning.
+test('the Node version guard warns instead of failing the run', () => {
   const source = readFileSync(fileURLToPath(new URL('./sync.mjs', import.meta.url)), 'utf8')
   const guard = source.slice(source.indexOf('if (isMain())'), source.indexOf('runCli()'))
 
-  assert.match(guard, /assertSupportedNodeVersion\(process\.versions\.node\)/)
-  assert.match(guard, /recordScheduledFailure\(message, process\.env\)/)
-  assert.match(guard, /process\.exit\(1\)/)
+  assert.match(guard, /warnUnsupportedNodeVersion\(process\.versions\.node\)/)
+  assert.match(guard, /hasHelpFlag/)
 })
 
 // A hook sync can reach recovery without sync.lock, while a self-update

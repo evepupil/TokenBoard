@@ -16,7 +16,7 @@ import {
 import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
 import { resolveReleaseTag } from './release-feed.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
-import { assertSupportedNodeVersion } from './node-version.mjs'
+import { warnUnsupportedNodeVersion } from './node-version.mjs'
 import {
   buildCloneSteps,
   buildDefaultBranchPullSteps,
@@ -135,17 +135,10 @@ function runCli() {
   ) {
     return
   }
-  // Before the clone: pnpm's engine-strict check only fires once the checkout
-  // exists, and a git install on an unsupported Node should not leave a fresh
-  // clone behind just to refuse it. The binary install below needs no Node at
-  // all past this point, but the Go client it drops in is what later syncs run,
-  // and those syncs do require the floor.
-  try {
-    assertSupportedNodeVersion(process.versions.node)
-  } catch (error) {
-    console.error(errorMessage(error))
-    process.exit(1)
-  }
+  // The binary install needs no Node runtime and the git install works on older
+  // releases too; the floor is advisory, matching setup and sync. The Go client
+  // this may drop in is what later syncs run, and it does not involve Node.
+  warnUnsupportedNodeVersion(process.versions.node)
   const flags = parseArgs(process.argv.slice(2))
   const dir = collectorDir()
   let saved = {}

@@ -18,7 +18,7 @@ import { existsSync } from 'node:fs'
 import { readDeviceLink, writeDeviceLink } from './device-link.mjs'
 import { assertReleaseInputs } from './release-feed.mjs'
 import { errorMessage } from './error-message.mjs'
-import { assertSupportedNodeVersion } from './node-version.mjs'
+import { warnUnsupportedNodeVersion } from './node-version.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { dailyScheduleTimes, parseScheduleTimes } from './schedule.mjs'
@@ -41,15 +41,9 @@ if (printHelpIfRequested(process.argv.slice(2), usage)) {
   process.exit(0)
 }
 
-// The install this script triggers would be refused later by pnpm's
-// engine-strict check, but only after it has already cloned a checkout and
-// written the config. Refuse up front, before any local state exists.
-try {
-  assertSupportedNodeVersion(process.versions.node)
-} catch (error) {
-  console.error(errorMessage(error))
-  process.exit(1)
-}
+// An unsupported Node is a warning, not a refusal: installs pinned to an older
+// release keep working, and the warning carries the security rationale.
+warnUnsupportedNodeVersion(process.versions.node)
 
 const flags = parseArgs(process.argv.slice(2))
 let pairingCode = flags['pairing-code'] || process.env.TOKENBOARD_PAIRING_CODE

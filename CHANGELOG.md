@@ -21,6 +21,13 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   `SCOOP`/`SCOOP_GLOBAL` 根目录）：不再替换包管理器持有的二进制，输出 `managedBy`
   并提示改用 `brew upgrade` / `scoop update`，避免双头更新（发布通道本身仍延后）。
 
+### Changed
+
+- 低于支持范围（`^22.23.4 || ^24.22.1 || >=26.12.1`）的 Node.js 不再被硬拒：
+  `setup.mjs`/`sync.mjs`/`install-collector.mjs`/`upgrade.mjs` 只打印安全警告并继续执行，
+  根 `.npmrc` 移除 `engine-strict=true`（pnpm 安装同样只警告）。被钉在旧 Node 的机器
+  保持可用；警告中保留 TLS/解压漏洞与 sqlite/zstd 来源可能失败的说明。`engines` 声明不变。
+
 ## [0.4.0] - 2026-12-05
 
 ### Added

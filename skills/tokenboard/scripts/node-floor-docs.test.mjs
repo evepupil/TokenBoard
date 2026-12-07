@@ -16,10 +16,10 @@ const declaredPackages = [
   'packages/usage-core/package.json'
 ]
 
-// The engine range lives in four manifests, a .npmrc, a runtime preflight and two
-// docs. Drift between them is silent: a manifest that still says 22.18 lets pnpm
-// install on a release with the TLS bypass fixed only in 22.23.4, and the docs
-// would tell the user to install that release.
+// The engine range lives in four manifests, a .npmrc, a runtime warning and two
+// docs. Drift between them is silent: a manifest that still says 22.18 would
+// describe a floor the docs no longer state, and the warning text would quote a
+// different range than the one users are told to install.
 test('every workspace manifest declares the same Node floor', () => {
   for (const manifest of declaredPackages) {
     const { engines } = JSON.parse(readFileSync(join(repoRoot, manifest), 'utf8'))
@@ -27,28 +27,28 @@ test('every workspace manifest declares the same Node floor', () => {
   }
 })
 
-test('the repository makes engines a hard requirement for installs', () => {
+test('the repository leaves engines advisory so an older Node still installs', () => {
   const npmrc = readFileSync(join(repoRoot, '.npmrc'), 'utf8')
-  assert.match(
+  assert.doesNotMatch(
     npmrc,
     /^engine-strict=true$/m,
-    'without engine-strict every package manager only warns, so an unsupported Node still produces a working-looking install'
+    'engine-strict turns an engine mismatch into a hard install failure; the floor warns instead of blocking'
   )
 })
 
-// Bun ignores .npmrc's engine-strict and pnpm cannot see a Node that was
-// downgraded after the install, so the scripts themselves refuse to run on an
-// unsupported runtime.
+// The floor warns instead of refusing: a machine pinned to an older Node still
+// syncs, and binary clients run no Node-specific collector APIs at all. The
+// warning must reach stderr and the entry point must keep going past the check.
 for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
-  test(`${name} refuses to run on an unsupported Node before touching local state`, () => {
+  test(`${name} warns but keeps running on an unsupported Node`, () => {
     const root = mkdtempSync(join(tmpdir(), 'tokenboard-node-floor-'))
     const preload = join(root, 'pretend-old-node.mjs')
     const stateDir = join(root, 'state')
     const collectorDir = join(root, 'collector')
     // Every command the entry point could shell out to (a clone, corepack, the
-    // collector itself) resolves to a shim that records the call and fails, so
-    // the assertion below proves the refusal happened before any side effect —
-    // not merely that an error was printed after one.
+    // collector itself) resolves to a shim that records the call and fails. A
+    // recorded call proves the entry point ran past the version check instead of
+    // refusing before any side effect.
     const shimDir = join(root, 'bin')
     const markerPath = join(root, 'spawned-commands.log')
     mkdirSync(shimDir, { recursive: true })
@@ -56,7 +56,7 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
       writeFileSync(join(shimDir, command), `#!/bin/sh\necho "$0" >> '${markerPath}'\nexit 1\n`, { mode: 0o755 })
     }
     // process.versions.node is non-writable but configurable, so a preload can
-    // replace it before the entry point imports the floor.
+    // replace it before the entry point reads the floor.
     writeFileSync(
       preload,
       "Object.defineProperty(process.versions, 'node', { value: '22.18.0', configurable: true, writable: true, enumerable: true })\n"
@@ -64,7 +64,11 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
     try {
       // Windows rejects a bare drive path as an ESM specifier ("C:" reads as a
       // protocol), so the preload has to be passed as a file:// URL there.
-      const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, scriptPath(name)], {
+      const args = ['--import', pathToFileURL(preload).href, scriptPath(name)]
+      // Pin the git install path so the run reaches a shimmed `git` spawn; the
+      // default binary install would go straight to a release download instead.
+      if (name === 'install-collector.mjs') args.push('--client', 'git')
+      const result = spawnSync(process.execPath, args, {
         encoding: 'utf8',
         timeout: 20_000,
         env: {
@@ -80,12 +84,13 @@ for (const name of ['setup.mjs', 'sync.mjs', 'install-collector.mjs']) {
         }
       })
 
-      assert.equal(result.status, 1, `${name} must exit 1 on Node 22.18: ${result.stdout}${result.stderr}`)
-      assert.match(result.stderr, /22\.18\.0/, 'the refusal must name the version actually running')
-      assert.match(result.stderr, /22\.23\.4/, 'the refusal must state the supported floor')
-      assert.equal(existsSync(markerPath), false, `${name} ran an external command before refusing`)
-      assert.equal(existsSync(stateDir), false, `${name} created the state directory before refusing`)
-      assert.equal(existsSync(collectorDir), false, `${name} created the collector directory before refusing`)
+      assert.match(result.stderr, /Node\.js 22\.18\.0/, 'the warning must name the version actually running')
+      assert.match(result.stderr, /\^22\.23\.4/, 'the warning must state the supported floor')
+      assert.match(result.stderr, /continuing/i, 'the warning must say the run continues')
+      assert.doesNotMatch(result.stderr, /and run the command again/, 'the old refusal must be gone')
+      if (name === 'install-collector.mjs') {
+        assert.equal(existsSync(markerPath), true, `${name} must keep running past the version check`)
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
