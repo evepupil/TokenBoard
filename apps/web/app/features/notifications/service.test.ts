@@ -533,18 +533,22 @@ describe('notification service', () => {
     expect(bindings.flat()).toContain('2026-04-30T01:30:00.000Z')
   })
 
-  // A due row whose timezone no longer resolves must take the normal failure path. Before
-  // this, the RangeError escaped recordDeliveryFailure: the row never advanced next_run_at
-  // and, ordered by next_run_at, permanently occupied a slot at the head of every full batch.
-  test('records a failure for a due subscription whose timezone cannot be formatted', async () => {
+  // A due row whose timezone no longer resolves must leave the queue. The RangeError used
+  // to escape failure accounting entirely, and even after the date computation moved into
+  // the failure path, the terminal attempt's own next-run scheduling re-read the same
+  // timezone and threw before the UPDATE executed — the row stayed due and, ordered by
+  // next_run_at, permanently occupied a slot at the head of every full batch.
+  async function expectTimezoneFailureLeavesTheQueue(failureCount: number) {
     const secret = testEncryptionKey
     const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)
     const statements: string[] = []
+    const failureBindings: unknown[][] = []
     const db = {
       prepare(sql: string) {
         statements.push(sql)
         return {
-          bind(..._values: unknown[]) {
+          bind(...values: unknown[]) {
+            if (sql.includes('failure_count = ?') && sql.includes('next_run_at = ?')) failureBindings.push(values)
             return {
               async first() {
                 if (sql.includes('FROM webhook_delivery_logs')) return null
@@ -553,7 +557,9 @@ describe('notification service', () => {
               },
               async all() {
                 if (sql.includes('FROM webhook_subscriptions')) {
-                  return { results: [dueSubscriptionRow(encryptedUrl, { timezone: 'Not/A-Timezone' })] }
+                  return {
+                    results: [dueSubscriptionRow(encryptedUrl, { timezone: 'Not/A-Timezone', failureCount })]
+                  }
                 }
                 return { results: [] }
               },
@@ -581,8 +587,23 @@ describe('notification service', () => {
 
     expect(result).toEqual({ checked: 1, sent: 0, failed: 1, skipped: 0 })
     expect(statements.some((sql) => sql.includes('INSERT INTO webhook_delivery_logs'))).toBe(true)
-    // markSubscriptionFailure advances the row; without it the row stays due and blocks the batch.
-    expect(statements.some((sql) => sql.includes('failure_count = ?') && sql.includes('next_run_at = ?'))).toBe(true)
+    // The failure UPDATE must actually be issued: the terminal scheduling path cannot
+    // throw on the same bad timezone, so the row is parked a day out with no pending date
+    // (a UTC fallback in pending_report_date would deliver the wrong day if the timezone
+    // were repaired mid-retry).
+    expect(failureBindings).toHaveLength(1)
+    expect(failureBindings[0][0]).toBe('2026-04-30T01:31:00.000Z')
+    expect(failureBindings[0][1]).toBeNull()
+  }
+
+  test('a timezone that cannot be formatted parks the row on the first attempt', async () => {
+    // The computation failure is deterministic for the row, so it goes straight to the
+    // terminal attempt instead of burning retries that would fail identically.
+    await expectTimezoneFailureLeavesTheQueue(0)
+  })
+
+  test('a timezone that cannot be formatted parks the row on the terminal attempt', async () => {
+    await expectTimezoneFailureLeavesTheQueue(2)
   })
 
   test('uses a this-safe default fetcher for scheduled webhook delivery', async () => {

@@ -6,7 +6,7 @@ import {
   webhookLogRetentionDays,
   type WebhookEnv
 } from './config'
-import { recordDeliveryFailure, recordDeliverySuccess } from './delivery-state'
+import { maxAttempts, recordDeliveryFailure, recordDeliverySuccess } from './delivery-state'
 import {
   getWebhookSubscriptionForUser,
   listDueWebhookSubscriptions,
@@ -206,10 +206,13 @@ async function deliverSubscription(input: DeliverSubscriptionInput) {
       subscription: input.subscription,
       kind: input.kind,
       // The date computation may be what failed; then there is no schedule slot to record and
-      // the log row takes the UTC date, which no user timezone is behind.
+      // the log row takes the UTC date, which no user timezone is behind. Such a failure is
+      // deterministic for this row, so it goes straight to the terminal attempt: retrying
+      // would re-run the same computation, and the fallback date must never reach
+      // pending_report_date (a timezone repaired mid-retry would deliver the wrong day).
       reportDate: reportDate ?? input.subscription.pendingReportDate ?? input.now.toISOString().slice(0, 10),
       scheduleSlot,
-      attempt,
+      attempt: reportDate === null && input.kind === 'daily' ? maxAttempts : attempt,
       error: safeWebhookErrorMessage(error),
       httpStatus: deliveryHttpStatus(error),
       durationMs: Date.now() - startedAt,
