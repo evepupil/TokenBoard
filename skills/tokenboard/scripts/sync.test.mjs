@@ -17,7 +17,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import {
   buildSyncInvocation,
@@ -31,6 +31,7 @@ import {
   runPreCollectUpgrade,
   recordScheduledFailure,
   runSyncInvocation,
+  skillDirInsideCheckout,
   writeRedactedOutput
 } from './sync.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
@@ -1028,6 +1029,26 @@ test('a binary client whose skill tree lives outside the checkout leaves the che
   })
 
   assert.deepEqual(order, ['self-update'])
+})
+
+// The gate's default branch must mirror runUpgrade's own resolution: with no
+// flag and no environment, the skill directory is the parent of the running
+// scripts folder. A gate that compared the scripts folder itself would skip
+// the checkout upgrade for every launcher-less entry point (a manual sync run,
+// setup's initial sync) and silently freeze the scripts again.
+test('the default skill directory resolution agrees with the upgrade path', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-gate-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const repoDir = join(dir, 'TokenBoard')
+  const scriptsDir = join(repoDir, 'skills', 'tokenboard', 'scripts')
+  mkdirSync(scriptsDir, { recursive: true })
+  const moduleUrl = pathToFileURL(join(scriptsDir, 'sync.mjs')).href
+
+  assert.equal(skillDirInsideCheckout({ env: {}, repoDir, moduleUrl }), true)
+  // The same scripts folder, but the checkout is a different tree.
+  assert.equal(skillDirInsideCheckout({ env: {}, repoDir: join(dir, 'Other'), moduleUrl }), false)
+  // An explicit directory outside the checkout wins over the module location.
+  assert.equal(skillDirInsideCheckout({ env: { TOKENBOARD_SKILL_DIR: dir }, repoDir, moduleUrl }), false)
 })
 
 test('an offline self-update does not stop the checkout from refreshing the scripts', () => {

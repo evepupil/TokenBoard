@@ -538,13 +538,26 @@ jobs:
           # root (it refuses `..`, a leading `/`, or any other prefix). A
           # layout drift here - `./tokenboard/...` from `tar -C stage .`, say -
           # would still pass every checksum gate and ship an asset no client
-          # can install. List into a file first: in a pipeline a broken tar
-          # would leave grep with nothing to match and the `if` would pass.
-          tar -tzf tokenboard_skills.tar.gz > "$RUNNER_TEMP/skills-members.txt"
+          # can install. Check the source the before-hook builds: snapshot runs
+          # never copy the top-level skills asset into dist (goreleaser only
+          # renames and attaches it at release), so the file to verify is the
+          # repository-root one the checksum and release entries glob. List it
+          # into a file first: in a pipeline a broken tar would leave grep with
+          # nothing to match and the `if` would pass. The digest must equal the
+          # checksums entry too - `self-update skill` rejects the downloaded
+          # asset if they disagree.
+          test -f ../skills-archive.tar.gz || { echo "skills-archive.tar.gz was not built"; exit 1; }
+          tar -tzf ../skills-archive.tar.gz > "$RUNNER_TEMP/skills-members.txt"
           if grep -v '^tokenboard/' "$RUNNER_TEMP/skills-members.txt" | grep -q .; then
-            echo "tokenboard_skills.tar.gz carries members outside the tokenboard/ root"
+            echo "skills-archive.tar.gz carries members outside the tokenboard/ root"
             exit 1
           fi
+          expected_skills_sum=$(grep '  tokenboard_skills.tar.gz$' checksums.txt | awk '{print $1}')
+          actual_skills_sum=$(sha256sum ../skills-archive.tar.gz | awk '{print $1}')
+          test -n "$expected_skills_sum" && test "$expected_skills_sum" = "$actual_skills_sum" || {
+            echo "checksums.txt does not describe skills-archive.tar.gz"
+            exit 1
+          }
           # The top-level tokenboard_skills.tar.gz is a release asset, not a
           # platform archive; only the six platform tarballs carry the client.
           for archive in ./tokenboard_darwin_*.tar.gz ./tokenboard_linux_*.tar.gz ./tokenboard_windows_*.tar.gz; do

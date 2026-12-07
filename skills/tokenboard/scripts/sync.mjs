@@ -13,7 +13,7 @@ import {
   writeFileSync,
   writeSync
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { isMainModule } from './is-main.mjs'
@@ -378,7 +378,8 @@ export async function runSyncInvocation({
 // skillDirInsideCheckout answers whether the skill directory this run's
 // upgrade would rewrite is the checkout's own tree. runUpgrade resolves that
 // directory the same way: an explicit flag, then the environment, then the
-// directory the running scripts live in (this module's own folder).
+// skill tree whose scripts folder holds the running module — the parent of
+// this module's own folder, not the folder itself.
 export function skillDirInsideCheckout({
   flags = {},
   env = process.env,
@@ -387,7 +388,7 @@ export function skillDirInsideCheckout({
   platform = process.platform
 } = {}) {
   if (!repoDir) return false
-  const skillDir = flags['skill-dir'] || env.TOKENBOARD_SKILL_DIR || dirname(fileURLToPath(moduleUrl))
+  const skillDir = flags['skill-dir'] || env.TOKENBOARD_SKILL_DIR || resolve(dirname(fileURLToPath(moduleUrl)), '..')
   return samePath(skillDir, join(repoDir, 'skills', 'tokenboard'), platform)
 }
 
