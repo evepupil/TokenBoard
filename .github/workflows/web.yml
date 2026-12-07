@@ -26,6 +26,11 @@ on:
       # break the web build (and its tests) without touching apps/web.
       - 'packages/usage-core/**'
       - 'pnpm-lock.yaml'
+      # The web typecheck extends tsconfig.base.json and pnpm resolves the
+      # workspace through pnpm-workspace.yaml; a change to either alters what
+      # these jobs run without touching apps/web.
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
       # A dependency bump or a Node floor change alters what these tests run
       # against even when no source file moves.
       - 'package.json'
@@ -40,6 +45,8 @@ on:
       - 'apps/web/**'
       - 'packages/usage-core/**'
       - 'pnpm-lock.yaml'
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
       - 'package.json'
       - '.node-version'
       - '.github/workflows/web.yml'

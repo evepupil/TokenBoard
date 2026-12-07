@@ -41,7 +41,21 @@ on:
       - 'pnpm-lock.yaml'
       - 'package.json'
       - '.node-version'
-      - '.github/workflows/go-client.yml'
+      - '.github/workflows/go-client.yml'      # The gates below read these files even though no source under them
+      # moves: format:check uses the prettier config, typecheck follows
+      # tsconfig.base.json and collector's tsconfig, the skill suite reads
+      # .npmrc / README / the package.json engines, and the workspace file
+      # shapes installs. A change to any of them must re-run the gates it
+      # feeds, or the invariant ships unchecked.
+      - '.npmrc'
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
+      - '.prettierrc.json'
+      - '.prettierignore'
+      - 'README.md'
+      - 'apps/web/package.json'
+      - 'packages/collector/tsconfig.json'
+
   pull_request:
     paths:
       - 'clients/go/**'
@@ -62,7 +76,21 @@ on:
       - 'pnpm-lock.yaml'
       - 'package.json'
       - '.node-version'
-      - '.github/workflows/go-client.yml'
+      - '.github/workflows/go-client.yml'      # The gates below read these files even though no source under them
+      # moves: format:check uses the prettier config, typecheck follows
+      # tsconfig.base.json and collector's tsconfig, the skill suite reads
+      # .npmrc / README / the package.json engines, and the workspace file
+      # shapes installs. A change to any of them must re-run the gates it
+      # feeds, or the invariant ships unchecked.
+      - '.npmrc'
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
+      - '.prettierrc.json'
+      - '.prettierignore'
+      - 'README.md'
+      - 'apps/web/package.json'
+      - 'packages/collector/tsconfig.json'
+
 
 permissions:
   contents: read
@@ -625,6 +653,32 @@ jobs:
         run: |
           if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "::error::tag $TAG is not a bare vMAJOR.MINOR.PATCH release version"
+            exit 1
+          fi
+          # Annotated only: a lightweight tag is a bare branch pointer, and the
+          # project's tag rule (AGENTS.md) is that release tags are created
+          # with `git tag -a`.
+          if [ "$(git cat-file -t "$TAG")" != "tag" ]; then
+            echo "::error::tag $TAG is not an annotated tag; create release tags with 'git tag -a'"
+            exit 1
+          fi
+          # The tag must agree with the version face its commit ships. The
+          # release commit moves clientVersion, the CHANGELOG section and the
+          # SKILL.md latest-release line together; a tag on a commit that
+          # missed the bump would publish binaries that disagree with every
+          # other surface, and no other automated gate runs on tag pushes.
+          version="${TAG#v}"
+          client_version=$(sed -n "s/^export const clientVersion = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" apps/web/app/lib/version.ts)
+          if [ "$client_version" != "$version" ]; then
+            echo "::error::tag $TAG does not match clientVersion '$client_version' in apps/web/app/lib/version.ts; cut the tag from the release commit"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$version]' section for this tag"
+            exit 1
+          fi
+          if ! grep -q "> v$version " skills/tokenboard/SKILL.md; then
+            echo "::error::skills/tokenboard/SKILL.md does not carry '> v$version' in its latest release line"
             exit 1
           fi
 
