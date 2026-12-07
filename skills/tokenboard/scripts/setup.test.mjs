@@ -351,6 +351,38 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
     assert.equal(badBaseUrl.status, 1)
     assert.match(badBaseUrl.stderr, /--release-base-url is not a valid URL/)
 
+    // A client value the installer would refuse must be refused here, before
+    // the pairing code is spent: a bare --client parses as `true`, and an
+    // invalid value used to slip through to the installer while installing
+    // the binary default in the meantime.
+    const bogusClient = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--client=bogus',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(bogusClient.status, 1)
+    assert.match(bogusClient.stderr, /Unsupported client type: bogus/)
+
+    const bareClient = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--client',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(bareClient.status, 1)
+    assert.match(bareClient.stderr, /Unsupported client type: true/)
+
     assert.equal(requests, 0)
     assert.equal(existsSync(join(directory, 'config.json')), false)
   } finally {

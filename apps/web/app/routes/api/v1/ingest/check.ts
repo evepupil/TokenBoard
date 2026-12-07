@@ -1,10 +1,10 @@
 import { createRoute } from 'honox/factory'
 import { verifyUploadToken } from '../../../../features/auth/middleware'
 import { toIngestErrorDetails } from '../../../../features/ingest/error-details'
-import { snapshotCheckRequestSchema } from '../../../../features/ingest/schema'
+import { maxIngestBodyBytes, snapshotCheckRequestSchema } from '../../../../features/ingest/schema'
 import { checkExistingSnapshots } from '../../../../features/ingest/service'
 import { ApiError } from '../../../../lib/errors'
-import { jsonError } from '../../../../lib/http'
+import { jsonError, readJsonBodyWithLimit } from '../../../../lib/http'
 import { clientIpRateLimitSubject, enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 
 export const POST = createRoute(async (c) => {
@@ -18,7 +18,7 @@ export const POST = createRoute(async (c) => {
       policy: writeRateLimitPolicies.ingestCheck,
       subject: { kind: 'upload-token', value: user.uploadTokenHash }
     })
-    const parsed = snapshotCheckRequestSchema.safeParse(await c.req.json())
+    const parsed = snapshotCheckRequestSchema.safeParse(await readJsonBodyWithLimit(c.req.raw, maxIngestBodyBytes))
     if (!parsed.success) {
       throw new ApiError('BAD_REQUEST', 'Invalid request', 400, undefined, toIngestErrorDetails(parsed.error))
     }

@@ -6,7 +6,6 @@ import {
   configDir,
   configPath,
   parseArgs,
-  readClientType,
   readConfig,
   readPackageManager,
   serverOriginFromEndpoint,
@@ -29,6 +28,7 @@ import {
   buildWarmHookCursorArgs,
   createPairingCodeFromDeviceLink,
   readSetupBaseUrl,
+  resolveSetupClientType,
   resolveSetupInstallOptions,
   shouldUseDeviceLink,
   shouldWarmHookCursorsBeforeInstall
@@ -81,10 +81,10 @@ const targetProfile = currentConfig?.servers?.[serverOrigin]
 try {
   assertReleaseInputs({
     flags,
-    clientType: readClientType({
+    clientType: resolveSetupClientType({
       flags,
       env: process.env,
-      config: targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
+      profile: targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
     }),
     env: process.env
   })
@@ -170,6 +170,10 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
     // The body carries the pairing code and the install claim; following a
     // redirect would hand them to whatever host the answer names.
     redirect: 'manual',
+    // Same bound as the other network paths (client-binary, model pricing): a
+    // half-open connection must not park interactive setup on undici's 300s
+    // default, and a timeout is a distinct, reportable failure.
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       pairingCode,
       deviceName,

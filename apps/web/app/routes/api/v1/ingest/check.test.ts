@@ -70,9 +70,12 @@ describe('snapshot check route', () => {
     const context = {
       env: { DB: {} },
       req: {
-        raw: new Request('https://tokenboard.example/api/v1/ingest/check', { method: 'POST' }),
-        header: vi.fn(() => 'Bearer token'),
-        json: vi.fn(async () => ({ keys: [{ source: 'codex', usageDate: 'SENTINEL-DATE', model: 'gpt-5' }] }))
+        raw: new Request('https://tokenboard.example/api/v1/ingest/check', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ keys: [{ source: 'codex', usageDate: 'SENTINEL-DATE', model: 'gpt-5' }] })
+        }),
+        header: vi.fn(() => 'Bearer token')
       },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }

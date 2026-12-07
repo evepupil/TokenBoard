@@ -17,6 +17,9 @@ const handler: ErrorHandler = (e, c) => {
       return c.json({ error: { code: e.code, message: e.message } }, e.status, e.headers)
     }
     for (const [name, value] of Object.entries(e.headers ?? {})) c.header(name, value)
+    // Error pages carry the same no-store the JSON branches set: an error is
+    // a momentary state, and a cached one keeps showing after the fix.
+    c.header('Cache-Control', 'no-store')
     c.status(e.status)
     return c.render(
       <main class="min-h-[70vh] bg-[var(--app-bg)] px-4 py-16 text-[var(--app-text)] sm:px-8">
@@ -37,6 +40,7 @@ const handler: ErrorHandler = (e, c) => {
     })
   }
   console.error(e.message)
+  c.header('Cache-Control', 'no-store')
   c.status(500)
   return c.render(
     <main class="min-h-[70vh] bg-[var(--app-bg)] px-4 py-16 text-[var(--app-text)] sm:px-8">

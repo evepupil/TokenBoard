@@ -3560,3 +3560,60 @@ test('the skill swap refuses to start when the record was stolen before the swap
   assert.equal(ran, false, 'the swap must not run on a lock the path no longer shows us holding')
   rmSync(root, { recursive: true, force: true })
 })
+
+test('the skill swap holds the launcher lock under the state directory, not the config directory', async () => {
+  // The launcher's recovery resolves its lock through STATE_DIR first, then
+  // CONFIG_DIR. When the two differ, an upgrade that locked the config
+  // directory would never block a launcher recovering the skill directory
+  // mid-swap; the lock must land where the launcher looks.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-wiring-'))
+  const stateDir = join(root, 'state')
+  const configDir = join(root, 'config')
+  const collectorDir = join(root, 'collector')
+  const skillDir = join(root, 'skill')
+  try {
+    for (const dir of [stateDir, configDir, skillDir]) mkdirSync(dir, { recursive: true })
+    mkdirSync(join(collectorDir, '.git'), { recursive: true })
+    mkdirSync(join(collectorDir, 'skills', 'tokenboard', 'scripts'), { recursive: true })
+    writeFileSync(join(collectorDir, 'skills', 'tokenboard', 'scripts', 'sync.mjs'), 'new skill tree')
+    writeFileSync(join(skillDir, 'sync.mjs'), 'old skill tree')
+
+    const lockSeen = { state: null, config: null }
+    await runUpgrade({
+      // Explicitly pin the skill directory: the default is this script's own
+      // install location, which a test must never swap.
+      flags: { 'skill-dir': skillDir },
+      env: { TOKENBOARD_STATE_DIR: stateDir, TOKENBOARD_CONFIG_DIR: configDir },
+      configDirectory: configDir,
+      readConfigFile: () => ({
+        collectorDir,
+        repoUrl: defaultRepoUrl,
+        // A pinned ref keeps the plan on fetch/checkout steps; the default
+        // branch path would probe origin/HEAD, which this stub does not model.
+        repoRef: 'main',
+        packageManager: 'pnpm'
+      }),
+      mergeConfigFile: () => ({}),
+      spawn: () => ({ status: 0, stdout: '' }),
+      rename: (from, to) => {
+        // Capture at the first hop of the skill swap, while the swap lock
+        // (whatever directory it lives in) is held.
+        if (from === skillDir || to === skillDir) {
+          if (lockSeen.state === null) lockSeen.state = existsSync(join(stateDir, 'skill-swap.lock'))
+          if (lockSeen.config === null) lockSeen.config = existsSync(join(configDir, 'skill-swap.lock'))
+        }
+        renameSync(from, to)
+      },
+      autoMigrate: () => null,
+      log: () => {},
+      warn: () => {}
+    })
+
+    assert.equal(lockSeen.state, true, 'the swap must hold the lock the launcher reads under the state dir')
+    assert.equal(lockSeen.config, false, 'no swap lock may appear in the config dir when it differs from the state dir')
+    // The swap itself must have landed.
+    assert.equal(readFileSync(join(skillDir, 'scripts', 'sync.mjs'), 'utf8'), 'new skill tree')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

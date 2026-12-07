@@ -269,6 +269,21 @@ func TestReadSkillArchiveRefusesTooManyEntries(t *testing.T) {
 // An automatic refresh must not swap a skill directory that belongs to a git
 // checkout: that checkout is the operator's rollback, and a wholesale replace
 // would leave it dirty with deleted/untracked files.
+func TestReadSkillArchiveRefusesExcessiveExpandedSize(t *testing.T) {
+	previous := maxSkillArchiveExpandedBytes
+	maxSkillArchiveExpandedBytes = 4
+	t.Cleanup(func() { maxSkillArchiveExpandedBytes = previous })
+	files := map[string][]byte{
+		"tokenboard/a": []byte("ab"),
+		"tokenboard/b": []byte("cd"),
+		"tokenboard/c": []byte("ef"),
+	}
+	asset := buildTarballWithFiles(t, files)
+	if _, err := readSkillArchive(bytes.NewReader(asset)); err == nil || !strings.Contains(err.Error(), "expands beyond") {
+		t.Fatalf("cumulative expansion must be refused, got %v", err)
+	}
+}
+
 func TestSyncSkillAfterBinaryUpdateRefusesAGitCheckout(t *testing.T) {
 	dir := t.TempDir()
 	checkout := filepath.Join(dir, "TokenBoard")
@@ -297,6 +312,38 @@ func TestSyncSkillAfterBinaryUpdateRefusesAGitCheckout(t *testing.T) {
 	installed, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
 	if err != nil || string(installed) != "old\n" {
 		t.Fatalf("skill tree changed despite the refusal: %q, %v", installed, err)
+	}
+}
+
+// TOKENBOARD_SKILL_DIR is read with the same TrimSpace the CLI applies: a
+// value pasted with stray whitespace must still resolve to the installed
+// tree, or the automatic refresh silently skips this machine forever.
+func TestSyncSkillAfterBinaryUpdateTrimsTheSkillDirOverride(t *testing.T) {
+	dir := t.TempDir()
+	checkout := filepath.Join(dir, "TokenBoard")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var warnings []string
+	syncSkillAfterBinaryUpdate(Input{
+		Env: func(key string) string {
+			if key == "TOKENBOARD_SKILL_DIR" {
+				return "  " + skillDir + "\n"
+			}
+			return ""
+		},
+	}, "9.9.9", "v9.9.9", func(line string) { warnings = append(warnings, line) })
+	// Reaching the checkout refusal proves the padded value was trimmed to the
+	// installed tree; an untrimmed path would miss SKILL.md and return early.
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "git checkout") {
+		t.Fatalf("warnings = %q, want the checkout refusal from the trimmed path", warnings)
 	}
 }
 
