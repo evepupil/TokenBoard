@@ -186,6 +186,171 @@ func TestSelfUpdateSkillCommandRefusesAScheduledAfterTheSubcommand(t *testing.T)
 	}
 }
 
+// skillsReleaseServerForCLI serves a release carrying only the skills asset.
+// The binary archive is deliberately absent: these tests exercise the repair
+// subcommand, which never downloads the binary.
+func skillsReleaseServerForCLI(t *testing.T, tag string) (*httptest.Server, []byte) {
+	t.Helper()
+	asset := buildSkillsTarball(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/evepupil/TokenBoard/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/evepupil/TokenBoard/releases/tag/"+tag, http.StatusFound)
+	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/tag/"+tag, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("tag page"))
+	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/download/"+tag+"/tokenboard_skills.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(asset)
+	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/download/"+tag+"/checksums.txt", func(w http.ResponseWriter, r *http.Request) {
+		sum := sha256.Sum256(asset)
+		_, _ = fmt.Fprintf(w, "%x  tokenboard_skills.tar.gz\n", sum)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server, asset
+}
+
+// --force is the documented override for a checkout-resident tree, so it has
+// to actually reach the install path — the refusal test alone would stay green
+// if --force were parsed and then dropped. --force=true is accepted too: the
+// bare-flag spellings are what scripts write.
+func TestSelfUpdateSkillForceReplacesACheckoutTree(t *testing.T) {
+	for _, flag := range []string{"--force", "--force=true"} {
+		dir := t.TempDir()
+		checkout := filepath.Join(dir, "TokenBoard")
+		skillDir := filepath.Join(checkout, "skills", "tokenboard")
+		if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		server, _ := skillsReleaseServerForCLI(t, "v9.9.9")
+		var stdout, stderr bytes.Buffer
+		code := RunWithEnv(context.Background(), []string{"self-update", "skill", flag}, func(key string) string {
+			switch key {
+			case "TOKENBOARD_CONFIG_DIR":
+				return dir
+			case "TOKENBOARD_RELEASE_BASE_URL":
+				return server.URL
+			}
+			return ""
+		}, &stdout, &stderr)
+		if code != ExitOK {
+			t.Fatalf("%s: exit = %d, stderr: %s", flag, code, stderr.String())
+		}
+		installed, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+		if err != nil || string(installed) != "# TokenBoard\n" {
+			t.Fatalf("%s: the forced repair did not replace the tree: %q, %v", flag, installed, err)
+		}
+	}
+}
+
+func TestSelfUpdateSkillRejectsAnInvalidForceValue(t *testing.T) {
+	code, _, stderr := run(t, nil, "self-update", "skill", "--force=maybe")
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want usage error; stderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "Invalid --force value") {
+		t.Fatalf("stderr = %q, want the invalid value named", stderr)
+	}
+}
+
+// `self-update --force skill` used to dispatch as a plain binary update and
+// swallow the subcommand word; the operator thought they had forced a skill
+// repair while the binary itself was being swapped.
+func TestSelfUpdateRejectsAPositionalSkillArgument(t *testing.T) {
+	code, _, stderr := run(t, nil, "self-update", "--force", "skill")
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want usage error; stderr: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "self-update skill --force") {
+		t.Fatalf("stderr = %q, want the working spelling named", stderr)
+	}
+}
+
+// Two skill writers at once can prune each other's only backup; the repair
+// takes the same self-update.lock the automatic path holds, and a contender
+// yields without touching the network.
+func TestSelfUpdateSkillYieldsToAnotherUpdateHoldingItsLock(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "TokenBoard", "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := state.Acquire(filepath.Join(dir, "self-update.lock"), time.Second)
+	if err != nil || lock == nil {
+		t.Fatalf("could not take the lock for the test: %v", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := RunWithEnv(context.Background(), []string{"self-update", "skill"}, func(key string) string {
+		switch key {
+		case "TOKENBOARD_CONFIG_DIR":
+			return dir
+		case "TOKENBOARD_RELEASE_BASE_URL":
+			return server.URL
+		}
+		return ""
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want %d; stderr: %s", code, ExitOK, stderr.String())
+	}
+	if requests != 0 {
+		t.Errorf("the yielding repair made %d release requests, want none", requests)
+	}
+	if !strings.Contains(stderr.String(), "already in progress") {
+		t.Errorf("stderr = %q, want a note that another update holds the lock", stderr.String())
+	}
+}
+
+// A repair resolves the feed's latest release; when that is ahead of the
+// running binary the tree now carries scripts the binary was not built
+// against. The warning names the skew and the pin that avoids it.
+func TestSelfUpdateSkillWarnsWhenTheRepairIsAheadOfTheBinary(t *testing.T) {
+	previous := Version
+	Version = "1.2.3"
+	defer func() { Version = previous }()
+
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "TokenBoard", "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server, _ := skillsReleaseServerForCLI(t, "v9.9.9")
+	var stdout, stderr bytes.Buffer
+	code := RunWithEnv(context.Background(), []string{"self-update", "skill"}, func(key string) string {
+		switch key {
+		case "TOKENBOARD_CONFIG_DIR":
+			return dir
+		case "TOKENBOARD_RELEASE_BASE_URL":
+			return server.URL
+		}
+		return ""
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "runs 1.2.3") {
+		t.Fatalf("stderr = %q, want the version skew named", stderr.String())
+	}
+}
+
 func TestVersionExitsOK(t *testing.T) {
 	code, stdout, _ := run(t, nil, "version")
 	if code != ExitOK || !strings.Contains(stdout, "tokenboard") {

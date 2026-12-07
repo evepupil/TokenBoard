@@ -167,6 +167,10 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 	if err := skillSwap(staged, skillDir, backup); err != nil {
 		return Result{}, err
 	}
+	// Persist the directory entry swap before anything treats the new tree as
+	// installed: a power loss right after the renames would otherwise be free
+	// to leave the old name pointing at nothing.
+	syncDir(filepath.Dir(skillDir))
 	pruneSkillBackups(skillDir, backup)
 	finished = true
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
@@ -239,29 +243,33 @@ func skillBackupDir(skillDir string, now func() time.Time) string {
 }
 
 func skillSwap(staged, current, backup string) error {
-	// A directory rename on Windows can hit the same transient busy-handle
-	// window as a file rename (Defender, OneDrive, a backup tool). The retry
-	// helper is the one the binary swap and the TS state writes use.
-	//
-	// This swap does NOT take the skill's skill-swap.lock (the launcher's
-	// recovery and the TS upgrade use it). The two writers each carry their
-	// own rollback, so an unlucky overlap loses the newer tree to a rerun,
-	// never the only copy; serialising against that lock is a known gap.
-	//
+	return skillSwapWith(staged, current, backup, renameatomic.Rename)
+}
+
+// skillSwapWith carries the swap over an injectable rename so the failure
+// paths stay testable; the production caller passes the same retrying rename
+// the binary swap uses (a directory rename on Windows can hit the transient
+// busy-handle window Defender, OneDrive and backup tools create).
+//
+// This swap does NOT take the skill's skill-swap.lock (the launcher's recovery
+// and the TS upgrade use it). The two writers each carry their own rollback, so
+// an unlucky overlap loses the newer tree to a rerun, never the only copy;
+// serialising against that lock is a known gap.
+func skillSwapWith(staged, current, backup string, rename func(from, to string) error) error {
 	// A first install has nothing to move aside: the skill directory may not
 	// exist yet, and asking rename for a missing source would fail the whole
 	// install.
 	haveCurrent := pathExists(current)
 	if haveCurrent {
-		if err := renameatomic.Rename(current, backup); err != nil {
+		if err := rename(current, backup); err != nil {
 			return fmt.Errorf("cannot move the installed skill aside: %w", err)
 		}
 	}
-	if err := renameatomic.Rename(staged, current); err != nil {
+	if err := rename(staged, current); err != nil {
 		// Restore the live tree first: a failed promotion must not leave the
 		// machine with no skill at all.
 		if haveCurrent {
-			if restoreErr := renameatomic.Rename(backup, current); restoreErr != nil {
+			if restoreErr := rename(backup, current); restoreErr != nil {
 				return fmt.Errorf("cannot install the new skill (%v) or restore the old one (%w)", err, restoreErr)
 			}
 		}
@@ -283,19 +291,27 @@ func pathExists(path string) bool {
 // beside the install (and inside the checkout directory on legacy installs).
 func pruneSkillBackups(skillDir, keep string) {
 	parent := filepath.Dir(skillDir)
-	prefix := filepath.Base(skillDir) + ".tokenboard-skill-backup-"
+	base := filepath.Base(skillDir) + "."
+	backupPrefix := base + "tokenboard-skill-backup-"
+	// A staging tree is debris once its swap finished (it was renamed into
+	// place) or failed (the live tree is untouched); a killed process can
+	// leave one behind, and a page of scripts per release accumulates forever.
+	stagingPrefix := base + "tokenboard-skill-new-"
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), prefix) {
-			continue
+		name := entry.Name()
+		switch {
+		case strings.HasPrefix(name, backupPrefix):
+			path := filepath.Join(parent, name)
+			if samePath(path, keep) {
+				continue
+			}
+			_ = os.RemoveAll(path)
+		case strings.HasPrefix(name, stagingPrefix):
+			_ = os.RemoveAll(filepath.Join(parent, name))
 		}
-		path := filepath.Join(parent, entry.Name())
-		if samePath(path, keep) {
-			continue
-		}
-		_ = os.RemoveAll(path)
 	}
 }

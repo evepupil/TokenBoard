@@ -172,6 +172,32 @@ test('a missing skill directory is recovered from the newest backup', (t) => {
   assert.equal(spawns.length, 1)
 })
 
+// The Go client's skill sync writes the same interrupted-swap shape under its
+// own name (`<skillDir>.tokenboard-skill-backup-<stamp>-<pid>`). The launcher
+// is the only component that repairs a missing skill directory, so it has to
+// treat that backup like its own — missing this name leaves a machine whose
+// Go swap died between the two renames exiting 75 on every tick, forever.
+test('a backup written by the Go skill sync is recovered too', (t) => {
+  const { configDir, skillDir } = newSetup(t)
+  const goBackup = `${skillDir}.tokenboard-skill-backup-20261207T031500Z-4242`
+  mkdirSync(join(goBackup, 'scripts'), { recursive: true })
+  writeFileSync(join(goBackup, 'scripts', 'sync.mjs'), '// go backup\n')
+  const { runtime, spawns, renames } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_SKILL_DIR: skillDir },
+    runtime
+  })
+  assert.equal(code, 0, 'the Go backup should be promoted into place')
+  assert.ok(existsSync(join(skillDir, 'scripts', 'sync.mjs')))
+  const promoted = renames.map(([from, to]) => `${basename(from)}->${basename(to)}`)
+  assert.ok(
+    promoted.some((e) => e.startsWith('tokenboard.tokenboard-skill-backup-') && e.endsWith('->tokenboard')),
+    `expected the Go backup promoted, got ${JSON.stringify(promoted)}`
+  )
+  assert.equal(spawns.length, 1)
+})
+
 test('a leftover staging without the completion marker is never promoted', (t) => {
   const { configDir, skillDir } = newSetup(t)
   // skillDir absent (the failed swap), staging left behind half-copied.

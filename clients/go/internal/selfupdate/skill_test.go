@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -213,11 +216,35 @@ func TestSelfUpdateSkillRefusesAManagedTarget(t *testing.T) {
 }
 
 func TestReadSkillArchiveRejectsTraversal(t *testing.T) {
-	asset := buildTarballWithFiles(t, map[string][]byte{
-		"tokenboard/../outside/SKILL.md": []byte("bad\n"),
-	})
-	if _, err := readSkillArchive(bytes.NewReader(asset)); err == nil {
-		t.Fatal("a tarball entry escaping the skill root must be refused")
+	cases := []string{
+		// Escapes the single root directory.
+		"outside/SKILL.md",
+		// `..` inside the root.
+		"tokenboard/../outside/SKILL.md",
+		// Absolute-looking remainder after the root prefix is trimmed.
+		"tokenboard//etc/passwd",
+		// The root itself as a traversal segment.
+		"tokenboard/..",
+	}
+	for _, name := range cases {
+		asset := buildTarballWithFiles(t, map[string][]byte{name: []byte("bad\n")})
+		if _, err := readSkillArchive(bytes.NewReader(asset)); err == nil {
+			t.Fatalf("entry %q must be refused", name)
+		}
+	}
+}
+
+func TestReadSkillArchiveRefusesTooManyEntries(t *testing.T) {
+	previous := maxTarballEntries
+	maxTarballEntries = 4
+	t.Cleanup(func() { maxTarballEntries = previous })
+	files := map[string][]byte{}
+	for index := 0; index < maxTarballEntries+1; index += 1 {
+		files["tokenboard/f"+string(rune('a'+index))] = []byte("x")
+	}
+	asset := buildTarballWithFiles(t, files)
+	if _, err := readSkillArchive(bytes.NewReader(asset)); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("oversized entry count must be refused, got %v", err)
 	}
 }
 
@@ -245,7 +272,7 @@ func TestSyncSkillAfterBinaryUpdateRefusesAGitCheckout(t *testing.T) {
 			}
 			return ""
 		},
-	}, "9.9.9", func(line string) { warnings = append(warnings, line) })
+	}, "9.9.9", "v9.9.9", func(line string) { warnings = append(warnings, line) })
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "git checkout") {
 		t.Fatalf("warnings = %q, want the checkout refusal", warnings)
 	}
@@ -440,5 +467,258 @@ func TestSkillBackupDirProbesForAFreeName(t *testing.T) {
 	}
 	if !strings.HasSuffix(second, "-2") {
 		t.Fatalf("second backup name = %q, want a -2 suffix", second)
+	}
+}
+
+// The swap carries a restore path for a failed promotion; the seam makes it
+// reachable in a test. Without the restore, a transient rename failure would
+// leave the machine with no skill tree at all.
+func TestSkillSwapRestoresTheOldTreeWhenPromotionFails(t *testing.T) {
+	root := t.TempDir()
+	staged := filepath.Join(root, "new")
+	current := filepath.Join(root, "skill")
+	backup := filepath.Join(root, "skill.backup")
+	for _, dir := range []string{staged, current} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(current, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rename := func(from, to string) error {
+		if from == staged {
+			return errors.New("EPERM: operation not permitted")
+		}
+		return os.Rename(from, to)
+	}
+	err := skillSwapWith(staged, current, backup, rename)
+	if err == nil || !strings.Contains(err.Error(), "cannot install the new skill") {
+		t.Fatalf("err = %v, want the promotion failure", err)
+	}
+	restored, readErr := os.ReadFile(filepath.Join(current, "SKILL.md"))
+	if readErr != nil || string(restored) != "old\n" {
+		t.Fatalf("the old tree was not restored: %q, %v", restored, readErr)
+	}
+	if _, statErr := os.Lstat(backup); !os.IsNotExist(statErr) {
+		t.Fatalf("the backup should have been renamed back, not copied")
+	}
+}
+
+func TestSkillSwapReportsBothFailures(t *testing.T) {
+	root := t.TempDir()
+	staged := filepath.Join(root, "new")
+	current := filepath.Join(root, "skill")
+	backup := filepath.Join(root, "skill.backup")
+	for _, dir := range []string{staged, current} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename := func(from, to string) error {
+		if from == staged || from == backup {
+			return errors.New("EPERM")
+		}
+		return os.Rename(from, to)
+	}
+	err := skillSwapWith(staged, current, backup, rename)
+	if err == nil || !strings.Contains(err.Error(), "restore the old one") {
+		t.Fatalf("err = %v, want both failures named", err)
+	}
+}
+
+// Staging trees from a killed process are debris: the swap either renamed them
+// into place or never started. Left alone they accumulate one page of scripts
+// per interrupted attempt.
+func TestPruneSkillBackupsRemovesStaleStagings(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleStaging := skillDir + ".tokenboard-skill-new-999"
+	keepBackup := skillDir + ".tokenboard-skill-backup-20260101T000000Z-1"
+	oldBackup := skillDir + ".tokenboard-skill-backup-20250101T000000Z-2"
+	for _, path := range []string{staleStaging, keepBackup, oldBackup} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneSkillBackups(skillDir, keepBackup)
+	if _, err := os.Lstat(staleStaging); !os.IsNotExist(err) {
+		t.Errorf("stale staging was not removed")
+	}
+	if _, err := os.Lstat(oldBackup); !os.IsNotExist(err) {
+		t.Errorf("older backup was not removed")
+	}
+	if _, err := os.Lstat(keepBackup); err != nil {
+		t.Errorf("the just-made backup must survive: %v", err)
+	}
+}
+
+// A sync outside the standard layout must never pull some other repository the
+// skill directory merely sits inside (a dotfiles $HOME is the realistic case).
+func TestPullTokenBoardCheckoutRefusesAForeignRepository(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "dotfiles")
+	gitInit(t, repo)
+	gitCommitFile(t, repo, "README.md", "home\n")
+	skillDir := filepath.Join(repo, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	input := Input{Env: configDirEnv(configDir)}
+	err := pullTokenBoardCheckout(input, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "not the TokenBoard checkout") {
+		t.Fatalf("err = %v, want the foreign-repository refusal", err)
+	}
+}
+
+// The bootstrap channel: a skill tree inside the standard checkout is
+// fast-forwarded so the scripts follow the repository after the binary moved.
+func TestPullTokenBoardCheckoutFastForwardsTheStandardCheckout(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	gitCommitFile(t, origin, "two.txt", "two\n")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkout, "two.txt")); err != nil {
+		t.Fatalf("the checkout was not fast-forwarded: %v", err)
+	}
+}
+
+func TestInsideGitWorktreeResolvesSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs privileges on Windows")
+	}
+	root := t.TempDir()
+	checkout := filepath.Join(root, "checkout")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(root, "elsewhere")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "skill-link")
+	if err := os.Symlink(filepath.Join(checkout, "skills", "tokenboard"), link); err != nil {
+		if os.IsPermission(err) {
+			t.Skipf("symlink not permitted: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(checkout, "skills", "tokenboard"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !insideGitWorktree(link) {
+		t.Fatal("a symlink into a checkout must be detected as inside it")
+	}
+}
+
+func configDirEnv(configDir string) func(string) string {
+	return func(key string) string {
+		if key == "TOKENBOARD_CONFIG_DIR" {
+			return configDir
+		}
+		return ""
+	}
+}
+
+func requireGit(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+}
+
+func gitRun(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func gitInit(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// -b is not trusted on ancient git; the default branch name is irrelevant
+	// to the test.
+	gitRun(t, dir, "init", "--quiet")
+}
+
+func gitCommitFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dir, "add", "--", name)
+	gitRun(t, dir, "commit", "--quiet", "-m", "commit "+name)
+}
+
+// The automatic path's whole purpose: the release carries both the binary and
+// the skill tree, and a Run that swaps the binary must also refresh the
+// scripts. A regression that drops the call leaves new binaries running old
+// scripts with nothing visible.
+func TestRunRefreshesTheSkillTreeFromTheSameRelease(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("0.0.1")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	configDir := t.TempDir()
+	skillDir := filepath.Join(configDir, "TokenBoard", "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	asset := skillsFixture(t)
+	binaryTarball := buildTarball(t, "tokenboard", stubBinary("1.2.3"))
+	server := skillsReleaseServerWithBinary(t, "v1.2.3", asset, "", binaryTarball)
+
+	result, err := runAgainstWithConfigDir(t, server, target, "", configDir)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !result.Updated || result.Version != "1.2.3" {
+		t.Fatalf("result = %+v, want an update to 1.2.3", result)
+	}
+	installed, readErr := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if readErr != nil || string(installed) != "# TokenBoard skill\n" {
+		t.Fatalf("skill tree not refreshed by the binary update: %q, %v", installed, readErr)
 	}
 }
