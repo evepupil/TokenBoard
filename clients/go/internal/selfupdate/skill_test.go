@@ -300,6 +300,38 @@ func TestSyncSkillAfterBinaryUpdateRefusesAGitCheckout(t *testing.T) {
 	}
 }
 
+// TOKENBOARD_SKILL_DIR is read with the same TrimSpace the CLI applies: a
+// value pasted with stray whitespace must still resolve to the installed
+// tree, or the automatic refresh silently skips this machine forever.
+func TestSyncSkillAfterBinaryUpdateTrimsTheSkillDirOverride(t *testing.T) {
+	dir := t.TempDir()
+	checkout := filepath.Join(dir, "TokenBoard")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var warnings []string
+	syncSkillAfterBinaryUpdate(Input{
+		Env: func(key string) string {
+			if key == "TOKENBOARD_SKILL_DIR" {
+				return "  " + skillDir + "\n"
+			}
+			return ""
+		},
+	}, "9.9.9", "v9.9.9", func(line string) { warnings = append(warnings, line) })
+	// Reaching the checkout refusal proves the padded value was trimmed to the
+	// installed tree; an untrimmed path would miss SKILL.md and return early.
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "git checkout") {
+		t.Fatalf("warnings = %q, want the checkout refusal from the trimmed path", warnings)
+	}
+}
+
 func TestInsideGitWorktree(t *testing.T) {
 	root := t.TempDir()
 	nested := filepath.Join(root, "a", "b")

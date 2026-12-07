@@ -299,8 +299,8 @@ func Run(input Input) (Result, error) {
 // <configDir>/TokenBoard/skills/tokenboard. A binary-only install has no
 // checkout, so this is the only path that keeps its scripts current.
 func syncSkillAfterBinaryUpdate(input Input, version, tag string, stderr func(string)) {
-	skillDir := envValue(input.Env, "TOKENBOARD_SKILL_DIR")
-	if strings.TrimSpace(skillDir) == "" {
+	skillDir := strings.TrimSpace(envValue(input.Env, "TOKENBOARD_SKILL_DIR"))
+	if skillDir == "" {
 		skillDir = filepath.Join(bundledConfigDir(input.Env), "TokenBoard", "skills", "tokenboard")
 	}
 	if !fileExists(filepath.Join(skillDir, "SKILL.md")) {
