@@ -1508,6 +1508,7 @@ test('separates terminal sync errors from expected diagnostic noise', () => {
           status: 1,
           error: undefined,
           stderr: [
+            'TokenBoard: warning: this machine runs Node.js 22.18.0, outside the supported range ^22.23.4 || ^24.22.1 || >=26.12.1. Older releases carry known TLS and decompression vulnerabilities, and sqlite/zstd-backed sources may fail to collect. Upgrade Node when you can (nvm install --lts, or the installer from nodejs.org); continuing anyway.',
             'TokenBoard model pricing unavailable for Codex model gpt-6-luna; preserving collected result',
             'Skipped 310 oversized codex session JSONL rows without usage or subagent metadata (largest 8724765 bytes)',
             'ccusage exited with code 2: cannot read config'
@@ -1519,6 +1520,7 @@ test('separates terminal sync errors from expected diagnostic noise', () => {
         error.message,
         'TokenBoard hook sync failed with exit code 1: ccusage exited with code 2: cannot read config'
       )
+      assert.match(error.diagnostics, /outside the supported range/)
       assert.match(error.diagnostics, /model gpt-6-luna/)
       assert.match(error.diagnostics, /Skipped 310 oversized/)
       assert.doesNotMatch(error.diagnostics, /ccusage exited/)

@@ -1906,7 +1906,7 @@ test('a startup failure writes its reason to the scheduled error log', async () 
   const logDir = join(root, 'logs')
   try {
     const written = recordScheduledFailure(
-      'TokenBoard requires Node.js ^24.22.1',
+      'TokenBoard sync failed: startup failure sample',
       { TOKENBOARD_SCHEDULED_SYNC: '1', TOKENBOARD_LOG_DIR: logDir },
       { now: new Date('2026-11-16T02:00:00.000Z') }
     )
@@ -1914,7 +1914,7 @@ test('a startup failure writes its reason to the scheduled error log', async () 
     assert.equal(written, true)
     assert.equal(
       readFileSync(join(logDir, 'daily-sync.err.log'), 'utf8'),
-      '2026-11-16T02:00:00.000Z TokenBoard requires Node.js ^24.22.1\n'
+      '2026-11-16T02:00:00.000Z TokenBoard sync failed: startup failure sample\n'
     )
   } finally {
     await rm(root, { recursive: true, force: true })
@@ -1939,14 +1939,15 @@ test('a startup failure in an unscheduled run does not create scheduled logs', a
 
 // The helper tests above cannot prove the guard calls it: `isMain()` only runs in a real process,
 // and the floor check reads the real `process.versions.node`. Pin the wiring in the entry block so
-// removing the call cannot quietly restore the zero-diagnosis failure.
-test('the Node version guard calls the scheduled-failure recorder', () => {
+// removing the call cannot quietly restore running without the security warning, and so a
+// scheduled run keeps mirroring that warning into the error log (Windows discards stderr).
+test('the Node version guard warns and mirrors the warning into the scheduled log', () => {
   const source = readFileSync(fileURLToPath(new URL('./sync.mjs', import.meta.url)), 'utf8')
   const guard = source.slice(source.indexOf('if (isMain())'), source.indexOf('runCli()'))
 
-  assert.match(guard, /assertSupportedNodeVersion\(process\.versions\.node\)/)
-  assert.match(guard, /recordScheduledFailure\(message, process\.env\)/)
-  assert.match(guard, /process\.exit\(1\)/)
+  assert.match(guard, /warnUnsupportedNodeVersion\(process\.versions\.node\)/)
+  assert.match(guard, /recordScheduledFailure\(unsupportedNodeVersionWarning\(process\.versions\.node\)/)
+  assert.match(guard, /hasHelpFlag/)
 })
 
 // A hook sync can reach recovery without sync.lock, while a self-update

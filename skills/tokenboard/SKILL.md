@@ -316,6 +316,6 @@ Scheduled runs write logs to `~/.tokenboard/logs/daily-sync.out.log` and `~/.tok
 
 ## Troubleshooting
 
-- If Node is missing or older than 22.23.4 (22.x) / 24.22.1 (24.x) / 26.12.1 (26.x), ask the user to upgrade Node.js — the setup, sync, and collector install scripts refuse to run on older releases because they carry known TLS and decompression vulnerabilities.
+- If Node is older than 22.23.4 (22.x) / 24.22.1 (24.x) / 26.12.1 (26.x), the scripts print a warning and keep running — do not treat it as a failure. Recommend upgrading Node.js, because older releases carry known TLS and decompression vulnerabilities and sqlite/zstd-backed sources may fail to collect. If Node is missing entirely, ask the user to install Node.js.
 - If the collector cannot reach the configured TokenBoard base URL, ask the user to configure proxy environment variables or verify the TokenBoard custom domain.
 - If pairing fails, ask the user to generate a new pairing code from TokenBoard.

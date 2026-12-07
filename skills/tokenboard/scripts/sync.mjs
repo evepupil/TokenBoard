@@ -40,7 +40,7 @@ import { readSince } from './sync-options.mjs'
 import { closeScheduledLogRuntime, createScheduledLogRuntime } from './logs.mjs'
 import { runUpgrade } from './upgrade.mjs'
 import { errorMessage } from './error-message.mjs'
-import { assertSupportedNodeVersion } from './node-version.mjs'
+import { unsupportedNodeVersionWarning, warnUnsupportedNodeVersion } from './node-version.mjs'
 import { acquireLock, lockHasToken, releaseLock, waitForLock } from './coordinator-lock.mjs'
 import { runScheduledRetry, transientSyncExitCode } from './scheduled-retry.mjs'
 import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
@@ -78,17 +78,21 @@ export function readHookSyncTimeoutMs(env = process.env) {
 }
 
 if (isMain()) {
-  // Checked before `runCli` reads the config: a scheduled or hook run on an
-  // unsupported Node must fail loudly instead of half-executing a sync. `--help`
-  // stays a pure read on any runtime, which is what the CLI contract tests assert.
+  // A scheduled or hook run on an unsupported Node warns but keeps going: the
+  // warning names the version and the security rationale, and refusing here
+  // would leave installs pinned to an older Node with no working path at all.
+  // `--help` stays a pure read on any runtime, which is what the CLI contract
+  // tests assert.
   if (!hasHelpFlag(process.argv.slice(2))) {
-    try {
-      assertSupportedNodeVersion(process.versions.node)
-    } catch (error) {
-      const message = redactUrlCredentials(errorMessage(error))
-      console.error(message)
-      recordScheduledFailure(message, process.env)
-      process.exit(1)
+    if (warnUnsupportedNodeVersion(process.versions.node)) {
+      // Windows Task Scheduler discards the task's stderr, and the old refusal was only
+      // visible because it mirrored itself into daily-sync.err.log; keep the warning
+      // equally visible. macOS is excluded because launchd already redirects the job's
+      // stderr into that same file (a mirror would duplicate the line); Linux keeps
+      // stderr in the journal. Outside scheduled runs this is a no-op either way.
+      if (process.platform !== 'darwin') {
+        recordScheduledFailure(unsupportedNodeVersionWarning(process.versions.node).trimEnd(), process.env)
+      }
     }
   }
   // A scheduled tick that still uses the legacy entry migrates the schedule onto
@@ -176,12 +180,12 @@ async function runCli() {
 
 // recordScheduledFailure mirrors a startup failure into the scheduled sync's error log.
 //
-// The Node-floor guard (and anything else that gives up before `runCli` opens the log runtime)
-// exits while the runner's own capture is the only place the message lands. On Windows that
-// capture is discarded — the task recorded `LastTaskResult: 1` for every run from 2026-10-30 to
-// 2026-11-16 with no output at all — and launchd drops stdout/stderr unless a path is set. Writing
-// the message into `daily-sync.err.log` puts it where an operator already looks. Failures to log
-// are swallowed: the exit code is the contract, and logging must not mask the reason.
+// Anything that gives up before `runCli` opens the log runtime exits while the runner's own
+// capture is the only place the message lands. On Windows that capture is discarded — the task
+// recorded `LastTaskResult: 1` for every run from 2026-10-30 to 2026-11-16 with no output at
+// all — and launchd drops stdout/stderr unless a path is set. Writing the message into
+// `daily-sync.err.log` puts it where an operator already looks. Failures to log are swallowed:
+// the exit code is the contract, and logging must not mask the reason.
 export function recordScheduledFailure(message, env = process.env, { now = new Date() } = {}) {
   try {
     const runtime = createScheduledLogRuntime({
