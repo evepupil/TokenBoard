@@ -84,6 +84,33 @@ test('setup carries the binary client choice from flag, env or profile', () => {
   assert.equal(back.clientType, 'git')
 })
 
+test('a bare setup re-run keeps a staged checkout perSource install on the checkout', () => {
+  // setup forwards its resolved client to install-collector explicitly, so the
+  // installer's staging guard never sees this decision: a uniform checkout map
+  // must keep the default on git here, or the documented "run setup.mjs again"
+  // recovery would flip the install to the binary and break its all runs.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { perSource: { pi: 'ts' } } }).clientType,
+    'git'
+  )
+  // A uniform go map agrees with the binary default; a mixed map has no
+  // consensus and the default stands (it cannot run `all` either way).
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { perSource: { pi: 'go' } } }).clientType,
+    'binary'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { perSource: { pi: 'go', codex: 'ts' } } }).clientType,
+    'binary'
+  )
+  // Explicit choices still outrank the map.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { client: 'binary' }, env: {}, profile: { perSource: { pi: 'ts' } } })
+      .clientType,
+    'binary'
+  )
+})
+
 test('setup rejects malformed or empty Codex symlink root configuration', () => {
   assert.throws(
     () =>

@@ -140,6 +140,20 @@ export function readPerSource(config = {}) {
   return resolved
 }
 
+// perSourceConsensusClient returns the client a uniform perSource map implies,
+// or null when the map is empty or mixed. Callers use it before defaulting:
+// an install staged on one client must not be silently flipped by a re-run
+// that records the machine-wide default, because an `all` run requires the
+// map to agree with clientType (a mismatch fails every collection). A mixed
+// map cannot run `all` under either client by design, so it gives no signal
+// and the caller's default stands.
+export function perSourceConsensusClient(config = {}) {
+  const perSource = readPerSource(config)
+  const clients = new Set(Object.values(perSource))
+  if (clients.size !== 1) return null
+  return clients.values().next().value
+}
+
 // resolveClientForSource picks the client for one invocation. A named source
 // uses its perSource entry when it has one; 'all' is the case that cannot be
 // split, so it requires every mapped source to agree with the machine-wide

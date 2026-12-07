@@ -966,6 +966,7 @@ test('a binary client with a retained checkout also updates that checkout', () =
     },
     checkoutPresent: () => true,
     selfUpdate: () => order.push('self-update'),
+    env: { TOKENBOARD_SKILL_DIR: '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
     upgrade: (options) => {
       order.push('checkout')
       upgrades.push(options)
@@ -1004,6 +1005,31 @@ test('a binary client without a checkout never touches the checkout upgrade path
   assert.deepEqual(upgrades, [])
 })
 
+test('a binary client whose skill tree lives outside the checkout leaves the checkout upgrade alone', () => {
+  // The checkout upgrade copies the checkout's default-branch tree over a
+  // custom skill directory, which is right for a git client (the checkout is
+  // the script channel) but would overwrite the release-pinned tree the
+  // binary's own channel just installed. With a skill directory outside the
+  // checkout the binary path must only self-update.
+  const order = []
+  runPreCollectUpgrade({
+    flags: { scheduled: true },
+    invocation: {
+      clientType: 'binary',
+      command: '/home/user/.tokenboard/bin/tokenboard',
+      repoDir: '/home/user/.tokenboard/TokenBoard'
+    },
+    env: { TOKENBOARD_SKILL_DIR: '/home/user/agent-skills/tokenboard' },
+    checkoutPresent: () => true,
+    selfUpdate: () => order.push('self-update'),
+    upgrade: () => order.push('checkout'),
+    log: () => {},
+    warn: () => {}
+  })
+
+  assert.deepEqual(order, ['self-update'])
+})
+
 test('an offline self-update does not stop the checkout from refreshing the scripts', () => {
   const upgrades = []
   const warnings = []
@@ -1018,6 +1044,7 @@ test('an offline self-update does not stop the checkout from refreshing the scri
     selfUpdate: () => {
       throw new Error('offline')
     },
+    env: { TOKENBOARD_SKILL_DIR: '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
     upgrade: (options) => upgrades.push(options),
     log: () => {},
     warn: (message) => warnings.push(message)
@@ -1040,6 +1067,7 @@ test('a failed checkout upgrade warns instead of failing the binary sync', () =>
       },
       checkoutPresent: () => true,
       selfUpdate: () => {},
+      env: { TOKENBOARD_SKILL_DIR: '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
       upgrade: () => {
         throw new Error('dirty worktree')
       },

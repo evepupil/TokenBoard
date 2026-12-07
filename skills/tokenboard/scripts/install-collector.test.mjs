@@ -23,15 +23,27 @@ function runCollector(args, configDir = '/nonexistent-tokenboard-collector-test'
   return { status: result.status, stderr: result.stderr, stdout: result.stdout }
 }
 
-// The official upgrade path re-runs setup, which re-runs install-collector with
-// no --client. A staged perSource install must not be flipped to the GA binary
-// default by that bare re-run: its all-source runs would start failing the
-// mapping-consistency check, and no automatic migration repairs it.
-test('a bare re-run keeps a staged perSource install on the checkout', () => {
+// A staged perSource install must not be flipped to the GA binary default by
+// a bare re-run: its all-source runs would start failing the
+// mapping-consistency check, and no automatic migration repairs it. The guard
+// follows the map's consensus — a uniform go map keeps the binary default,
+// since forcing git would break its all runs the other way around.
+test('a bare re-run keeps a staged checkout perSource install on the checkout', () => {
   const saved = { perSource: { pi: 'ts' } }
   assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved }), 'git')
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { perSource: { pi: 'ts', codex: 'git' } } }),
+    'git'
+  )
   assert.equal(resolveInstallClientType({ flags: { client: 'binary' }, env: {}, saved }), 'binary')
   assert.equal(resolveInstallClientType({ flags: {}, env: { TOKENBOARD_CLIENT: 'binary' }, saved }), 'binary')
+  // A uniform go map agrees with the binary default; a mixed map cannot run
+  // `all` under either client, so it gives no signal and the default stands.
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { perSource: { pi: 'go' } } }), 'binary')
+  assert.equal(
+    resolveInstallClientType({ flags: {}, env: {}, saved: { perSource: { pi: 'go', codex: 'ts' } } }),
+    'binary'
+  )
   // A recorded machine-wide client outranks the staging heuristic; the GA
   // default for everything else stays binary.
   assert.equal(

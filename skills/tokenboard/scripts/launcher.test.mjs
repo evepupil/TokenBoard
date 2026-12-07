@@ -237,6 +237,33 @@ test('a Go skill staging is never promoted, even with a completion marker presen
   assert.deepEqual(dirRenames(renames), [])
 })
 
+test('a skill tree that reappears while the launcher waits is left to its writer', (t) => {
+  // A Go swap leaves the directory missing between its two renames. The
+  // launcher observes it missing, waits a beat, and must re-observe before
+  // recovering: by then the swap has landed and there is nothing to recover.
+  // Its backup must stay untouched.
+  const { configDir, skillDir } = newSetup(t)
+  const goBackup = `${skillDir}.tokenboard-skill-backup-777`
+  mkdirSync(join(goBackup, 'scripts'), { recursive: true })
+  writeFileSync(join(goBackup, 'scripts', 'sync.mjs'), '// previous release\n')
+  const { runtime, spawns, renames } = makeRuntime()
+  runtime.sleep = () => {
+    // The writer's second rename lands during the wait.
+    mkdirSync(join(skillDir, 'scripts'), { recursive: true })
+    writeFileSync(join(skillDir, 'scripts', 'sync.mjs'), '// new release\n')
+  }
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_SKILL_DIR: skillDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1, 'the healed tree is used as-is')
+  assert.ok(existsSync(goBackup), 'the writer’s backup must not be consumed')
+  assert.deepEqual(dirRenames(renames), [])
+  assert.equal(readFileSync(join(skillDir, 'scripts', 'sync.mjs'), 'utf8'), '// new release\n')
+})
+
 test('a completed staging is promoted when no backup exists', (t) => {
   const { configDir, skillDir } = newSetup(t)
   const staging = `${skillDir}.tokenboard-upgrade-staging-7`

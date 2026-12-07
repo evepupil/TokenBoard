@@ -47,6 +47,10 @@ import {
 export const launcherTransientExitCode = 75
 export const skillCompleteMarkerName = '.tokenboard-skill-complete'
 const swapLockBudgetMs = 1500
+// How long the launcher waits before re-observing an unhealthy skill tree.
+// Long enough for a concurrent swap's two renames to land, short enough that
+// a genuinely broken tree still gets the same run's recovery.
+const recoveryRecheckMs = 100
 const busyRenameRetries = 5
 const busyRenameBaseDelayMs = 40
 
@@ -218,6 +222,15 @@ export function runLauncherCli({ argv = [], env = {}, runtime = defaultLauncherR
   const childEnv = { ...env, TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_SKILL_DIR: skillDir }
 
   let recoveryError = null
+  if (!isSkillHealthy({ skillDir, scriptRelative, fs: runtime.fs })) {
+    // The Go client's swap renames the old tree away and the staged tree in —
+    // two adjacent renames — so the directory is missing for a moment. One
+    // observation cannot tell a live swap from a crashed one, and recovering
+    // into a live swap would move the writer's only backup out from under it.
+    // Sleep a beat and look again: a completed swap makes the tree healthy, a
+    // crashed one still does not.
+    runtime.sleep(recoveryRecheckMs)
+  }
   if (!isSkillHealthy({ skillDir, scriptRelative, fs: runtime.fs })) {
     const lockPath = skillSwapLockPath(configDir)
     const lockRuntime = lockRuntimeFor(runtime)

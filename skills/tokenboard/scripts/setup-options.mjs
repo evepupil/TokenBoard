@@ -1,3 +1,5 @@
+import { perSourceConsensusClient } from './config.mjs'
+
 export function buildInitialSyncArgs({ flags = {}, packageManager } = {}) {
   const requestedSince = typeof flags.since === 'string' && flags.since.trim() === 'all' ? 'all' : flags.since
   // The install that just ran is this machine's upgrade: re-running it here
@@ -69,7 +71,13 @@ export function resolveSetupInstallOptions({
     repoUrl: flags['repo-url'] || env.TOKENBOARD_REPO_URL || profile.repoUrl,
     repoRef: flags['repo-ref'] || env.TOKENBOARD_REPO_REF || profile.repoRef,
     packageManager: flags['package-manager'] || env.TOKENBOARD_PACKAGE_MANAGER || profile.packageManager || 'pnpm',
-    clientType: flags.client || env.TOKENBOARD_CLIENT || profile.clientType || 'binary',
+    // A bare re-run forwards this client to install-collector explicitly, so it
+    // outranks the installer's staging guard; the default therefore has to
+    // respect a uniform perSource map itself, or the documented recovery
+    // ("run setup.mjs again") would flip a staged-checkout install to the
+    // binary and break its all-source runs.
+    clientType:
+      flags.client || env.TOKENBOARD_CLIENT || profile.clientType || perSourceConsensusClient(profile) || 'binary',
     scheduleTimesInput: Array.isArray(scheduleTimes) ? scheduleTimes.join(',') : scheduleTimes,
     ...(codexSymlinkRoots === undefined ? {} : { codexSymlinkRoots })
   }

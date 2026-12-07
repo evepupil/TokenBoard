@@ -39,6 +39,7 @@ import { recordClientVersion } from './client-version-state.mjs'
 import { readSince } from './sync-options.mjs'
 import { closeScheduledLogRuntime, createScheduledLogRuntime } from './logs.mjs'
 import { runUpgrade } from './upgrade.mjs'
+import { samePath } from './upgrade-utils.mjs'
 import { errorMessage } from './error-message.mjs'
 import { unsupportedNodeVersionWarning, warnUnsupportedNodeVersion } from './node-version.mjs'
 import { acquireLock, lockHasToken, releaseLock, waitForLock } from './coordinator-lock.mjs'
@@ -374,6 +375,22 @@ export async function runSyncInvocation({
 // A failure on either path is a warning, never a sync failure: an offline
 // machine is a normal state, and the collector keeps working on the version it
 // has.
+// skillDirInsideCheckout answers whether the skill directory this run's
+// upgrade would rewrite is the checkout's own tree. runUpgrade resolves that
+// directory the same way: an explicit flag, then the environment, then the
+// directory the running scripts live in (this module's own folder).
+export function skillDirInsideCheckout({
+  flags = {},
+  env = process.env,
+  repoDir,
+  moduleUrl = import.meta.url,
+  platform = process.platform
+} = {}) {
+  if (!repoDir) return false
+  const skillDir = flags['skill-dir'] || env.TOKENBOARD_SKILL_DIR || dirname(fileURLToPath(moduleUrl))
+  return samePath(skillDir, join(repoDir, 'skills', 'tokenboard'), platform)
+}
+
 export async function runPreCollectUpgrade({
   flags = {},
   invocation,
@@ -436,7 +453,15 @@ export async function runPreCollectUpgrade({
     // migration, say) must go through the same sink as the catch below: on
     // Windows a scheduled run has no console, and runUpgrade's default
     // console.warn would vanish with it.
-    if (checkoutPresent(invocation.repoDir)) {
+    //
+    // The upgrade rewrites whichever skill directory it resolves — the
+    // checkout's own tree by default, but a different one when the shell
+    // injected TOKENBOARD_SKILL_DIR or --skill-dir. A custom directory belongs
+    // to the binary's release channel (its tree is pinned to the running
+    // release); copying the checkout's default-branch tree over it would leave
+    // the scripts ahead of the binary. So the binary path upgrades the
+    // checkout only when it serves the skill tree this run executes from.
+    if (checkoutPresent(invocation.repoDir) && skillDirInsideCheckout({ flags, env, repoDir: invocation.repoDir })) {
       try {
         await upgrade({ flags, automatic: true, log, warn })
       } catch (error) {
