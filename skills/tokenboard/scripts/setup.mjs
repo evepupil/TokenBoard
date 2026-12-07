@@ -240,7 +240,9 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
 
 // Reuse the options resolved before the profile write: the saved profile no
 // longer carries `clientType` (the installer records it), so re-resolving from
-// `activeProfile` would fall back to `git` and install the wrong client.
+// `activeProfile` would re-derive the default client instead of the one this
+// run resolved, and could install a different client than the profile was
+// written for.
 const installOptions =
   resolvedInstallOptions ||
   resolveSetupInstallOptions({
