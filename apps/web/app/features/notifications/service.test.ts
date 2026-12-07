@@ -533,6 +533,58 @@ describe('notification service', () => {
     expect(bindings.flat()).toContain('2026-04-30T01:30:00.000Z')
   })
 
+  // A due row whose timezone no longer resolves must take the normal failure path. Before
+  // this, the RangeError escaped recordDeliveryFailure: the row never advanced next_run_at
+  // and, ordered by next_run_at, permanently occupied a slot at the head of every full batch.
+  test('records a failure for a due subscription whose timezone cannot be formatted', async () => {
+    const secret = testEncryptionKey
+    const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)
+    const statements: string[] = []
+    const db = {
+      prepare(sql: string) {
+        statements.push(sql)
+        return {
+          bind(..._values: unknown[]) {
+            return {
+              async first() {
+                if (sql.includes('FROM webhook_delivery_logs')) return null
+                if (sql.includes('sessionCount')) return reportTotalsRow()
+                return null
+              },
+              async all() {
+                if (sql.includes('FROM webhook_subscriptions')) {
+                  return { results: [dueSubscriptionRow(encryptedUrl, { timezone: 'Not/A-Timezone' })] }
+                }
+                return { results: [] }
+              },
+              async run() {
+                return { meta: { changes: 1 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await runDueWebhookNotifications({
+      env: {
+        DB: withBatch(db),
+        WEBHOOK_ENCRYPTION_KEY: secret,
+        BETTER_AUTH_URL: 'https://tokenboard.example.com',
+        TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '7'
+      },
+      now: new Date('2026-04-29T01:31:00.000Z'),
+      fetcher: async () => {
+        throw new Error('no webhook may be sent for a row that fails before delivery')
+      }
+    })
+
+    expect(result).toEqual({ checked: 1, sent: 0, failed: 1, skipped: 0 })
+    expect(statements.some((sql) => sql.includes('INSERT INTO webhook_delivery_logs'))).toBe(true)
+    // markSubscriptionFailure advances the row; without it the row stays due and blocks the batch.
+    expect(statements.some((sql) => sql.includes('failure_count = ?') && sql.includes('next_run_at = ?'))).toBe(true)
+  })
+
   test('uses a this-safe default fetcher for scheduled webhook delivery', async () => {
     const secret = testEncryptionKey
     const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)

@@ -183,11 +183,18 @@ function logSuccessfulDeliveryPersistenceFailure(subscription: DueWebhookSubscri
 
 async function deliverSubscription(input: DeliverSubscriptionInput) {
   const startedAt = Date.now()
-  const reportDate = reportDateForDelivery(input.kind, input.subscription, input.now)
-  const scheduleSlot = scheduleSlotForDelivery(input.kind, input.subscription, reportDate)
   const attempt = input.kind === 'daily' ? input.subscription.failureCount + 1 : 1
+  let reportDate: string | null = null
+  let scheduleSlot: string | null = null
 
   try {
+    // Inside the try: computing these formats the subscription's timezone through Intl, and a
+    // row whose timezone no longer resolves (runtime ICU drift, a hand-edited row) must take
+    // the recorded-failure path below. Thrown before the try it escaped failure accounting
+    // entirely — the row stayed due and, ordered by next_run_at, permanently occupied a slot
+    // at the head of every full delivery batch.
+    reportDate = reportDateForDelivery(input.kind, input.subscription, input.now)
+    scheduleSlot = scheduleSlotForDelivery(input.kind, input.subscription, reportDate)
     const status = await deliverSubscriptionChecked({ ...input, reportDate, scheduleSlot, attempt, startedAt })
     return { status }
   } catch (error) {
@@ -198,7 +205,9 @@ async function deliverSubscription(input: DeliverSubscriptionInput) {
       db: input.env.DB,
       subscription: input.subscription,
       kind: input.kind,
-      reportDate,
+      // The date computation may be what failed; then there is no schedule slot to record and
+      // the log row takes the UTC date, which no user timezone is behind.
+      reportDate: reportDate ?? input.subscription.pendingReportDate ?? input.now.toISOString().slice(0, 10),
       scheduleSlot,
       attempt,
       error: safeWebhookErrorMessage(error),
