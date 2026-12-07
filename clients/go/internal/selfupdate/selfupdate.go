@@ -360,22 +360,39 @@ func pullTokenBoardCheckout(input Input, skillDir string) error {
 	if resolved, resolveErr := filepath.EvalSymlinks(checkout); resolveErr == nil {
 		expected = resolved
 	}
-	if !samePath(top, expected) {
+	if !sameFileOrPath(top, expected) {
 		return fmt.Errorf("the skill directory is inside the repository at %s, not the TokenBoard checkout %s", top, checkout)
 	}
 	_, err = gitOutput(checkout, "pull", "--ff-only", "--no-rebase", "--quiet")
 	return err
 }
 
+// gitCommandTimeout bounds each git invocation, matching the per-step budget
+// the Node upgrade path gives its git commands. A black-holed network or a
+// credential helper waiting on a prompt must fail the pull, not stall the
+// scheduled sync that holds sync.lock.
+var gitCommandTimeout = 10 * time.Minute
+
 // gitOutput runs one git command and folds a failure into a single line: the
 // message ends up in a scheduled log through sinks that redact URLs, so the
 // full stderr would only add noise.
 func gitOutput(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), gitCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	// git runs the checkout's hooks and credential helpers, so it counts as a
+	// third party: the upload token and feed variables this process inherited
+	// must not reach it (the same scrub the other child spawns apply). A
+	// terminal prompt would hang a scheduled run with no terminal to answer.
+	cmd.Env = append(ccusage.ScrubCredentialEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
+	cmd.WaitDelay = gitCommandTimeout
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("git %s timed out after %s", strings.Join(args, " "), gitCommandTimeout)
+		}
 		message := strings.TrimSpace(stderr.String())
 		if index := strings.IndexByte(message, '\n'); index >= 0 {
 			message = message[:index]
@@ -466,6 +483,21 @@ func samePath(left, right string) bool {
 		return strings.EqualFold(left, right)
 	}
 	return left == right
+}
+
+// sameFileOrPath compares two paths by filesystem identity where both exist:
+// os.SameFile sees through macOS's case-insensitive volumes, where
+// EvalSymlinks keeps the spelling the caller used but git reports the on-disk
+// spelling, so a config directory typed with different casing would otherwise
+// be misreported as a foreign repository. Falls back to the platform path
+// comparison when either side cannot be stat'ed.
+func sameFileOrPath(left, right string) bool {
+	leftInfo, leftErr := os.Stat(left)
+	rightInfo, rightErr := os.Stat(right)
+	if leftErr == nil && rightErr == nil {
+		return os.SameFile(leftInfo, rightInfo)
+	}
+	return samePath(left, right)
 }
 
 // fileExists reports whether path is an existing regular file.

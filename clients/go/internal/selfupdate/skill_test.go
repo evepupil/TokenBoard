@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,20 @@ func skillsReleaseServer(t *testing.T, tag string, asset []byte, checksums strin
 
 func skillsReleaseServerWithBinary(t *testing.T, tag string, asset []byte, checksums string, binary []byte) *httptest.Server {
 	t.Helper()
+	return skillsReleaseServerWithBinaryLatest(t, tag, asset, checksums, binary, nil)
+}
+
+// skillsReleaseServerWithBinaryLatest is skillsReleaseServerWithBinary with an
+// optional /releases/latest handler; nil serves the standard redirect.
+func skillsReleaseServerWithBinaryLatest(
+	t *testing.T,
+	tag string,
+	asset []byte,
+	checksums string,
+	binary []byte,
+	latest http.HandlerFunc,
+) *httptest.Server {
+	t.Helper()
 	sums := checksums
 	if sums == "" {
 		sums = skillsChecksums(asset)
@@ -37,10 +52,13 @@ func skillsReleaseServerWithBinary(t *testing.T, tag string, asset []byte, check
 	}
 	binarySum := sha256.Sum256(binary)
 	sums += fmt.Sprintf("%x  %s\n", binarySum, release.ArchiveName("darwin_arm64"))
+	if latest == nil {
+		latest = func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/evepupil/TokenBoard/releases/tag/"+tag, http.StatusFound)
+		}
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/evepupil/TokenBoard/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/evepupil/TokenBoard/releases/tag/"+tag, http.StatusFound)
-	})
+	mux.HandleFunc("/evepupil/TokenBoard/releases/latest", latest)
 	mux.HandleFunc("/evepupil/TokenBoard/releases/tag/"+tag, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("<html>release " + tag + "</html>"))
 	})
@@ -720,5 +738,57 @@ func TestRunRefreshesTheSkillTreeFromTheSameRelease(t *testing.T) {
 	installed, readErr := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
 	if readErr != nil || string(installed) != "# TokenBoard skill\n" {
 		t.Fatalf("skill tree not refreshed by the binary update: %q, %v", installed, readErr)
+	}
+}
+
+// The skill sync must install the tag the binary update just resolved instead
+// of calling /releases/latest a second time: a release published between the
+// two lookups would pair the new binary with scripts built for a newer tag,
+// and a transient lookup failure would skip a refresh whose tag is already
+// known. The latest endpoint here fails after the first request, so a second
+// lookup would leave the old tree in place.
+func TestRunPinsTheSkillSyncToTheResolvedTag(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("0.0.1")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	configDir := t.TempDir()
+	skillDir := filepath.Join(configDir, "TokenBoard", "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var lookups atomic.Int32
+	latest := func(w http.ResponseWriter, r *http.Request) {
+		if lookups.Add(1) == 1 {
+			http.Redirect(w, r, "/evepupil/TokenBoard/releases/tag/v1.2.3", http.StatusFound)
+			return
+		}
+		http.Error(w, "latest is down", http.StatusInternalServerError)
+	}
+	asset := skillsFixture(t)
+	binaryTarball := buildTarball(t, "tokenboard", stubBinary("1.2.3"))
+	server := skillsReleaseServerWithBinaryLatest(t, "v1.2.3", asset, "", binaryTarball, latest)
+
+	result, err := runAgainstWithConfigDir(t, server, target, "", configDir)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !result.Updated || result.Version != "1.2.3" {
+		t.Fatalf("result = %+v, want an update to 1.2.3", result)
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("/releases/latest requests = %d, want 1 (the skill sync must reuse the resolved tag)", got)
+	}
+	installed, readErr := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if readErr != nil || string(installed) != "# TokenBoard skill\n" {
+		t.Fatalf("skill tree not refreshed after the pinned-tag sync: %q, %v", installed, readErr)
 	}
 }

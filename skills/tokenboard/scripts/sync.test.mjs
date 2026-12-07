@@ -956,6 +956,7 @@ test('a binary hook sync never upgrades at all', () => {
 test('a binary client with a retained checkout also updates that checkout', () => {
   const order = []
   const upgrades = []
+  const warn = () => {}
   runPreCollectUpgrade({
     flags: { scheduled: true },
     invocation: {
@@ -970,7 +971,7 @@ test('a binary client with a retained checkout also updates that checkout', () =
       upgrades.push(options)
     },
     log: () => {},
-    warn: () => {}
+    warn
   })
 
   // The binary is the collector; the checkout only carries the scripts. Both
@@ -978,6 +979,10 @@ test('a binary client with a retained checkout also updates that checkout', () =
   assert.deepEqual(order, ['self-update', 'checkout'])
   assert.equal(upgrades.length, 1)
   assert.equal(upgrades[0].automatic, true)
+  // runUpgrade's internal warnings (a skipped migration, say) must reach the
+  // caller's warn sink — on Windows a scheduled run has no console for the
+  // console.warn default.
+  assert.equal(upgrades[0].warn, warn)
 })
 
 test('a binary client without a checkout never touches the checkout upgrade path', () => {
@@ -1109,6 +1114,7 @@ test('a failed binary self-update warns instead of failing the sync', () => {
 
 test('a git client still upgrades the checkout before collection', () => {
   const upgrades = []
+  const warn = () => {}
   runPreCollectUpgrade({
     flags: {},
     invocation: { clientType: 'git', command: 'node' },
@@ -1118,11 +1124,12 @@ test('a git client still upgrades the checkout before collection', () => {
       throw new Error('a git client must not self-update')
     },
     log: () => {},
-    warn: () => {}
+    warn
   })
 
   assert.equal(upgrades.length, 1)
   assert.equal(upgrades[0].automatic, true)
+  assert.equal(upgrades[0].warn, warn)
 })
 
 test('a git client honors the skip-upgrade switch', () => {

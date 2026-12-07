@@ -275,7 +275,9 @@ func TestSelfUpdateRejectsAPositionalSkillArgument(t *testing.T) {
 
 // Two skill writers at once can prune each other's only backup; the repair
 // takes the same self-update.lock the automatic path holds, and a contender
-// yields without touching the network.
+// yields without touching the network. Yielding is a failed repair, not a
+// success: the lock holder only syncs the skill when the binary changed, so
+// the report is transient and tells the caller to retry.
 func TestSelfUpdateSkillYieldsToAnotherUpdateHoldingItsLock(t *testing.T) {
 	dir := t.TempDir()
 	skillDir := filepath.Join(dir, "TokenBoard", "skills", "tokenboard")
@@ -305,14 +307,14 @@ func TestSelfUpdateSkillYieldsToAnotherUpdateHoldingItsLock(t *testing.T) {
 		}
 		return ""
 	}, &stdout, &stderr)
-	if code != ExitOK {
-		t.Fatalf("exit = %d, want %d; stderr: %s", code, ExitOK, stderr.String())
+	if code != ExitTransient {
+		t.Fatalf("exit = %d, want %d; stderr: %s", code, ExitTransient, stderr.String())
 	}
 	if requests != 0 {
 		t.Errorf("the yielding repair made %d release requests, want none", requests)
 	}
-	if !strings.Contains(stderr.String(), "already in progress") {
-		t.Errorf("stderr = %q, want a note that another update holds the lock", stderr.String())
+	if !strings.Contains(stderr.String(), "already in progress") || !strings.Contains(stderr.String(), "did not run") {
+		t.Errorf("stderr = %q, want a note that the repair did not run", stderr.String())
 	}
 }
 

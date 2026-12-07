@@ -432,10 +432,13 @@ export async function runPreCollectUpgrade({
     }
     // The two channels are independent: an offline self-update must not stop
     // the checkout from refreshing the scripts, and a broken checkout must not
-    // stop the binary from updating.
+    // stop the binary from updating. Warnings inside the upgrade (a skipped
+    // migration, say) must go through the same sink as the catch below: on
+    // Windows a scheduled run has no console, and runUpgrade's default
+    // console.warn would vanish with it.
     if (checkoutPresent(invocation.repoDir)) {
       try {
-        await upgrade({ flags, automatic: true, log })
+        await upgrade({ flags, automatic: true, log, warn })
       } catch (error) {
         warn(`TokenBoard checkout upgrade skipped: ${redactUrlCredentials(errorMessage(error))}`)
       }
@@ -447,7 +450,7 @@ export async function runPreCollectUpgrade({
     return
   }
   try {
-    await upgrade({ flags, automatic: true, log })
+    await upgrade({ flags, automatic: true, log, warn })
   } catch (error) {
     warn(`TokenBoard upgrade skipped: ${redactUrlCredentials(errorMessage(error))}`)
   }

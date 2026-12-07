@@ -215,6 +215,28 @@ test('a leftover staging without the completion marker is never promoted', (t) =
   assert.deepEqual(dirRenames(renames), [])
 })
 
+test('a Go skill staging is never promoted, even with a completion marker present', (t) => {
+  // The Go writer's staging name carries no completion convention; trusting it
+  // — as a backup prefix or as a marker-gated staging — would risk promoting a
+  // half-written tree. Only its backup name participates in recovery.
+  const { configDir, skillDir } = newSetup(t)
+  const staging = `${skillDir}.tokenboard-skill-new-123`
+  mkdirSync(join(staging, 'scripts'), { recursive: true })
+  writeFileSync(join(staging, 'scripts', 'sync.mjs'), '// half written\n')
+  writeFileSync(join(staging, '.tokenboard-skill-complete'), 'ready')
+  const { runtime, spawns, renames } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_SKILL_DIR: skillDir },
+    runtime
+  })
+  assert.equal(code, 75, 'a Go staging is not a recovery source')
+  assert.ok(existsSync(staging), 'the Go staging directory must be left alone')
+  assert.ok(!existsSync(skillDir))
+  assert.equal(spawns.length, 0)
+  assert.deepEqual(dirRenames(renames), [])
+})
+
 test('a completed staging is promoted when no backup exists', (t) => {
   const { configDir, skillDir } = newSetup(t)
   const staging = `${skillDir}.tokenboard-upgrade-staging-7`

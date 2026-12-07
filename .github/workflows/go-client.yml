@@ -538,8 +538,10 @@ jobs:
           # root (it refuses `..`, a leading `/`, or any other prefix). A
           # layout drift here - `./tokenboard/...` from `tar -C stage .`, say -
           # would still pass every checksum gate and ship an asset no client
-          # can install.
-          if tar -tzf tokenboard_skills.tar.gz | grep -v '^tokenboard/' | grep -q .; then
+          # can install. List into a file first: in a pipeline a broken tar
+          # would leave grep with nothing to match and the `if` would pass.
+          tar -tzf tokenboard_skills.tar.gz > "$RUNNER_TEMP/skills-members.txt"
+          if grep -v '^tokenboard/' "$RUNNER_TEMP/skills-members.txt" | grep -q .; then
             echo "tokenboard_skills.tar.gz carries members outside the tokenboard/ root"
             exit 1
           fi

@@ -1449,8 +1449,12 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitFailure
 	}
 	if lock == nil {
-		fmt.Fprintln(stderr, "TokenBoard self-update already in progress; leaving the skill repair to it")
-		return ExitOK
+		// The repair itself did not run: the lock holder only syncs the skill
+		// when the binary changed, so reporting success would tell the caller
+		// (a repair script, say) that the tree was rewritten when it was not.
+		// Transient so a wrapper retries once the other update is done.
+		fmt.Fprintln(stderr, "TokenBoard self-update already in progress; the skill repair did not run — rerun after it finishes")
+		return ExitTransient
 	}
 	defer func() { _ = lock.Release() }()
 
