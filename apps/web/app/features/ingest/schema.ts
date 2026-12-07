@@ -3,6 +3,10 @@ import { uploadIsoDateIssue, usageModelSchema, usageSnapshotSchema, usageSourceS
 
 export const maxIngestSnapshotBatchSize = 500
 export const maxSnapshotCheckBatchSize = maxIngestSnapshotBatchSize
+// The ceiling both ingest routes enforce on the raw request body before parsing: a full batch
+// at a few hundred bytes per row leaves an order of magnitude of headroom, so anything at the
+// cap is a client that is not this collector.
+export const maxIngestBodyBytes = maxIngestSnapshotBatchSize * 4096
 
 // `usageSnapshotSchema` is shared with the collector and validates only the calendar shape of
 // a date — a client-side clock is not this server's clock to judge. The window applies here,

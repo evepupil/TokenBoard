@@ -1,16 +1,15 @@
 import { createRoute } from 'honox/factory'
 import { verifyUploadToken } from '../../../features/auth/middleware'
 import { toIngestErrorDetails } from '../../../features/ingest/error-details'
-import { ingestRequestSchema, maxIngestSnapshotBatchSize } from '../../../features/ingest/schema'
+import { ingestRequestSchema, maxIngestBodyBytes } from '../../../features/ingest/schema'
 import { ingestSnapshots } from '../../../features/ingest/service'
 import { ApiError } from '../../../lib/errors'
-import { jsonError } from '../../../lib/http'
+import { jsonError, readJsonBodyWithLimit } from '../../../lib/http'
 import { clientIpRateLimitSubject, enforceRequestRateLimit, writeRateLimitPolicies } from '../../../lib/rate-limit'
 
-// A full batch is 500 snapshots at a few hundred bytes each. The ceiling leaves an order of
-// magnitude of headroom while keeping a request that is not a collector batch from being
-// parsed into memory at all: the body is only materialised by `c.req.json()`, after this check.
-export const maxIngestBodyBytes = maxIngestSnapshotBatchSize * 4096
+// The body ceiling lives with the batch-size schema so /ingest and /ingest/check enforce the
+// same bound; it is re-exported here for the route tests.
+export { maxIngestBodyBytes }
 
 export const POST = createRoute(async (c) => {
   try {
@@ -23,11 +22,7 @@ export const POST = createRoute(async (c) => {
       policy: writeRateLimitPolicies.ingest,
       subject: { kind: 'upload-token', value: user.uploadTokenHash }
     })
-    const declaredLength = Number(c.req.header('content-length') ?? '')
-    if (Number.isFinite(declaredLength) && declaredLength > maxIngestBodyBytes) {
-      throw new ApiError('PAYLOAD_TOO_LARGE', 'Request body too large', 413)
-    }
-    const parsed = ingestRequestSchema.safeParse(await c.req.json())
+    const parsed = ingestRequestSchema.safeParse(await readJsonBodyWithLimit(c.req.raw, maxIngestBodyBytes))
     if (!parsed.success) {
       // The details let the collector isolate the rejected rows and deliver the rest; without
       // them a single bad row fails the whole batch until uploads pause for a day.

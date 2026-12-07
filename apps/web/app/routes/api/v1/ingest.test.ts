@@ -67,30 +67,33 @@ describe('ingest route', () => {
   // The schema ceiling must hold at the HTTP boundary: a snapshot dated beyond tomorrow is a
   // 400 before anything touches the database, not a row no dashboard can ever surface.
   test('rejects snapshots whose usage date is beyond the ceiling with 400', async () => {
-    const request = new Request('https://tokenboard.example/api/v1/ingest', { method: 'POST' })
+    const request = new Request('https://tokenboard.example/api/v1/ingest', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        snapshots: [
+          {
+            source: 'codex',
+            usageDate: '2099-01-01',
+            timezone: 'UTC',
+            model: 'gpt-5',
+            inputTokens: 1,
+            outputTokens: 1,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            totalTokens: 2,
+            costUsd: 0,
+            sessionCount: 1,
+            collectedAt: '2026-10-07T00:00:00.000Z'
+          }
+        ]
+      })
+    })
     const context = {
       env: { DB: {} },
       req: {
         raw: request,
-        header: vi.fn(() => 'Bearer token'),
-        json: vi.fn(async () => ({
-          snapshots: [
-            {
-              source: 'codex',
-              usageDate: '2099-01-01',
-              timezone: 'UTC',
-              model: 'gpt-5',
-              inputTokens: 1,
-              outputTokens: 1,
-              cacheCreationTokens: 0,
-              cacheReadTokens: 0,
-              totalTokens: 2,
-              costUsd: 0,
-              sessionCount: 1,
-              collectedAt: '2026-10-07T00:00:00.000Z'
-            }
-          ]
-        }))
+        header: vi.fn(() => 'Bearer token')
       },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }
@@ -120,9 +123,12 @@ describe('ingest route', () => {
     const context = {
       env: { DB: {} },
       req: {
-        raw: new Request('https://tokenboard.example/api/v1/ingest', { method: 'POST' }),
-        header: vi.fn(() => 'Bearer token'),
-        json: vi.fn(async () => ({ snapshots: [null] }))
+        raw: new Request('https://tokenboard.example/api/v1/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ snapshots: [null] })
+        }),
+        header: vi.fn(() => 'Bearer token')
       },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }
@@ -152,11 +158,12 @@ describe('ingest route', () => {
     const context = {
       env: { DB: {} },
       req: {
-        raw: new Request('https://tokenboard.example/api/v1/ingest', { method: 'POST' }),
-        header: vi.fn(() => 'Bearer token'),
-        json: vi.fn(async () => {
-          throw new SyntaxError('Unexpected token h in JSON at position 0')
-        })
+        raw: new Request('https://tokenboard.example/api/v1/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: 'not json at all'
+        }),
+        header: vi.fn(() => 'Bearer token')
       },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }
@@ -182,9 +189,12 @@ describe('ingest route', () => {
     const context = {
       env: { DB: {} },
       req: {
-        raw: new Request('https://tokenboard.example/api/v1/ingest', { method: 'POST' }),
-        header: vi.fn((name: string) => (name.toLowerCase() === 'content-length' ? declared : 'Bearer token')),
-        json: vi.fn(async () => ({ snapshots: [] }))
+        raw: new Request('https://tokenboard.example/api/v1/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': declared },
+          body: '{}'
+        }),
+        header: vi.fn(() => 'Bearer token')
       },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }
@@ -202,6 +212,53 @@ describe('ingest route', () => {
     expect(await response.json()).toEqual({
       error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body too large' }
     })
-    expect(context.req.json).not.toHaveBeenCalled()
+  })
+
+  // A missing (or understated) Content-Length must not bypass the ceiling: the stream itself
+  // is counted and reading stops as soon as the cap is crossed instead of materialising the
+  // whole body.
+  test('rejects an over-limit streamed body that declares no Content-Length', async () => {
+    let pulls = 0
+    const chunk = 'x'.repeat(512 * 1024)
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1
+        if (pulls > 8) {
+          controller.close()
+          return
+        }
+        controller.enqueue(new TextEncoder().encode(chunk))
+      }
+    })
+    const context = {
+      env: { DB: {} },
+      req: {
+        raw: new Request('https://tokenboard.example/api/v1/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: stream,
+          duplex: 'half'
+        } as RequestInit & { duplex: 'half' }),
+        header: vi.fn(() => 'Bearer token')
+      },
+      json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    }
+
+    mockedVerifyUploadToken.mockResolvedValue({
+      id: 'user_1',
+      uploadTokenHash: 'token_hash',
+      deviceId: null,
+      installationId: null
+    })
+
+    const response = (await POST[0](context as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(413)
+    expect(await response.json()).toEqual({
+      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body too large' }
+    })
+    // 8 chunks of 512 KiB is 4 MiB, twice the cap: reading must stop in the middle, not drain
+    // the stream first.
+    expect(pulls).toBeLessThan(8)
   })
 })
