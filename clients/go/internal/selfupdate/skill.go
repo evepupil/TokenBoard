@@ -176,6 +176,10 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
 }
 
+// maxSkillArchiveExpandedBytes bounds the total decompressed bytes
+// readSkillArchive holds in memory at once.
+var maxSkillArchiveExpandedBytes int64 = 256 * 1024 * 1024
+
 // readSkillArchive returns the files under the single root directory. Both
 // the root prefix and traversal segments are checked: a path like
 // "tokenboard/../outside/SKILL.md" must never be written under the skill dir.
@@ -188,6 +192,7 @@ func readSkillArchive(reader io.Reader) (map[string][]byte, error) {
 	files := make(map[string][]byte)
 	archive := tar.NewReader(gz)
 	entries := 0
+	expanded := int64(0)
 	for ; entries < maxTarballEntries; entries++ {
 		header, err := archive.Next()
 		if err == io.EOF {
@@ -213,6 +218,13 @@ func readSkillArchive(reader io.Reader) (map[string][]byte, error) {
 		body, err := io.ReadAll(io.LimitReader(archive, header.Size))
 		if err != nil {
 			return nil, err
+		}
+		// The per-file and entry-count limits alone multiply out to terabytes;
+		// the cumulative bound is what makes a compression bomb (or a
+		// compromised release) fail before the swap instead of an OOM.
+		expanded += int64(len(body))
+		if expanded > maxSkillArchiveExpandedBytes {
+			return nil, fmt.Errorf("TokenBoard skills tarball expands beyond %d bytes", maxSkillArchiveExpandedBytes)
 		}
 		files[relative] = body
 	}

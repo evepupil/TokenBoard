@@ -269,6 +269,21 @@ func TestReadSkillArchiveRefusesTooManyEntries(t *testing.T) {
 // An automatic refresh must not swap a skill directory that belongs to a git
 // checkout: that checkout is the operator's rollback, and a wholesale replace
 // would leave it dirty with deleted/untracked files.
+func TestReadSkillArchiveRefusesExcessiveExpandedSize(t *testing.T) {
+	previous := maxSkillArchiveExpandedBytes
+	maxSkillArchiveExpandedBytes = 4
+	t.Cleanup(func() { maxSkillArchiveExpandedBytes = previous })
+	files := map[string][]byte{
+		"tokenboard/a": []byte("ab"),
+		"tokenboard/b": []byte("cd"),
+		"tokenboard/c": []byte("ef"),
+	}
+	asset := buildTarballWithFiles(t, files)
+	if _, err := readSkillArchive(bytes.NewReader(asset)); err == nil || !strings.Contains(err.Error(), "expands beyond") {
+		t.Fatalf("cumulative expansion must be refused, got %v", err)
+	}
+}
+
 func TestSyncSkillAfterBinaryUpdateRefusesAGitCheckout(t *testing.T) {
 	dir := t.TempDir()
 	checkout := filepath.Join(dir, "TokenBoard")
