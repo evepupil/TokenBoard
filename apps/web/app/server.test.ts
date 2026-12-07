@@ -1029,7 +1029,7 @@ describe('worker server', () => {
     expect(env.boundValues.some((values) => values.includes('daily-self-heal'))).toBe(true)
   })
 
-  test('the daily aggregate self-heal stays idle outside the maintenance window', async () => {
+  test('the daily aggregate self-heal advances on every tick, not only the maintenance window', async () => {
     const env = createEnv({ dueSubscription: false })
     const ctx = createExecutionContext()
 
@@ -1044,7 +1044,13 @@ describe('worker server', () => {
     )
     await Promise.all(ctx.waitUntilPromises)
 
-    expect(env.boundValues.some((values) => values.includes('selfheal'))).toBe(false)
+    // Gating the self-heal on the once-a-day maintenance window starved it: one call
+    // per day meant a keyspace larger than one page only ever re-checked its first
+    // page, and the totals/orphans phases never ran. It advances one bounded page per
+    // tick, so it must run on every tick; the prunes stay maintenance-window-only.
+    expect(env.boundValues.some((values) => values.includes('daily-self-heal'))).toBe(true)
+    const statements = env.sqlStatements.join('\n')
+    expect(statements).not.toContain('DELETE FROM api_rate_limits')
   })
 
   test('the daily maintenance window is skipped on later ticks of the same hour', async () => {

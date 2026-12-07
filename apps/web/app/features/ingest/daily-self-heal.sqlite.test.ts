@@ -93,6 +93,77 @@ describe('daily usage self-heal', () => {
     const nextDay = await drainSelfHeal(db, new Date('2026-11-26T02:00:00.000Z'))
     expect(nextDay.summariesHealed).toBeGreaterThan(0)
   })
+
+  test('walks a keyspace larger than one page and heals drift past the first page', async () => {
+    // The sweep advances one bounded page per call; the scheduled handler must call it
+    // on every tick (pinned in server.test.ts). This pins the state machine half: a
+    // keyspace over dailySelfHealKeyLimit converges across successive same-day calls,
+    // and a row sorted past the first page is actually reached and repaired.
+    const db = await createHealDb(tempDirs)
+    await seedUser(db, 'bulk-user')
+    const keyCount = dailySelfHealKeyLimit + 10
+    const usageValues: string[] = []
+    const summaryValues: string[] = []
+    for (let index = 0; index < keyCount; index += 1) {
+      const model = `model-${String(index).padStart(3, '0')}`
+      usageValues.push(
+        `('bulk-user', 'dev_1', 'codex', '2026-11-20', 'UTC', '${model}', 70, 20, 0, 10, 100, 1.25, 1, 'hash-${model}', '2026-11-20T10:00:00.000Z')`
+      )
+      summaryValues.push(
+        `('bulk-user', '2026-11-20', 'codex', '${model}', 'UTC', 70, 20, 0, 10, 100, 90, 1.25, 1, '2026-11-20T10:00:00.000Z')`
+      )
+    }
+    await db
+      .prepare(
+        `INSERT INTO daily_usage (
+           user_id, device_id, source, usage_date, timezone, model,
+           input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+           total_tokens, cost_usd, session_count, snapshot_hash, synced_at
+         ) VALUES ${usageValues.join(', ')}`
+      )
+      .bind()
+      .run()
+    await db
+      .prepare(
+        `INSERT INTO daily_usage_summary (
+           user_id, usage_date, source, model, timezone, input_tokens, output_tokens,
+           cache_creation_tokens, cache_read_tokens, total_tokens,
+           total_tokens_without_cache_read, cost_usd, session_count, updated_at
+         ) VALUES ${summaryValues.join(', ')}`
+      )
+      .bind()
+      .run()
+    await db
+      .prepare(
+        `INSERT INTO user_usage_totals (user_id, total_tokens, total_tokens_without_cache_read, cost_usd, session_count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind('bulk-user', keyCount * 100, keyCount * 90, keyCount * 1.25, keyCount, '2026-11-20T10:00:00.000Z')
+      .run()
+
+    // Drift the key that sorts past the first page: a first-page-only sweep never sees it.
+    const driftedModel = `model-${String(keyCount - 1).padStart(3, '0')}`
+    await db
+      .prepare(`UPDATE daily_usage_summary SET total_tokens = 7 WHERE user_id = 'bulk-user' AND model = ?`)
+      .bind(driftedModel)
+      .run()
+
+    const tickOne = await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:00:00.000Z') })
+    expect(tickOne.summariesHealed).toBe(0)
+    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe('summaries')
+
+    const tickTwo = await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:15:00.000Z') })
+    expect(tickTwo.summariesHealed).toBe(1)
+    expect(
+      await scalar(
+        db,
+        `SELECT total_tokens FROM daily_usage_summary WHERE user_id = 'bulk-user' AND model = '${driftedModel}'`
+      )
+    ).toBe(100)
+
+    await drainSelfHeal(db, new Date('2026-11-25T03:00:00.000Z'))
+    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe('done')
+  }, 30000)
 })
 
 async function createHealDb(tempDirs: string[]) {
