@@ -70,7 +70,6 @@ export function persistDeliveredDailyReportHistory(input: {
 function pruneDailyReportHistory(input: {
   env: WebhookEnv
   subscription: DueWebhookSubscription
-  report: DailyTokenReport
   retentionDays: number
   now: Date
 }) {
@@ -142,7 +141,6 @@ export async function cleanupNewDailyReportHistoryShare(input: {
 export async function pruneDailyReportHistoryAfterDelivery(input: {
   env: WebhookEnv
   subscription: DueWebhookSubscription
-  report: DailyTokenReport
   retentionDays: number
   now: Date
 }) {

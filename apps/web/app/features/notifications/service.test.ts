@@ -889,7 +889,7 @@ describe('notification service', () => {
     )
 
     expect(result).toEqual({ checked: 1, sent: 1, failed: 0, skipped: 0 })
-    expect(bindings[successLogIndex][4]).toBe('2026-04-29T09:30')
+    expect(bindings[successLogIndex][4]).toBe('Asia/Shanghai#2026-04-29T09:30')
     expect(bindings[successUpdateIndex][0]).toBe('2026-04-29T10:00:00.000Z')
   })
 
@@ -1010,7 +1010,7 @@ describe('notification service', () => {
     expect(bindings[failureUpdateIndex]).toEqual([
       '2026-04-29T01:36:00.000Z',
       '2026-04-29',
-      '2026-04-29T09:30',
+      'Asia/Shanghai#2026-04-29T09:30',
       1,
       '2026-04-29T01:31:00.000Z',
       'Webhook returned 500: provider failed',

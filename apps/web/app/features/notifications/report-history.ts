@@ -7,6 +7,13 @@ import { dailyReportUrl, toDailyReportHistoryItem, type DailyReportHistoryRow } 
 export const defaultDailyReportHistoryDays = 30
 export const maxDailyReportHistoryDays = 31
 
+// Abuse valve for the list query, not a derived bound: history rows outlive
+// subscription deletion and schedule edits, so an account can accumulate more
+// distinct slots per day than the current subscription ceilings allow. 5000
+// covers a month of normal use plus generous churn (≈156 rows/day); only an
+// account far beyond that loses its oldest in-window rows from the card.
+const reportHistoryCandidateCap = 5000
+
 export type DailyReportHistoryEnv = Pick<Bindings, 'TOKENBOARD_DAILY_REPORT_HISTORY_DAYS'>
 export { dailyReportUrl, type DailyReportHistoryItem, type DailyReportHistoryRow } from './report-history-item'
 
@@ -238,6 +245,17 @@ export async function listDailyReportHistory(input: {
   retentionDays?: number
   now?: Date
 }) {
+  const retentionDays = input.retentionDays ?? defaultDailyReportHistoryDays
+  const now = input.now ?? new Date()
+  const limit = input.limit ?? maxDailyReportHistoryDays
+  // The precise retention decision runs per row in JS (each row's cutoff
+  // follows its own timezone), so SQL must not cut a row that filter would
+  // keep. Every local "today" lies within one day of the UTC date, so the
+  // earliest per-row cutoff is (UTC today - retentionDays); that date bound
+  // excludes exactly the rows no timezone can still read. The remaining cap
+  // is a pure abuse valve (see reportHistoryCandidateCap).
+  const lowerBound = new Date(now.getTime())
+  lowerBound.setUTCDate(lowerBound.getUTCDate() - retentionDays)
   const rows = await input.db
     .prepare(
       `
@@ -260,19 +278,19 @@ export async function listDailyReportHistory(input: {
           updated_at as updatedAt
         FROM daily_report_history
         WHERE user_id = ?
+          AND report_date >= ?
         ORDER BY generated_at DESC, schedule_slot DESC
         LIMIT ?
       `
     )
-    .bind(input.userId, input.limit ?? maxDailyReportHistoryDays)
+    .bind(input.userId, toIsoDate(lowerBound), reportHistoryCandidateCap)
     .all<DailyReportHistoryRow>()
 
   // Apply the same per-owner cutoff as the detail read so the card can never
-  // link a row the read path rejects.
-  const retentionDays = input.retentionDays ?? defaultDailyReportHistoryDays
-  const now = input.now ?? new Date()
+  // link a row the read path rejects; the caller's limit caps display only.
   return (rows.results ?? [])
     .filter((row) => row.reportDate >= ownerRetentionCutoffDate(row, now, retentionDays))
+    .slice(0, limit)
     .map(toDailyReportHistoryItem)
 }
 

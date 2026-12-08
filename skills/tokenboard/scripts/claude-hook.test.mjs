@@ -103,7 +103,11 @@ test('a UNC notify path is recognised despite the tokenizer collapsing its leadi
   assert.equal(isClaudeNotifyHook(hook, uncNotifyPath), true)
 })
 
-test('a command that merely mentions a UNC path is not the hook', () => {
+test('a non-node command that mentions the UNC path stays unrecognised', () => {
+  // The whole quoted section parses as one token and never equals the path,
+  // so this case pins that a mention inside another command's string is not
+  // claimed; the script-slot probe below covers the fallback's positional
+  // rule.
   const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
   const hook = {
     type: 'command',

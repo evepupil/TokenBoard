@@ -159,7 +159,7 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 		if strings.HasPrefix(name, "scripts/") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(path, body, mode); err != nil {
+		if err := writeFileSynced(path, body, mode); err != nil {
 			return Result{}, err
 		}
 	}
@@ -174,6 +174,26 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 	pruneSkillBackups(skillDir, backup)
 	finished = true
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
+}
+
+// writeFileSynced persists a staged skill file's contents before the swap
+// renames the tree into place. An unsynced close lets a power loss leave the
+// script present but truncated, and the launcher's health check only asks
+// that it exists.
+func writeFileSynced(path string, body []byte, mode os.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(body); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 // maxSkillArchiveExpandedBytes bounds the total decompressed bytes

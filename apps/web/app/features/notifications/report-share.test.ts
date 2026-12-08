@@ -140,7 +140,12 @@ describe('daily report sharing', () => {
       ]
     })
 
-    const report = await getDailyReportHistoryById({ db, id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })
+    const report = await getDailyReportHistoryById({
+      db,
+      id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      retentionDays: 30,
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(report).toBeNull()
   })
@@ -156,7 +161,12 @@ describe('daily report sharing', () => {
       ]
     })
 
-    const report = await getDailyReportHistoryById({ db, id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })
+    const report = await getDailyReportHistoryById({
+      db,
+      id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      retentionDays: 30,
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(report).toBeNull()
   })

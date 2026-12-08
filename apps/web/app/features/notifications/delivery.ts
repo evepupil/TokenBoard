@@ -371,7 +371,6 @@ async function recordSuccessOrThrow(
       await pruneDailyReportHistoryAfterDelivery({
         env: input.env,
         subscription: input.subscription,
-        report,
         retentionDays: reportHistory.retentionDays,
         now: input.now
       })

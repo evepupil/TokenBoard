@@ -9,7 +9,9 @@ on:
   # workflow_dispatch exists so the gates can be run against a branch that the
   # push filter does not cover (a feature branch, or a change to this file
   # itself, which otherwise only gets verified once it reaches master). The
-  # release job is tag-gated, so a dispatch never publishes.
+  # release job requires a tag *push* (`github.event_name == 'push'`), so a
+  # dispatch never publishes — not even one that selects a tag ref, which
+  # GitHub allows.
   workflow_dispatch:
   push:
     branches: [master]
@@ -33,9 +35,12 @@ on:
       # builder produces a checksummed release asset the dry run verifies.
       - '.goreleaser.yaml'
       - 'scripts/build-skills-archive.sh'
-      # The skill scripts drive this client and run their own suite below.
+      # The skill scripts drive this client and run their own suite below;
+      # the agents directory is copied into the skills archive the release
+      # dry-run verifies, so it must re-run the gates too.
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
+      - 'skills/tokenboard/agents/**'
       # A dependency bump changes what those suites run against even when no
       # source file moves.
       - 'pnpm-lock.yaml'
@@ -76,6 +81,7 @@ on:
       - 'scripts/build-skills-archive.sh'
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
+      - 'skills/tokenboard/agents/**'
       - 'pnpm-lock.yaml'
       - 'package.json'
       - '.node-version'
@@ -636,7 +642,7 @@ jobs:
   # anything is published.
   release:
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [test, typecheck, baseline-test, skill-windows, deps, native-pricing, shadow, release-dry-run]
     runs-on: ubuntu-latest
     permissions:
