@@ -45,7 +45,11 @@ describe('daily report history', () => {
       rows: [historyRow()]
     })
 
-    const history = await listDailyReportHistory({ db, userId: 'user_1' })
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(statements[0]).toContain('ORDER BY generated_at DESC, schedule_slot DESC')
     expect(bindings[0]).toEqual(['user_1', 31])
@@ -59,6 +63,31 @@ describe('daily report history', () => {
     expect(history[0].scheduleSlot).toBe('2026-04-29T18:00')
     expect(history[0].reportUrl).toBe('/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(history[0].topModels[0].model).toBe('gpt-5')
+  })
+
+  test('lists the oldest in-window row while UTC is a day ahead of the owner calendar', async () => {
+    // Same boundary as the detail read: the sweep keeps 2026-03-31 for a
+    // Los Angeles owner at 02:00Z, so the card must keep linking it.
+    const db = statementDb({
+      rows: [
+        { ...historyRow(), reportDate: '2026-03-31', timezone: 'America/Los_Angeles' },
+        {
+          ...historyRow(),
+          id: 'drr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          reportDate: '2026-03-30',
+          timezone: 'America/Los_Angeles'
+        }
+      ]
+    })
+
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+
+    expect(history.map((row) => row.reportDate)).toEqual(['2026-03-31'])
   })
 
   test('marks invalid stored history JSON shape instead of failing the page', async () => {
@@ -84,7 +113,11 @@ describe('daily report history', () => {
       ]
     })
 
-    const history = await listDailyReportHistory({ db, userId: 'user_1' })
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(history[0].sourceSplit).toEqual([])
     expect(history[0].topModels[0].model).toBe('gpt-5')
@@ -114,7 +147,11 @@ describe('daily report history', () => {
       ]
     })
 
-    const history = await listDailyReportHistory({ db, userId: 'user_1' })
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(history[0].sourceSplit).toEqual([])
     expect(history[0].detailsParseError).toBe('Invalid daily report history source_split')

@@ -1,6 +1,6 @@
 import { randomId } from '../../lib/crypto'
 import type { Bindings } from '../../lib/db'
-import { toIsoDate } from '../../lib/time'
+import { localIsoDate, toIsoDate } from '../../lib/time'
 import type { DailyTokenReport } from './adapters'
 import { dailyReportUrl, toDailyReportHistoryItem, type DailyReportHistoryRow } from './report-history-item'
 
@@ -231,7 +231,13 @@ async function getDailyReportHistoryShare(input: {
     .first<DailyReportHistoryShareRow>()
 }
 
-export async function listDailyReportHistory(input: { db: D1Database; userId: string; limit?: number }) {
+export async function listDailyReportHistory(input: {
+  db: D1Database
+  userId: string
+  limit?: number
+  retentionDays?: number
+  now?: Date
+}) {
   const rows = await input.db
     .prepare(
       `
@@ -261,7 +267,13 @@ export async function listDailyReportHistory(input: { db: D1Database; userId: st
     .bind(input.userId, input.limit ?? maxDailyReportHistoryDays)
     .all<DailyReportHistoryRow>()
 
-  return (rows.results ?? []).map(toDailyReportHistoryItem)
+  // Apply the same per-owner cutoff as the detail read so the card can never
+  // link a row the read path rejects.
+  const retentionDays = input.retentionDays ?? defaultDailyReportHistoryDays
+  const now = input.now ?? new Date()
+  return (rows.results ?? [])
+    .filter((row) => row.reportDate >= ownerRetentionCutoffDate(row, now, retentionDays))
+    .map(toDailyReportHistoryItem)
 }
 
 export async function pruneExpiredDailyReportHistory(input: {
@@ -298,6 +310,22 @@ export function retentionCutoffDate(reportDate: string, retentionDays: number) {
   const cutoff = new Date(`${reportDate}T00:00:00.000Z`)
   cutoff.setUTCDate(cutoff.getUTCDate() - retentionDays + 1)
   return toIsoDate(cutoff)
+}
+
+/**
+ * The stored `report_date` is a date in the row's own timezone, so the read-side
+ * retention cutoff must be anchored to the owner-side "today". The sweep keeps the
+ * oldest in-window row on purpose; a UTC-anchored read cutoff instead hid that row
+ * (and the history card linked it) for a west-of-UTC owner between 00:00Z and their
+ * local midnight. Fall back to the UTC date only when the stored timezone cannot be
+ * parsed.
+ */
+export function ownerRetentionCutoffDate(row: { timezone: string }, now: Date, retentionDays: number) {
+  try {
+    return retentionCutoffDate(localIsoDate(now, row.timezone), retentionDays)
+  } catch {
+    return retentionCutoffDate(toIsoDate(now), retentionDays)
+  }
 }
 
 function invalidRetentionError() {
