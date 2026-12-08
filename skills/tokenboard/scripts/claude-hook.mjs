@@ -109,14 +109,12 @@ export function isClaudeNotifyHook(hook, notifyPath) {
     // The tokenizer treats every `\\` inside double quotes as an escaped
     // backslash, while CommandLineToArgvW keeps a backslash run literal except
     // directly before a quote: a UNC notify path (`\\server\...`) parses with a
-    // single leading backslash and never matches the argv comparison. Fall back
-    // to the raw command — the signal the Antigravity recogniser already uses —
-    // and keep the node + --source shape checks so a mere mention of the path
-    // in an unrelated command is not enough.
-    if (!normalizePathForComparison(hook.command).includes(wanted)) return false
-    const nodeIndex = argv.findIndex(isNodeCommand)
-    if (nodeIndex < 0) return false
-    notifyIndex = nodeIndex + 1
+    // single leading backslash and never matches the argv comparison. Re-parse
+    // with quote-aware but verbatim quoting and require the path to sit in the
+    // script-argument position — a command that merely mentions the path
+    // elsewhere (or executes a different script) must not be claimed.
+    notifyIndex = splitRawQuotedArgs(hook.command).findIndex((arg) => normalizePathForComparison(arg) === wanted)
+    if (notifyIndex < 0) return false
   }
   return isNodeExecutingNotify(argv, notifyIndex) && hasSourceArg(argv, notifyIndex + 1, claudeSource)
 }
@@ -164,6 +162,56 @@ function splitCommandArgs(command) {
       const parsed = readQuotedChar(command, index, quote)
       current += parsed.value
       index = parsed.nextIndex
+      continue
+    }
+    if (/\s/.test(char)) {
+      if (started) args.push(current)
+      current = ''
+      started = false
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      started = true
+      continue
+    }
+    if (char === '\\' && command[index + 1]) {
+      current += command[index + 1]
+      index += 1
+      started = true
+      continue
+    }
+    current += char
+    started = true
+  }
+  if (quote) return []
+  if (started) args.push(current)
+  return args
+}
+
+// Same token boundaries as splitCommandArgs, but quoted characters keep their
+// raw spelling: `readQuotedChar`'s escape collapsing would turn the written
+// `\\server` back into `\server`, hiding exactly the value being compared.
+// Escape pairs stay consumed as a pair so quote toggling matches the other
+// parser and the two arrays stay index-aligned.
+function splitRawQuotedArgs(command) {
+  const args = []
+  let current = ''
+  let quote = ''
+  let started = false
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]
+    if (quote) {
+      if (char === quote) {
+        quote = ''
+        continue
+      }
+      if (quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(command[index + 1])) {
+        current += char + command[index + 1]
+        index += 1
+        continue
+      }
+      current += char
       continue
     }
     if (/\s/.test(char)) {

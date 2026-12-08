@@ -112,6 +112,18 @@ test('a command that merely mentions a UNC path is not the hook', () => {
   assert.equal(isClaudeNotifyHook(hook, uncNotifyPath), false)
 })
 
+test('a node command that mentions a UNC notify path as a later argument is not the hook', () => {
+  // The fallback must require the path in the script-argument position: this
+  // probe runs another script and merely passes the notify path as an
+  // argument, which a raw-substring fallback would claim.
+  const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
+  const hook = {
+    type: 'command',
+    command: String.raw`node "other.js" "\\fileserver\users\me\.tokenboard\bin\notify.cjs" --source=claude-code`
+  }
+  assert.equal(isClaudeNotifyHook(hook, uncNotifyPath), false)
+})
+
 test('installing over an existing UNC hook does not append a duplicate, and uninstall removes it', () => {
   const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
   const command = String.raw`"C:\Program Files\nodejs\node.exe" "\\fileserver\users\me\.tokenboard\bin\notify.cjs" --source=claude-code`
