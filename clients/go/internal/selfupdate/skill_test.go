@@ -671,6 +671,83 @@ func TestPullTokenBoardCheckoutFastForwardsTheStandardCheckout(t *testing.T) {
 	}
 }
 
+// A dirty checkout is the operator's working tree (on the documented install
+// it is also the development repository, and dirtiness is what keeps the Node
+// automatic upgrade from firing): the pull must refuse rather than move HEAD
+// underneath uncommitted work.
+func TestPullTokenBoardCheckoutRefusesADirtyCheckout(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	if err := os.WriteFile(filepath.Join(checkout, "local.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("err = %v, want the dirty-checkout refusal", err)
+	}
+}
+
+// Automatic refresh must not chase a feature branch: the skill scripts would
+// then run code that no release pins.
+func TestPullTokenBoardCheckoutRefusesANonDefaultBranch(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	gitRun(t, checkout, "checkout", "-b", "feature/experiment")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "not the origin default branch") {
+		t.Fatalf("err = %v, want the non-default-branch refusal", err)
+	}
+}
+
+func TestPullTokenBoardCheckoutRefusesADetachedHead(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	gitRun(t, checkout, "checkout", "--detach")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "HEAD is detached") {
+		t.Fatalf("err = %v, want the detached-head refusal", err)
+	}
+}
+
 func TestInsideGitWorktreeResolvesSymlinks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symlinks needs privileges on Windows")

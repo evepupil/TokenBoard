@@ -363,6 +363,30 @@ func pullTokenBoardCheckout(input Input, skillDir string) error {
 	if !sameFileOrPath(top, expected) {
 		return fmt.Errorf("the skill directory is inside the repository at %s, not the TokenBoard checkout %s", top, checkout)
 	}
+	// Mirror the Node automatic-upgrade guards (skills/tokenboard/scripts/
+	// upgrade.mjs): a dirty worktree is the operator's — on the documented
+	// installs this checkout is also the development repository, and dirtiness
+	// is exactly what keeps the TS path from auto-upgrading — and pulling a
+	// non-default branch would pair unreleased skill code with a release
+	// binary. Fast-forwarding a clean default-branch checkout stays allowed.
+	status, err := gitOutput(checkout, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(status) != "" {
+		return fmt.Errorf("refusing to pull %s: the checkout has uncommitted changes", checkout)
+	}
+	branch, err := gitOutput(checkout, "symbolic-ref", "--short", "--quiet", "HEAD")
+	if err != nil {
+		return fmt.Errorf("refusing to pull %s: HEAD is detached", checkout)
+	}
+	defaultRef, err := gitOutput(checkout, "rev-parse", "--abbrev-ref", "origin/HEAD")
+	if err != nil {
+		return fmt.Errorf("refusing to pull %s: cannot resolve the origin default branch", checkout)
+	}
+	if current := strings.TrimSpace(branch); current != strings.TrimPrefix(strings.TrimSpace(defaultRef), "origin/") {
+		return fmt.Errorf("refusing to pull %s on branch %s: not the origin default branch", checkout, current)
+	}
 	_, err = gitOutput(checkout, "pull", "--ff-only", "--no-rebase", "--quiet")
 	return err
 }
