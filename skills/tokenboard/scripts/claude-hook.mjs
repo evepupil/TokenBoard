@@ -148,6 +148,18 @@ function isNodeExecutingNotify(argv, notifyIndex) {
 }
 
 export function splitCommandArgs(command) {
+  return splitArgs(command, false)
+}
+
+// One boundary machine, two spellings: the raw variant only changes how a
+// quoted escape pair is appended (`\` stays two characters instead of
+// collapsing to `\`), so the token boundaries — and therefore the positional
+// checks that index into both arrays — cannot drift apart by construction.
+export function splitRawQuotedArgs(command) {
+  return splitArgs(command, true)
+}
+
+function splitArgs(command, rawQuoted) {
   const args = []
   let current = ''
   let quote = ''
@@ -157,61 +169,20 @@ export function splitCommandArgs(command) {
     if (quote) {
       if (char === quote) {
         quote = ''
+        continue
+      }
+      if (rawQuoted) {
+        if (quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(command[index + 1])) {
+          current += char + command[index + 1]
+          index += 1
+          continue
+        }
+        current += char
         continue
       }
       const parsed = readQuotedChar(command, index, quote)
       current += parsed.value
       index = parsed.nextIndex
-      continue
-    }
-    if (/\s/.test(char)) {
-      if (started) args.push(current)
-      current = ''
-      started = false
-      continue
-    }
-    if (char === '"' || char === "'") {
-      quote = char
-      started = true
-      continue
-    }
-    if (char === '\\' && command[index + 1]) {
-      current += command[index + 1]
-      index += 1
-      started = true
-      continue
-    }
-    current += char
-    started = true
-  }
-  if (quote) return []
-  if (started) args.push(current)
-  return args
-}
-
-// Same token boundaries as splitCommandArgs, but quoted characters keep their
-// raw spelling: `readQuotedChar`'s escape collapsing would turn the written
-// `\\server` back into `\server`, hiding exactly the value being compared.
-// Escape pairs stay consumed as a pair so quote toggling matches the other
-// parser and the two arrays stay index-aligned.
-export function splitRawQuotedArgs(command) {
-  const args = []
-  let current = ''
-  let quote = ''
-  let started = false
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index]
-    if (quote) {
-      if (char === quote) {
-        quote = ''
-        continue
-      }
-      if (quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(command[index + 1])) {
-        current += char + command[index + 1]
-        index += 1
-        continue
-      }
-      current += char
       continue
     }
     if (/\s/.test(char)) {

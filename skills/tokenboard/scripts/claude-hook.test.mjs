@@ -1,12 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  installClaudeHook,
-  isClaudeNotifyHook,
-  splitCommandArgs,
-  splitRawQuotedArgs,
-  uninstallClaudeHook
-} from './claude-hook.mjs'
+import { installClaudeHook, isClaudeNotifyHook, uninstallClaudeHook } from './claude-hook.mjs'
 
 // Windows reports the same file as `C:\Users\me\.tokenboard\bin\notify.cjs` from Node's
 // `path.join`, while a hook written by an older install — or by hand, or by the macOS side
@@ -110,34 +104,16 @@ test('a UNC notify path is recognised despite the tokenizer collapsing its leadi
 })
 
 test('a non-node command that mentions the UNC path stays unrecognised', () => {
-  // The quoted section parses as a single token under both tokenizers, so this
-  // case pins the "not a node spawn" rejection; the script-slot probe below is
-  // the one with teeth for the fallback itself.
+  // The whole quoted section parses as one token and never equals the path,
+  // so this case pins that a mention inside another command's string is not
+  // claimed; the script-slot probe below covers the fallback's positional
+  // rule.
   const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
   const hook = {
     type: 'command',
     command: `powershell -c "cat '\\\\fileserver\\users\\me\\.tokenboard\\bin\\notify.cjs'"`
   }
   assert.equal(isClaudeNotifyHook(hook, uncNotifyPath), false)
-})
-
-test('the two tokenizers agree on token boundaries across a corpus', () => {
-  // isNodeExecutingNotify applies the strict argv at the raw parser's index,
-  // so the boundary machines must keep consuming identical spans; a boundary
-  // rule added to one parser alone would silently shift that index.
-  const corpus = [
-    'node "\\\\fs\\share\\notify.cjs" --source=claude-code',
-    '"C:\\Program Files\\nodejs\\node.exe" "\\\\fs\\share\\notify.cjs" --source=claude-code',
-    'env node "\\\\fs\\share\\notify.cjs" --source claude-code',
-    `powershell -c "cat '\\\\fs\\share\\notify.cjs'"`,
-    'node other.js "\\\\fs\\share\\notify.cjs" --source=claude-code',
-    'echo "a \\$b \\`c\\n" plain \\x "quoted tail"',
-    '',
-    '   spaced   args   '
-  ]
-  for (const command of corpus) {
-    assert.equal(splitRawQuotedArgs(command).length, splitCommandArgs(command).length, command)
-  }
 })
 
 test('a node command that mentions a UNC notify path as a later argument is not the hook', () => {
