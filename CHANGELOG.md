@@ -1,8 +1,8 @@
 # Changelog
 
-本仓库的 release（`v*` tag）只发布 Go 客户端（6 平台 tarball + checksums）；Web/API 经
-`pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干分发、二进制经
-`tokenboard self-update` 更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
+本仓库的 release（`v*` tag）发布 Go 客户端（6 平台 tarball）、`tokenboard_skills.tar.gz`
+与 checksums；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
+分发、binary 安装经 `tokenboard self-update` 从 release 资产更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
 （`MisonL/TokenBoard`），v0.3.0 起发布在上游 `evepupil/TokenBoard`。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
@@ -52,6 +52,22 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   照旧阻止自动迁移。
 - Web：`/api/v1/ingest` 与 `/api/v1/ingest/check` 的请求体上限改为流式计数，缺失或
   少报的 `Content-Length` 不再绕过检查，超限请求在越过上限时即返回 413、不整段读入内存。
+- Web：日报历史唯一键把订阅时区编码进 schedule slot（`<timezone>#<date>T<time>`）：
+  同一属主两个订阅在不同时区、同一本地时刻投递时不再撞 `(user_id, report_date,
+  schedule_slot)` 唯一索引——此前第二份日报不写入历史、分享链接复用第一份的行。既有
+  行（无前缀）照旧解析与展示，pending slot 原样沿用。
+- Web：日报历史列表的 SQL 增加保守日期下界（UTC 当天 − 保留天数，任何时区的窗口都不
+  会早于它）与候选行上限，逐行时区过滤后再按调用方的显示上限截断——此前 LIMIT 先于
+  过滤执行，多订阅或时区切换后窗口内的旧行会被静默截掉。
+- Go：自动刷新 skill 时快进标准 checkout 前，与 TS 自动升级路径一致地检查工作树干净且
+  停留远端默认分支（脏工作树或非默认分支拒绝拉取，不再移动操作员 checkout 的 HEAD）；
+  skill 树暂存文件换入前逐文件 fsync。
+- CI：`release` job 改为只在 tag push 时运行（`github.event_name == 'push'`）——
+  workflow_dispatch 选择 tag ref 时不再触发发布（此前与「手动触发不可能发布」的承诺
+  相反）；go-client.yml 触发路径补 `skills/tokenboard/agents/**`（skills 归档资产的
+  输入）；发版 runbook 的 needs 列表与 web CI 状态注记同步至当前实现。
+- 测试：share gating 行为测试钉住 fixture 时钟（此前用真实时钟，行 fixture 出窗口后
+  shareEnabled/shareRevoked 分支从未被评估）；hook 增补两个分词器的边界对齐语料测试。
 - Web：日报 webhook 投递中日期/时区计算失败的行改走正常失败记账（记录投递日志并推进
   `next_run_at`），不再因异常跳过记账而永久占据批次头部、饿死后续订阅。
 - Web：日报 webhook 投递再加两道门：订阅时区无法解析时在投递前直接记失败并停泊（不再

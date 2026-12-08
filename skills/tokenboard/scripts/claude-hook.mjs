@@ -147,7 +147,7 @@ function isNodeExecutingNotify(argv, notifyIndex) {
   return false
 }
 
-function splitCommandArgs(command) {
+export function splitCommandArgs(command) {
   const args = []
   let current = ''
   let quote = ''
@@ -194,7 +194,7 @@ function splitCommandArgs(command) {
 // `\\server` back into `\server`, hiding exactly the value being compared.
 // Escape pairs stay consumed as a pair so quote toggling matches the other
 // parser and the two arrays stay index-aligned.
-function splitRawQuotedArgs(command) {
+export function splitRawQuotedArgs(command) {
   const args = []
   let current = ''
   let quote = ''
