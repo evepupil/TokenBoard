@@ -518,7 +518,10 @@ describe('notification service', () => {
     expect(statements.some((sql) => sql.includes('last_success_at'))).toBe(true)
     expect(statements.some((sql) => sql.includes('locked_until = ?'))).toBe(true)
     expect(statements.some((sql) => sql.includes('last_success_at') && sql.includes('locked_at = ?'))).toBe(true)
-    expect(bindings.some((values) => values.includes('2026-04-23'))).toBe(true)
+    // The prune anchors at the previous UTC day (2026-04-28), not this
+    // delivery's local 2026-04-29, so a mixed-timezone owner never loses rows
+    // that are still inside another timezone's window: 04-28 - 7 + 1 = 04-22.
+    expect(bindings.some((values) => values.includes('2026-04-22'))).toBe(true)
     expect(bindings.some((values) => values.includes('user_1') && values.includes('2026-04-29'))).toBe(true)
     expect(reportDateBindings).toEqual([['user_1', '2026-04-29', 'user_1', '2026-04-29']])
     expect(historyJsonValues(bindings)).toEqual({

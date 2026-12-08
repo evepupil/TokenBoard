@@ -78,7 +78,9 @@ describe('daily report history sqlite contract', () => {
     const history = await listDailyReportHistory({
       db,
       userId: 'user_1',
-      limit: 1
+      limit: 1,
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
     })
 
     expect(history[0]?.sourceSplit[0]).toEqual({

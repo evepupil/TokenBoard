@@ -33,9 +33,33 @@ describe('daily report sharing', () => {
     expect(statements[0]).toContain('FROM daily_report_history')
     expect(statements[0]).toContain('profiles.daily_report_share_enabled = 1')
     expect(statements[0]).toContain('daily_report_history.share_revoked_at IS NULL')
-    expect(bindings[0]).toEqual(['drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-04-24', null])
+    expect(bindings[0]).toEqual(['drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', null])
     expect(report?.id).toBe('drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(report?.displayName).toBe('Example')
+  })
+
+  test('reads the oldest in-window report while UTC is a day ahead of the owner calendar', async () => {
+    // 2026-04-30T02:00Z is 2026-04-29 19:00 in Los Angeles. The owner's window
+    // still reaches back to 2026-03-31 and the sweep keeps that row, but a
+    // UTC-anchored cutoff (2026-04-01) used to reject it and the card linked it.
+    const db = statementDb({
+      rows: [
+        {
+          ...historyRow(),
+          reportDate: '2026-03-31',
+          timezone: 'America/Los_Angeles'
+        }
+      ]
+    })
+
+    const report = await getDailyReportHistoryById({
+      db,
+      id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+
+    expect(report?.reportDate).toBe('2026-03-31')
   })
 
   test('does not read a report outside the retention window', async () => {

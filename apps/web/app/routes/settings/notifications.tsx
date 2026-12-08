@@ -37,7 +37,9 @@ export const GET = createRoute(async (c) => {
     listDailyReportHistory({
       db: c.env.DB,
       userId: user.id,
-      limit: reportHistoryRetentionDays * scheduleTimeSlotCount
+      limit: reportHistoryRetentionDays * scheduleTimeSlotCount,
+      retentionDays: reportHistoryRetentionDays,
+      now: new Date()
     }),
     getDailyReportShareSettings({
       db: c.env.DB,

@@ -16,7 +16,11 @@ import {
 } from './queries'
 import { getDailyTokenReport } from './report-queries'
 import { localDateInTimezone, zonedTimeToUtc } from './time'
-import { dailyReportHistoryRetentionDays, pruneExpiredDailyReportHistoryForAllUsers } from './report-history'
+import {
+  dailyReportHistoryRetentionDays,
+  previousUtcIsoDate,
+  pruneExpiredDailyReportHistoryForAllUsers
+} from './report-history'
 import {
   canSendDailyReportLink,
   cleanupNewDailyReportHistoryShare,
@@ -134,13 +138,6 @@ export async function runDueWebhookNotifications(input: {
   }
 
   return counts
-}
-
-// The gate that calls this only fires at 00:00 UTC, so the day behind `now` is a date no
-// user is ahead of — west-of-UTC users are still on it, and their per-delivery prune is
-// anchored there.
-function previousUtcIsoDate(now: Date) {
-  return new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10)
 }
 
 async function pruneDeliveryLogs(env: WebhookEnv, now: Date) {
@@ -375,7 +372,8 @@ async function recordSuccessOrThrow(
         env: input.env,
         subscription: input.subscription,
         report,
-        retentionDays: reportHistory.retentionDays
+        retentionDays: reportHistory.retentionDays,
+        now: input.now
       })
     }
   } catch (error) {

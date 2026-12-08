@@ -22,5 +22,5 @@
 // deployment identifier, commit hash or anything environment-specific here. A per-device
 // client version (what a user actually has installed) comes from `device_installations`,
 // not from this constant.
-export const serverVersion = '0.2.5'
+export const serverVersion = '0.2.6'
 export const clientVersion = '0.4.0'

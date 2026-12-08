@@ -44,6 +44,10 @@ on:
       - 'README.md'
       - 'CHANGELOG.md'
       - 'skills/tokenboard/SKILL.md'
+      # Same reason as the pull_request list below: apps/web is this workflow's
+      # own scope, and the docs probes / metadata.json belong to no other gate.
+      - 'docs/research/**'
+      - 'metadata.json'
   pull_request:
     paths:
       - 'apps/web/**'
@@ -57,6 +61,11 @@ on:
       - 'README.md'
       - 'CHANGELOG.md'
       - 'skills/tokenboard/SKILL.md'
+      # docs/research probes and metadata.json match format:check's glob but
+      # feed no other gate; without these paths an unformatted edit would
+      # reach master unchecked and only fail a later, unrelated go-client run.
+      - 'docs/research/**'
+      - 'metadata.json'
 
 jobs:
   web-test:
@@ -74,8 +83,14 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Typecheck first: vitest does not typecheck, and a web-only branch never
-      # reaches go-client.yml's workspace job.
+      # format:check's glob covers apps/web too, and go-client.yml — the only
+      # workflow that used to run it — never triggers on a web-only change.
+      # Run it first so a formatting drift fails here instead of turning a
+      # later, unrelated go-client run red.
+      - run: pnpm format:check
+
+      # Typecheck before the suites: vitest does not typecheck, and a web-only
+      # branch never reaches go-client.yml's workspace job.
       - run: pnpm --filter @tokenboard/web typecheck
 
       # The vitest suites include sqlite integration tests (node:sqlite) that
