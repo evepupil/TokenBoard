@@ -690,6 +690,75 @@ describe('notification service', () => {
     expect(skipStateBindings[0][0]).toBe('2026-04-29T09:30:00.000Z')
   })
 
+  test('delivers a spring-forward-gap run the scheduler shifted to the gap end', async () => {
+    // next_run_at 07:30Z is 03:30 local in New York on 2026-03-08: the slot
+    // 02:30 does not exist that day, so zonedTimeToUtc shifts it to the gap's
+    // end. The alignment check must recognise the scheduler's own output
+    // instead of skipping the day's report as off-schedule.
+    const secret = testEncryptionKey
+    const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)
+    const skipStateBindings: unknown[][] = []
+    let fetchCalls = 0
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            if (
+              sql.includes('pending_report_date = NULL') &&
+              sql.includes('failure_count = 0') &&
+              !sql.includes('last_success_at')
+            ) {
+              skipStateBindings.push(values)
+            }
+            return {
+              async first() {
+                if (sql.includes('FROM webhook_delivery_logs')) return null
+                if (sql.includes('sessionCount')) return reportTotalsRow()
+                return null
+              },
+              async all() {
+                if (sql.includes('FROM webhook_subscriptions')) {
+                  return {
+                    results: [
+                      dueSubscriptionRow(encryptedUrl, {
+                        timezone: 'America/New_York',
+                        nextRunAt: '2026-03-08T07:30:00.000Z',
+                        scheduleTimesLocal: ['02:30'],
+                        scheduleTimeLocal: '02:30'
+                      })
+                    ]
+                  }
+                }
+                return { results: [] }
+              },
+              async run() {
+                return { meta: { changes: 1 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await runDueWebhookNotifications({
+      env: {
+        DB: withBatch(db),
+        WEBHOOK_ENCRYPTION_KEY: secret,
+        BETTER_AUTH_URL: 'https://tokenboard.example.com',
+        TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '7'
+      },
+      now: new Date('2026-03-08T07:30:00.000Z'),
+      fetcher: async () => {
+        fetchCalls += 1
+        return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 })
+      }
+    })
+
+    expect(result).toEqual({ checked: 1, sent: 1, failed: 0, skipped: 0 })
+    expect(fetchCalls).toBe(1)
+    expect(skipStateBindings).toHaveLength(0)
+  })
+
   test('uses a this-safe default fetcher for scheduled webhook delivery', async () => {
     const secret = testEncryptionKey
     const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)

@@ -16,7 +16,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, normalize } from 'node:path'
 import test from 'node:test'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -31,6 +31,7 @@ import {
   maybeMigrateToBinaryAfterUpgrade,
   migrateToBinaryClient,
   runUpgrade,
+  upgradeSwapLockDirs,
   withSkillSwapLock
 } from './upgrade.mjs'
 import { installSkillFromCopy, runArchiveFallback } from './upgrade-archive.mjs'
@@ -3588,6 +3589,27 @@ test('the skill swap refuses to start when the record was stolen before the swap
   )
   assert.equal(ran, false, 'the swap must not run on a lock the path no longer shows us holding')
   rmSync(root, { recursive: true, force: true })
+})
+
+// The swap-lock directory list dedupes by string. configDirFromEnv used to
+// keep CONFIG_DIR exactly as spelled while resolveStateDir cleaned it, so a
+// trailing separator or `.` segment named one directory twice and the nested
+// acquisition timed out against the upgrade's own record, failing the whole
+// upgrade with a bogus "another swap holds the lock" error.
+test('swap-lock directories collapse different spellings of one directory', () => {
+  const expected = normalize('/home/user/.tokenboard')
+  for (const variant of ['/home/user/.tokenboard/', '/home/user/.tokenboard/.', '/home/user/.tokenboard']) {
+    assert.deepEqual(upgradeSwapLockDirs({ TOKENBOARD_CONFIG_DIR: variant }), [expected])
+    assert.deepEqual(
+      upgradeSwapLockDirs({ TOKENBOARD_STATE_DIR: '/home/user/.tokenboard', TOKENBOARD_CONFIG_DIR: variant }),
+      [expected]
+    )
+  }
+  // Distinct directories keep their two locks.
+  assert.deepEqual(upgradeSwapLockDirs({ TOKENBOARD_STATE_DIR: '/state', TOKENBOARD_CONFIG_DIR: '/config' }), [
+    normalize('/state'),
+    normalize('/config')
+  ])
 })
 
 test('the skill swap holds the launcher lock in every directory a launcher could resolve', async () => {

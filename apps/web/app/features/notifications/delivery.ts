@@ -15,7 +15,7 @@ import {
   type DueWebhookSubscription
 } from './queries'
 import { getDailyTokenReport } from './report-queries'
-import { localTimeInTimezone } from './time'
+import { localDateInTimezone, zonedTimeToUtc } from './time'
 import { dailyReportHistoryRetentionDays, pruneExpiredDailyReportHistoryForAllUsers } from './report-history'
 import {
   canSendDailyReportLink,
@@ -196,7 +196,14 @@ async function processDueSubscription(input: {
 function isAlignedToSchedule(subscription: DueWebhookSubscription) {
   const times = subscription.scheduleTimesLocal
   if (!Array.isArray(times) || times.length === 0) return true
-  return times.includes(localTimeInTimezone(new Date(subscription.nextRunAt), subscription.timezone))
+  const next = new Date(subscription.nextRunAt)
+  if (Number.isNaN(next.getTime())) return false
+  // Compare the stored instant against each slot the way the scheduler built
+  // it, not by wall clock: zonedTimeToUtc shifts a spring-forward-gap slot to
+  // the gap's end (02:30 -> 03:30), and a wall-clock comparison would read that
+  // intentional shift as off-schedule and drop the day's report.
+  const localDate = localDateInTimezone(next, subscription.timezone)
+  return times.some((slot) => zonedTimeToUtc(localDate, slot, subscription.timezone).getTime() === next.getTime())
 }
 
 function logCronSubscriptionFailure(subscription: DueWebhookSubscription, error: unknown) {

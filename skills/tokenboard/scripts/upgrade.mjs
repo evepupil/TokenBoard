@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from './is-main.mjs'
 import {
+  cleanStateDirPath,
   collectorDir as defaultCollectorDir,
   configDir as defaultConfigDir,
   mergeConfig,
@@ -441,7 +442,22 @@ export async function defaultAutoMigrate({
 // install-collector both install into the config directory, and the Go client
 // never looks for a binary in the state directory.
 function configDirFromEnv(env) {
-  return String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() || join(homedir(), '.tokenboard')
+  const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
+  // Clean the same way resolveStateDir does: the swap-lock directory list
+  // dedupes by string, and a trailing separator or `.` segment would otherwise
+  // name one directory twice, nesting the lock on itself until the second
+  // acquisition times out against our own record.
+  return configDir ? cleanStateDirPath(configDir) : join(homedir(), '.tokenboard')
+}
+
+// The skill swap must hold its lock in every directory a launcher on this
+// machine might resolve. The launcher prefers STATE_DIR and falls back to
+// CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only,
+// while a manual upgrade from a shell that also exports STATE_DIR would
+// otherwise lock a different file than that launcher. Holding both closes the
+// mismatch without dictating which layout the launcher runs under.
+export function upgradeSwapLockDirs(env = process.env) {
+  return [...new Set([resolveStateDir(env), configDirFromEnv(env)])]
 }
 
 async function runUpgradeUnlocked({
@@ -466,13 +482,7 @@ async function runUpgradeUnlocked({
   // scheduled path already wraps its logger the same way.
   log = (line) => console.log(redactUrlCredentials(line))
 } = {}) {
-  // The skill swap must hold its lock in every directory a launcher on this
-  // machine might resolve. The launcher prefers STATE_DIR and falls back to
-  // CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only,
-  // while a manual upgrade from a shell that also exports STATE_DIR would
-  // otherwise lock a different file than that launcher. Holding both closes
-  // the mismatch without dictating which layout the launcher runs under.
-  const swapLockDirs = [...new Set([resolveStateDir(env), configDirFromEnv(env)])]
+  const swapLockDirs = upgradeSwapLockDirs(env)
   const withSwapLocks = (fn, index = 0) =>
     index >= swapLockDirs.length
       ? fn()
