@@ -10,7 +10,7 @@ import {
 } from '../usage/source-format'
 import { UsageMetricCard, UsageMetricGrid } from '../usage/components/usage-metric-card'
 import { formatUsageMetricInteger, formatUsageMetricUsdWithAvailability } from '../usage/components/usage-metric-format'
-import type { DailyReportHistoryItem } from './report-history-item'
+import { scheduleSlotLabel, type DailyReportHistoryItem } from './report-history-item'
 
 export function SharedDailyReportPage(props: { report: DailyReportHistoryItem; viewerEmail?: string }) {
   return (
@@ -157,9 +157,4 @@ function ReportList(props: {
 
 function formatInteger(value: number) {
   return new Intl.NumberFormat('en-US').format(value)
-}
-
-function scheduleSlotLabel(scheduleSlot: string) {
-  if (scheduleSlot === 'test-preview') return '测试预览'
-  return scheduleSlot.includes('T') ? scheduleSlot.slice(scheduleSlot.indexOf('T') + 1) : scheduleSlot
 }

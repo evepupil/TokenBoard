@@ -3,7 +3,7 @@ import { Button } from '../../components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table'
 import { formatPercentRate } from '../../lib/usage-metrics'
 import { formatCostWithAvailability, formatModelCostWithAvailability, formatSource } from '../usage/source-format'
-import type { DailyReportHistoryItem } from './report-history-item'
+import { scheduleSlotLabel, type DailyReportHistoryItem } from './report-history-item'
 
 export function DailyReportHistoryCard(props: {
   reportHistory: DailyReportHistoryItem[]
@@ -184,9 +184,4 @@ function HistoryList(props: { title: string; items: string[] }) {
 
 function formatInteger(value: number) {
   return new Intl.NumberFormat('en-US').format(value)
-}
-
-function scheduleSlotLabel(scheduleSlot: string) {
-  if (scheduleSlot === 'test-preview') return '测试预览'
-  return scheduleSlot.includes('T') ? scheduleSlot.slice(scheduleSlot.indexOf('T') + 1) : scheduleSlot
 }

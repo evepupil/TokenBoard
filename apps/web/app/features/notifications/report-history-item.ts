@@ -1,6 +1,16 @@
 import type { DailyTokenReport } from './adapters'
 import { parseReportHistorySourceSplit, parseReportHistoryTopModels } from './report-history-parser'
 
+// Slots written since the per-zone keying are `<timezone>#<date>T<time>`;
+// timezone names can contain a capital T (`UTC`, `Asia/Tokyo`), so the first
+// `T` in a prefixed slot is not the date/time separator — strip the prefix
+// first. Old-format slots pass through unchanged.
+export function scheduleSlotLabel(scheduleSlot: string) {
+  if (scheduleSlot === 'test-preview') return '测试预览'
+  const slot = scheduleSlot.slice(scheduleSlot.lastIndexOf('#') + 1)
+  return slot.includes('T') ? slot.slice(slot.indexOf('T') + 1) : slot
+}
+
 export type DailyReportHistoryItem = DailyTokenReport & {
   id: string
   scheduleSlot: string
