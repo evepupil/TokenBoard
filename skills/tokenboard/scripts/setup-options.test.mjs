@@ -152,6 +152,18 @@ test('a bare setup re-run keeps a staged checkout perSource install on the check
     }).clientType,
     'binary'
   )
+  // A ref naming the default branch is not a pin either: the deployed install
+  // page sets TOKENBOARD_COLLECTOR_REF=master, so official prompt installs
+  // used to carry --repo-ref master without ever choosing the git client.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { 'repo-ref': 'master' }, env: {}, profile: {} }).clientType,
+    'binary'
+  )
+  assert.equal(resolveSetupInstallOptions({ flags: {}, env: {}, profile: { repoRef: 'master' } }).clientType, 'binary')
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_REPO_REF: 'main' }, profile: {} }).clientType,
+    'binary'
+  )
 })
 
 // This replaced readClientType as the pre-pairing gate, so it must keep its

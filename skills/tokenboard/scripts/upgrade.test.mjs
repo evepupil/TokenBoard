@@ -3111,6 +3111,35 @@ test('maybeMigrateToBinaryAfterUpgrade keeps fork checkouts and pinned refs unto
   assert.equal(explicitDefault.clientType, 'binary')
 })
 
+test('maybeMigrateToBinaryAfterUpgrade treats a default-branch repoRef as the default feed', async () => {
+  // Pre-GA installs made from the official install page recorded repoRef
+  // 'master' (the page pins TOKENBOARD_COLLECTOR_REF) without ever choosing a
+  // source; blocking on that ref would keep exactly the legacy installs this
+  // migration targets on the checkout forever.
+  const checkout = scratchDir('tokenboard-migrate-default-ref-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const install = async () => {
+    installed++
+    return { version: '9.9.9' }
+  }
+  for (const repoRef of ['master', 'main']) {
+    const result = await maybeMigrateToBinaryAfterUpgrade({
+      flags: {},
+      env: {},
+      config: { collectorDir: checkout, repoRef },
+      collectDir: checkout,
+      configDirectory: '/home/user/.tokenboard',
+      readSavedConfig: () => ({}),
+      install,
+      mergeConfigFile: (patch) => ({ ...patch }),
+      log: () => {}
+    })
+    assert.equal(result?.clientType, 'binary', `repoRef ${repoRef} must migrate`)
+  }
+  assert.equal(installed, 2)
+})
+
 test('defaultAutoMigrate forwards the run flags so an explicit --client git blocks the migration', async () => {
   const checkout = scratchDir('tokenboard-migrate-flags-')
   mkdirSync(join(checkout, '.git'), { recursive: true })

@@ -40,6 +40,7 @@ import {
   buildFetchAndCheckoutRefSteps,
   corepackCommand,
   errorMessage,
+  isDefaultBranchRef,
   joinForPlatform,
   runStep,
   samePath
@@ -197,9 +198,13 @@ export async function maybeMigrateToBinaryAfterUpgrade({
   if (config.perSource && Object.keys(config.perSource).length > 0) return null
   // A recorded checkout source is an explicit choice too: a fork (the binary
   // would silently stop carrying that fork's code) or a pinned ref (the
-  // default feed does not track it). Same reason the feed keys below block.
+  // default feed does not track it). A ref naming the default branch is not a
+  // pin: the deployed install page passes --repo-ref master to every official
+  // install, and blocking on it would keep exactly the legacy installs this
+  // migration exists for from ever migrating. Same reason the feed keys below
+  // block.
   if (config.repoUrl && config.repoUrl !== defaultRepoUrl) return null
-  if (config.repoRef) return null
+  if (config.repoRef && !isDefaultBranchRef(config.repoRef)) return null
   const saved = readSavedConfig()
   if (saved.clientType === 'binary' || saved.clientType === 'git') return null
   const feed = resolveReleaseFeedForInstall({ flags, env, saved })

@@ -27,6 +27,14 @@ type DeviceLinkReconnectCommandInput = CommandInput & {
   timezone: string
 }
 
+// A ref naming a default branch is not a pin. The deployed page sets
+// TOKENBOARD_COLLECTOR_REF=master, and forwarding it to setup would record a
+// repoRef that the installer treats as an explicit source choice — forcing
+// official installs onto the git client and off the binary default.
+function isDefaultBranchRef(ref: string | null) {
+  return ref === 'master' || ref === 'main'
+}
+
 function createInstallPromptContext(input: InstallPromptInput) {
   const collectorRepoUrl = input.collectorRepoUrl || defaultCollectorRepoUrl
   const collectorRepoRef = normalizeOptionalRef(input.collectorRepoRef)
@@ -44,7 +52,7 @@ function createInstallPromptContext(input: InstallPromptInput) {
     powerShellBaseUrl: escapePowerShellArg(input.baseUrl),
     powerShellTimezone: escapePowerShellArg(input.timezone),
     setupRepoArg: collectorRepoUrl === defaultCollectorRepoUrl ? null : collectorRepoUrl,
-    setupRepoRefArg: collectorRepoRef
+    setupRepoRefArg: collectorRepoRef && !isDefaultBranchRef(collectorRepoRef) ? collectorRepoRef : null
   }
 }
 
@@ -204,12 +212,16 @@ function createDeviceLinkReconnectCommandContext(input: DeviceLinkReconnectComma
     bashTimezone: escapeBashArg(input.timezone),
     bashSetupRepoArg:
       collectorRepoUrl === defaultCollectorRepoUrl ? '' : ` --repo-url ${escapeBashArg(collectorRepoUrl)}`,
-    bashSetupRepoRefArg: collectorRepoRef ? ` --repo-ref ${escapeBashArg(collectorRepoRef)}` : '',
+    bashSetupRepoRefArg:
+      collectorRepoRef && !isDefaultBranchRef(collectorRepoRef) ? ` --repo-ref ${escapeBashArg(collectorRepoRef)}` : '',
     powerShellBaseUrl: escapePowerShellArg(input.baseUrl),
     powerShellTimezone: escapePowerShellArg(input.timezone),
     powerShellSetupRepoArg:
       collectorRepoUrl === defaultCollectorRepoUrl ? '' : ` --repo-url ${escapePowerShellArg(collectorRepoUrl)}`,
-    powerShellSetupRepoRefArg: collectorRepoRef ? ` --repo-ref ${escapePowerShellArg(collectorRepoRef)}` : ''
+    powerShellSetupRepoRefArg:
+      collectorRepoRef && !isDefaultBranchRef(collectorRepoRef)
+        ? ` --repo-ref ${escapePowerShellArg(collectorRepoRef)}`
+        : ''
   }
 }
 

@@ -104,6 +104,13 @@ test('a bare re-run keeps a checkout when the config pins a fork or ref', () => 
     resolveInstallClientType({ flags: {}, env: {}, saved: { clientType: 'binary', repoRef: 'main' } }),
     'binary'
   )
+  // A ref naming the default branch is not a pin: the deployed install page
+  // passes --repo-ref master to every official install prompt, and treating
+  // it as an explicit choice would keep those installs off the binary client.
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { repoRef: 'master' } }), 'binary')
+  assert.equal(resolveInstallClientType({ flags: {}, env: {}, saved: { repoRef: 'main' } }), 'binary')
+  assert.equal(resolveInstallClientType({ flags: { 'repo-ref': 'master' }, env: {}, saved: {} }), 'binary')
+  assert.equal(resolveInstallClientType({ flags: {}, env: { TOKENBOARD_REPO_REF: 'main' }, saved: {} }), 'binary')
 })
 
 test('a bare --release-repo fails with one line instead of a stack', () => {
