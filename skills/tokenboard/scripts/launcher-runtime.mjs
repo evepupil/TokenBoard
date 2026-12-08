@@ -57,7 +57,14 @@ const busyRenameBaseDelayMs = 40
 // Default state/config dir resolution, mirroring sync.mjs's
 // `configDirFromInvocation` three-level fallback.
 export function launcherConfigDir(env) {
-  return env.TOKENBOARD_STATE_DIR || env.TOKENBOARD_CONFIG_DIR || join(homedir(), '.tokenboard')
+  // Trimmed like resolveStateDir (config.mjs): a padded value must resolve to
+  // the same directory the upgrade side locks and installs into, or the two
+  // would take different skill-swap locks for the same tree.
+  return (
+    String(env.TOKENBOARD_STATE_DIR ?? '').trim() ||
+    String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() ||
+    join(homedir(), '.tokenboard')
+  )
 }
 
 // Installed layout: <configDir>/TokenBoard is the collector checkout, and the

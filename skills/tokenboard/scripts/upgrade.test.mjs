@@ -16,7 +16,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, normalize } from 'node:path'
 import test from 'node:test'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -31,6 +31,7 @@ import {
   maybeMigrateToBinaryAfterUpgrade,
   migrateToBinaryClient,
   runUpgrade,
+  upgradeSwapLockDirs,
   withSkillSwapLock
 } from './upgrade.mjs'
 import { installSkillFromCopy, runArchiveFallback } from './upgrade-archive.mjs'
@@ -3111,6 +3112,35 @@ test('maybeMigrateToBinaryAfterUpgrade keeps fork checkouts and pinned refs unto
   assert.equal(explicitDefault.clientType, 'binary')
 })
 
+test('maybeMigrateToBinaryAfterUpgrade treats a default-branch repoRef as the default feed', async () => {
+  // Pre-GA installs made from the official install page recorded repoRef
+  // 'master' (the page pins TOKENBOARD_COLLECTOR_REF) without ever choosing a
+  // source; blocking on that ref would keep exactly the legacy installs this
+  // migration targets on the checkout forever.
+  const checkout = scratchDir('tokenboard-migrate-default-ref-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const install = async () => {
+    installed++
+    return { version: '9.9.9' }
+  }
+  for (const repoRef of ['master', 'main']) {
+    const result = await maybeMigrateToBinaryAfterUpgrade({
+      flags: {},
+      env: {},
+      config: { collectorDir: checkout, repoRef },
+      collectDir: checkout,
+      configDirectory: '/home/user/.tokenboard',
+      readSavedConfig: () => ({}),
+      install,
+      mergeConfigFile: (patch) => ({ ...patch }),
+      log: () => {}
+    })
+    assert.equal(result?.clientType, 'binary', `repoRef ${repoRef} must migrate`)
+  }
+  assert.equal(installed, 2)
+})
+
 test('defaultAutoMigrate forwards the run flags so an explicit --client git blocks the migration', async () => {
   const checkout = scratchDir('tokenboard-migrate-flags-')
   mkdirSync(join(checkout, '.git'), { recursive: true })
@@ -3150,7 +3180,7 @@ test('defaultAutoMigrate installs into the config directory, never the state dir
     /sentinel stop/
   )
   assert.equal(installs.length, 1)
-  assert.equal(installs[0].configDir, '/home/user/.config-root')
+  assert.equal(installs[0].configDir, normalize('/home/user/.config-root'))
 })
 
 test('defaultAutoMigrate reads through the injected config reader', async () => {
@@ -3561,11 +3591,32 @@ test('the skill swap refuses to start when the record was stolen before the swap
   rmSync(root, { recursive: true, force: true })
 })
 
-test('the skill swap holds the launcher lock under the state directory, not the config directory', async () => {
+// The swap-lock directory list dedupes by string. configDirFromEnv used to
+// keep CONFIG_DIR exactly as spelled while resolveStateDir cleaned it, so a
+// trailing separator or `.` segment named one directory twice and the nested
+// acquisition timed out against the upgrade's own record, failing the whole
+// upgrade with a bogus "another swap holds the lock" error.
+test('swap-lock directories collapse different spellings of one directory', () => {
+  const expected = normalize('/home/user/.tokenboard')
+  for (const variant of ['/home/user/.tokenboard/', '/home/user/.tokenboard/.', '/home/user/.tokenboard']) {
+    assert.deepEqual(upgradeSwapLockDirs({ TOKENBOARD_CONFIG_DIR: variant }), [expected])
+    assert.deepEqual(
+      upgradeSwapLockDirs({ TOKENBOARD_STATE_DIR: '/home/user/.tokenboard', TOKENBOARD_CONFIG_DIR: variant }),
+      [expected]
+    )
+  }
+  // Distinct directories keep their two locks.
+  assert.deepEqual(upgradeSwapLockDirs({ TOKENBOARD_STATE_DIR: '/state', TOKENBOARD_CONFIG_DIR: '/config' }), [
+    normalize('/state'),
+    normalize('/config')
+  ])
+})
+
+test('the skill swap holds the launcher lock in every directory a launcher could resolve', async () => {
   // The launcher's recovery resolves its lock through STATE_DIR first, then
-  // CONFIG_DIR. When the two differ, an upgrade that locked the config
-  // directory would never block a launcher recovering the skill directory
-  // mid-swap; the lock must land where the launcher looks.
+  // CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only.
+  // When the two differ, the upgrade must lock both: whichever directory the
+  // racing launcher resolves, the swap is still serialized against it.
   const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-wiring-'))
   const stateDir = join(root, 'state')
   const configDir = join(root, 'config')
@@ -3609,8 +3660,12 @@ test('the skill swap holds the launcher lock under the state directory, not the 
       warn: () => {}
     })
 
-    assert.equal(lockSeen.state, true, 'the swap must hold the lock the launcher reads under the state dir')
-    assert.equal(lockSeen.config, false, 'no swap lock may appear in the config dir when it differs from the state dir')
+    assert.equal(lockSeen.state, true, 'the swap must hold the STATE_DIR lock (launcher prefers it)')
+    assert.equal(
+      lockSeen.config,
+      true,
+      'the swap must also hold the CONFIG_DIR lock: a scheduled launcher only exports CONFIG_DIR'
+    )
     // The swap itself must have landed.
     assert.equal(readFileSync(join(skillDir, 'scripts', 'sync.mjs'), 'utf8'), 'new skill tree')
   } finally {

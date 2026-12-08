@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from './is-main.mjs'
 import {
+  cleanStateDirPath,
   collectorDir as defaultCollectorDir,
   configDir as defaultConfigDir,
   mergeConfig,
@@ -40,6 +41,7 @@ import {
   buildFetchAndCheckoutRefSteps,
   corepackCommand,
   errorMessage,
+  isDefaultBranchRef,
   joinForPlatform,
   runStep,
   samePath
@@ -197,9 +199,13 @@ export async function maybeMigrateToBinaryAfterUpgrade({
   if (config.perSource && Object.keys(config.perSource).length > 0) return null
   // A recorded checkout source is an explicit choice too: a fork (the binary
   // would silently stop carrying that fork's code) or a pinned ref (the
-  // default feed does not track it). Same reason the feed keys below block.
+  // default feed does not track it). A ref naming the default branch is not a
+  // pin: the deployed install page passes --repo-ref master to every official
+  // install, and blocking on it would keep exactly the legacy installs this
+  // migration exists for from ever migrating. Same reason the feed keys below
+  // block.
   if (config.repoUrl && config.repoUrl !== defaultRepoUrl) return null
-  if (config.repoRef) return null
+  if (config.repoRef && !isDefaultBranchRef(config.repoRef)) return null
   const saved = readSavedConfig()
   if (saved.clientType === 'binary' || saved.clientType === 'git') return null
   const feed = resolveReleaseFeedForInstall({ flags, env, saved })
@@ -436,7 +442,22 @@ export async function defaultAutoMigrate({
 // install-collector both install into the config directory, and the Go client
 // never looks for a binary in the state directory.
 function configDirFromEnv(env) {
-  return String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() || join(homedir(), '.tokenboard')
+  const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
+  // Clean the same way resolveStateDir does: the swap-lock directory list
+  // dedupes by string, and a trailing separator or `.` segment would otherwise
+  // name one directory twice, nesting the lock on itself until the second
+  // acquisition times out against our own record.
+  return configDir ? cleanStateDirPath(configDir) : join(homedir(), '.tokenboard')
+}
+
+// The skill swap must hold its lock in every directory a launcher on this
+// machine might resolve. The launcher prefers STATE_DIR and falls back to
+// CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only,
+// while a manual upgrade from a shell that also exports STATE_DIR would
+// otherwise lock a different file than that launcher. Holding both closes the
+// mismatch without dictating which layout the launcher runs under.
+export function upgradeSwapLockDirs(env = process.env) {
+  return [...new Set([resolveStateDir(env), configDirFromEnv(env)])]
 }
 
 async function runUpgradeUnlocked({
@@ -461,11 +482,11 @@ async function runUpgradeUnlocked({
   // scheduled path already wraps its logger the same way.
   log = (line) => console.log(redactUrlCredentials(line))
 } = {}) {
-  // The skill swap must hold its lock where the launcher looks for it
-  // (STATE_DIR first, then CONFIG_DIR): a lock taken in the config directory
-  // while TOKENBOARD_STATE_DIR is set would never block the launcher's
-  // recovery from swapping the skill directory mid-upgrade.
-  const lockDir = resolveStateDir(env)
+  const swapLockDirs = upgradeSwapLockDirs(env)
+  const withSwapLocks = (fn, index = 0) =>
+    index >= swapLockDirs.length
+      ? fn()
+      : withSkillSwapLock({ stateDir: swapLockDirs[index], fn: () => withSwapLocks(fn, index + 1), exists, log })
   const config = readConfigFile()
   const repoUrl = resolveRepoUrl({ flags, env, config })
   const repoRef = resolveRepoRef({ flags, env, config })
@@ -505,7 +526,7 @@ async function runUpgradeUnlocked({
       writeFile,
       log,
       platform,
-      withSwapLock: (fn) => withSkillSwapLock({ stateDir: lockDir, fn, exists, log })
+      withSwapLock: (fn) => withSwapLocks(fn)
     }
     for (const step of buildUpgradePlan({
       collectorDir: collector,
@@ -540,7 +561,7 @@ async function runUpgradeUnlocked({
       remove,
       rename,
       writeFile,
-      withSwapLock: (fn) => withSkillSwapLock({ stateDir: lockDir, fn, exists, log }),
+      withSwapLock: (fn) => withSwapLocks(fn),
       log
     })
   }

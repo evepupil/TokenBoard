@@ -84,6 +84,10 @@ release:
   # goreleaser publishes to whichever repository the version tag is pushed to.
   draft: false
   prerelease: auto
+  # Re-running the release job after a partial publish (network fault, token
+  # expiry) must replace same-name assets instead of failing the upload, so a
+  # half-published tag can be completed by re-running CI.
+  replace_existing_artifacts: true
   # Publish the skill tree as its own asset as well as inside each platform
   # archive: a checksummed top-level asset is what the Go client downloads.
   extra_files:

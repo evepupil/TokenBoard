@@ -55,6 +55,9 @@ on:
       - 'README.md'
       - 'apps/web/package.json'
       - 'packages/collector/tsconfig.json'
+      # Prettier reads .gitignore as a default ignore path, so it shapes what
+      # format:check actually formats.
+      - '.gitignore'
 
   pull_request:
     paths:
@@ -90,6 +93,9 @@ on:
       - 'README.md'
       - 'apps/web/package.json'
       - 'packages/collector/tsconfig.json'
+      # Prettier reads .gitignore as a default ignore path, so it shapes what
+      # format:check actually formats.
+      - '.gitignore'
 
 
 permissions:
@@ -679,6 +685,13 @@ jobs:
           fi
           if ! grep -q "> v$version " skills/tokenboard/SKILL.md; then
             echo "::error::skills/tokenboard/SKILL.md does not carry '> v$version' in its latest release line"
+            exit 1
+          fi
+          # The README client badge is part of the same version face; web.yml
+          # pins it against clientVersion, but that check never runs on a tag
+          # push, so the tag gate repeats it for the one surface it is missing.
+          if ! grep -q "badge/Client-v$version-" README.md; then
+            echo "::error::README.md client badge does not carry 'Client-v$version'; bump it in the release commit"
             exit 1
           fi
 

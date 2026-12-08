@@ -1,4 +1,5 @@
 import { ApiError } from '../../lib/errors'
+import { isValidTimezone } from '../../lib/timezone'
 import {
   publicLeaderboardUrl,
   shouldPruneWebhookDeliveryLogs,
@@ -14,6 +15,7 @@ import {
   type DueWebhookSubscription
 } from './queries'
 import { getDailyTokenReport } from './report-queries'
+import { localDateInTimezone, zonedTimeToUtc } from './time'
 import { dailyReportHistoryRetentionDays, pruneExpiredDailyReportHistoryForAllUsers } from './report-history'
 import {
   canSendDailyReportLink,
@@ -160,6 +162,26 @@ async function processDueSubscription(input: {
   const claimed = await claimDueSubscription(input.env.DB, input.subscription, input.now)
   if (!claimed) return 'skipped'
   const subscription = { ...input.subscription, lockedAt: input.now.toISOString() }
+  if (!isValidTimezone(subscription.timezone)) {
+    // Both the delivery date and the next schedule slot format this timezone
+    // through Intl. With an unresolvable zone the success path would rethrow
+    // before persisting — re-sending the same report every lease window — so
+    // the unit is refused before any delivery and takes the recorded-failure
+    // path instead, which parks the row a day out with a visible last_error.
+    await recordDeliveryFailure({
+      db: input.env.DB,
+      subscription,
+      kind: 'daily',
+      reportDate: input.now.toISOString().slice(0, 10),
+      scheduleSlot: null,
+      attempt: maxAttempts,
+      error: 'Subscription timezone is not valid',
+      httpStatus: null,
+      durationMs: 0,
+      now: input.now
+    })
+    return 'failure'
+  }
 
   const result = await deliverSubscription({
     env: input.env,
@@ -169,6 +191,19 @@ async function processDueSubscription(input: {
     fetcher: input.fetcher
   })
   return result.status
+}
+
+function isAlignedToSchedule(subscription: DueWebhookSubscription) {
+  const times = subscription.scheduleTimesLocal
+  if (!Array.isArray(times) || times.length === 0) return true
+  const next = new Date(subscription.nextRunAt)
+  if (Number.isNaN(next.getTime())) return false
+  // Compare the stored instant against each slot the way the scheduler built
+  // it, not by wall clock: zonedTimeToUtc shifts a spring-forward-gap slot to
+  // the gap's end (02:30 -> 03:30), and a wall-clock comparison would read that
+  // intentional shift as off-schedule and drop the day's report.
+  const localDate = localDateInTimezone(next, subscription.timezone)
+  return times.some((slot) => zonedTimeToUtc(localDate, slot, subscription.timezone).getTime() === next.getTime())
 }
 
 function logCronSubscriptionFailure(subscription: DueWebhookSubscription, error: unknown) {
@@ -223,6 +258,13 @@ async function deliverSubscription(input: DeliverSubscriptionInput) {
 }
 
 async function deliverSubscriptionChecked(input: CheckedDeliveryInput): Promise<DeliveryStatus> {
+  if (input.kind === 'daily' && !input.subscription.pendingScheduleSlot && !isAlignedToSchedule(input.subscription)) {
+    // A parked row resumes at an arbitrary instant; delivering then would log
+    // a fabricated schedule slot and duplicate the day's configured report.
+    // Realign to the next configured slot instead of sending.
+    await markSkippedOrThrow(input, 'Off-schedule run')
+    return 'skipped'
+  }
   if (await shouldSkipAlreadyDelivered(input)) return 'skipped'
   const report = await reportForDelivery(input)
   if (input.kind === 'daily' && report.totalTokens <= 0 && !input.subscription.sendEmptyReport) {
