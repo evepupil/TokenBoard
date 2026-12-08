@@ -89,8 +89,8 @@ jobs:
       # later, unrelated go-client run red.
       - run: pnpm format:check
 
-      # Typecheck first: vitest does not typecheck, and a web-only branch never
-      # reaches go-client.yml's workspace job.
+      # Typecheck before the suites: vitest does not typecheck, and a web-only
+      # branch never reaches go-client.yml's workspace job.
       - run: pnpm --filter @tokenboard/web typecheck
 
       # The vitest suites include sqlite integration tests (node:sqlite) that
