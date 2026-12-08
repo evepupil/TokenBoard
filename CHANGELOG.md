@@ -57,6 +57,11 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 - Web：日报 webhook 投递再加两道门：订阅时区无法解析时在投递前直接记失败并停泊（不再
   每轮重试同一坏订阅）；到期运行不在 `schedule_times_local` 配置槽位上时跳过投递、重排
   到下一个槽位（坏订阅修好后同日重复投递与无限回填不再发生）。
+- Web：日报历史的读取与列表截止日改按行内时区锚定（此前用 UTC 日期）：UTC 以西的属主
+  在 00:00Z 到本地午夜之间不再看不到自己窗口内最旧的一份日报，历史卡也不再列出点开即
+  404 的行。
+- skill：Claude hook 识别加入原始命令回退——分词器会把双引号内的 `\\` 折叠成单个反斜杠，
+  UNC 路径永远匹配不上，导致安装重复堆叠 SessionEnd hook 且卸载无法移除。
 - Web：HTML 错误页同样带 `Cache-Control: no-store`，错误状态不会被缓存住。
 - skill：`setup`/`install-collector` 裸重跑在记录了 fork `repoUrl` 或 `repoRef` 时保持
   checkout 安装（缺省 binary 会静默丢掉自定义源）；`install-collector` 对既有 checkout
