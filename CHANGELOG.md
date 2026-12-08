@@ -18,8 +18,11 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 - release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。
 - CI：`go-client.yml`/`web.yml` 的门禁路径补上它们实际读取的输入（`.npmrc`、
   `tsconfig.base.json`、`pnpm-workspace.yaml`、prettier 配置、README、`apps/web/package.json`、
-  `packages/collector/tsconfig.json`），这些文件的改动不再零检查合入；release job 在打 tag
-  时校验 annotated tag 及 `clientVersion`/CHANGELOG/SKILL.md 三处版本面一致；
+  `packages/collector/tsconfig.json`、`CHANGELOG.md`、`skills/tokenboard/SKILL.md`、
+  `.gitignore`），这些文件的改动不再零检查合入；release job 在打 tag
+  时校验 annotated tag 及 `clientVersion`/CHANGELOG/SKILL.md/README 客户端徽章四处版本面
+  一致；`.goreleaser.yaml` 开启 `release.replace_existing_artifacts`，release job 半途
+  失败后重跑可替换同名资产；
   `skills-archive.tar.gz` 加入 `.gitignore`（本地 goreleaser 运行不再弄脏 checkout 导致
   自动升级被拒）。文档订正：缺省客户端为 Go 二进制（`--client git` 回退）、tag 命令改为
   `git tag -a`、部署口径改为 Workers Builds/部署脚本。
@@ -41,16 +44,28 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   `install-collector` 与 `setup` 的裸重跑按 `perSource` 映射的共识选择缺省客户端
   （checkout 向保持 git，binary 向维持 binary），不再把存量安装翻到与映射相反的一侧，
   避免 `--source all` 因映射不一致而 fail-closed；具名 source 仍按映射。
+- 缺省分支 ref 不再算作显式源选择：官方安装页固定透传的 `--repo-ref master` 曾把新装
+  一律判为 git 安装，且 `upgrade` 的迁移守卫会跳过任何记录了 `repoRef` 的 checkout，
+  pre-GA 官方安装因此永远等不到自动迁移。`--repo-ref master`/`main` 现在按缺省源处理
+  （`install-collector`/`setup` 解析为 binary 缺省，迁移守卫放行），安装页与 device-link
+  重连命令不再向 `setup` 透传默认分支 ref。记录在案的 `clientType: 'git'` 仍是回滚标记，
+  照旧阻止自动迁移。
 - Web：`/api/v1/ingest` 与 `/api/v1/ingest/check` 的请求体上限改为流式计数，缺失或
   少报的 `Content-Length` 不再绕过检查，超限请求在越过上限时即返回 413、不整段读入内存。
 - Web：日报 webhook 投递中日期/时区计算失败的行改走正常失败记账（记录投递日志并推进
   `next_run_at`），不再因异常跳过记账而永久占据批次头部、饿死后续订阅。
+- Web：日报 webhook 投递再加两道门：订阅时区无法解析时在投递前直接记失败并停泊（不再
+  每轮重试同一坏订阅）；到期运行不在 `schedule_times_local` 配置槽位上时跳过投递、重排
+  到下一个槽位（坏订阅修好后同日重复投递与无限回填不再发生）。
 - Web：HTML 错误页同样带 `Cache-Control: no-store`，错误状态不会被缓存住。
 - skill：`setup`/`install-collector` 裸重跑在记录了 fork `repoUrl` 或 `repoRef` 时保持
   checkout 安装（缺省 binary 会静默丢掉自定义源）；`install-collector` 对既有 checkout
   执行 `checkout -B` 前先锚定本地提交；`upgrade` 的 skill 换入锁落在 STATE_DIR（与
   launcher 的解析一致，STATE_DIR≠CONFIG_DIR 时不再与恢复流程互斥失效）；`setup` 的配对
   与重连请求加 15s 超时；Go 自动 skill 刷新对 `TOKENBOARD_SKILL_DIR` 与 CLI 一样先 trim。
+- skill：Windows 上以反斜杠结尾的状态行/通知命令路径按 `CommandLineToArgvW` 规则加倍尾
+  反斜杠，引号不再被吞；skill 换入锁同时覆盖 STATE_DIR 与 CONFIG_DIR（两目录分离时升级
+  与 launcher 恢复的互斥仍生效）；launcher 解析目录参数前先 trim。
 - `self-update skill`：`--force=true/false` 被正确解析（此前静默按未强制处理）、
   `self-update --force skill` 按用法错误拒绝、显式修复与自动更新共用 self-update.lock
   互斥、修复版本高于运行中二进制时告警并提示 `--tag` 钉版。
