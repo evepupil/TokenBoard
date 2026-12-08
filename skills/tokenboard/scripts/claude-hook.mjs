@@ -152,9 +152,10 @@ export function splitCommandArgs(command) {
 }
 
 // One boundary machine, two spellings: the raw variant only changes how a
-// quoted escape pair is appended (`\` stays two characters instead of
-// collapsing to `\`), so the token boundaries — and therefore the positional
-// checks that index into both arrays — cannot drift apart by construction.
+// quoted escape pair is appended (a doubled backslash stays two characters
+// instead of collapsing to one). Both branches test escapes through the same
+// predicate, so the token boundaries — and therefore the positional checks
+// that index into both arrays — cannot drift apart.
 export function splitRawQuotedArgs(command) {
   return splitArgs(command, true)
 }
@@ -172,7 +173,7 @@ function splitArgs(command, rawQuoted) {
         continue
       }
       if (rawQuoted) {
-        if (quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(command[index + 1])) {
+        if (isQuotedEscape(quote, char, command[index + 1])) {
           current += char + command[index + 1]
           index += 1
           continue
@@ -210,10 +211,14 @@ function splitArgs(command, rawQuoted) {
   return args
 }
 
+function isQuotedEscape(quote, char, next) {
+  return quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(next)
+}
+
 function readQuotedChar(command, index, quote) {
   const char = command[index]
   const next = command[index + 1]
-  if (quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(next)) {
+  if (isQuotedEscape(quote, char, next)) {
     return { value: next, nextIndex: index + 1 }
   }
   return { value: char, nextIndex: index }

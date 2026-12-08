@@ -198,8 +198,8 @@ describe('daily report history', () => {
       (sql) => sql.includes('FROM daily_report_history') && sql.includes('ORDER BY generated_at DESC')
     )
     // The earliest cutoff any timezone can compute is UTC today - retentionDays,
-    // so the SQL bound must not be later; the candidate cap covers the
-    // subscription and schedule-time ceilings.
+    // so the SQL bound must not be later; the cap is the flat abuse valve,
+    // intentionally above anything the current subscription ceilings imply.
     expect(bindings[listIndex]).toEqual(['user_1', '2026-03-31', 5000])
   })
 

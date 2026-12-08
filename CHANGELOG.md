@@ -67,7 +67,8 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   相反）；go-client.yml 触发路径补 `skills/tokenboard/agents/**`（skills 归档资产的
   输入）；发版 runbook 的 needs 列表与 web CI 状态注记同步至当前实现。
 - 测试：share gating 行为测试钉住 fixture 时钟（此前用真实时钟，行 fixture 出窗口后
-  shareEnabled/shareRevoked 分支从未被评估）；hook 增补两个分词器的边界对齐语料测试。
+  shareEnabled/shareRevoked 分支从未被评估）；hook 的两个分词器合并为单一边界机
+  （rawQuoted 变体只改引号内转义拼写，转义判定共用同一谓词）。
 - Web：日报 webhook 投递中日期/时区计算失败的行改走正常失败记账（记录投递日志并推进
   `next_run_at`），不再因异常跳过记账而永久占据批次头部、饿死后续订阅。
 - Web：日报 webhook 投递再加两道门：订阅时区无法解析时在投递前直接记失败并停泊（不再
