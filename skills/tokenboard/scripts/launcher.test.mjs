@@ -13,10 +13,10 @@ import {
   utimesSync,
   writeFileSync
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test from 'node:test'
-import { runLauncherCli } from './launcher-runtime.mjs'
+import { launcherConfigDir, runLauncherCli } from './launcher-runtime.mjs'
 import {
   ensureLauncher,
   launcherFileName,
@@ -113,6 +113,21 @@ function makeCompleteBackup(skillDir, suffix, mtimeMs) {
 }
 
 const syncArgs = ['scripts/sync.mjs', '--mode', 'sync', '--scheduled']
+
+// The upgrade side resolves STATE_DIR/CONFIG_DIR through resolveStateDir (trim
+// plus clean); the launcher must land on the same directories, or a padded
+// value would make the two take different skill-swap locks for one tree.
+test('launcher config dir resolution trims whitespace like resolveStateDir', () => {
+  assert.equal(
+    launcherConfigDir({ TOKENBOARD_STATE_DIR: '  /tmp/state  ', TOKENBOARD_CONFIG_DIR: '/tmp/config' }),
+    '/tmp/state'
+  )
+  assert.equal(
+    launcherConfigDir({ TOKENBOARD_STATE_DIR: '   ', TOKENBOARD_CONFIG_DIR: ' /tmp/config ' }),
+    '/tmp/config'
+  )
+  assert.equal(launcherConfigDir({}), join(homedir(), '.tokenboard'))
+})
 
 test('a healthy skill directory spawns the requested script and inherits its exit code', (t) => {
   const { configDir, skillDir } = newSetup(t)

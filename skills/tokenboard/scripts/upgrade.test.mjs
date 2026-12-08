@@ -3561,11 +3561,11 @@ test('the skill swap refuses to start when the record was stolen before the swap
   rmSync(root, { recursive: true, force: true })
 })
 
-test('the skill swap holds the launcher lock under the state directory, not the config directory', async () => {
+test('the skill swap holds the launcher lock in every directory a launcher could resolve', async () => {
   // The launcher's recovery resolves its lock through STATE_DIR first, then
-  // CONFIG_DIR. When the two differ, an upgrade that locked the config
-  // directory would never block a launcher recovering the skill directory
-  // mid-swap; the lock must land where the launcher looks.
+  // CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only.
+  // When the two differ, the upgrade must lock both: whichever directory the
+  // racing launcher resolves, the swap is still serialized against it.
   const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-wiring-'))
   const stateDir = join(root, 'state')
   const configDir = join(root, 'config')
@@ -3609,8 +3609,12 @@ test('the skill swap holds the launcher lock under the state directory, not the 
       warn: () => {}
     })
 
-    assert.equal(lockSeen.state, true, 'the swap must hold the lock the launcher reads under the state dir')
-    assert.equal(lockSeen.config, false, 'no swap lock may appear in the config dir when it differs from the state dir')
+    assert.equal(lockSeen.state, true, 'the swap must hold the STATE_DIR lock (launcher prefers it)')
+    assert.equal(
+      lockSeen.config,
+      true,
+      'the swap must also hold the CONFIG_DIR lock: a scheduled launcher only exports CONFIG_DIR'
+    )
     // The swap itself must have landed.
     assert.equal(readFileSync(join(skillDir, 'scripts', 'sync.mjs'), 'utf8'), 'new skill tree')
   } finally {

@@ -309,7 +309,12 @@ function readQuotedChar(command, index, quote) {
 }
 
 function quoteWindowsCommandArg(value) {
-  return `"${String(value).replaceAll('"', '\\"')}"`
+  // CommandLineToArgvW reads a run of backslashes before the closing quote as
+  // escape characters: a value that ends in `\` would swallow the quote and
+  // merge the next argument into this one. Doubling the trailing run keeps it
+  // a literal path segment.
+  const text = String(value)
+  return `"${text.replace(/(\\+)$/, '$1$1').replaceAll('"', '\\"')}"`
 }
 
 function samePathArg(left, right) {

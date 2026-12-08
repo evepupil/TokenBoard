@@ -461,11 +461,17 @@ async function runUpgradeUnlocked({
   // scheduled path already wraps its logger the same way.
   log = (line) => console.log(redactUrlCredentials(line))
 } = {}) {
-  // The skill swap must hold its lock where the launcher looks for it
-  // (STATE_DIR first, then CONFIG_DIR): a lock taken in the config directory
-  // while TOKENBOARD_STATE_DIR is set would never block the launcher's
-  // recovery from swapping the skill directory mid-upgrade.
-  const lockDir = resolveStateDir(env)
+  // The skill swap must hold its lock in every directory a launcher on this
+  // machine might resolve. The launcher prefers STATE_DIR and falls back to
+  // CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only,
+  // while a manual upgrade from a shell that also exports STATE_DIR would
+  // otherwise lock a different file than that launcher. Holding both closes
+  // the mismatch without dictating which layout the launcher runs under.
+  const swapLockDirs = [...new Set([resolveStateDir(env), configDirFromEnv(env)])]
+  const withSwapLocks = (fn, index = 0) =>
+    index >= swapLockDirs.length
+      ? fn()
+      : withSkillSwapLock({ stateDir: swapLockDirs[index], fn: () => withSwapLocks(fn, index + 1), exists, log })
   const config = readConfigFile()
   const repoUrl = resolveRepoUrl({ flags, env, config })
   const repoRef = resolveRepoRef({ flags, env, config })
@@ -505,7 +511,7 @@ async function runUpgradeUnlocked({
       writeFile,
       log,
       platform,
-      withSwapLock: (fn) => withSkillSwapLock({ stateDir: lockDir, fn, exists, log })
+      withSwapLock: (fn) => withSwapLocks(fn)
     }
     for (const step of buildUpgradePlan({
       collectorDir: collector,
@@ -540,7 +546,7 @@ async function runUpgradeUnlocked({
       remove,
       rename,
       writeFile,
-      withSwapLock: (fn) => withSkillSwapLock({ stateDir: lockDir, fn, exists, log }),
+      withSwapLock: (fn) => withSwapLocks(fn),
       log
     })
   }
