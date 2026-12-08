@@ -3180,7 +3180,7 @@ test('defaultAutoMigrate installs into the config directory, never the state dir
     /sentinel stop/
   )
   assert.equal(installs.length, 1)
-  assert.equal(installs[0].configDir, '/home/user/.config-root')
+  assert.equal(installs[0].configDir, normalize('/home/user/.config-root'))
 })
 
 test('defaultAutoMigrate reads through the injected config reader', async () => {
