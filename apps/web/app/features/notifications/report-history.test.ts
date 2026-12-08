@@ -7,6 +7,7 @@ import {
   pruneExpiredDailyReportHistoryForAllUsers,
   retentionCutoffDate
 } from './report-history'
+import { pruneDailyReportHistoryAfterDelivery } from './report-history-delivery'
 
 describe('daily report history', () => {
   test('uses the default retention when no override is configured', () => {
@@ -155,6 +156,29 @@ describe('daily report history', () => {
 
     expect(history[0].sourceSplit).toEqual([])
     expect(history[0].detailsParseError).toBe('Invalid daily report history source_split')
+  })
+
+  test('the per-delivery prune anchors at the previous UTC day, not the delivery local date', async () => {
+    // A user whose subscriptions (or history) span timezones: pruning by this
+    // delivery's local 2026-05-01 would cut at 2026-04-02 and delete rows an
+    // earlier timezone still covers; the conservative reference cuts at
+    // 2026-03-31 instead, and the per-row read cutoff handles visibility.
+    const statements: string[] = []
+    const bindings: unknown[][] = []
+    const db = statementDb({ statements, bindings })
+
+    await pruneDailyReportHistoryAfterDelivery({
+      env: { DB: db } as never,
+      subscription: { userId: 'user_1' } as never,
+      report: { reportDate: '2026-05-01' } as never,
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+
+    const deleteIndex = statements.findIndex((sql) =>
+      sql.includes('DELETE FROM daily_report_history WHERE user_id = ?')
+    )
+    expect(bindings[deleteIndex]).toEqual(['user_1', '2026-03-31'])
   })
 
   test('prunes rows older than the configured retention window', async () => {

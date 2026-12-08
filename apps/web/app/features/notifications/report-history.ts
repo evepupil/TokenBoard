@@ -306,6 +306,13 @@ export async function pruneExpiredDailyReportHistoryForAllUsers(input: {
   await input.db.prepare('DELETE FROM daily_report_history WHERE report_date < ?').bind(cutoffDate).run()
 }
 
+// A date no user's timezone is ahead of: any local "today" is at least the
+// previous UTC day, so pruning/evaluating against it can never drop a row a
+// west-of-UTC window still covers.
+export function previousUtcIsoDate(now: Date) {
+  return new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10)
+}
+
 export function retentionCutoffDate(reportDate: string, retentionDays: number) {
   const cutoff = new Date(`${reportDate}T00:00:00.000Z`)
   cutoff.setUTCDate(cutoff.getUTCDate() - retentionDays + 1)
