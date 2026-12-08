@@ -38,8 +38,12 @@ on:
       - '.github/workflows/web.yml'
       # version.test.ts reads the README badges, so a README-only edit can be
       # the thing that breaks the build's tests. Without this path a badge
-      # drift would reach master with no check at all.
+      # drift would reach master with no check at all. It also pins the
+      # CHANGELOG section and the SKILL.md latest-release line, so edits to
+      # either must re-run the same guard.
       - 'README.md'
+      - 'CHANGELOG.md'
+      - 'skills/tokenboard/SKILL.md'
   pull_request:
     paths:
       - 'apps/web/**'
@@ -51,6 +55,8 @@ on:
       - '.node-version'
       - '.github/workflows/web.yml'
       - 'README.md'
+      - 'CHANGELOG.md'
+      - 'skills/tokenboard/SKILL.md'
 
 jobs:
   web-test:

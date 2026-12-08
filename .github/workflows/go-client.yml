@@ -55,6 +55,9 @@ on:
       - 'README.md'
       - 'apps/web/package.json'
       - 'packages/collector/tsconfig.json'
+      # Prettier reads .gitignore as a default ignore path, so it shapes what
+      # format:check actually formats.
+      - '.gitignore'
 
   pull_request:
     paths:
@@ -90,6 +93,9 @@ on:
       - 'README.md'
       - 'apps/web/package.json'
       - 'packages/collector/tsconfig.json'
+      # Prettier reads .gitignore as a default ignore path, so it shapes what
+      # format:check actually formats.
+      - '.gitignore'
 
 
 permissions:
