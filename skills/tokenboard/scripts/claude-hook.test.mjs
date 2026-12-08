@@ -89,6 +89,57 @@ test('uninstalling removes a forward-slash hook', () => {
   assert.equal(written.hooks, undefined)
 })
 
+test('a UNC notify path is recognised despite the tokenizer collapsing its leading backslashes', () => {
+  // The writer quotes like CommandLineToArgvW, but the tokenizer treats every
+  // `\\` inside double quotes as an escaped backslash, so `\\server` parses as
+  // `\server`; without a raw-command fallback the hook is never recognised,
+  // install stacks duplicates (firing the sync twice) and uninstall cannot
+  // remove the entry.
+  const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
+  const hook = {
+    type: 'command',
+    command: String.raw`"C:\Program Files\nodejs\node.exe" "\\fileserver\users\me\.tokenboard\bin\notify.cjs" --source=claude-code`
+  }
+  assert.equal(isClaudeNotifyHook(hook, uncNotifyPath), true)
+})
+
+test('a command that merely mentions a UNC path is not the hook', () => {
+  const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
+  const hook = {
+    type: 'command',
+    command: `powershell -c "cat '\\\\fileserver\\users\\me\\.tokenboard\\bin\\notify.cjs'"`
+  }
+  assert.equal(isClaudeNotifyHook(hook, uncNotifyPath), false)
+})
+
+test('installing over an existing UNC hook does not append a duplicate, and uninstall removes it', () => {
+  const uncNotifyPath = String.raw`\\fileserver\users\me\.tokenboard\bin\notify.cjs`
+  const command = String.raw`"C:\Program Files\nodejs\node.exe" "\\fileserver\users\me\.tokenboard\bin\notify.cjs" --source=claude-code`
+  const settingsPath = 'C:\\Users\\me\\.claude\\settings.json'
+  const files = new Map([
+    [settingsPath, JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command }] }] } })]
+  ])
+  const paths = { claudeSettingsPath: settingsPath, notifyPath: uncNotifyPath }
+
+  const idempotent = installClaudeHook({
+    paths,
+    fs: memoryFs(files),
+    platform: 'win32',
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe'
+  })
+  assert.equal(idempotent.changed, false)
+  assert.equal(JSON.parse(files.get(settingsPath)).hooks.SessionEnd.length, 1)
+
+  const removed = uninstallClaudeHook({
+    paths,
+    fs: memoryFs(files),
+    platform: 'win32',
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe'
+  })
+  assert.equal(removed.changed, true)
+  assert.equal(JSON.parse(files.get(settingsPath)).hooks, undefined)
+})
+
 function memoryFs(files) {
   const read = (path) => {
     const value = files.get(path)

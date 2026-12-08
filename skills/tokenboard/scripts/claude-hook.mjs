@@ -104,7 +104,20 @@ export function isClaudeNotifyHook(hook, notifyPath) {
   if (!hook || typeof hook !== 'object' || typeof hook.command !== 'string') return false
   const argv = splitCommandArgs(hook.command)
   const wanted = normalizePathForComparison(notifyPath)
-  const notifyIndex = argv.findIndex((arg) => normalizePathForComparison(arg) === wanted)
+  let notifyIndex = argv.findIndex((arg) => normalizePathForComparison(arg) === wanted)
+  if (notifyIndex < 0) {
+    // The tokenizer treats every `\\` inside double quotes as an escaped
+    // backslash, while CommandLineToArgvW keeps a backslash run literal except
+    // directly before a quote: a UNC notify path (`\\server\...`) parses with a
+    // single leading backslash and never matches the argv comparison. Fall back
+    // to the raw command — the signal the Antigravity recogniser already uses —
+    // and keep the node + --source shape checks so a mere mention of the path
+    // in an unrelated command is not enough.
+    if (!normalizePathForComparison(hook.command).includes(wanted)) return false
+    const nodeIndex = argv.findIndex(isNodeCommand)
+    if (nodeIndex < 0) return false
+    notifyIndex = nodeIndex + 1
+  }
   return isNodeExecutingNotify(argv, notifyIndex) && hasSourceArg(argv, notifyIndex + 1, claudeSource)
 }
 
