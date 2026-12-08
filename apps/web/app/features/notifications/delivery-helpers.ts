@@ -80,9 +80,15 @@ export function reportDateForDelivery(kind: DeliveryKind, subscription: DueWebho
 
 export function scheduleSlotForDelivery(kind: DeliveryKind, subscription: DueWebhookSubscription, reportDate: string) {
   if (kind !== 'daily') return null
+  // The history unique key is (user_id, report_date, schedule_slot); without
+  // the zone prefix, two subscriptions at the same local time in different
+  // timezones collide on the same local date, and the second delivery's row
+  // (and share link) silently reuses the first via DO NOTHING. The prefix
+  // keys slots by zone while `T` still separates date from time for every
+  // label and slot parser.
   return (
     subscription.pendingScheduleSlot ??
-    `${reportDate}T${localTimeInTimezone(new Date(subscription.nextRunAt), subscription.timezone)}`
+    `${subscription.timezone}#${reportDate}T${localTimeInTimezone(new Date(subscription.nextRunAt), subscription.timezone)}`
   )
 }
 

@@ -3,9 +3,24 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
+import { scheduleSlotForDelivery } from './delivery-helpers'
+import type { DueWebhookSubscription } from './queries'
 import { listDailyReportHistory, saveDailyReportHistory } from './report-history'
 
 const migrationsDir = join(process.cwd(), 'db/migrations')
+
+function zoneSubscription(timezone: string, nextRunAt: string) {
+  return {
+    id: 'sub_1',
+    userId: 'user_1',
+    timezone,
+    scheduleTimesLocal: ['09:00'],
+    scheduleWeekdays: [],
+    nextRunAt,
+    pendingScheduleSlot: null,
+    failureCount: 0
+  } as unknown as DueWebhookSubscription
+}
 
 describe('daily report history sqlite contract', () => {
   const tempDirs: string[] = []
@@ -14,6 +29,62 @@ describe('daily report history sqlite contract', () => {
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('keeps both rows when two timezones deliver at the same local time and date', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-report-history-zones-'))
+    tempDirs.push(tempDir)
+    const dbPath = join(tempDir, 'report-history-zones.db')
+    runSql(
+      dbPath,
+      [
+        readMigration('0000_initial.sql'),
+        readMigration('0003_better_auth.sql'),
+        readMigration('0015_daily_report_history.sql'),
+        readMigration('0020_daily_report_share_controls.sql')
+      ].join('\n')
+    )
+    seedUserAndProfile(dbPath)
+    const db = createSqliteD1(dbPath)
+
+    const utcSlot = scheduleSlotForDelivery(
+      'daily',
+      zoneSubscription('UTC', '2026-04-29T09:00:00.000Z'),
+      '2026-04-29'
+    ) as string
+    const shanghaiSlot = scheduleSlotForDelivery(
+      'daily',
+      zoneSubscription('Asia/Shanghai', '2026-04-29T01:00:00.000Z'),
+      '2026-04-29'
+    ) as string
+
+    await saveDailyReportHistory({
+      db,
+      userId: 'user_1',
+      report: report(1200),
+      scheduleSlot: utcSlot,
+      generatedAt: new Date('2026-04-29T09:00:05.000Z'),
+      id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      origin: 'https://tokenboard.example.com'
+    })
+    await saveDailyReportHistory({
+      db,
+      userId: 'user_1',
+      report: report(1500),
+      scheduleSlot: shanghaiSlot,
+      generatedAt: new Date('2026-04-29T01:00:05.000Z'),
+      id: 'drr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      origin: 'https://tokenboard.example.com'
+    })
+
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+    expect(history).toHaveLength(2)
+    expect(new Set(history.map((item) => item.scheduleSlot))).toEqual(new Set([utcSlot, shanghaiSlot]))
   })
 
   test('persists new and existing rows through real sqlite RETURNING statements', async () => {

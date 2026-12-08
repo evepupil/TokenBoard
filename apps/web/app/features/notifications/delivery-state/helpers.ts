@@ -56,7 +56,10 @@ export function assertClaimedUpdate(result: D1Result<unknown>) {
 
 function scheduledSlotDate(subscription: DueWebhookSubscription, scheduleSlot: string | null) {
   if (!scheduleSlot) return null
-  const match = scheduleSlot.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/)
+  // Slots written since the per-zone keying carry a `<timezone>#` prefix; the
+  // date/time part after `#` is what schedules the next run. Older rows parse
+  // unchanged.
+  const match = scheduleSlot.match(/^(?:[^#]*#)?(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/)
   if (!match) return null
   return zonedTimeToUtc(match[1], match[2], subscription.timezone)
 }

@@ -53,7 +53,7 @@ describe('daily report history', () => {
     })
 
     expect(statements[0]).toContain('ORDER BY generated_at DESC, schedule_slot DESC')
-    expect(bindings[0]).toEqual(['user_1', 31])
+    expect(bindings[0]).toEqual(['user_1', '2026-03-31', 2592])
     expect(history).toHaveLength(1)
     expect(history[0].sourceSplit[0]).toEqual({
       source: 'codex',
@@ -159,10 +159,11 @@ describe('daily report history', () => {
   })
 
   test('the per-delivery prune anchors at the previous UTC day, not the delivery local date', async () => {
-    // A user whose subscriptions (or history) span timezones: pruning by this
-    // delivery's local 2026-05-01 would cut at 2026-04-02 and delete rows an
-    // earlier timezone still covers; the conservative reference cuts at
-    // 2026-03-31 instead, and the per-row read cutoff handles visibility.
+    // At 23:00Z the UTC+14 zone is already on 2026-05-01, so this delivery's
+    // local report date is real; pruning by it would cut at 2026-04-02 and
+    // delete rows an earlier timezone still covers. The conservative
+    // reference cuts at 2026-03-31 instead, and the per-row read cutoff
+    // handles visibility.
     const statements: string[] = []
     const bindings: unknown[][] = []
     const db = statementDb({ statements, bindings })
@@ -170,15 +171,36 @@ describe('daily report history', () => {
     await pruneDailyReportHistoryAfterDelivery({
       env: { DB: db } as never,
       subscription: { userId: 'user_1' } as never,
-      report: { reportDate: '2026-05-01' } as never,
       retentionDays: 30,
-      now: new Date('2026-04-30T02:00:00.000Z')
+      now: new Date('2026-04-30T23:00:00.000Z')
     })
 
     const deleteIndex = statements.findIndex((sql) =>
       sql.includes('DELETE FROM daily_report_history WHERE user_id = ?')
     )
     expect(bindings[deleteIndex]).toEqual(['user_1', '2026-03-31'])
+  })
+
+  test('bounds the list query with a conservative lower date and a capped candidate set', async () => {
+    const statements: string[] = []
+    const bindings: unknown[][] = []
+    const db = statementDb({ statements, bindings })
+
+    await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      limit: 120,
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+
+    const listIndex = statements.findIndex(
+      (sql) => sql.includes('FROM daily_report_history') && sql.includes('ORDER BY generated_at DESC')
+    )
+    // The earliest cutoff any timezone can compute is UTC today - retentionDays,
+    // so the SQL bound must not be later; the candidate cap covers the
+    // subscription and schedule-time ceilings.
+    expect(bindings[listIndex]).toEqual(['user_1', '2026-03-31', (30 + 2) * (20 * 4 + 1)])
   })
 
   test('prunes rows older than the configured retention window', async () => {
