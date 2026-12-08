@@ -53,7 +53,7 @@ describe('daily report history', () => {
     })
 
     expect(statements[0]).toContain('ORDER BY generated_at DESC, schedule_slot DESC')
-    expect(bindings[0]).toEqual(['user_1', '2026-03-31', 2592])
+    expect(bindings[0]).toEqual(['user_1', '2026-03-31', 5000])
     expect(history).toHaveLength(1)
     expect(history[0].sourceSplit[0]).toEqual({
       source: 'codex',
@@ -200,7 +200,7 @@ describe('daily report history', () => {
     // The earliest cutoff any timezone can compute is UTC today - retentionDays,
     // so the SQL bound must not be later; the candidate cap covers the
     // subscription and schedule-time ceilings.
-    expect(bindings[listIndex]).toEqual(['user_1', '2026-03-31', (30 + 2) * (20 * 4 + 1)])
+    expect(bindings[listIndex]).toEqual(['user_1', '2026-03-31', 5000])
   })
 
   test('prunes rows older than the configured retention window', async () => {

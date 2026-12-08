@@ -2,12 +2,17 @@ import { randomId } from '../../lib/crypto'
 import type { Bindings } from '../../lib/db'
 import { localIsoDate, toIsoDate } from '../../lib/time'
 import type { DailyTokenReport } from './adapters'
-import { maxWebhookSubscriptionsPerUser } from './config'
 import { dailyReportUrl, toDailyReportHistoryItem, type DailyReportHistoryRow } from './report-history-item'
-import { maxWebhookScheduleTimes } from './schema'
 
 export const defaultDailyReportHistoryDays = 30
 export const maxDailyReportHistoryDays = 31
+
+// Abuse valve for the list query, not a derived bound: history rows outlive
+// subscription deletion and schedule edits, so an account can accumulate more
+// distinct slots per day than the current subscription ceilings allow. 5000
+// covers a month of normal use plus generous churn (≈156 rows/day); only an
+// account far beyond that loses its oldest in-window rows from the card.
+const reportHistoryCandidateCap = 5000
 
 export type DailyReportHistoryEnv = Pick<Bindings, 'TOKENBOARD_DAILY_REPORT_HISTORY_DAYS'>
 export { dailyReportUrl, type DailyReportHistoryItem, type DailyReportHistoryRow } from './report-history-item'
@@ -245,14 +250,12 @@ export async function listDailyReportHistory(input: {
   const limit = input.limit ?? maxDailyReportHistoryDays
   // The precise retention decision runs per row in JS (each row's cutoff
   // follows its own timezone), so SQL must not cut a row that filter would
-  // keep. Two bounds keep the candidate set finite without excluding any
-  // timezone's window: every local "today" lies within one day of the UTC
-  // date, so the earliest per-row cutoff is (UTC today - retentionDays); and
-  // in-window rows are one per subscription schedule time plus the
-  // test-preview slot per day, bounded by the subscription ceilings.
+  // keep. Every local "today" lies within one day of the UTC date, so the
+  // earliest per-row cutoff is (UTC today - retentionDays); that date bound
+  // excludes exactly the rows no timezone can still read. The remaining cap
+  // is a pure abuse valve (see reportHistoryCandidateCap).
   const lowerBound = new Date(now.getTime())
   lowerBound.setUTCDate(lowerBound.getUTCDate() - retentionDays)
-  const candidateCap = (retentionDays + 2) * (maxWebhookSubscriptionsPerUser * maxWebhookScheduleTimes + 1)
   const rows = await input.db
     .prepare(
       `
@@ -280,7 +283,7 @@ export async function listDailyReportHistory(input: {
         LIMIT ?
       `
     )
-    .bind(input.userId, toIsoDate(lowerBound), candidateCap)
+    .bind(input.userId, toIsoDate(lowerBound), reportHistoryCandidateCap)
     .all<DailyReportHistoryRow>()
 
   // Apply the same per-owner cutoff as the detail read so the card can never
