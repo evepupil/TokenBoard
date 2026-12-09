@@ -1037,6 +1037,24 @@ func statusError(url string, status int, retryAfter time.Duration) error {
 	return &StatusError{message: message, RetryAfter: retryAfter}
 }
 
+// retryAfterNumberPrefix matches the leading number Number.parseFloat reads,
+// which is how the TS collector parses Retry-After. A value like "120s" means
+// 120 seconds there; rejecting the suffix here would fall back to a shorter
+// window than the server asked for.
+var retryAfterNumberPrefix = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?`)
+
+func parseRetryAfterNumber(value string) (float64, bool) {
+	prefix := retryAfterNumberPrefix.FindString(strings.TrimSpace(value))
+	if prefix == "" {
+		return 0, false
+	}
+	seconds, err := strconv.ParseFloat(prefix, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return 0, false
+	}
+	return seconds, true
+}
+
 // retryAfterFloor parses Retry-After uncapped (within the one-day sanity cap): what the
 // server asked for, not what the in-process retry is willing to sleep. A bare 429 gets
 // the rate-window default; other retryable statuses without the header get no floor.
@@ -1044,7 +1062,7 @@ func retryAfterFloor(response *http.Response, now time.Time) time.Duration {
 	if response != nil {
 		header := strings.TrimSpace(response.Header.Get("Retry-After"))
 		if header != "" {
-			if seconds, err := strconv.ParseFloat(header, 64); err == nil && seconds >= 0 && !math.IsInf(seconds, 0) {
+			if seconds, ok := parseRetryAfterNumber(header); ok && seconds >= 0 {
 				if maxSeconds := float64(maxDeferralRetryAfter) / float64(time.Second); seconds >= maxSeconds {
 					return maxDeferralRetryAfter
 				}
@@ -1068,12 +1086,13 @@ func retryAfterFloor(response *http.Response, now time.Time) time.Duration {
 func retryDelay(response *http.Response, attempt, configuredMs int) time.Duration {
 	if response != nil {
 		if header := response.Header.Get("Retry-After"); header != "" {
-			// Numeric seconds are accepted the same way as TS, but a
-			// non-numeric value is parsed more strictly: http.ParseTime
-			// understands the three HTTP date forms while the TS side
-			// falls back to Date.parse, so an unusual date the server sends
-			// fails here and drops to the default backoff instead.
-			if seconds, err := strconv.ParseFloat(strings.TrimSpace(header), 64); err == nil && seconds >= 0 && !math.IsInf(seconds, 0) {
+			// Numeric seconds parse like the TS side's Number.parseFloat: a
+			// leading number wins even with a trailing unit ("120s"), so both
+			// clients honour the same server window. Dates the server sends in
+			// any other form still fall back to http.ParseTime; unlike the TS
+			// side's Date.parse, an unrecognized form drops to the default
+			// backoff instead.
+			if seconds, ok := parseRetryAfterNumber(header); ok && seconds >= 0 {
 				// Clamp the seconds before converting: `seconds * 1e9` as a
 				// float past ~9.2e9 seconds overflows time.Duration's int64 and
 				// wraps negative, and the min() below would then sleep for an

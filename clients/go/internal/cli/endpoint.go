@@ -33,7 +33,7 @@ func assertSecureEndpoint(endpoint string) error {
 	if parsed.Scheme == "https" {
 		return nil
 	}
-	if parsed.Scheme == "http" && loopbackHosts[parsed.Hostname()] {
+	if parsed.Scheme == "http" && loopbackHosts[strings.ToLower(parsed.Hostname())] {
 		return nil
 	}
 	return fmt.Errorf(
