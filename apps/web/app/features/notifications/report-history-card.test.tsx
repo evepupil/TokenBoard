@@ -83,11 +83,11 @@ describe('DailyReportHistoryCard', () => {
       )
 
     const utc = await render('UTC#2026-04-29T09:00', 'UTC')
-    expect(utc).toContain('09:00')
+    expect(utc).toMatch(/09:00\s+·\s+UTC/)
     expect(utc).not.toContain('C#2026-04-29')
 
     const tokyo = await render('Asia/Tokyo#2026-04-29T18:00', 'Asia/Tokyo')
-    expect(tokyo).toContain('18:00')
+    expect(tokyo).toMatch(/18:00\s+·\s+Asia\/Tokyo/)
     expect(tokyo).not.toContain('okyo#2026-04-29')
   })
 

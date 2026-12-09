@@ -83,7 +83,9 @@ function DailyReportHistoryRow(props: { item: DailyReportHistoryItem }) {
     <TableRow>
       <TableCell class="font-mono font-bold">
         <div>{props.item.reportDate}</div>
-        <div class="text-xs font-normal text-[var(--app-muted)]">{scheduleSlotLabel(props.item.scheduleSlot)}</div>
+        <div class="text-xs font-normal text-[var(--app-muted)]">
+          {scheduleSlotLabel(props.item.scheduleSlot)} {' · '} {props.item.timezone}
+        </div>
       </TableCell>
       <TableCell class="text-right font-mono font-bold tabular-nums">{formatInteger(props.item.totalTokens)}</TableCell>
       <TableCell class="text-right font-mono font-bold tabular-nums">

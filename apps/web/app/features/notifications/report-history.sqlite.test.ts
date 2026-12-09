@@ -17,6 +17,7 @@ async function insertHistoryRows(
   idOffset = 0
 ) {
   const start = new Date(`${startDate}T00:00:00.000Z`)
+  const statements: D1PreparedStatement[] = []
   for (let index = 0; index < count; index += 1) {
     const day = new Date(start.getTime() + (index % spanDays) * 86_400_000)
     const reportDate = day.toISOString().slice(0, 10)
@@ -26,24 +27,26 @@ async function insertHistoryRows(
     const minute = String(seq % 60).padStart(2, '0')
     const hour = String(Math.floor(seq / 60) % 24).padStart(2, '0')
     const generatedAt = new Date(start.getTime() + index * 60_000).toISOString()
-    await db
-      .prepare(
-        `INSERT INTO daily_report_history (
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO daily_report_history (
           id, user_id, report_date, schedule_slot, display_name, timezone, dashboard_url,
           total_tokens, total_tokens_without_cache_read, cache_read_rate, cost_usd, session_count,
           source_split, top_models, generated_at, updated_at
         ) VALUES (?, 'user_1', ?, ?, 'Example', 'UTC', 'https://tokenboard.example.com/dashboard',
           1, 1, 0, 0, 1, '[]', '[]', ?, ?)`
-      )
-      .bind(
-        `drr_${String(index + idOffset).padStart(32, '0')}`,
-        reportDate,
-        `UTC#${reportDate}T${hour}:${minute}`,
-        generatedAt,
-        generatedAt
-      )
-      .run()
+        )
+        .bind(
+          `drr_${String(index + idOffset).padStart(32, '0')}`,
+          reportDate,
+          `UTC#${reportDate}T${hour}:${minute}`,
+          generatedAt,
+          generatedAt
+        )
+    )
   }
+  await db.batch(statements)
 }
 
 function zoneSubscription(timezone: string, nextRunAt: string) {
@@ -154,12 +157,44 @@ describe('daily report history sqlite contract', () => {
     const history = await listDailyReportHistory({
       db,
       userId: 'user_1',
-      limit: 5000,
       retentionDays: 30,
       now: new Date('2026-04-30T02:00:00.000Z')
     })
     expect(history).toHaveLength(2900)
     expect(history.every((item) => item.reportDate >= '2026-04-01')).toBe(true)
+  }, 120_000)
+
+  // The card must show every row its owner can still act on. A display cap
+  // derived from today's subscription ceilings (rows-per-day × schedule times)
+  // silently hides rows that multi-subscription accounts and schedule churn
+  // legitimately produce, and every hidden row loses its revoke entry.
+  test('shows every in-window row when the caller sets no display limit', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-report-history-display-'))
+    tempDirs.push(tempDir)
+    const dbPath = join(tempDir, 'report-history-display.db')
+    runSql(
+      dbPath,
+      [
+        readMigration('0000_initial.sql'),
+        readMigration('0003_better_auth.sql'),
+        readMigration('0015_daily_report_history.sql'),
+        readMigration('0020_daily_report_share_controls.sql')
+      ].join('\n')
+    )
+    seedUserAndProfile(dbPath)
+    const db = createSqliteD1(dbPath)
+
+    // 10 days with 30 slots each: several subscriptions' worth per day, well
+    // past the old rows-per-day × schedule-times window of 120.
+    await insertHistoryRows(db, 300, '2026-04-25', 10)
+
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+    expect(history).toHaveLength(300)
   }, 120_000)
 
   test('the abuse valve truncates a runaway account to its newest 5000 rows', async () => {
@@ -188,6 +223,8 @@ describe('daily report history sqlite contract', () => {
       now: new Date('2026-04-30T02:00:00.000Z')
     })
     expect(history).toHaveLength(5000)
+    expect(history[0].id).toBe(`drr_${String(5009).padStart(32, '0')}`)
+    expect(history.at(-1)?.id).toBe(`drr_${String(10).padStart(32, '0')}`)
   }, 120_000)
 
   test('persists new and existing rows through real sqlite RETURNING statements', async () => {

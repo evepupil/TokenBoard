@@ -11,8 +11,11 @@ export const maxDailyReportHistoryDays = 31
 // subscription deletion and schedule edits, so an account can accumulate more
 // distinct slots per day than the current subscription ceilings allow. 5000
 // covers a month of normal use plus generous churn (≈156 rows/day); only an
-// account far beyond that loses its oldest in-window rows from the card.
-const reportHistoryCandidateCap = 5000
+// account far beyond that loses its oldest in-window rows from the card. The
+// same value bounds the display cap by default for the same reason: any smaller
+// fixed window (say, the ceilings' rows-per-day) silently hides rows that can
+// still be acted on, and rows outlive the ceilings they were derived from.
+export const reportHistoryCandidateCap = 5000
 
 export type DailyReportHistoryEnv = Pick<Bindings, 'TOKENBOARD_DAILY_REPORT_HISTORY_DAYS'>
 export { dailyReportUrl, type DailyReportHistoryItem, type DailyReportHistoryRow } from './report-history-item'
@@ -247,7 +250,9 @@ export async function listDailyReportHistory(input: {
 }) {
   const retentionDays = input.retentionDays ?? defaultDailyReportHistoryDays
   const now = input.now ?? new Date()
-  const limit = input.limit ?? maxDailyReportHistoryDays
+  // Display cap defaults to the abuse valve: the card must show every row its
+  // owner can still act on, and the SQL candidate list is already bounded by it.
+  const limit = input.limit ?? reportHistoryCandidateCap
   // The precise retention decision runs per row in JS (each row's cutoff
   // follows its own timezone), so SQL must not cut a row that filter would
   // keep. Every local "today" lies within one day of the UTC date, so the
