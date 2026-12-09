@@ -50,11 +50,13 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   `ModeIrregular`，此前被误判为「不是目录」；TS 侧 libuv 报链接并接受）：无链接策略时
   跟随，`RejectRootSymlink` 下与符号链接同样走允许清单；根解析跟随 junction 链到真实
   目录，与 TS 行为对齐。
-- Go 自动 pull 与 launcher 的 collectorDir 解析对齐（`TOKENBOARD_COLLECTOR_DIR` →
-  `config.json` 的 `collectorDir` → `<configDir>/TokenBoard`；此前用 STATE_DIR 推导，
-  分离安装下永远报「not the TokenBoard checkout」）；支持 `config.json` 的 `repoRef`
-  钉定分支（tag 形 pin 拒绝自动 pull，与 Node 自动升级一致），并显式
-  `git pull --ff-only origin <verifiedBranch>` 而不是让 `branch.<name>.merge` 决定目标。
+- Go 自动 pull 与 launcher 的 collectorDir 解析对齐（`config.json` 的 `collectorDir` →
+  `TOKENBOARD_COLLECTOR_DIR` → `<configDir>/TokenBoard`，与 upgrade/sync 的 config
+  优先顺序一致；此前用 STATE_DIR 推导，分离安装下永远报「not the TokenBoard
+  checkout」）；支持 `repoRef` 钉定分支（`TOKENBOARD_REPO_REF` 环境变量优先、
+  `config.json` 的 `repoRef` 次之；tag 形 pin 拒绝自动 pull，与 Node 自动升级一致），
+  并显式 `git pull --ff-only origin <verifiedBranch>` 而不是让
+  `branch.<name>.merge` 决定目标。
 - Go 客户端对齐 TS 的 `Retry-After` 数字前缀解析（`Number.parseFloat` 语义，`"120s"`
   按 120 秒生效而不是退回默认窗口）；http 端点的 loopback 主机名大小写不敏感
   （`http://LOCALHOST:8787` 不再被拒）；skill 暂存树换入前同步全部目录项（更深一层的

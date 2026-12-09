@@ -100,20 +100,26 @@ func readCollectorCheckoutConfig(env func(string) string) collectorCheckoutConfi
 	return config
 }
 
-// resolveCollectorCheckout mirrors config.mjs's collectorDir(): the explicit
-// environment override, then the checkout the launcher recorded, then
-// <configDir>/TokenBoard. The recorded repoRef pins the branch the automatic
-// pull may target (config.mjs refuses a tag-shaped pin the same way).
+// resolveCollectorCheckout mirrors the launcher's resolution order: the
+// checkout the config recorded (upgrade.mjs uses config.collectorDir before
+// the environment), then the TOKENBOARD_COLLECTOR_DIR override, then
+// <configDir>/TokenBoard. A pinned ref resolves like upgrade.mjs's
+// resolveRepoRef: the TOKENBOARD_REPO_REF environment first, the recorded
+// repoRef second; the automatic pull may target a branch-pinned ref only.
 func resolveCollectorCheckout(env func(string) string) (string, string) {
 	config := readCollectorCheckoutConfig(env)
-	checkout := strings.TrimSpace(envValue(env, "TOKENBOARD_COLLECTOR_DIR"))
+	checkout := strings.TrimSpace(config.CollectorDir)
 	if checkout == "" {
-		checkout = strings.TrimSpace(config.CollectorDir)
+		checkout = strings.TrimSpace(envValue(env, "TOKENBOARD_COLLECTOR_DIR"))
 	}
 	if checkout == "" {
 		checkout = filepath.Join(configFileDir(env), "TokenBoard")
 	}
-	return checkout, config.RepoRef
+	repoRef := strings.TrimSpace(envValue(env, "TOKENBOARD_REPO_REF"))
+	if repoRef == "" {
+		repoRef = config.RepoRef
+	}
+	return checkout, repoRef
 }
 
 // bundledBinDir is where the client keeps binaries beside itself: the config
@@ -466,7 +472,11 @@ func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
 		}
 		return ref, nil
 	}
-	defaultRef, err := gitOutput(checkout, "rev-parse", "--abbrev-ref", "origin/HEAD")
+	// symbolic-ref reads the stored target even while the remote-tracking ref it
+	// names is gone (a dangling origin/HEAD makes rev-parse fail instead); the
+	// Node side reads the same way, and the subsequent fetch/pull repairs the
+	// missing ref.
+	defaultRef, err := gitOutput(checkout, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
 	if err != nil {
 		return "", fmt.Errorf("refusing to pull %s: cannot resolve the origin default branch", checkout)
 	}

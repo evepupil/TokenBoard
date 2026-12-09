@@ -818,6 +818,10 @@ func TestPullTokenBoardCheckoutHonorsTheRecordedCollectorDir(t *testing.T) {
 			return configDir
 		case "TOKENBOARD_STATE_DIR":
 			return stateDir
+		case "TOKENBOARD_COLLECTOR_DIR":
+			// The launcher resolves config.collectorDir before the environment
+			// override; a stray override must not redirect the guard elsewhere.
+			return filepath.Join(root, "elsewhere")
 		}
 		return ""
 	}
@@ -876,6 +880,57 @@ func TestPullTokenBoardCheckoutHonorsTheRecordedRepoRef(t *testing.T) {
 	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
 	if err == nil || !strings.Contains(err.Error(), "not a branch") {
 		t.Fatalf("err = %v, want the tag-pin refusal", err)
+	}
+
+	// The environment pin outranks the recorded one (resolveRepoRef in the
+	// Node automatic upgrade does the same): a tag-shaped env pin disables the
+	// automatic pull even while config.json records a branch.
+	writeConfig(branch)
+	envWithPin := func(key string) string {
+		switch key {
+		case "TOKENBOARD_CONFIG_DIR":
+			return configDir
+		case "TOKENBOARD_REPO_REF":
+			return "refs/tags/v9.9.9"
+		}
+		return ""
+	}
+	err = pullTokenBoardCheckout(Input{Env: envWithPin}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "not a branch") {
+		t.Fatalf("env pin err = %v, want the tag-pin refusal", err)
+	}
+}
+
+// A dangling origin/HEAD symref (the stored target ref is gone) makes
+// rev-parse fail while symbolic-ref still names the branch; the Node side
+// reads it with symbolic-ref and the following pull repairs the ref, so the
+// Go guard must resolve the same way instead of skipping the pull forever.
+func TestPullTokenBoardCheckoutSurvivesADanglingOriginHead(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	branch := strings.TrimSpace(gitRun(t, checkout, "symbolic-ref", "--short", "HEAD"))
+	// Delete the remote-tracking ref the origin/HEAD symref points at, leaving
+	// the symref itself dangling, then advance the origin.
+	gitRun(t, checkout, "update-ref", "-d", "refs/remotes/origin/"+branch)
+	gitCommitFile(t, origin, "two.txt", "two\n")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir); err != nil {
+		t.Fatalf("pull with a dangling origin/HEAD: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkout, "two.txt")); err != nil {
+		t.Fatalf("the checkout was not fast-forwarded: %v", err)
 	}
 }
 
