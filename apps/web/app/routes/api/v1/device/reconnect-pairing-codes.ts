@@ -1,9 +1,10 @@
 import { createRoute } from 'honox/factory'
 import { z } from 'zod'
 import { D1DevicePairingRepository } from '../../../../features/device/repository'
+import { maxDeviceRequestBodyBytes } from '../../../../features/device/schema'
 import { createPairingCodeDeps, createReconnectPairingCodeFromClaim } from '../../../../features/device/service'
 import { getCanonicalPublicOrigin } from '../../../../features/settings/service'
-import { jsonError } from '../../../../lib/http'
+import { jsonError, readJsonBodyWithLimit } from '../../../../lib/http'
 import { clientIpRateLimitSubject, enforceRequestRateLimit, writeRateLimitPolicies } from '../../../../lib/rate-limit'
 
 const reconnectPairingCodeRequestSchema = z.object({
@@ -18,7 +19,9 @@ export const POST = createRoute(async (c) => {
       policy: writeRateLimitPolicies.pairingCode,
       subject: clientIpRateLimitSubject(c.req.raw.headers)
     })
-    const request = reconnectPairingCodeRequestSchema.parse(await c.req.json())
+    const request = reconnectPairingCodeRequestSchema.parse(
+      await readJsonBodyWithLimit(c.req.raw, maxDeviceRequestBodyBytes)
+    )
     const repository = new D1DevicePairingRepository(c.env.DB)
     const result = await createReconnectPairingCodeFromClaim(repository, request, createPairingCodeDeps())
     const baseUrl = getCanonicalPublicOrigin({

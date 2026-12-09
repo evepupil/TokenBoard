@@ -31,6 +31,16 @@ export const writeRateLimitPolicies = {
   // is far above that while still bounding a scripted loop that would otherwise turn this form
   // into an outbound request amplifier.
   notificationsForm: { id: 'notifications-form', maxRequests: 60, windowSeconds: 60 },
+  // The devices form rotates upload tokens (each rotation inserts a token row and its
+  // own audit row, and the audit trail is retained for 365 days) and every action
+  // writes D1. Ordinary use is a manual submission or two per session, so the ceiling
+  // still tests far above that while a scripted loop cannot grow the tables without
+  // bound or churn the shared D1 write quota.
+  devicesForm: { id: 'devices-form', maxRequests: 30, windowSeconds: 60 },
+  // The profile form writes D1 on every save and revalidates the public slug; a person
+  // saves it a handful of times per session, so a tight per-user ceiling costs nothing
+  // in practice and bounds a scripted loop the same way.
+  profileForm: { id: 'profile-form', maxRequests: 20, windowSeconds: 60 },
   // The public-card preview renders a full SVG after a session lookup, and the settings
   // page fires one for each edit. The client debounces typing at 180ms, so a sustained
   // edit burst can approach ~330 requests/min; 240/min leaves headroom for realistic

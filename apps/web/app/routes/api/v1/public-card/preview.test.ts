@@ -19,6 +19,14 @@ vi.mock('../../../../lib/rate-limit', async (importOriginal) => ({
 const mockedRequireSessionUser = vi.mocked(requireSessionUser)
 const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
+function postRequest(payload: unknown) {
+  return new Request('https://tokenboard.example/api/v1/public-card/preview', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload)
+  })
+}
+
 describe('public card preview route', () => {
   beforeEach(() => {
     mockedRequireSessionUser.mockReset()
@@ -35,7 +43,7 @@ describe('public card preview route', () => {
     const context = {
       env: { DB: db },
       req: {
-        json: vi.fn(async () => ({
+        raw: postRequest({
           displayName: 'Preview <User>',
           publicUrl: 'https://tokenboard.example/api/public/preview.svg',
           config: {
@@ -45,7 +53,7 @@ describe('public card preview route', () => {
             subtitle: 'Public "preview"',
             metrics: ['todayTokensWithoutCacheRead', 'todayCost']
           }
-        }))
+        })
       }
     }
 
@@ -72,9 +80,7 @@ describe('public card preview route', () => {
   test('rejects a non-string display name instead of coercing it', async () => {
     const context = {
       env: { DB: {} },
-      req: {
-        json: vi.fn(async () => ({ displayName: { nested: true } }))
-      },
+      req: { raw: postRequest({ displayName: { nested: true } }) },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }
     mockedRequireSessionUser.mockResolvedValue({ id: 'user_1' } as never)
@@ -88,9 +94,7 @@ describe('public card preview route', () => {
   test('rejects a body whose config is not an object', async () => {
     const context = {
       env: { DB: {} },
-      req: {
-        json: vi.fn(async () => ({ config: 'not-an-object' }))
-      },
+      req: { raw: postRequest({ config: 'not-an-object' }) },
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     }
     mockedRequireSessionUser.mockResolvedValue({ id: 'user_1' } as never)
@@ -99,11 +103,48 @@ describe('public card preview route', () => {
 
     expect(response.status).toBe(400)
   })
-  test('rejects a rate-limited user before parsing the body', async () => {
-    const json = vi.fn(async () => ({}))
+
+  // The body is capped before parsing: a client that declares an over-limit size is
+  // refused from the header alone, and one that understates it is cut off while
+  // streaming — neither gets to materialise the platform body limit in memory.
+  test('rejects an oversized body from its Content-Length before parsing', async () => {
     const context = {
       env: { DB: {} },
-      req: { json },
+      req: {
+        raw: new Request('https://tokenboard.example/api/v1/public-card/preview', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': String(16 * 1024 + 1) },
+          body: '{}'
+        })
+      },
+      json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    }
+    mockedRequireSessionUser.mockResolvedValue({ id: 'user_1' } as never)
+
+    const response = (await POST[0](context as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(413)
+    expect(await response.json()).toEqual({
+      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body too large' }
+    })
+  })
+
+  test('rejects a rate-limited user before parsing the body', async () => {
+    // A body stream that throws when pulled: reading it before the ceiling would
+    // surface as a 500, so a 429 here proves the limiter runs first.
+    const unreadable = new Request('https://tokenboard.example/api/v1/public-card/preview', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: new ReadableStream<Uint8Array>({
+        pull() {
+          throw new Error('the body must not be read before the rate limit')
+        }
+      }),
+      duplex: 'half'
+    } as RequestInit & { duplex: 'half' })
+    const context = {
+      env: { DB: {} },
+      req: { raw: unreadable },
       json: vi.fn((body: unknown, status = 200, headers?: HeadersInit) => Response.json(body, { status, headers }))
     }
     mockedRequireSessionUser.mockResolvedValue({ id: 'user_1' } as never)
@@ -112,6 +153,5 @@ describe('public card preview route', () => {
     const response = (await POST[0](context as never, async () => undefined)) as Response
 
     expect(response.status).toBe(429)
-    expect(json).not.toHaveBeenCalled()
   })
 })

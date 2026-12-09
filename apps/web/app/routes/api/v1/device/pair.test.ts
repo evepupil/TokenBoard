@@ -30,6 +30,14 @@ const mockedPairDevice = vi.mocked(pairDevice)
 const mockedClientIpRateLimitSubject = vi.mocked(clientIpRateLimitSubject)
 const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
+function postRequest(payload: unknown) {
+  return new Request('https://tokenboard.example/api/v1/device/pair', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+    body: JSON.stringify(payload)
+  })
+}
+
 describe('device pair route', () => {
   beforeEach(() => {
     mockedPairDevice.mockReset()
@@ -38,21 +46,17 @@ describe('device pair route', () => {
   })
 
   test('prevents caching one-time upload token and install claim responses', async () => {
-    const request = new Request('https://tokenboard.example/api/v1/device/pair', {
-      method: 'POST',
-      headers: { 'cf-connecting-ip': '203.0.113.10' }
+    const request = postRequest({
+      pairingCode: 'pair_123',
+      deviceName: 'MacBook Pro',
+      platform: 'darwin',
+      timezone: 'Asia/Shanghai'
     })
     const context = {
       env: { DB: {} },
       req: {
         raw: request,
-        url: request.url,
-        json: vi.fn(async () => ({
-          pairingCode: 'pair_123',
-          deviceName: 'MacBook Pro',
-          platform: 'darwin',
-          timezone: 'Asia/Shanghai'
-        }))
+        url: request.url
       },
       header: vi.fn(),
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
@@ -89,16 +93,12 @@ describe('device pair route', () => {
   })
 
   test('preserves inactive reconnect targets as a not-found response', async () => {
-    const request = new Request('https://tokenboard.example/api/v1/device/pair', {
-      method: 'POST',
-      headers: { 'cf-connecting-ip': '203.0.113.10' }
-    })
+    const request = postRequest({ pairingCode: 'pair_123' })
     const context = {
       env: { DB: {} },
       req: {
         raw: request,
-        url: request.url,
-        json: vi.fn(async () => ({ pairingCode: 'pair_123' }))
+        url: request.url
       },
       header: vi.fn(),
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
@@ -115,5 +115,30 @@ describe('device pair route', () => {
       }
     })
     expect(context.header).not.toHaveBeenCalled()
+  })
+
+  // The route is anonymous: an over-limit body must be refused from the declared size
+  // instead of being buffered whole before the schema rejects it.
+  test('rejects an oversized body from its Content-Length before parsing', async () => {
+    const context = {
+      env: { DB: {} },
+      req: {
+        raw: new Request('https://tokenboard.example/api/v1/device/pair', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': String(16 * 1024 + 1) },
+          body: '{}'
+        })
+      },
+      header: vi.fn(),
+      json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    }
+
+    const response = (await POST[0](context as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(413)
+    expect(await response.json()).toEqual({
+      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body too large' }
+    })
+    expect(mockedPairDevice).not.toHaveBeenCalled()
   })
 })
