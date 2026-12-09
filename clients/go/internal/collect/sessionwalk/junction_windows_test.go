@@ -56,4 +56,14 @@ func TestResolveJunctionRootPolicy(t *testing.T) {
 			}
 		})
 	}
+
+	// A reparse link that outlived its target must be refused as a dangling
+	// link (the TS view of the same state), not misreported as "not a directory".
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatalf("remove junction target: %v", err)
+	}
+	_, _, err := Resolve(link, Options{})
+	if err == nil || !strings.Contains(err.Error(), "configured symbolic link target does not exist") {
+		t.Fatalf("dangling junction error = %v, want the missing-target refusal", err)
+	}
 }

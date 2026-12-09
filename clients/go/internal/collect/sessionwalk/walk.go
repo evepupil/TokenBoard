@@ -99,6 +99,12 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	if !isRootSymlink && !details.IsDir() && details.Mode()&os.ModeIrregular != 0 {
 		if target, statErr := os.Stat(rootPath); statErr == nil && target.IsDir() {
 			isRootSymlink = true
+		} else if errors.Is(statErr, fs.ErrNotExist) {
+			// The reparse link outlived its target. Treat it as a link root so the
+			// refusal names the missing link target (and the RejectRootSymlink
+			// policy runs first) instead of misreporting "not a directory" — the
+			// TS side sees the same state as a dangling link.
+			isRootSymlink = true
 		}
 	}
 	if isRootSymlink && options.RejectRootSymlink && len(options.AllowedRootSymlinks) == 0 {
