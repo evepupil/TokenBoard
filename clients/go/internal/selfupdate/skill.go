@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -163,6 +164,13 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 			return Result{}, err
 		}
 	}
+	// Persist the staged tree's directory entries before the swap renames it into
+	// place: each file's contents are already synced, but a directory entry that
+	// never reached the disk could leave the installed tree missing a file after
+	// a power loss.
+	if err := syncStagedDirs(staged); err != nil {
+		return Result{}, err
+	}
 	backup := skillBackupDir(skillDir, input.Now)
 	if err := skillSwap(staged, skillDir, backup); err != nil {
 		return Result{}, err
@@ -174,6 +182,33 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 	pruneSkillBackups(skillDir, backup)
 	finished = true
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
+}
+
+// syncStagedDirs flushes the staged tree's directory entries, deepest first so
+// a child directory is durable before the one naming it. syncDir is a no-op on
+// Windows, where the rename itself is the persistence boundary the platform
+// offers.
+func syncStagedDirs(root string) error {
+	var dirs []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Slice(dirs, func(left, right int) bool { return len(dirs[left]) > len(dirs[right]) })
+	for _, dir := range dirs {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeFileSynced persists a staged skill file's contents before the swap
