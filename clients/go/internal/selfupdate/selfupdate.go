@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,6 +61,59 @@ func bundledConfigDir(env func(string) string) string {
 		return ".tokenboard"
 	}
 	return filepath.Join(home, ".tokenboard")
+}
+
+// configFileDir mirrors the launcher's configDir(): config.json lives under
+// TOKENBOARD_CONFIG_DIR, never the state directory, which holds only runtime
+// state. The two differ on a split install (TOKENBOARD_STATE_DIR set alone).
+func configFileDir(env func(string) string) string {
+	if env != nil {
+		if dir := strings.TrimSpace(env("TOKENBOARD_CONFIG_DIR")); dir != "" {
+			return dir
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".tokenboard"
+	}
+	return filepath.Join(home, ".tokenboard")
+}
+
+// collectorCheckoutConfig is the two config.json fields the pull guard reads.
+// The launcher writes camelCase keys; nothing else in the file is modelled —
+// it also holds credentials (the upload token lives there), so the file is
+// parsed and discarded and never logged.
+type collectorCheckoutConfig struct {
+	CollectorDir string `json:"collectorDir"`
+	RepoRef      string `json:"repoRef"`
+}
+
+func readCollectorCheckoutConfig(env func(string) string) collectorCheckoutConfig {
+	body, err := os.ReadFile(filepath.Join(configFileDir(env), "config.json"))
+	if err != nil {
+		return collectorCheckoutConfig{}
+	}
+	var config collectorCheckoutConfig
+	if err := json.Unmarshal(body, &config); err != nil {
+		return collectorCheckoutConfig{}
+	}
+	return config
+}
+
+// resolveCollectorCheckout mirrors config.mjs's collectorDir(): the explicit
+// environment override, then the checkout the launcher recorded, then
+// <configDir>/TokenBoard. The recorded repoRef pins the branch the automatic
+// pull may target (config.mjs refuses a tag-shaped pin the same way).
+func resolveCollectorCheckout(env func(string) string) (string, string) {
+	config := readCollectorCheckoutConfig(env)
+	checkout := strings.TrimSpace(envValue(env, "TOKENBOARD_COLLECTOR_DIR"))
+	if checkout == "" {
+		checkout = strings.TrimSpace(config.CollectorDir)
+	}
+	if checkout == "" {
+		checkout = filepath.Join(configFileDir(env), "TokenBoard")
+	}
+	return checkout, config.RepoRef
 }
 
 // bundledBinDir is where the client keeps binaries beside itself: the config
@@ -338,13 +392,14 @@ func syncSkillAfterBinaryUpdate(input Input, version, tag string, stderr func(st
 }
 
 // pullTokenBoardCheckout fast-forwards the checkout the skill tree lives in.
-// It acts only on the standard checkout location (<configDir>/TokenBoard): a
-// skill directory that sits inside some other repository (a dotfiles $HOME,
-// say) must never cause this process to pull that repository. Fast-forward
-// only — a dirty, diverged or detached checkout fails cleanly and the caller
-// warns; nothing is forced.
+// It acts only on the configured checkout (TOKENBOARD_COLLECTOR_DIR, the
+// launcher's recorded collectorDir, or <configDir>/TokenBoard): a skill
+// directory that sits inside some other repository (a dotfiles $HOME, say)
+// must never cause this process to pull that repository. Fast-forward only —
+// a dirty, diverged or detached checkout fails cleanly and the caller warns;
+// nothing is forced.
 func pullTokenBoardCheckout(input Input, skillDir string) error {
-	checkout := filepath.Join(bundledConfigDir(input.Env), "TokenBoard")
+	checkout, repoRef := resolveCollectorCheckout(input.Env)
 	top, err := gitOutput(skillDir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return err
@@ -380,15 +435,42 @@ func pullTokenBoardCheckout(input Input, skillDir string) error {
 	if err != nil {
 		return fmt.Errorf("refusing to pull %s: HEAD is detached", checkout)
 	}
-	defaultRef, err := gitOutput(checkout, "rev-parse", "--abbrev-ref", "origin/HEAD")
+	targetBranch, err := automaticUpgradeBranch(checkout, repoRef)
 	if err != nil {
-		return fmt.Errorf("refusing to pull %s: cannot resolve the origin default branch", checkout)
+		return err
 	}
-	if current := strings.TrimSpace(branch); current != strings.TrimPrefix(strings.TrimSpace(defaultRef), "origin/") {
+	if current := strings.TrimSpace(branch); current != targetBranch {
+		if strings.TrimSpace(repoRef) != "" {
+			return fmt.Errorf("refusing to pull %s on branch %s: not the configured branch %s", checkout, current, targetBranch)
+		}
 		return fmt.Errorf("refusing to pull %s on branch %s: not the origin default branch", checkout, current)
 	}
-	_, err = gitOutput(checkout, "pull", "--ff-only", "--no-rebase", "--quiet")
+	// Pull the verified branch by name: a stray branch.<name>.merge entry in the
+	// checkout's config would otherwise redirect a bare `git pull` to some other
+	// ref while the guards above still passed.
+	_, err = gitOutput(checkout, "pull", "--ff-only", "--no-rebase", "--quiet", "origin", targetBranch)
 	return err
+}
+
+// automaticUpgradeBranch is the branch the automatic pull may fast-forward to,
+// mirroring upgrade.mjs's resolveAutomaticUpgradeBranch: the recorded repoRef
+// when it names a branch, the origin default branch otherwise. A repoRef that
+// is not a branch (a tag or raw commit) disables the automatic path entirely.
+func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
+	if ref := strings.TrimSpace(repoRef); ref != "" {
+		if strings.HasPrefix(ref, "refs/heads/") {
+			return strings.TrimPrefix(ref, "refs/heads/"), nil
+		}
+		if strings.HasPrefix(ref, "refs/") {
+			return "", fmt.Errorf("refusing to pull %s: the configured ref %s is not a branch", checkout, ref)
+		}
+		return ref, nil
+	}
+	defaultRef, err := gitOutput(checkout, "rev-parse", "--abbrev-ref", "origin/HEAD")
+	if err != nil {
+		return "", fmt.Errorf("refusing to pull %s: cannot resolve the origin default branch", checkout)
+	}
+	return strings.TrimPrefix(strings.TrimSpace(defaultRef), "origin/"), nil
 }
 
 // gitCommandTimeout bounds each git invocation, matching the per-step budget

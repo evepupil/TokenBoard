@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -773,6 +774,108 @@ func TestInsideGitWorktreeResolvesSymlinks(t *testing.T) {
 	}
 	if !insideGitWorktree(link) {
 		t.Fatal("a symlink into a checkout must be detected as inside it")
+	}
+}
+
+// The launcher may run with a state directory that differs from the config
+// directory (a split install), and it records where the checkout lives in
+// config.json. The pull guard must discover the same checkout the launcher
+// does instead of assuming <stateDir>/TokenBoard.
+func TestPullTokenBoardCheckoutHonorsTheRecordedCollectorDir(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	stateDir := filepath.Join(root, "state")
+	for _, dir := range []string{configDir, stateDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	gitCommitFile(t, origin, "two.txt", "two\n")
+	configBody, err := json.Marshal(map[string]string{
+		"collectorDir": checkout,
+		// A recorded secret the pull guard must ignore and never surface.
+		"uploadToken": "tb_secret_fixture",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), configBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := func(key string) string {
+		switch key {
+		case "TOKENBOARD_CONFIG_DIR":
+			return configDir
+		case "TOKENBOARD_STATE_DIR":
+			return stateDir
+		}
+		return ""
+	}
+	if err := pullTokenBoardCheckout(Input{Env: env}, skillDir); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkout, "two.txt")); err != nil {
+		t.Fatalf("the checkout was not fast-forwarded: %v", err)
+	}
+}
+
+// A recorded repoRef names the branch the automatic pull may target (the Node
+// automatic upgrade refuses to leave it, so the Go pull must not guess a
+// different branch either): a branch ref keeps the pull working when
+// origin/HEAD cannot be resolved, and a tag-shaped pin disables the pull.
+func TestPullTokenBoardCheckoutHonorsTheRecordedRepoRef(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	branch := strings.TrimSpace(gitRun(t, checkout, "symbolic-ref", "--short", "HEAD"))
+	gitCommitFile(t, origin, "two.txt", "two\n")
+	// Without origin/HEAD only the recorded ref can name the pull target.
+	gitRun(t, checkout, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig := func(repoRef string) {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"repoRef": repoRef})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(configDir, "config.json"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeConfig(branch)
+	if err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir); err != nil {
+		t.Fatalf("pull with a recorded branch: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkout, "two.txt")); err != nil {
+		t.Fatalf("the checkout was not fast-forwarded: %v", err)
+	}
+
+	writeConfig("refs/tags/v9.9.9")
+	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "not a branch") {
+		t.Fatalf("err = %v, want the tag-pin refusal", err)
 	}
 }
 
