@@ -93,6 +93,13 @@ jobs:
       # branch never reaches go-client.yml's workspace job.
       - run: pnpm --filter @tokenboard/web typecheck
 
+      # Build what Workers Builds will build. The vitest suites import source
+      # modules directly, so a failure that only appears in the vite/HonoX
+      # bundling step — a route module that does not compile into the worker
+      # bundle, a broken import graph — would otherwise reach production with
+      # every check here green.
+      - run: pnpm --filter @tokenboard/web build
+
       # The vitest suites include sqlite integration tests (node:sqlite) that
       # rebuild the migration chain into a real database; they carry their own
       # timeouts, so a failure here is real rather than the default being hit.

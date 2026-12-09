@@ -59,6 +59,11 @@ on:
       - '.prettierignore'
       - 'README.md'
       - 'apps/web/package.json'
+      # The collector and Go tests mirror server contract files (the ingest error-detail
+      # cap and the ingest row-outcome statuses) by reading them directly; a server-side
+      # edit alone must re-run those mirror tests or the copies drift unchecked.
+      - 'apps/web/app/features/ingest/error-details.ts'
+      - 'apps/web/app/features/ingest/repository/outcomes.ts'
       - 'packages/collector/tsconfig.json'
       # Prettier reads .gitignore as a default ignore path, so it shapes what
       # format:check actually formats.
@@ -98,6 +103,11 @@ on:
       - '.prettierignore'
       - 'README.md'
       - 'apps/web/package.json'
+      # The collector and Go tests mirror server contract files (the ingest error-detail
+      # cap and the ingest row-outcome statuses) by reading them directly; a server-side
+      # edit alone must re-run those mirror tests or the copies drift unchecked.
+      - 'apps/web/app/features/ingest/error-details.ts'
+      - 'apps/web/app/features/ingest/repository/outcomes.ts'
       - 'packages/collector/tsconfig.json'
       # Prettier reads .gitignore as a default ignore path, so it shapes what
       # format:check actually formats.
