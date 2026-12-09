@@ -33,6 +33,38 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Fixed
 
+- TS collector 撞进程采集锁（另一轮 sync/preview 在跑）超时后按瞬态退出码 75 上报而不再
+  报永久失败：任意命令与 hook 模式一致（Go 客户端 `withRunLock` 一直如此），调度器改为
+  延后重试而不是清队列信号并退避 10 分钟；来源游标锁超时仍按普通失败上报（与 Go
+  `classifyFailure` 一致）。上传成功后的 backoff 清理失败只告警，不再让整轮同步失败。
+- 日报历史卡片显示保留窗口内的全部行，不再把显示上限按「保留天数 × 单订阅时间点数」
+  推导（多订阅或改过 schedule 的账号会被静默截掉旧行、撤销分享入口不可达）；行内同时
+  标注时区，同一本地时刻的跨时区行可区分。历史列表测试改用单事务批量插入，
+  `reportHistoryCandidateCap` 的「保留最新 5000」由测试钉住。
+- 匿名 JSON 接口（设备配对、重连配对码、公开卡片预览）改用带上限的流式 body 读取
+  （16 KiB），不再在 schema 校验前整段缓冲平台 100 MiB 上限的请求体；
+  `POST /settings/devices` 与 `POST /settings/profile` 补每用户写限流（`devicesForm`
+  30/分、`profileForm` 20/分）：token 旋转每次插入新 token 行与 365 天审计行，此前
+  脚本循环可直接放大写入。
+- Go 会话根解析把 Windows junction 当链接根处理（Go 1.27 下 junction 经 Lstat 报
+  `ModeIrregular`，此前被误判为「不是目录」；TS 侧 libuv 报链接并接受）：无链接策略时
+  跟随，`RejectRootSymlink` 下与符号链接同样走允许清单；根解析跟随 junction 链到真实
+  目录，与 TS 行为对齐。
+- Go 自动 pull 与 launcher 的 collectorDir 解析对齐（`TOKENBOARD_COLLECTOR_DIR` →
+  `config.json` 的 `collectorDir` → `<configDir>/TokenBoard`；此前用 STATE_DIR 推导，
+  分离安装下永远报「not the TokenBoard checkout」）；支持 `config.json` 的 `repoRef`
+  钉定分支（tag 形 pin 拒绝自动 pull，与 Node 自动升级一致），并显式
+  `git pull --ff-only origin <verifiedBranch>` 而不是让 `branch.<name>.merge` 决定目标。
+- Go 客户端对齐 TS 的 `Retry-After` 数字前缀解析（`Number.parseFloat` 语义，`"120s"`
+  按 120 秒生效而不是退回默认窗口）；http 端点的 loopback 主机名大小写不敏感
+  （`http://LOCALHOST:8787` 不再被拒）；skill 暂存树换入前同步全部目录项（更深一层的
+  掉电保护）。
+- CI 触发路径补上 collector/Go 镜像测试直接读取的两个 ingest 契约文件
+  （`apps/web/app/features/ingest/error-details.ts`、`repository/outcomes.ts`），
+  服务端单独修改时镜像测试会重跑；`web.yml` 增加 `pnpm --filter @tokenboard/web build`
+  步骤，打包期错误不再等到 Workers Builds 才暴露。文档订正：`docs/specs/go-client-spec.md`
+  §6.2 的 `release` needs 列表与文件型源数目、`AGENTS.md` 的
+  `apps/web/scripts/check-production-config.mjs` 路径与用户级限流策略清单。
 - binary 客户端保留 git checkout 时继续升级该 checkout：迁移后的 skill 脚本不再冻结在
   迁移时的提交（官方安装都在 checkout 内运行 setup）；skill 树在 checkout 之外的安装
   （`TOKENBOARD_SKILL_DIR`）不跑该升级，避免把 release 钉定的树覆盖成默认分支。Go 自动
