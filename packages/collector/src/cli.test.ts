@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -752,6 +752,51 @@ describe('runCollectorCli', () => {
     expect(result).toBe(transientSyncExitCode)
     expect(stderr).toEqual(['fetch failed'])
   })
+
+  test.skipIf(process.platform === 'win32')(
+    'keeps a delivered upload successful when the backoff record cannot be cleared',
+    async () => {
+      // Only an existing record forces a write on success, so seed a previous
+      // failure for another source (the realistic shape: one source paused,
+      // this one healthy). A read-only directory then fails the atomic write.
+      const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-upload-backoff-'))
+      try {
+        writeFileSync(
+          join(stateDir, 'upload-backoff.json'),
+          JSON.stringify({
+            version: 2,
+            sources: { 'claude-code': { consecutiveFailures: 2, lastErrorSummary: 'prior failure' } }
+          })
+        )
+        chmodSync(stateDir, 0o500)
+        const stderr: string[] = []
+        const result = await runCollectorCli(
+          ['sync', '--source', 'codex'],
+          {
+            TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+            TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+            TOKENBOARD_TIMEZONE: 'Asia/Shanghai',
+            TOKENBOARD_STATE_DIR: stateDir
+          },
+          {
+            stdout: () => undefined,
+            stderr: (line) => stderr.push(line),
+            collectClaudeCodeUsage: async () => [],
+            collectCodexUsage: async () => [codexSnapshot],
+            uploadSnapshots: async () => ({}),
+            warmHookCursorHighWater: async () => undefined,
+            clearPendingUploadCursors: async () => undefined
+          }
+        )
+
+        expect(result).toBe(0)
+        expect(stderr.join('\n')).toContain('TokenBoard upload backoff could not be cleared:')
+      } finally {
+        chmodSync(stateDir, 0o700)
+        rmSync(stateDir, { recursive: true, force: true })
+      }
+    }
+  )
 
   test('reports a retryable gateway status as a deferrable sync exit code', async () => {
     const result = await runCollectorCli(

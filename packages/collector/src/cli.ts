@@ -292,7 +292,14 @@ export async function runCollectorCli(
       throw error
     }
     if (uploadSucceeded) {
-      await recordUploadSuccess(uploadStateDir, options.source)
+      // The backoff bookkeeping must not fail a run whose upload already
+      // succeeded: a read-only or full disk would otherwise turn a delivered
+      // upload into a reported failure. The Go client warns and continues here.
+      try {
+        await recordUploadSuccess(uploadStateDir, options.source)
+      } catch (error) {
+        collectorDeps.stderr(`TokenBoard upload backoff could not be cleared: ${summarize(error)}`)
+      }
       try {
         await clearUploadDeferral(uploadStateDir, options.source)
       } catch (error) {
