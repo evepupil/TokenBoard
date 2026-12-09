@@ -518,7 +518,10 @@ describe('notification service', () => {
     expect(statements.some((sql) => sql.includes('last_success_at'))).toBe(true)
     expect(statements.some((sql) => sql.includes('locked_until = ?'))).toBe(true)
     expect(statements.some((sql) => sql.includes('last_success_at') && sql.includes('locked_at = ?'))).toBe(true)
-    expect(bindings.some((values) => values.includes('2026-04-23'))).toBe(true)
+    // The prune anchors at the previous UTC day (2026-04-28), not this
+    // delivery's local 2026-04-29, so a mixed-timezone owner never loses rows
+    // that are still inside another timezone's window: 04-28 - 7 + 1 = 04-22.
+    expect(bindings.some((values) => values.includes('2026-04-22'))).toBe(true)
     expect(bindings.some((values) => values.includes('user_1') && values.includes('2026-04-29'))).toBe(true)
     expect(reportDateBindings).toEqual([['user_1', '2026-04-29', 'user_1', '2026-04-29']])
     expect(historyJsonValues(bindings)).toEqual({
@@ -531,6 +534,232 @@ describe('notification service', () => {
       true
     )
     expect(bindings.flat()).toContain('2026-04-30T01:30:00.000Z')
+  })
+
+  // A due row whose timezone no longer resolves must leave the queue. The RangeError used
+  // to escape failure accounting entirely, and even after the date computation moved into
+  // the failure path, the terminal attempt's own next-run scheduling re-read the same
+  // timezone and threw before the UPDATE executed — the row stayed due and, ordered by
+  // next_run_at, permanently occupied a slot at the head of every full batch.
+  async function expectTimezoneFailureLeavesTheQueue(failureCount: number) {
+    const secret = testEncryptionKey
+    const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)
+    const statements: string[] = []
+    const failureBindings: unknown[][] = []
+    const deliveryLogBindings: unknown[][] = []
+    let fetchCalls = 0
+    const db = {
+      prepare(sql: string) {
+        statements.push(sql)
+        return {
+          bind(...values: unknown[]) {
+            if (sql.includes('failure_count = ?') && sql.includes('next_run_at = ?')) failureBindings.push(values)
+            if (sql.includes('INSERT INTO webhook_delivery_logs')) deliveryLogBindings.push(values)
+            return {
+              async first() {
+                if (sql.includes('FROM webhook_delivery_logs')) return null
+                if (sql.includes('sessionCount')) return reportTotalsRow()
+                return null
+              },
+              async all() {
+                if (sql.includes('FROM webhook_subscriptions')) {
+                  return {
+                    results: [dueSubscriptionRow(encryptedUrl, { timezone: 'Not/A-Timezone', failureCount })]
+                  }
+                }
+                return { results: [] }
+              },
+              async run() {
+                return { meta: { changes: 1 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await runDueWebhookNotifications({
+      env: {
+        DB: withBatch(db),
+        WEBHOOK_ENCRYPTION_KEY: secret,
+        BETTER_AUTH_URL: 'https://tokenboard.example.com',
+        TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '7'
+      },
+      now: new Date('2026-04-29T01:31:00.000Z'),
+      fetcher: async () => {
+        fetchCalls += 1
+        throw new Error('no webhook may be sent for a row that fails before delivery')
+      }
+    })
+
+    expect(result).toEqual({ checked: 1, sent: 0, failed: 1, skipped: 0 })
+    // The zone is refused before any delivery attempt: the failure row carries
+    // the configuration error, not a delivery error, and nothing is fetched.
+    expect(fetchCalls).toBe(0)
+    expect(deliveryLogBindings.flat()).toContain('Subscription timezone is not valid')
+    expect(statements.some((sql) => sql.includes('INSERT INTO webhook_delivery_logs'))).toBe(true)
+    // The failure UPDATE must actually be issued: the terminal scheduling path cannot
+    // throw on the same bad timezone, so the row is parked a day out with no pending date
+    // (a UTC fallback in pending_report_date would deliver the wrong day if the timezone
+    // were repaired mid-retry).
+    expect(failureBindings).toHaveLength(1)
+    expect(failureBindings[0][0]).toBe('2026-04-30T01:31:00.000Z')
+    expect(failureBindings[0][1]).toBeNull()
+  }
+
+  test('a timezone that cannot be formatted parks the row on the first attempt', async () => {
+    // The computation failure is deterministic for the row, so it goes straight to the
+    // terminal attempt instead of burning retries that would fail identically.
+    await expectTimezoneFailureLeavesTheQueue(0)
+  })
+
+  test('a timezone that cannot be formatted parks the row on the terminal attempt', async () => {
+    await expectTimezoneFailureLeavesTheQueue(2)
+  })
+
+  // A parked row (or any row whose stored next_run_at is not one of the
+  // configured local times) must realign instead of delivering: the parked
+  // instant would otherwise log a fabricated schedule slot and the regular
+  // slot would deliver the same day a second time.
+  test('a run whose next_run_at is not a configured slot realigns instead of delivering', async () => {
+    const secret = testEncryptionKey
+    const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)
+    const statements: string[] = []
+    const skipStateBindings: unknown[][] = []
+    const deliveryLogBindings: unknown[][] = []
+    let fetchCalls = 0
+    const db = {
+      prepare(sql: string) {
+        statements.push(sql)
+        return {
+          bind(...values: unknown[]) {
+            if (
+              sql.includes('pending_report_date = NULL') &&
+              sql.includes('failure_count = 0') &&
+              !sql.includes('last_success_at')
+            ) {
+              skipStateBindings.push(values)
+            }
+            if (sql.includes('INSERT INTO webhook_delivery_logs')) deliveryLogBindings.push(values)
+            return {
+              async first() {
+                if (sql.includes('FROM webhook_delivery_logs')) return null
+                if (sql.includes('sessionCount')) return reportTotalsRow()
+                return null
+              },
+              async all() {
+                if (sql.includes('FROM webhook_subscriptions')) {
+                  return {
+                    results: [
+                      dueSubscriptionRow(encryptedUrl, {
+                        timezone: 'UTC',
+                        nextRunAt: '2026-04-29T02:15:00.000Z',
+                        scheduleTimesLocal: ['09:30'],
+                        scheduleTimeLocal: '09:30'
+                      })
+                    ]
+                  }
+                }
+                return { results: [] }
+              },
+              async run() {
+                return { meta: { changes: 1 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await runDueWebhookNotifications({
+      env: {
+        DB: withBatch(db),
+        WEBHOOK_ENCRYPTION_KEY: secret,
+        BETTER_AUTH_URL: 'https://tokenboard.example.com',
+        TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '7'
+      },
+      now: new Date('2026-04-29T02:15:00.000Z'),
+      fetcher: async () => {
+        fetchCalls += 1
+        throw new Error('an off-schedule run must not deliver')
+      }
+    })
+
+    expect(result).toEqual({ checked: 1, sent: 0, failed: 0, skipped: 1 })
+    expect(fetchCalls).toBe(0)
+    expect(deliveryLogBindings.flat()).toContain('Off-schedule run')
+    expect(skipStateBindings).toHaveLength(1)
+    // Realigned to the next configured slot (09:30 UTC) instead of the parked instant.
+    expect(skipStateBindings[0][0]).toBe('2026-04-29T09:30:00.000Z')
+  })
+
+  test('delivers a spring-forward-gap run the scheduler shifted to the gap end', async () => {
+    // next_run_at 07:30Z is 03:30 local in New York on 2026-03-08: the slot
+    // 02:30 does not exist that day, so zonedTimeToUtc shifts it to the gap's
+    // end. The alignment check must recognise the scheduler's own output
+    // instead of skipping the day's report as off-schedule.
+    const secret = testEncryptionKey
+    const encryptedUrl = await encryptSecret('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abcdef', secret)
+    const skipStateBindings: unknown[][] = []
+    let fetchCalls = 0
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            if (
+              sql.includes('pending_report_date = NULL') &&
+              sql.includes('failure_count = 0') &&
+              !sql.includes('last_success_at')
+            ) {
+              skipStateBindings.push(values)
+            }
+            return {
+              async first() {
+                if (sql.includes('FROM webhook_delivery_logs')) return null
+                if (sql.includes('sessionCount')) return reportTotalsRow()
+                return null
+              },
+              async all() {
+                if (sql.includes('FROM webhook_subscriptions')) {
+                  return {
+                    results: [
+                      dueSubscriptionRow(encryptedUrl, {
+                        timezone: 'America/New_York',
+                        nextRunAt: '2026-03-08T07:30:00.000Z',
+                        scheduleTimesLocal: ['02:30'],
+                        scheduleTimeLocal: '02:30'
+                      })
+                    ]
+                  }
+                }
+                return { results: [] }
+              },
+              async run() {
+                return { meta: { changes: 1 } }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+
+    const result = await runDueWebhookNotifications({
+      env: {
+        DB: withBatch(db),
+        WEBHOOK_ENCRYPTION_KEY: secret,
+        BETTER_AUTH_URL: 'https://tokenboard.example.com',
+        TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '7'
+      },
+      now: new Date('2026-03-08T07:30:00.000Z'),
+      fetcher: async () => {
+        fetchCalls += 1
+        return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 })
+      }
+    })
+
+    expect(result).toEqual({ checked: 1, sent: 1, failed: 0, skipped: 0 })
+    expect(fetchCalls).toBe(1)
+    expect(skipStateBindings).toHaveLength(0)
   })
 
   test('uses a this-safe default fetcher for scheduled webhook delivery', async () => {
@@ -660,7 +889,7 @@ describe('notification service', () => {
     )
 
     expect(result).toEqual({ checked: 1, sent: 1, failed: 0, skipped: 0 })
-    expect(bindings[successLogIndex][4]).toBe('2026-04-29T09:30')
+    expect(bindings[successLogIndex][4]).toBe('Asia/Shanghai#2026-04-29T09:30')
     expect(bindings[successUpdateIndex][0]).toBe('2026-04-29T10:00:00.000Z')
   })
 
@@ -781,7 +1010,7 @@ describe('notification service', () => {
     expect(bindings[failureUpdateIndex]).toEqual([
       '2026-04-29T01:36:00.000Z',
       '2026-04-29',
-      '2026-04-29T09:30',
+      'Asia/Shanghai#2026-04-29T09:30',
       1,
       '2026-04-29T01:31:00.000Z',
       'Webhook returned 500: provider failed',

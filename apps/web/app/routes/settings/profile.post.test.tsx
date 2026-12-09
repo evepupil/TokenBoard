@@ -4,6 +4,7 @@ import { requireUser } from '../../features/auth/middleware'
 import { getProfileSettings, parseProfilePageForm, updateProfilePageSettings } from '../../features/settings/service'
 import { ApiError } from '../../lib/errors'
 import { FormError } from '../../lib/form-error'
+import { enforceRequestRateLimit } from '../../lib/rate-limit'
 import { POST } from './profile'
 
 vi.mock('../../features/auth/middleware', () => ({
@@ -16,10 +17,20 @@ vi.mock('../../features/settings/service', () => ({
   updateProfilePageSettings: vi.fn()
 }))
 
+// The route charges a per-user ceiling before touching the form: every save writes D1,
+// and a scripted loop must not be able to drive those writes unbounded.
+vi.mock('../../lib/rate-limit', () => ({
+  enforceRequestRateLimit: vi.fn(),
+  writeRateLimitPolicies: {
+    profileForm: { id: 'profile-form', maxRequests: 20, windowSeconds: 60 }
+  }
+}))
+
 const mockedRequireUser = vi.mocked(requireUser)
 const mockedParseProfilePageForm = vi.mocked(parseProfilePageForm)
 const mockedUpdateProfilePageSettings = vi.mocked(updateProfilePageSettings)
 const mockedGetProfileSettings = vi.mocked(getProfileSettings)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 // A rejected settings save used to answer the form POST with a JSON body, which the browser
 // renders as the page and which discards everything the user typed. It has to come back as a
@@ -30,7 +41,21 @@ describe('profile POST route', () => {
     mockedParseProfilePageForm.mockReset()
     mockedUpdateProfilePageSettings.mockReset()
     mockedGetProfileSettings.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
     mockedRequireUser.mockResolvedValue({ id: 'user_1', email: 'user@example.com' } as never)
+  })
+
+  test('rate-limits the form per user before any write runs', async () => {
+    mockedEnforceRequestRateLimit.mockRejectedValue(new ApiError('RATE_LIMITED', 'Too many requests', 429))
+
+    const response = (await POST[0](postContext() as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(429)
+    expect(mockedUpdateProfilePageSettings).not.toHaveBeenCalled()
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalledWith(expect.objectContaining({ DB: expect.anything() }), {
+      policy: expect.objectContaining({ id: 'profile-form' }),
+      subject: { kind: 'user', value: 'user_1' }
+    })
   })
 
   test('redirects with a rendered message when the submitted values fail validation', async () => {

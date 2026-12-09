@@ -7,6 +7,7 @@ import {
   pruneExpiredDailyReportHistoryForAllUsers,
   retentionCutoffDate
 } from './report-history'
+import { pruneDailyReportHistoryAfterDelivery } from './report-history-delivery'
 
 describe('daily report history', () => {
   test('uses the default retention when no override is configured', () => {
@@ -45,10 +46,14 @@ describe('daily report history', () => {
       rows: [historyRow()]
     })
 
-    const history = await listDailyReportHistory({ db, userId: 'user_1' })
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(statements[0]).toContain('ORDER BY generated_at DESC, schedule_slot DESC')
-    expect(bindings[0]).toEqual(['user_1', 31])
+    expect(bindings[0]).toEqual(['user_1', '2026-03-31', 5000])
     expect(history).toHaveLength(1)
     expect(history[0].sourceSplit[0]).toEqual({
       source: 'codex',
@@ -59,6 +64,31 @@ describe('daily report history', () => {
     expect(history[0].scheduleSlot).toBe('2026-04-29T18:00')
     expect(history[0].reportUrl).toBe('/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(history[0].topModels[0].model).toBe('gpt-5')
+  })
+
+  test('lists the oldest in-window row while UTC is a day ahead of the owner calendar', async () => {
+    // Same boundary as the detail read: the sweep keeps 2026-03-31 for a
+    // Los Angeles owner at 02:00Z, so the card must keep linking it.
+    const db = statementDb({
+      rows: [
+        { ...historyRow(), reportDate: '2026-03-31', timezone: 'America/Los_Angeles' },
+        {
+          ...historyRow(),
+          id: 'drr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          reportDate: '2026-03-30',
+          timezone: 'America/Los_Angeles'
+        }
+      ]
+    })
+
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+
+    expect(history.map((row) => row.reportDate)).toEqual(['2026-03-31'])
   })
 
   test('marks invalid stored history JSON shape instead of failing the page', async () => {
@@ -84,7 +114,11 @@ describe('daily report history', () => {
       ]
     })
 
-    const history = await listDailyReportHistory({ db, userId: 'user_1' })
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(history[0].sourceSplit).toEqual([])
     expect(history[0].topModels[0].model).toBe('gpt-5')
@@ -114,10 +148,59 @@ describe('daily report history', () => {
       ]
     })
 
-    const history = await listDailyReportHistory({ db, userId: 'user_1' })
+    const history = await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      now: new Date('2026-04-30T00:00:00.000Z')
+    })
 
     expect(history[0].sourceSplit).toEqual([])
     expect(history[0].detailsParseError).toBe('Invalid daily report history source_split')
+  })
+
+  test('the per-delivery prune anchors at the previous UTC day, not the delivery local date', async () => {
+    // At 23:00Z the UTC+14 zone is already on 2026-05-01, so this delivery's
+    // local report date is real; pruning by it would cut at 2026-04-02 and
+    // delete rows an earlier timezone still covers. The conservative
+    // reference cuts at 2026-03-31 instead, and the per-row read cutoff
+    // handles visibility.
+    const statements: string[] = []
+    const bindings: unknown[][] = []
+    const db = statementDb({ statements, bindings })
+
+    await pruneDailyReportHistoryAfterDelivery({
+      env: { DB: db } as never,
+      subscription: { userId: 'user_1' } as never,
+      retentionDays: 30,
+      now: new Date('2026-04-30T23:00:00.000Z')
+    })
+
+    const deleteIndex = statements.findIndex((sql) =>
+      sql.includes('DELETE FROM daily_report_history WHERE user_id = ?')
+    )
+    expect(bindings[deleteIndex]).toEqual(['user_1', '2026-03-31'])
+  })
+
+  test('bounds the list query with a conservative lower date and a capped candidate set', async () => {
+    const statements: string[] = []
+    const bindings: unknown[][] = []
+    const db = statementDb({ statements, bindings })
+
+    await listDailyReportHistory({
+      db,
+      userId: 'user_1',
+      limit: 120,
+      retentionDays: 30,
+      now: new Date('2026-04-30T02:00:00.000Z')
+    })
+
+    const listIndex = statements.findIndex(
+      (sql) => sql.includes('FROM daily_report_history') && sql.includes('ORDER BY generated_at DESC')
+    )
+    // The earliest cutoff any timezone can compute is UTC today - retentionDays,
+    // so the SQL bound must not be later; the cap is the flat abuse valve,
+    // intentionally above anything the current subscription ceilings imply.
+    expect(bindings[listIndex]).toEqual(['user_1', '2026-03-31', 5000])
   })
 
   test('prunes rows older than the configured retention window', async () => {

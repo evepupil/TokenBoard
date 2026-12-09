@@ -84,6 +84,107 @@ test('setup carries the binary client choice from flag, env or profile', () => {
   assert.equal(back.clientType, 'git')
 })
 
+test('a bare setup re-run keeps a staged checkout perSource install on the checkout', () => {
+  // setup forwards its resolved client to install-collector explicitly, so the
+  // installer's staging guard never sees this decision: a uniform checkout map
+  // must keep the default on git here, or the documented "run setup.mjs again"
+  // recovery would flip the install to the binary and break its all runs.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { perSource: { pi: 'ts' } } }).clientType,
+    'git'
+  )
+  // A uniform go map agrees with the binary default; a mixed map has no
+  // consensus and the default stands (it cannot run `all` either way).
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { perSource: { pi: 'go' } } }).clientType,
+    'binary'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { perSource: { pi: 'go', codex: 'ts' } } }).clientType,
+    'binary'
+  )
+  // Explicit choices still outrank the map.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { client: 'binary' }, env: {}, profile: { perSource: { pi: 'ts' } } })
+      .clientType,
+    'binary'
+  )
+  // A recorded fork mirror or pinned ref is an explicit source choice too:
+  // the binary default would silently drop it, so the checkout path stays.
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: {},
+      profile: { repoUrl: 'https://github.com/someone/TokenBoard.git' }
+    }).clientType,
+    'git'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { repoRef: 'release-branch' } }).clientType,
+    'git'
+  )
+  // The project-default repoUrl alone is not a pin.
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: {},
+      profile: { repoUrl: 'https://github.com/evepupil/TokenBoard.git' }
+    }).clientType,
+    'binary'
+  )
+  // A pin supplied by this run — flags or environment — is the same explicit
+  // choice: the install prompt passes --repo-ref on a fresh machine, and
+  // SKILL.md promises the collector stays on that ref.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { 'repo-ref': 'release-branch' }, env: {}, profile: {} }).clientType,
+    'git'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_REPO_REF: 'release-branch' }, profile: {} }).clientType,
+    'git'
+  )
+  // The default repoUrl passed explicitly is not a pin.
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: { 'repo-url': 'https://github.com/evepupil/TokenBoard.git' },
+      env: {},
+      profile: {}
+    }).clientType,
+    'binary'
+  )
+  // A ref naming the default branch is not a pin either: the deployed install
+  // page sets TOKENBOARD_COLLECTOR_REF=master, so official prompt installs
+  // used to carry --repo-ref master without ever choosing the git client.
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { 'repo-ref': 'master' }, env: {}, profile: {} }).clientType,
+    'binary'
+  )
+  assert.equal(resolveSetupInstallOptions({ flags: {}, env: {}, profile: { repoRef: 'master' } }).clientType, 'binary')
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_REPO_REF: 'main' }, profile: {} }).clientType,
+    'binary'
+  )
+})
+
+// This replaced readClientType as the pre-pairing gate, so it must keep its
+// validation: a bare --client parses as true and would otherwise be dropped
+// by the installer's arg builder, silently installing the binary default; an
+// invalid value would spend the pairing code before the installer refuses it.
+test('setup refuses unsupported client values before anything else', () => {
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: { client: 'bogus' }, env: {}, profile: {} }),
+    /Unsupported client type: bogus/
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: { client: true }, env: {}, profile: {} }),
+    /Unsupported client type: true/
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_CLIENT: 'Git' }, profile: {} }),
+    /Unsupported client type: Git/
+  )
+})
+
 test('setup rejects malformed or empty Codex symlink root configuration', () => {
   assert.throws(
     () =>
@@ -254,6 +355,8 @@ test('device-link reconnect exchanges local claim for a pairing code', async () 
   assert.deepEqual(writes, [])
   assert.equal(requests[0].url, 'https://tokenboard.example.com/api/v1/device/reconnect-pairing-codes')
   assert.equal(requests[0].init.redirect, 'manual')
+  // A half-open connection must fail on a bounded timer, not undici's 300s default.
+  assert.ok(requests[0].init.signal instanceof AbortSignal)
   assert.deepEqual(JSON.parse(requests[0].init.body), {
     deviceId: 'dev_1',
     installationId: 'inst_1',

@@ -88,6 +88,25 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 		return "", false, fmt.Errorf("Unable to inspect session directory %s: %s", rootPath, errorText(err))
 	}
 	isRootSymlink := details.Mode()&os.ModeSymlink != 0
+	// A Windows junction or volume mount point carries no ModeSymlink bit through
+	// Lstat (Go reports reparse points that are not symlinks as ModeIrregular), and
+	// it is not a directory either, so the plain file check below would refuse it
+	// as "not a directory" before the link policies ever ran. The TS collector sees
+	// the same root through libuv, which reports a junction as a link, and accepts
+	// it — so an irregular entry whose target resolves to a directory is treated as
+	// a link root: the RejectRootSymlink / AllowedRootSymlinks policy applies to it
+	// exactly as it does to a symlink.
+	if !isRootSymlink && !details.IsDir() && details.Mode()&os.ModeIrregular != 0 {
+		if target, statErr := os.Stat(rootPath); statErr == nil && target.IsDir() {
+			isRootSymlink = true
+		} else if errors.Is(statErr, fs.ErrNotExist) {
+			// The reparse link outlived its target. Treat it as a link root so the
+			// refusal names the missing link target (and the RejectRootSymlink
+			// policy runs first) instead of misreporting "not a directory" — the
+			// TS side sees the same state as a dangling link.
+			isRootSymlink = true
+		}
+	}
 	if isRootSymlink && options.RejectRootSymlink && len(options.AllowedRootSymlinks) == 0 {
 		return "", false, fmt.Errorf(
 			"Unable to inspect session directory %s: symbolic links are not supported. %s",
@@ -97,7 +116,7 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 		return "", false, fmt.Errorf("Unable to inspect session directory %s: path is not a directory", rootPath)
 	}
 
-	resolved, err := filepath.EvalSymlinks(rootPath)
+	resolved, err := resolveRootLinks(rootPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && !isRootSymlink {
 			return "", false, nil
@@ -161,6 +180,34 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 		}
 	}
 	return resolved, true, nil
+}
+
+// resolveRootLinks resolves the root through symlinks and Windows junctions
+// alike. filepath.EvalSymlinks follows symlinks but, since junctions report as
+// irregular reparse points, leaves a junction in place; the walker would then
+// try to list the junction itself and refuse it as a non-directory. os.Readlink
+// returns a junction's target, so each resolved path is checked for one more
+// link hop until the chain ends in a real directory. The hop cap mirrors the
+// kernel's own ELOOP bound.
+func resolveRootLinks(rootPath string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return "", err
+	}
+	for hop := 0; hop < 32; hop++ {
+		target, readErr := os.Readlink(resolved)
+		if readErr != nil {
+			return resolved, nil
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(resolved), target)
+		}
+		resolved, err = filepath.EvalSymlinks(target)
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("too many links while resolving the session directory")
 }
 
 func isPathInside(parent, child string) bool {

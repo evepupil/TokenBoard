@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -159,18 +160,80 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 		if strings.HasPrefix(name, "scripts/") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(path, body, mode); err != nil {
+		if err := writeFileSynced(path, body, mode); err != nil {
 			return Result{}, err
 		}
+	}
+	// Persist the staged tree's directory entries before the swap renames it into
+	// place: each file's contents are already synced, but a directory entry that
+	// never reached the disk could leave the installed tree missing a file after
+	// a power loss.
+	if err := syncStagedDirs(staged); err != nil {
+		return Result{}, err
 	}
 	backup := skillBackupDir(skillDir, input.Now)
 	if err := skillSwap(staged, skillDir, backup); err != nil {
 		return Result{}, err
 	}
+	// Persist the directory entry swap before anything treats the new tree as
+	// installed: a power loss right after the renames would otherwise be free
+	// to leave the old name pointing at nothing.
+	syncDir(filepath.Dir(skillDir))
 	pruneSkillBackups(skillDir, backup)
 	finished = true
 	return Result{Version: version, Updated: true, BackupPath: backup}, nil
 }
+
+// syncStagedDirs flushes the staged tree's directory entries, deepest first so
+// a child directory is durable before the one naming it. syncDir is a no-op on
+// Windows, where the rename itself is the persistence boundary the platform
+// offers.
+func syncStagedDirs(root string) error {
+	var dirs []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Slice(dirs, func(left, right int) bool { return len(dirs[left]) > len(dirs[right]) })
+	for _, dir := range dirs {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeFileSynced persists a staged skill file's contents before the swap
+// renames the tree into place. An unsynced close lets a power loss leave the
+// script present but truncated, and the launcher's health check only asks
+// that it exists.
+func writeFileSynced(path string, body []byte, mode os.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(body); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+// maxSkillArchiveExpandedBytes bounds the total decompressed bytes
+// readSkillArchive holds in memory at once.
+var maxSkillArchiveExpandedBytes int64 = 256 * 1024 * 1024
 
 // readSkillArchive returns the files under the single root directory. Both
 // the root prefix and traversal segments are checked: a path like
@@ -184,6 +247,7 @@ func readSkillArchive(reader io.Reader) (map[string][]byte, error) {
 	files := make(map[string][]byte)
 	archive := tar.NewReader(gz)
 	entries := 0
+	expanded := int64(0)
 	for ; entries < maxTarballEntries; entries++ {
 		header, err := archive.Next()
 		if err == io.EOF {
@@ -209,6 +273,13 @@ func readSkillArchive(reader io.Reader) (map[string][]byte, error) {
 		body, err := io.ReadAll(io.LimitReader(archive, header.Size))
 		if err != nil {
 			return nil, err
+		}
+		// The per-file and entry-count limits alone multiply out to terabytes;
+		// the cumulative bound is what makes a compression bomb (or a
+		// compromised release) fail before the swap instead of an OOM.
+		expanded += int64(len(body))
+		if expanded > maxSkillArchiveExpandedBytes {
+			return nil, fmt.Errorf("TokenBoard skills tarball expands beyond %d bytes", maxSkillArchiveExpandedBytes)
 		}
 		files[relative] = body
 	}
@@ -239,29 +310,33 @@ func skillBackupDir(skillDir string, now func() time.Time) string {
 }
 
 func skillSwap(staged, current, backup string) error {
-	// A directory rename on Windows can hit the same transient busy-handle
-	// window as a file rename (Defender, OneDrive, a backup tool). The retry
-	// helper is the one the binary swap and the TS state writes use.
-	//
-	// This swap does NOT take the skill's skill-swap.lock (the launcher's
-	// recovery and the TS upgrade use it). The two writers each carry their
-	// own rollback, so an unlucky overlap loses the newer tree to a rerun,
-	// never the only copy; serialising against that lock is a known gap.
-	//
+	return skillSwapWith(staged, current, backup, renameatomic.Rename)
+}
+
+// skillSwapWith carries the swap over an injectable rename so the failure
+// paths stay testable; the production caller passes the same retrying rename
+// the binary swap uses (a directory rename on Windows can hit the transient
+// busy-handle window Defender, OneDrive and backup tools create).
+//
+// This swap does NOT take the skill's skill-swap.lock (the launcher's recovery
+// and the TS upgrade use it). The two writers each carry their own rollback, so
+// an unlucky overlap loses the newer tree to a rerun, never the only copy;
+// serialising against that lock is a known gap.
+func skillSwapWith(staged, current, backup string, rename func(from, to string) error) error {
 	// A first install has nothing to move aside: the skill directory may not
 	// exist yet, and asking rename for a missing source would fail the whole
 	// install.
 	haveCurrent := pathExists(current)
 	if haveCurrent {
-		if err := renameatomic.Rename(current, backup); err != nil {
+		if err := rename(current, backup); err != nil {
 			return fmt.Errorf("cannot move the installed skill aside: %w", err)
 		}
 	}
-	if err := renameatomic.Rename(staged, current); err != nil {
+	if err := rename(staged, current); err != nil {
 		// Restore the live tree first: a failed promotion must not leave the
 		// machine with no skill at all.
 		if haveCurrent {
-			if restoreErr := renameatomic.Rename(backup, current); restoreErr != nil {
+			if restoreErr := rename(backup, current); restoreErr != nil {
 				return fmt.Errorf("cannot install the new skill (%v) or restore the old one (%w)", err, restoreErr)
 			}
 		}
@@ -283,19 +358,27 @@ func pathExists(path string) bool {
 // beside the install (and inside the checkout directory on legacy installs).
 func pruneSkillBackups(skillDir, keep string) {
 	parent := filepath.Dir(skillDir)
-	prefix := filepath.Base(skillDir) + ".tokenboard-skill-backup-"
+	base := filepath.Base(skillDir) + "."
+	backupPrefix := base + "tokenboard-skill-backup-"
+	// A staging tree is debris once its swap finished (it was renamed into
+	// place) or failed (the live tree is untouched); a killed process can
+	// leave one behind, and a page of scripts per release accumulates forever.
+	stagingPrefix := base + "tokenboard-skill-new-"
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), prefix) {
-			continue
+		name := entry.Name()
+		switch {
+		case strings.HasPrefix(name, backupPrefix):
+			path := filepath.Join(parent, name)
+			if samePath(path, keep) {
+				continue
+			}
+			_ = os.RemoveAll(path)
+		case strings.HasPrefix(name, stagingPrefix):
+			_ = os.RemoveAll(filepath.Join(parent, name))
 		}
-		path := filepath.Join(parent, entry.Name())
-		if samePath(path, keep) {
-			continue
-		}
-		_ = os.RemoveAll(path)
 	}
 }

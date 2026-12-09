@@ -9,7 +9,7 @@ import {
 
 type DeliveryKind = 'daily' | 'test'
 
-const maxAttempts = 3
+export const maxAttempts = 3
 const successPersistenceAttempts = 3
 
 export async function recordDeliverySuccess(input: {
@@ -145,7 +145,18 @@ async function markSubscriptionFailure(input: {
   error: string
   now: Date
 }) {
-  const shouldRetry = input.attempt < maxAttempts
+  let shouldRetry = input.attempt < maxAttempts
+  let nextRunAt: string
+  try {
+    nextRunAt = nextRunAfterFailure(input, shouldRetry)
+  } catch {
+    // Scheduling reads the subscription's timezone through Intl — the same
+    // failure that brought us here. Throwing here used to leave the UPDATE
+    // unexecuted, so the row stayed due and kept a slot at the head of every
+    // full batch. Park it a day out and drop the retry state instead.
+    shouldRetry = false
+    nextRunAt = new Date(input.now.getTime() + 24 * 60 * 60 * 1000).toISOString()
+  }
   const result = await input.db
     .prepare(
       `
@@ -165,7 +176,7 @@ async function markSubscriptionFailure(input: {
       `
     )
     .bind(
-      nextRunAfterFailure(input, shouldRetry),
+      nextRunAt,
       shouldRetry ? input.reportDate : null,
       shouldRetry ? (input.subscription.pendingScheduleSlot ?? input.scheduleSlot) : null,
       shouldRetry ? input.attempt : 0,

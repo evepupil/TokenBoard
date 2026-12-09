@@ -34,6 +34,46 @@ export function unauthorizedHeaders(headers?: Record<string, string>): Record<st
   return { ...withNoStore(headers), 'WWW-Authenticate': 'Bearer' }
 }
 
+// Reads a JSON request body with a hard byte ceiling. A declared Content-Length is only a
+// fast path: a client that omits it — or understates it — must not get an over-limit body
+// materialised, so the stream itself is counted and refused after at most one chunk past
+// maxBytes. A body that is empty or not JSON throws SyntaxError, which jsonError answers with
+// the same plain 400 the collector already knows.
+export async function readJsonBodyWithLimit(request: Request, maxBytes: number): Promise<unknown> {
+  const declared = request.headers.get('content-length')
+  if (declared !== null && Number(declared) > maxBytes) {
+    throw new ApiError('PAYLOAD_TOO_LARGE', 'Request body too large', 413)
+  }
+  const body = request.body
+  if (!body) {
+    throw new SyntaxError('Request body is empty')
+  }
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new ApiError('PAYLOAD_TOO_LARGE', 'Request body too large', 413)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return JSON.parse(new TextDecoder().decode(merged))
+}
+
 export function jsonError(c: Context, error: unknown) {
   if (error instanceof ApiError) {
     const headers = error.status === 401 ? unauthorizedHeaders(error.headers) : withNoStore(error.headers)

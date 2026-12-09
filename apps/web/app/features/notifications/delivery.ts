@@ -1,4 +1,5 @@
 import { ApiError } from '../../lib/errors'
+import { isValidTimezone } from '../../lib/timezone'
 import {
   publicLeaderboardUrl,
   shouldPruneWebhookDeliveryLogs,
@@ -6,7 +7,7 @@ import {
   webhookLogRetentionDays,
   type WebhookEnv
 } from './config'
-import { recordDeliveryFailure, recordDeliverySuccess } from './delivery-state'
+import { maxAttempts, recordDeliveryFailure, recordDeliverySuccess } from './delivery-state'
 import {
   getWebhookSubscriptionForUser,
   listDueWebhookSubscriptions,
@@ -14,7 +15,12 @@ import {
   type DueWebhookSubscription
 } from './queries'
 import { getDailyTokenReport } from './report-queries'
-import { dailyReportHistoryRetentionDays, pruneExpiredDailyReportHistoryForAllUsers } from './report-history'
+import { localDateInTimezone, zonedTimeToUtc } from './time'
+import {
+  dailyReportHistoryRetentionDays,
+  previousUtcIsoDate,
+  pruneExpiredDailyReportHistoryForAllUsers
+} from './report-history'
 import {
   canSendDailyReportLink,
   cleanupNewDailyReportHistoryShare,
@@ -134,13 +140,6 @@ export async function runDueWebhookNotifications(input: {
   return counts
 }
 
-// The gate that calls this only fires at 00:00 UTC, so the day behind `now` is a date no
-// user is ahead of — west-of-UTC users are still on it, and their per-delivery prune is
-// anchored there.
-function previousUtcIsoDate(now: Date) {
-  return new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10)
-}
-
 async function pruneDeliveryLogs(env: WebhookEnv, now: Date) {
   const retentionDays = webhookLogRetentionDays(env)
   const cutoff = new Date(now)
@@ -160,6 +159,26 @@ async function processDueSubscription(input: {
   const claimed = await claimDueSubscription(input.env.DB, input.subscription, input.now)
   if (!claimed) return 'skipped'
   const subscription = { ...input.subscription, lockedAt: input.now.toISOString() }
+  if (!isValidTimezone(subscription.timezone)) {
+    // Both the delivery date and the next schedule slot format this timezone
+    // through Intl. With an unresolvable zone the success path would rethrow
+    // before persisting — re-sending the same report every lease window — so
+    // the unit is refused before any delivery and takes the recorded-failure
+    // path instead, which parks the row a day out with a visible last_error.
+    await recordDeliveryFailure({
+      db: input.env.DB,
+      subscription,
+      kind: 'daily',
+      reportDate: input.now.toISOString().slice(0, 10),
+      scheduleSlot: null,
+      attempt: maxAttempts,
+      error: 'Subscription timezone is not valid',
+      httpStatus: null,
+      durationMs: 0,
+      now: input.now
+    })
+    return 'failure'
+  }
 
   const result = await deliverSubscription({
     env: input.env,
@@ -169,6 +188,19 @@ async function processDueSubscription(input: {
     fetcher: input.fetcher
   })
   return result.status
+}
+
+function isAlignedToSchedule(subscription: DueWebhookSubscription) {
+  const times = subscription.scheduleTimesLocal
+  if (!Array.isArray(times) || times.length === 0) return true
+  const next = new Date(subscription.nextRunAt)
+  if (Number.isNaN(next.getTime())) return false
+  // Compare the stored instant against each slot the way the scheduler built
+  // it, not by wall clock: zonedTimeToUtc shifts a spring-forward-gap slot to
+  // the gap's end (02:30 -> 03:30), and a wall-clock comparison would read that
+  // intentional shift as off-schedule and drop the day's report.
+  const localDate = localDateInTimezone(next, subscription.timezone)
+  return times.some((slot) => zonedTimeToUtc(localDate, slot, subscription.timezone).getTime() === next.getTime())
 }
 
 function logCronSubscriptionFailure(subscription: DueWebhookSubscription, error: unknown) {
@@ -183,11 +215,18 @@ function logSuccessfulDeliveryPersistenceFailure(subscription: DueWebhookSubscri
 
 async function deliverSubscription(input: DeliverSubscriptionInput) {
   const startedAt = Date.now()
-  const reportDate = reportDateForDelivery(input.kind, input.subscription, input.now)
-  const scheduleSlot = scheduleSlotForDelivery(input.kind, input.subscription, reportDate)
   const attempt = input.kind === 'daily' ? input.subscription.failureCount + 1 : 1
+  let reportDate: string | null = null
+  let scheduleSlot: string | null = null
 
   try {
+    // Inside the try: computing these formats the subscription's timezone through Intl, and a
+    // row whose timezone no longer resolves (runtime ICU drift, a hand-edited row) must take
+    // the recorded-failure path below. Thrown before the try it escaped failure accounting
+    // entirely — the row stayed due and, ordered by next_run_at, permanently occupied a slot
+    // at the head of every full delivery batch.
+    reportDate = reportDateForDelivery(input.kind, input.subscription, input.now)
+    scheduleSlot = scheduleSlotForDelivery(input.kind, input.subscription, reportDate)
     const status = await deliverSubscriptionChecked({ ...input, reportDate, scheduleSlot, attempt, startedAt })
     return { status }
   } catch (error) {
@@ -198,9 +237,14 @@ async function deliverSubscription(input: DeliverSubscriptionInput) {
       db: input.env.DB,
       subscription: input.subscription,
       kind: input.kind,
-      reportDate,
+      // The date computation may be what failed; then there is no schedule slot to record and
+      // the log row takes the UTC date, which no user timezone is behind. Such a failure is
+      // deterministic for this row, so it goes straight to the terminal attempt: retrying
+      // would re-run the same computation, and the fallback date must never reach
+      // pending_report_date (a timezone repaired mid-retry would deliver the wrong day).
+      reportDate: reportDate ?? input.subscription.pendingReportDate ?? input.now.toISOString().slice(0, 10),
       scheduleSlot,
-      attempt,
+      attempt: reportDate === null && input.kind === 'daily' ? maxAttempts : attempt,
       error: safeWebhookErrorMessage(error),
       httpStatus: deliveryHttpStatus(error),
       durationMs: Date.now() - startedAt,
@@ -211,6 +255,13 @@ async function deliverSubscription(input: DeliverSubscriptionInput) {
 }
 
 async function deliverSubscriptionChecked(input: CheckedDeliveryInput): Promise<DeliveryStatus> {
+  if (input.kind === 'daily' && !input.subscription.pendingScheduleSlot && !isAlignedToSchedule(input.subscription)) {
+    // A parked row resumes at an arbitrary instant; delivering then would log
+    // a fabricated schedule slot and duplicate the day's configured report.
+    // Realign to the next configured slot instead of sending.
+    await markSkippedOrThrow(input, 'Off-schedule run')
+    return 'skipped'
+  }
   if (await shouldSkipAlreadyDelivered(input)) return 'skipped'
   const report = await reportForDelivery(input)
   if (input.kind === 'daily' && report.totalTokens <= 0 && !input.subscription.sendEmptyReport) {
@@ -320,8 +371,8 @@ async function recordSuccessOrThrow(
       await pruneDailyReportHistoryAfterDelivery({
         env: input.env,
         subscription: input.subscription,
-        report,
-        retentionDays: reportHistory.retentionDays
+        retentionDays: reportHistory.retentionDays,
+        now: input.now
       })
     }
   } catch (error) {

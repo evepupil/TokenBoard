@@ -15,6 +15,9 @@ func TestAssertSecureEndpoint(t *testing.T) {
 		"http://localhost:8787/api/v1/ingest",
 		"http://127.0.0.1:8787/api/v1/ingest",
 		"http://[::1]:8787/api/v1/ingest",
+		// Hostnames are case-insensitive; the TS side accepts this exact
+		// spelling, so the Go client must not refuse it.
+		"http://LOCALHOST:8787/api/v1/ingest",
 		"",
 	}
 	for _, endpoint := range accepted {

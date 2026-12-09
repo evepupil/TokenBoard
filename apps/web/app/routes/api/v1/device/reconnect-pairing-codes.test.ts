@@ -29,6 +29,14 @@ const mockedCreateReconnectPairingCodeFromClaim = vi.mocked(createReconnectPairi
 const mockedClientIpRateLimitSubject = vi.mocked(clientIpRateLimitSubject)
 const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
+function postRequest(payload: unknown) {
+  return new Request('https://tokenboard.example/api/v1/device/reconnect-pairing-codes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+    body: JSON.stringify(payload)
+  })
+}
+
 describe('reconnect pairing code route', () => {
   beforeEach(() => {
     mockedCreateReconnectPairingCodeFromClaim.mockReset()
@@ -37,20 +45,16 @@ describe('reconnect pairing code route', () => {
   })
 
   test('exchanges a device-link claim for a reconnect pairing code without web session auth', async () => {
-    const request = new Request('https://tokenboard.example/api/v1/device/reconnect-pairing-codes', {
-      method: 'POST',
-      headers: { 'cf-connecting-ip': '203.0.113.10' }
+    const request = postRequest({
+      deviceId: 'dev_1',
+      installationId: 'inst_1',
+      installClaim: 'claim-secret-fixture'
     })
     const context = {
       env: { DB: {}, BETTER_AUTH_URL: 'https://tokenboard.example' },
       req: {
         raw: request,
-        url: request.url,
-        json: vi.fn(async () => ({
-          deviceId: 'dev_1',
-          installationId: 'inst_1',
-          installClaim: 'claim-secret-fixture'
-        }))
+        url: request.url
       },
       header: vi.fn(),
       json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
@@ -81,5 +85,30 @@ describe('reconnect pairing code route', () => {
       },
       { kind: 'deps' }
     )
+  })
+
+  // The route is anonymous: an over-limit body must be refused from the declared size
+  // instead of being buffered whole before the schema rejects it.
+  test('rejects an oversized body from its Content-Length before parsing', async () => {
+    const context = {
+      env: { DB: {}, BETTER_AUTH_URL: 'https://tokenboard.example' },
+      req: {
+        raw: new Request('https://tokenboard.example/api/v1/device/reconnect-pairing-codes', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': String(16 * 1024 + 1) },
+          body: '{}'
+        })
+      },
+      header: vi.fn(),
+      json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    }
+
+    const response = (await POST[0](context as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(413)
+    expect(await response.json()).toEqual({
+      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body too large' }
+    })
+    expect(mockedCreateReconnectPairingCodeFromClaim).not.toHaveBeenCalled()
   })
 })

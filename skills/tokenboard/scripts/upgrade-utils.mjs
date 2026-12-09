@@ -269,6 +269,26 @@ export function samePath(leftPath, rightPath, platform = process.platform) {
   }
 }
 
+// A ref that names a default branch is not a source pin. The deployed install
+// page ships TOKENBOARD_COLLECTOR_REF=master, so every official install prompt
+// carries `--repo-ref master`; treating that as an explicit choice would force
+// those installs onto the git client and keep the binary migration off for
+// good.
+const defaultBranchRefs = new Set(['master', 'main'])
+
+export function isDefaultBranchRef(repoRef) {
+  return typeof repoRef === 'string' && defaultBranchRefs.has(repoRef)
+}
+
+// A repo mirror that differs from the project default, or a pinned ref, is an
+// explicit source choice wherever it comes from (recorded config, this run's
+// flags, or the environment). The GA binary default would silently drop it, so
+// the client-type resolvers keep the checkout path for it.
+export function hasPinnedSource({ repoUrl, repoRef } = {}, defaultRepoUrl) {
+  const pinnedRef = Boolean(repoRef) && !isDefaultBranchRef(repoRef)
+  return (typeof repoUrl === 'string' && repoUrl !== '' && repoUrl !== defaultRepoUrl) || pinnedRef
+}
+
 export function corepackCommand(platform) {
   return platform === 'win32' ? 'corepack.cmd' : 'corepack'
 }

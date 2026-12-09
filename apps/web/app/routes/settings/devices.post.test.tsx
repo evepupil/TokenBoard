@@ -2,6 +2,8 @@ import { renderToString } from 'hono/jsx/dom/server'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { requireUser } from '../../features/auth/middleware'
 import { FormError } from '../../lib/form-error'
+import { ApiError } from '../../lib/errors'
+import { enforceRequestRateLimit } from '../../lib/rate-limit'
 import {
   listDeviceAuditLogs,
   listLatestDeviceAuditLogs,
@@ -31,6 +33,15 @@ vi.mock('../../features/device/service', () => ({
   rotateUploadToken: vi.fn()
 }))
 
+// Token rotation inserts a token row per call and every action appends to the audit
+// trail, so the route charges a per-user ceiling before any action runs.
+vi.mock('../../lib/rate-limit', () => ({
+  enforceRequestRateLimit: vi.fn(),
+  writeRateLimitPolicies: {
+    devicesForm: { id: 'devices-form', maxRequests: 30, windowSeconds: 60 }
+  }
+}))
+
 const mockedRequireUser = vi.mocked(requireUser)
 const mockedListDeviceAuditLogs = vi.mocked(listDeviceAuditLogs)
 const mockedListLatestDeviceAuditLogs = vi.mocked(listLatestDeviceAuditLogs)
@@ -41,6 +52,7 @@ const mockedRevokeDevice = vi.mocked(revokeDevice)
 const mockedRevokeInstallation = vi.mocked(revokeInstallation)
 const mockedRevokeUploadToken = vi.mocked(revokeUploadToken)
 const mockedRotateUploadToken = vi.mocked(rotateUploadToken)
+const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('devices POST route', () => {
   beforeEach(() => {
@@ -54,6 +66,24 @@ describe('devices POST route', () => {
     mockedRevokeInstallation.mockReset()
     mockedRevokeUploadToken.mockReset()
     mockedRotateUploadToken.mockReset()
+    mockedEnforceRequestRateLimit.mockReset()
+  })
+
+  test('rate-limits the form per user before any action runs', async () => {
+    mockedRequireUser.mockResolvedValue({ id: 'user_1', email: 'user@example.com' } as never)
+    mockedEnforceRequestRateLimit.mockRejectedValue(new ApiError('RATE_LIMITED', 'Too many requests', 429))
+
+    const response = (await POST[0](
+      postContext({ action: 'rotate-token', uploadTokenId: 'ut_old', view: 'cards', query: 'macbook' }) as never,
+      async () => undefined
+    )) as Response
+
+    expect(response.status).toBe(429)
+    expect(mockedRotateUploadToken).not.toHaveBeenCalled()
+    expect(mockedEnforceRequestRateLimit).toHaveBeenCalledWith(expect.objectContaining({ DB: expect.anything() }), {
+      policy: expect.objectContaining({ id: 'devices-form' }),
+      subject: { kind: 'user', value: 'user_1' }
+    })
   })
 
   test('redirects with a rendered message when a rename fails validation', async () => {

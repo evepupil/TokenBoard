@@ -23,6 +23,7 @@ import {
 import { requireDeviceStepUp } from '../../features/device/step-up'
 import { getCanonicalPublicOrigin } from '../../features/settings/service'
 import { jsonError } from '../../lib/http'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 import { formErrorCode } from '../../lib/form-error'
 import { Info, KeyRound, LayoutGrid, List, Search, X, type IconNode } from 'lucide'
 import { cn } from '../../lib/cn'
@@ -65,6 +66,12 @@ export const POST = createRoute(async (c) => {
   let query = ''
   try {
     const user = await requireUser(c)
+    // Token rotation inserts a token row per call and every action appends to the
+    // 365-day audit trail; bound a scripted loop per user before any action runs.
+    await enforceRequestRateLimit(c.env, {
+      policy: writeRateLimitPolicies.devicesForm,
+      subject: { kind: 'user', value: user.id }
+    })
     const form = await c.req.parseBody()
     const action = String(form.action ?? '')
     const deviceId = String(form.deviceId ?? '')

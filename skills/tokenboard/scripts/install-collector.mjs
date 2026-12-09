@@ -9,6 +9,7 @@ import {
   configDir,
   mergeConfig,
   parseArgs,
+  perSourceConsensusClient,
   readClientType,
   readConfig,
   readPackageManager
@@ -22,6 +23,7 @@ import {
   buildDefaultBranchPullSteps,
   buildFetchAndCheckoutRefSteps,
   errorMessage,
+  hasPinnedSource,
   runStep,
   samePath
 } from './upgrade-utils.mjs'
@@ -86,7 +88,9 @@ export function buildInstallCollectorPlan({
     exists && isGitRepo
       ? [
           { command: 'git', args: ['remote', 'set-url', 'origin', repoUrl], options: { cwd: dir } },
-          ...buildFetchAndCheckoutRefSteps({ dir, repoRef }),
+          // `checkout -B` force-moves the branch; anchor any local commits the
+          // existing checkout carries first, exactly as the upgrade path does.
+          ...buildFetchAndCheckoutRefSteps({ dir, repoRef, pinLocalHead: true }),
           ...(repoRef ? [] : buildDefaultBranchPullSteps({ dir }))
         ]
       : exists
@@ -126,6 +130,39 @@ export function resolveGitInstallOptions({ flags = {}, env = process.env, saved 
   }
 }
 
+// resolveInstallClientType decides which client this run installs. It is
+// readClientType plus one GA guard: a bare re-run must not flip an install
+// whose source was chosen explicitly. This path has none of the guards the
+// automatic migration applies, so the guard covers the same ground:
+// - a staged `perSource` map predates the switch and never chose the binary;
+//   installing by default would flip the machine's client out from under the
+//   map (its `all` runs require the map to agree with clientType). The guard
+//   follows the map's consensus: a uniform checkout map keeps the install on
+//   git, a uniform binary map stays on the binary default, and a mixed map —
+//   which cannot run `all` under either client — gives no signal;
+// - a recorded fork mirror (repoUrl) or pinned ref (repoRef) is the same kind
+//   of explicit source choice, and the default feed's binary would silently
+//   drop it.
+// Explicit flags, the environment and a recorded clientType all outrank the
+// heuristic as before.
+export function resolveInstallClientType({ flags = {}, env = process.env, saved = {} } = {}) {
+  const clientType = readClientType({ flags, env, config: saved })
+  const pinnedSource =
+    hasPinnedSource({ repoUrl: flags['repo-url'], repoRef: flags['repo-ref'] }, defaultRepoUrl) ||
+    hasPinnedSource({ repoUrl: env.TOKENBOARD_REPO_URL, repoRef: env.TOKENBOARD_REPO_REF }, defaultRepoUrl) ||
+    hasPinnedSource(saved, defaultRepoUrl)
+  if (
+    clientType === 'binary' &&
+    !flags.client &&
+    !env.TOKENBOARD_CLIENT &&
+    !saved.clientType &&
+    (pinnedSource || perSourceConsensusClient(saved) === 'git')
+  ) {
+    return 'git'
+  }
+  return clientType
+}
+
 function runCli() {
   if (
     printHelpIfRequested(
@@ -150,7 +187,7 @@ function runCli() {
     if (existsSync(join(configDir(), 'config.json'))) {
       saved = readConfig()
     }
-    clientType = readClientType({ flags, env: process.env, config: saved })
+    clientType = resolveInstallClientType({ flags, env: process.env, saved })
   } catch (error) {
     console.error(errorMessage(error))
     process.exit(1)

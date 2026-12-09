@@ -104,7 +104,18 @@ export function isClaudeNotifyHook(hook, notifyPath) {
   if (!hook || typeof hook !== 'object' || typeof hook.command !== 'string') return false
   const argv = splitCommandArgs(hook.command)
   const wanted = normalizePathForComparison(notifyPath)
-  const notifyIndex = argv.findIndex((arg) => normalizePathForComparison(arg) === wanted)
+  let notifyIndex = argv.findIndex((arg) => normalizePathForComparison(arg) === wanted)
+  if (notifyIndex < 0) {
+    // The tokenizer treats every `\\` inside double quotes as an escaped
+    // backslash, while CommandLineToArgvW keeps a backslash run literal except
+    // directly before a quote: a UNC notify path (`\\server\...`) parses with a
+    // single leading backslash and never matches the argv comparison. Re-parse
+    // with quote-aware but verbatim quoting and require the path to sit in the
+    // script-argument position — a command that merely mentions the path
+    // elsewhere (or executes a different script) must not be claimed.
+    notifyIndex = splitRawQuotedArgs(hook.command).findIndex((arg) => normalizePathForComparison(arg) === wanted)
+    if (notifyIndex < 0) return false
+  }
   return isNodeExecutingNotify(argv, notifyIndex) && hasSourceArg(argv, notifyIndex + 1, claudeSource)
 }
 
@@ -136,7 +147,20 @@ function isNodeExecutingNotify(argv, notifyIndex) {
   return false
 }
 
-function splitCommandArgs(command) {
+export function splitCommandArgs(command) {
+  return splitArgs(command, false)
+}
+
+// One boundary machine, two spellings: the raw variant only changes how a
+// quoted escape pair is appended (a doubled backslash stays two characters
+// instead of collapsing to one). Both branches test escapes through the same
+// predicate, so the token boundaries — and therefore the positional checks
+// that index into both arrays — cannot drift apart.
+export function splitRawQuotedArgs(command) {
+  return splitArgs(command, true)
+}
+
+function splitArgs(command, rawQuoted) {
   const args = []
   let current = ''
   let quote = ''
@@ -146,6 +170,15 @@ function splitCommandArgs(command) {
     if (quote) {
       if (char === quote) {
         quote = ''
+        continue
+      }
+      if (rawQuoted) {
+        if (isQuotedEscape(quote, char, command[index + 1])) {
+          current += char + command[index + 1]
+          index += 1
+          continue
+        }
+        current += char
         continue
       }
       const parsed = readQuotedChar(command, index, quote)
@@ -178,15 +211,24 @@ function splitCommandArgs(command) {
   return args
 }
 
+function isQuotedEscape(quote, char, next) {
+  return quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(next)
+}
+
 function readQuotedChar(command, index, quote) {
   const char = command[index]
   const next = command[index + 1]
-  if (quote === '"' && char === '\\' && ['"', '\\', '$', '`', '\n'].includes(next)) {
+  if (isQuotedEscape(quote, char, next)) {
     return { value: next, nextIndex: index + 1 }
   }
   return { value: char, nextIndex: index }
 }
 
 function quoteWindowsCommandArg(value) {
-  return `"${String(value).replaceAll('"', '\\"')}"`
+  // CommandLineToArgvW reads a run of backslashes before the closing quote as
+  // escape characters: a value that ends in `\` would swallow the quote and
+  // merge the next argument into this one. Doubling the trailing run keeps it
+  // a literal path segment.
+  const text = String(value)
+  return `"${text.replace(/(\\+)$/, '$1$1').replaceAll('"', '\\"')}"`
 }

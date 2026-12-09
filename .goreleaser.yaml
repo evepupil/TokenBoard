@@ -84,6 +84,10 @@ release:
   # goreleaser publishes to whichever repository the version tag is pushed to.
   draft: false
   prerelease: auto
+  # Re-running the release job after a partial publish (network fault, token
+  # expiry) must replace same-name assets instead of failing the upload, so a
+  # half-published tag can be completed by re-running CI.
+  replace_existing_artifacts: true
   # Publish the skill tree as its own asset as well as inside each platform
   # archive: a checksummed top-level asset is what the Go client downloads.
   extra_files:
@@ -100,7 +104,8 @@ release:
     This release ships the Go client only. `tokenboard version` prints
     `tokenboard (go) {{ .Version }}` — the tag without its `v`, which is what
     `self-update` compares against. The web app and API are deployed to
-    Cloudflare Workers by `pnpm run deploy`, not by this release.
+    Cloudflare Workers separately from this release (Workers Builds deploys
+    the public deployment on merge; `pnpm run deploy` serves manual targets).
 
     **Switch a local collector onto this client** (from the repository
     checkout; keeps the checkout as the rollback):

@@ -119,7 +119,13 @@ export function stripQuotes(value) {
 
 function launcherConfigDirFrom(env) {
   const { homedir } = process.getBuiltinModule('node:os')
-  return env.TOKENBOARD_STATE_DIR || env.TOKENBOARD_CONFIG_DIR || join(homedir(), '.tokenboard')
+  // Trimmed like resolveStateDir (config.mjs); see launcher-runtime's
+  // launcherConfigDir for why the two sides must agree exactly.
+  return (
+    String(env.TOKENBOARD_STATE_DIR ?? '').trim() ||
+    String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() ||
+    join(homedir(), '.tokenboard')
+  )
 }
 
 if (isMainModule(import.meta.url)) {

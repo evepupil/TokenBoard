@@ -130,6 +130,41 @@ test('removes TokenBoard Antigravity statusLine when no original command existed
   assert.deepEqual(JSON.parse(fs.files.get(paths.antigravitySettingsPath)), { other: true })
 })
 
+// Windows argv quoting: a run of backslashes before the closing quote is read
+// as escape characters, so a state dir ending in `\` would swallow the quote
+// and merge --original-command-file into the path. The writer must double the
+// trailing run so the rendered command still parses into the intended argv.
+test('quotes a Windows state dir that ends with a backslash without swallowing the quote', () => {
+  const paths = {
+    ...createPaths(),
+    stateDir: 'C:\\Users\\example\\.tokenboard\\',
+    statuslineScriptPath:
+      'C:\\Users\\example\\.tokenboard\\TokenBoard\\skills\\tokenboard\\scripts\\antigravity-statusline.mjs',
+    antigravitySettingsPath: 'C:\\Users\\example\\.gemini\\antigravity-cli\\settings.json',
+    antigravityOriginalStatuslinePath: 'C:\\Users\\example\\.tokenboard\\antigravity_statusline_original.json'
+  }
+  const fs = memoryFs({
+    [paths.antigravitySettingsPath]: JSON.stringify({ statusLine: { enabled: false } })
+  })
+
+  installHooks({
+    paths,
+    fs,
+    nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+    platform: 'win32',
+    flags: { source: 'antigravity-cli' }
+  })
+
+  const command = JSON.parse(fs.files.get(paths.antigravitySettingsPath)).statusLine.command
+  // The state-dir argument must carry a doubled trailing backslash so its
+  // closing quote survives CommandLineToArgvW parsing.
+  assert.ok(
+    command.includes(String.raw`\.tokenboard\\"`),
+    `state dir should be quoted with a doubled trailing backslash: ${command}`
+  )
+  assert.ok(command.includes('--original-command-file'))
+})
+
 test('detects Windows Antigravity statusLine commands with backslash paths', () => {
   const paths = {
     ...createPaths(),

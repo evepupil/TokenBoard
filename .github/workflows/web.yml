@@ -1,10 +1,16 @@
 name: Web
 
+# Read-only: the jobs only check out and test. Declared explicitly so a
+# compromised dependency or a stray script cannot ride the default token's
+# wider scopes.
+permissions:
+  contents: read
+
 # The suite that guards every D1 query, rate-limit policy and ingest rule the
 # web app ships. go-client.yml deliberately scopes itself to the client side,
 # so without this workflow an apps/web-only change reaches master with nothing
-# but its own author's local run behind it (136 test files, including the
-# sqlite integration suites that exercise the upsert/self-heal paths).
+# but its own author's local run behind it (its own test files, including
+# the sqlite integration suites that exercise the upsert/self-heal paths).
 # Rapid pushes to one branch do not need several concurrent sqlite suites.
 concurrency:
   group: web-${{ github.workflow }}-${{ github.ref }}
@@ -20,6 +26,11 @@ on:
       # break the web build (and its tests) without touching apps/web.
       - 'packages/usage-core/**'
       - 'pnpm-lock.yaml'
+      # The web typecheck extends tsconfig.base.json and pnpm resolves the
+      # workspace through pnpm-workspace.yaml; a change to either alters what
+      # these jobs run without touching apps/web.
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
       # A dependency bump or a Node floor change alters what these tests run
       # against even when no source file moves.
       - 'package.json'
@@ -27,17 +38,34 @@ on:
       - '.github/workflows/web.yml'
       # version.test.ts reads the README badges, so a README-only edit can be
       # the thing that breaks the build's tests. Without this path a badge
-      # drift would reach master with no check at all.
+      # drift would reach master with no check at all. It also pins the
+      # CHANGELOG section and the SKILL.md latest-release line, so edits to
+      # either must re-run the same guard.
       - 'README.md'
+      - 'CHANGELOG.md'
+      - 'skills/tokenboard/SKILL.md'
+      # Same reason as the pull_request list below: apps/web is this workflow's
+      # own scope, and the docs probes / metadata.json belong to no other gate.
+      - 'docs/research/**'
+      - 'metadata.json'
   pull_request:
     paths:
       - 'apps/web/**'
       - 'packages/usage-core/**'
       - 'pnpm-lock.yaml'
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
       - 'package.json'
       - '.node-version'
       - '.github/workflows/web.yml'
       - 'README.md'
+      - 'CHANGELOG.md'
+      - 'skills/tokenboard/SKILL.md'
+      # docs/research probes and metadata.json match format:check's glob but
+      # feed no other gate; without these paths an unformatted edit would
+      # reach master unchecked and only fail a later, unrelated go-client run.
+      - 'docs/research/**'
+      - 'metadata.json'
 
 jobs:
   web-test:
@@ -46,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -55,9 +83,22 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Typecheck first: vitest does not typecheck, and a web-only branch never
-      # reaches go-client.yml's workspace job.
+      # format:check's glob covers apps/web too, and go-client.yml — the only
+      # workflow that used to run it — never triggers on a web-only change.
+      # Run it first so a formatting drift fails here instead of turning a
+      # later, unrelated go-client run red.
+      - run: pnpm format:check
+
+      # Typecheck before the suites: vitest does not typecheck, and a web-only
+      # branch never reaches go-client.yml's workspace job.
       - run: pnpm --filter @tokenboard/web typecheck
+
+      # Build what Workers Builds will build. The vitest suites import source
+      # modules directly, so a failure that only appears in the vite/HonoX
+      # bundling step — a route module that does not compile into the worker
+      # bundle, a broken import graph — would otherwise reach production with
+      # every check here green.
+      - run: pnpm --filter @tokenboard/web build
 
       # The vitest suites include sqlite integration tests (node:sqlite) that
       # rebuild the migration chain into a real database; they carry their own

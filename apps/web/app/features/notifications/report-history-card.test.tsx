@@ -50,6 +50,47 @@ describe('DailyReportHistoryCard', () => {
     expect(html).toContain('$0.00 (Antigravity CLI 费用不可用)')
   })
 
+  test('renders the local time of a zone-prefixed slot, not the timezone name', async () => {
+    // `UTC` and `Asia/Tokyo` contain a capital T; slicing from the first T of
+    // a prefixed slot would render `C#2026-04-29T09:00` instead of the time.
+    const render = (scheduleSlot: string, timezone: string) =>
+      renderToString(
+        <DailyReportHistoryCard
+          dailyReportShareEnabled
+          retentionDays={30}
+          reportHistory={[
+            {
+              id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              displayName: 'Example',
+              reportDate: '2026-04-29',
+              scheduleSlot,
+              timezone,
+              dashboardUrl: 'https://tokenboard.example.com/dashboard',
+              totalTokens: 300,
+              totalTokensWithoutCacheRead: 260,
+              cacheReadRate: 0.13,
+              costUsd: 0,
+              sessionCount: 1,
+              reportUrl: '/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              shareRevokedAt: null,
+              sourceSplit: [],
+              topModels: [],
+              generatedAt: '2026-04-29T10:00:00.000Z',
+              updatedAt: '2026-04-29T10:00:00.000Z'
+            }
+          ]}
+        />
+      )
+
+    const utc = await render('UTC#2026-04-29T09:00', 'UTC')
+    expect(utc).toMatch(/09:00\s+·\s+UTC/)
+    expect(utc).not.toContain('C#2026-04-29')
+
+    const tokyo = await render('Asia/Tokyo#2026-04-29T18:00', 'Asia/Tokyo')
+    expect(tokyo).toMatch(/18:00\s+·\s+Asia\/Tokyo/)
+    expect(tokyo).not.toContain('okyo#2026-04-29')
+  })
+
   test('does not display a cached amount when report details are invalid', async () => {
     const html = await renderToString(
       <DailyReportHistoryCard

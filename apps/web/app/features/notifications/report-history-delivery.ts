@@ -4,6 +4,7 @@ import { errorMessage } from './delivery-helpers'
 import type { DueWebhookSubscription } from './queries'
 import {
   prepareDailyReportHistoryShare,
+  previousUtcIsoDate,
   pruneExpiredDailyReportHistory,
   saveDailyReportHistory
 } from './report-history'
@@ -69,13 +70,16 @@ export function persistDeliveredDailyReportHistory(input: {
 function pruneDailyReportHistory(input: {
   env: WebhookEnv
   subscription: DueWebhookSubscription
-  report: DailyTokenReport
   retentionDays: number
+  now: Date
 }) {
+  // Anchor at the conservative reference (the previous UTC day), not this
+  // delivery's local reportDate: pruning by the latter deletes rows that an
+  // earlier timezone — or another subscription's timezone — still covers.
   return pruneExpiredDailyReportHistory({
     db: input.env.DB,
     userId: input.subscription.userId,
-    reportDate: input.report.reportDate,
+    reportDate: previousUtcIsoDate(input.now),
     retentionDays: input.retentionDays
   })
 }
@@ -137,8 +141,8 @@ export async function cleanupNewDailyReportHistoryShare(input: {
 export async function pruneDailyReportHistoryAfterDelivery(input: {
   env: WebhookEnv
   subscription: DueWebhookSubscription
-  report: DailyTokenReport
   retentionDays: number
+  now: Date
 }) {
   try {
     await pruneDailyReportHistory(input)

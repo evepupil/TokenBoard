@@ -1289,6 +1289,12 @@ func runSelfUpdate(args []string, env Env, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "Invalid --scheduled value %q; expected true or false\n", value)
 				return ExitUsage
 			}
+		case arg == "skill":
+			// `self-update --force skill` used to dispatch as a plain binary
+			// update and swallow the subcommand word, so the operator believed
+			// they had forced a skill repair while the binary was swapped.
+			fmt.Fprintln(stderr, "self-update: the skill subcommand must come first; pass --force after it (self-update skill --force)")
+			return ExitUsage
 		default:
 			rest = append(rest, arg)
 		}
@@ -1381,10 +1387,24 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 	force := false
 	rest := make([]string, 0, len(args))
 	for _, arg := range args {
-		switch arg {
-		case "--force":
+		switch {
+		case arg == "--force":
 			force = true
-		case "--scheduled":
+		case strings.HasPrefix(arg, "--force="):
+			// `--force=true` used to fall through as an unknown key and read
+			// as "not forced", so the operator believed they had overridden
+			// the checkout gate while the refusal still fired.
+			value := strings.TrimPrefix(arg, "--force=")
+			switch value {
+			case "true", "1":
+				force = true
+			case "false", "0":
+				force = false
+			default:
+				fmt.Fprintf(stderr, "Invalid --force value %q; expected true or false\n", value)
+				return ExitUsage
+			}
+		case arg == "--scheduled":
 			fmt.Fprintln(stderr, "self-update skill: --scheduled is not accepted here; pass it before the subcommand")
 			return ExitUsage
 		default:
@@ -1416,6 +1436,28 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "TokenBoard skill directory %s is inside a git checkout; replacing it would leave the worktree dirty and block future upgrades. Commit or revert first, or pass --force to do it anyway\n", skillDir)
 		return ExitFailure
 	}
+	// Two skill writers at once (this repair racing the automatic post-update
+	// sync) can interleave their swaps; each has its own rollback, but the
+	// loser can also prune the winner's only backup. Take the same
+	// self-update.lock the automatic path holds around its whole run, so the
+	// two serialize. A contender yields instead of queueing: an interrupted
+	// swap is recovered by the next run anyway. The lock is taken after the
+	// checkout gate so a refused repair does not contend at all.
+	lock, lockErr := state.Acquire(filepath.Join(configDir, "self-update.lock"), selfUpdateLockWait)
+	if lockErr != nil {
+		fmt.Fprintln(stderr, lockErr.Error())
+		return ExitFailure
+	}
+	if lock == nil {
+		// The repair itself did not run: the lock holder only syncs the skill
+		// when the binary changed, so reporting success would tell the caller
+		// (a repair script, say) that the tree was rewritten when it was not.
+		// Transient so a wrapper retries once the other update is done.
+		fmt.Fprintln(stderr, "TokenBoard self-update already in progress; the skill repair did not run — rerun after it finishes")
+		return ExitTransient
+	}
+	defer func() { _ = lock.Release() }()
+
 	// The explicit subcommand is the repair channel: it re-installs the skill
 	// tree even when the binary already runs that version (a missing or
 	// damaged tree must be recoverable without bumping the client).
@@ -1430,6 +1472,15 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, upload.RedactURLs(err.Error()))
 		return ExitFailure
+	}
+	// The repair resolves the feed's latest release. When that is newer than
+	// the running binary, the tree now carries scripts built for a release
+	// this binary does not implement — the opposite direction of the
+	// automatic path's same-tag sync. Say so; pin --tag to match instead.
+	if result.Updated {
+		if current := strings.TrimPrefix(selfupdate.CurrentVersion(), "v"); current != "" && current != "dev" && result.Version != current {
+			fmt.Fprintf(stderr, "TokenBoard skill repair installed %s but this binary runs %s; update the binary or pin --tag %s to keep them in step\n", result.Version, current, current)
+		}
 	}
 	payload := map[string]any{"version": result.Version, "updated": result.Updated}
 	if result.ManagedBy != "" {

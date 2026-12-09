@@ -56,6 +56,13 @@ export type CursorState = {
   files: Record<string, CursorEntry>
 }
 
+export class CursorLockTimeoutError extends Error {
+  constructor(readonly lockPath: string) {
+    super(`Timed out waiting for cursor lock: ${lockPath}`)
+    this.name = 'CursorLockTimeoutError'
+  }
+}
+
 const cursorLockRetryMs = 25
 const cursorLockTimeoutMs = 35_000
 const cursorLockStaleMs = 30_000
@@ -184,7 +191,7 @@ async function acquireCursorLock(lockPath: string, owner: CursorLockOwner) {
       await delay(cursorLockRetryMs)
     }
   }
-  throw new Error(`Timed out waiting for cursor lock: ${lockPath}`)
+  throw new CursorLockTimeoutError(lockPath)
 }
 
 async function recoverStaleCursorLock(lockPath: string) {

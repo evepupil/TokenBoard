@@ -16,7 +16,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, normalize } from 'node:path'
 import test from 'node:test'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -26,9 +26,12 @@ import {
   resolveArchiveUrl,
   resolveArchiveUrls,
   resolveRepoUrl,
+  defaultAutoMigrate,
+  defaultRepoUrl,
   maybeMigrateToBinaryAfterUpgrade,
   migrateToBinaryClient,
   runUpgrade,
+  upgradeSwapLockDirs,
   withSkillSwapLock
 } from './upgrade.mjs'
 import { installSkillFromCopy, runArchiveFallback } from './upgrade-archive.mjs'
@@ -2927,6 +2930,39 @@ test('runUpgrade runs the default migration callback when none is injected', asy
   assert.equal(result.migration, null)
 })
 
+// runUpgrade must pass its run bindings into the migration callback: a
+// closure that captured them before destructuring never saw `flags`, so an
+// explicit --client git reached maybeMigrate as {} and the checkout was
+// migrated anyway. A spy callback pins the wiring; the default callback's own
+// guard behavior is pinned by the defaultAutoMigrate tests below.
+test('runUpgrade hands the run flags to the migration callback', async () => {
+  const checkout = scratchDir('tokenboard-migrate-wiring-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  const calls = []
+  const result = await runUpgrade({
+    flags: { client: 'git', 'repo-ref': 'master', 'skill-dir': join(checkout, 'skills', 'tokenboard') },
+    env: { TOKENBOARD_STATE_DIR: checkout, TOKENBOARD_CONFIG_DIR: checkout },
+    readConfigFile: () => ({
+      collectorDir: checkout,
+      repoUrl: defaultRepoUrl,
+      packageManager: 'pnpm'
+    }),
+    mergeConfigFile: (patch) => ({ ...patch }),
+    autoMigrate: async (input) => {
+      calls.push(input)
+      return null
+    },
+    exists: (path) => path === checkout || path === join(checkout, '.git'),
+    spawn: () => ({ status: 0, stdout: '' }),
+    log: () => {},
+    warn: () => {}
+  })
+  assert.ok('migration' in result, 'the migration callback never ran')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].flags.client, 'git')
+  assert.equal(calls[0].env.TOKENBOARD_CONFIG_DIR, checkout)
+})
+
 test('maybeMigrateToBinaryAfterUpgrade migrates a default-feed git install', async () => {
   const calls = []
   const merged = []
@@ -2985,6 +3021,11 @@ test('maybeMigrateToBinaryAfterUpgrade keeps custom feeds and perSource installs
     config,
     collectDir: '/home/user/.tokenboard/TokenBoard',
     configDirectory: '/home/user/.tokenboard',
+    // Inject the saved config: without it this reads the machine's real
+    // config.json, and whichever guard fires first there (a recorded
+    // clientType on a live install, the missing checkout in CI) decides the
+    // result before the recorded-feed guard is ever reached.
+    readSavedConfig: () => config,
     install: async () => {
       installed++
       return { version: '9.9.9' }
@@ -2995,17 +3036,165 @@ test('maybeMigrateToBinaryAfterUpgrade keeps custom feeds and perSource installs
   assert.equal(result, null)
   assert.equal(installed, 0)
 
+  let mixedInstalled = 0
+  const mixedConfig = { collectorDir: '/home/user/.tokenboard/TokenBoard', perSource: { pi: 'ts' } }
   const mixed = await maybeMigrateToBinaryAfterUpgrade({
     flags: {},
     env: {},
-    config: { collectorDir: '/home/user/.tokenboard/TokenBoard', perSource: { pi: 'ts' } },
+    config: mixedConfig,
     collectDir: '/home/user/.tokenboard/TokenBoard',
     configDirectory: '/home/user/.tokenboard',
-    install: async () => ({ version: '9.9.9' }),
+    readSavedConfig: () => mixedConfig,
+    install: async () => {
+      mixedInstalled++
+      return { version: '9.9.9' }
+    },
     mergeConfigFile: () => ({}),
     log: () => {}
   })
   assert.equal(mixed, null)
+  assert.equal(mixedInstalled, 0)
+})
+
+// A recorded checkout source is an explicit choice: a fork's client code is
+// not on the default feed, and a pinned ref is not tracked by it. Migrating
+// either silently moves the collecting code away from what the operator chose.
+test('maybeMigrateToBinaryAfterUpgrade keeps fork checkouts and pinned refs untouched', async () => {
+  const checkout = scratchDir('tokenboard-migrate-source-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const install = async () => {
+    installed++
+    return { version: '9.9.9' }
+  }
+
+  const fork = await maybeMigrateToBinaryAfterUpgrade({
+    flags: {},
+    env: {},
+    config: { collectorDir: checkout, repoUrl: 'https://github.com/someone/fork.git' },
+    collectDir: checkout,
+    configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
+    install,
+    mergeConfigFile: () => ({}),
+    log: () => {}
+  })
+  assert.equal(fork, null)
+
+  const pinned = await maybeMigrateToBinaryAfterUpgrade({
+    flags: {},
+    env: {},
+    config: { collectorDir: checkout, repoRef: 'feat/some-branch' },
+    collectDir: checkout,
+    configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
+    install,
+    mergeConfigFile: () => ({}),
+    log: () => {}
+  })
+  assert.equal(pinned, null)
+  assert.equal(installed, 0)
+
+  // The default URL recorded explicitly is not a choice: the guard must not
+  // over-block the installs the migration exists for.
+  const explicitDefault = await maybeMigrateToBinaryAfterUpgrade({
+    flags: {},
+    env: {},
+    config: { collectorDir: checkout, repoUrl: defaultRepoUrl },
+    collectDir: checkout,
+    configDirectory: '/home/user/.tokenboard',
+    readSavedConfig: () => ({}),
+    install,
+    mergeConfigFile: (patch) => ({ ...patch }),
+    log: () => {}
+  })
+  assert.equal(installed, 1)
+  assert.equal(explicitDefault.clientType, 'binary')
+})
+
+test('maybeMigrateToBinaryAfterUpgrade treats a default-branch repoRef as the default feed', async () => {
+  // Pre-GA installs made from the official install page recorded repoRef
+  // 'master' (the page pins TOKENBOARD_COLLECTOR_REF) without ever choosing a
+  // source; blocking on that ref would keep exactly the legacy installs this
+  // migration targets on the checkout forever.
+  const checkout = scratchDir('tokenboard-migrate-default-ref-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const install = async () => {
+    installed++
+    return { version: '9.9.9' }
+  }
+  for (const repoRef of ['master', 'main']) {
+    const result = await maybeMigrateToBinaryAfterUpgrade({
+      flags: {},
+      env: {},
+      config: { collectorDir: checkout, repoRef },
+      collectDir: checkout,
+      configDirectory: '/home/user/.tokenboard',
+      readSavedConfig: () => ({}),
+      install,
+      mergeConfigFile: (patch) => ({ ...patch }),
+      log: () => {}
+    })
+    assert.equal(result?.clientType, 'binary', `repoRef ${repoRef} must migrate`)
+  }
+  assert.equal(installed, 2)
+})
+
+test('defaultAutoMigrate forwards the run flags so an explicit --client git blocks the migration', async () => {
+  const checkout = scratchDir('tokenboard-migrate-flags-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  let installed = 0
+  const result = await defaultAutoMigrate({
+    flags: { client: 'git' },
+    env: {},
+    collectDir: checkout,
+    readConfigFile: () => ({ collectorDir: checkout }),
+    install: async () => {
+      installed++
+      throw new Error('the migration must not run for an explicit --client git')
+    }
+  })
+  assert.equal(result, null)
+  assert.equal(installed, 0)
+})
+
+test('defaultAutoMigrate installs into the config directory, never the state directory', async () => {
+  const checkout = scratchDir('tokenboard-migrate-dirs-')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
+  const installs = []
+  await assert.rejects(
+    defaultAutoMigrate({
+      env: {
+        TOKENBOARD_STATE_DIR: '/home/user/.state',
+        TOKENBOARD_CONFIG_DIR: '/home/user/.config-root'
+      },
+      collectDir: checkout,
+      readConfigFile: () => ({ collectorDir: checkout }),
+      install: async (options) => {
+        installs.push(options)
+        // Stop before mergeConfigFile would write anything real.
+        throw new Error('sentinel stop')
+      }
+    }),
+    /sentinel stop/
+  )
+  assert.equal(installs.length, 1)
+  assert.equal(installs[0].configDir, normalize('/home/user/.config-root'))
+})
+
+test('defaultAutoMigrate reads through the injected config reader', async () => {
+  // readConfig() resolves through process.env; a caller that injected its own
+  // reader must be obeyed. A regression to the process-wide reader would
+  // swallow this sentinel and migrate against the wrong config.
+  await assert.rejects(
+    defaultAutoMigrate({
+      readConfigFile: () => {
+        throw Object.assign(new Error('config reader sentinel'), { code: 'EACCES' })
+      }
+    }),
+    /config reader sentinel/
+  )
 })
 
 test('maybeMigrateToBinaryAfterUpgrade leaves already-binary installs alone', async () => {
@@ -3400,4 +3589,86 @@ test('the skill swap refuses to start when the record was stolen before the swap
   )
   assert.equal(ran, false, 'the swap must not run on a lock the path no longer shows us holding')
   rmSync(root, { recursive: true, force: true })
+})
+
+// The swap-lock directory list dedupes by string. configDirFromEnv used to
+// keep CONFIG_DIR exactly as spelled while resolveStateDir cleaned it, so a
+// trailing separator or `.` segment named one directory twice and the nested
+// acquisition timed out against the upgrade's own record, failing the whole
+// upgrade with a bogus "another swap holds the lock" error.
+test('swap-lock directories collapse different spellings of one directory', () => {
+  const expected = normalize('/home/user/.tokenboard')
+  for (const variant of ['/home/user/.tokenboard/', '/home/user/.tokenboard/.', '/home/user/.tokenboard']) {
+    assert.deepEqual(upgradeSwapLockDirs({ TOKENBOARD_CONFIG_DIR: variant }), [expected])
+    assert.deepEqual(
+      upgradeSwapLockDirs({ TOKENBOARD_STATE_DIR: '/home/user/.tokenboard', TOKENBOARD_CONFIG_DIR: variant }),
+      [expected]
+    )
+  }
+  // Distinct directories keep their two locks.
+  assert.deepEqual(upgradeSwapLockDirs({ TOKENBOARD_STATE_DIR: '/state', TOKENBOARD_CONFIG_DIR: '/config' }), [
+    normalize('/state'),
+    normalize('/config')
+  ])
+})
+
+test('the skill swap holds the launcher lock in every directory a launcher could resolve', async () => {
+  // The launcher's recovery resolves its lock through STATE_DIR first, then
+  // CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only.
+  // When the two differ, the upgrade must lock both: whichever directory the
+  // racing launcher resolves, the swap is still serialized against it.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-swaplock-wiring-'))
+  const stateDir = join(root, 'state')
+  const configDir = join(root, 'config')
+  const collectorDir = join(root, 'collector')
+  const skillDir = join(root, 'skill')
+  try {
+    for (const dir of [stateDir, configDir, skillDir]) mkdirSync(dir, { recursive: true })
+    mkdirSync(join(collectorDir, '.git'), { recursive: true })
+    mkdirSync(join(collectorDir, 'skills', 'tokenboard', 'scripts'), { recursive: true })
+    writeFileSync(join(collectorDir, 'skills', 'tokenboard', 'scripts', 'sync.mjs'), 'new skill tree')
+    writeFileSync(join(skillDir, 'sync.mjs'), 'old skill tree')
+
+    const lockSeen = { state: null, config: null }
+    await runUpgrade({
+      // Explicitly pin the skill directory: the default is this script's own
+      // install location, which a test must never swap.
+      flags: { 'skill-dir': skillDir },
+      env: { TOKENBOARD_STATE_DIR: stateDir, TOKENBOARD_CONFIG_DIR: configDir },
+      configDirectory: configDir,
+      readConfigFile: () => ({
+        collectorDir,
+        repoUrl: defaultRepoUrl,
+        // A pinned ref keeps the plan on fetch/checkout steps; the default
+        // branch path would probe origin/HEAD, which this stub does not model.
+        repoRef: 'main',
+        packageManager: 'pnpm'
+      }),
+      mergeConfigFile: () => ({}),
+      spawn: () => ({ status: 0, stdout: '' }),
+      rename: (from, to) => {
+        // Capture at the first hop of the skill swap, while the swap lock
+        // (whatever directory it lives in) is held.
+        if (from === skillDir || to === skillDir) {
+          if (lockSeen.state === null) lockSeen.state = existsSync(join(stateDir, 'skill-swap.lock'))
+          if (lockSeen.config === null) lockSeen.config = existsSync(join(configDir, 'skill-swap.lock'))
+        }
+        renameSync(from, to)
+      },
+      autoMigrate: () => null,
+      log: () => {},
+      warn: () => {}
+    })
+
+    assert.equal(lockSeen.state, true, 'the swap must hold the STATE_DIR lock (launcher prefers it)')
+    assert.equal(
+      lockSeen.config,
+      true,
+      'the swap must also hold the CONFIG_DIR lock: a scheduled launcher only exports CONFIG_DIR'
+    )
+    // The swap itself must have landed.
+    assert.equal(readFileSync(join(skillDir, 'scripts', 'sync.mjs'), 'utf8'), 'new skill tree')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -1,7 +1,6 @@
-import { defaultDailyReportHistoryDays, retentionCutoffDate } from './report-history'
+import { defaultDailyReportHistoryDays, ownerRetentionCutoffDate } from './report-history'
 import { toDailyReportHistoryItem, type DailyReportHistoryRow } from './report-history-item'
 import { ApiError } from '../../lib/errors'
-import { toIsoDate } from '../../lib/time'
 import { NotificationFormError } from './errors'
 
 export type DailyReportShareSettings = {
@@ -19,10 +18,6 @@ export async function getDailyReportHistoryById(input: {
   retentionDays?: number
   now?: Date
 }) {
-  const cutoffDate = retentionCutoffDate(
-    toIsoDate(input.now ?? new Date()),
-    input.retentionDays ?? defaultDailyReportHistoryDays
-  )
   const row = await input.db
     .prepare(
       `
@@ -48,7 +43,6 @@ export async function getDailyReportHistoryById(input: {
         FROM daily_report_history
         JOIN profiles ON profiles.user_id = daily_report_history.user_id
         WHERE daily_report_history.id = ?
-          AND daily_report_history.report_date >= ?
           AND (
             daily_report_history.user_id = ?
             OR (
@@ -59,10 +53,18 @@ export async function getDailyReportHistoryById(input: {
         LIMIT 1
       `
     )
-    .bind(input.id, cutoffDate, input.viewerUserId ?? null)
+    .bind(input.id, input.viewerUserId ?? null)
     .first<DailyReportHistoryRow>()
 
-  if (!row || !canReadDailyReportHistory(row, input.viewerUserId, cutoffDate)) return null
+  if (!row) return null
+  // The cutoff is per-row: `report_date` is a date in the row's own timezone,
+  // so anchor it to that owner's local "today" instead of the UTC date.
+  const cutoffDate = ownerRetentionCutoffDate(
+    row,
+    input.now ?? new Date(),
+    input.retentionDays ?? defaultDailyReportHistoryDays
+  )
+  if (!canReadDailyReportHistory(row, input.viewerUserId, cutoffDate)) return null
   return toDailyReportHistoryItem(row)
 }
 

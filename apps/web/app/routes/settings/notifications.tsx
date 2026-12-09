@@ -4,7 +4,6 @@ import { requireUser, requireUserWithProfile } from '../../features/auth/middlew
 import { NotificationsPage } from '../../features/notifications/components'
 import { dailyReportHistoryRetentionDays, listDailyReportHistory } from '../../features/notifications/report-history'
 import { getDailyReportShareSettings } from '../../features/notifications/report-share'
-import { scheduleTimeSlotCount } from '../../features/notifications/schedule-fields'
 import {
   createWebhookSubscription,
   deleteWebhookSubscription,
@@ -37,7 +36,8 @@ export const GET = createRoute(async (c) => {
     listDailyReportHistory({
       db: c.env.DB,
       userId: user.id,
-      limit: reportHistoryRetentionDays * scheduleTimeSlotCount
+      retentionDays: reportHistoryRetentionDays,
+      now: new Date()
     }),
     getDailyReportShareSettings({
       db: c.env.DB,

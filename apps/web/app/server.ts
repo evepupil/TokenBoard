@@ -254,7 +254,13 @@ async function runScheduledTasks(env: Bindings, now: Date) {
     runScheduledNotifications(env, now),
     dailyMaintenance ? runRateLimitPrune(env, now) : Promise.resolve(),
     dailyMaintenance ? runDeviceRetentionPrune(env, now) : Promise.resolve(),
-    dailyMaintenance ? runDailyUsageSelfHeal({ db: env.DB, now }) : Promise.resolve(),
+    // The self-heal advances one bounded page per call; a completed sweep restarts on the
+    // first tick of the next UTC day, and one still in progress carries its cursor across
+    // the boundary. It must run on every tick: gating it on the daily maintenance window
+    // left it with a single call per day, so any keyspace larger than one page re-checked
+    // only its first page forever, and the totals and orphan phases (reached on a later
+    // call) never executed in production at all.
+    runDailyUsageSelfHeal({ db: env.DB, now }),
     runScheduledModelPricing(env)
   ])
   const reasons = results
@@ -273,7 +279,9 @@ async function runScheduledTasks(env: Bindings, now: Date) {
  * query. The once-per-day prunes (rate limits, device retention) therefore run only in the
  * first tick of the UTC day; a missed tick just delays them to the next UTC day, which is
  * fine for retention windows measured in days. This predicate assumes the cron interval is
- * at least 15 minutes — a tighter schedule would re-enter the window within hour 0.
+ * at least 15 minutes — a tighter schedule would re-enter the window within hour 0. Only
+ * genuinely once-a-day work belongs here: paged state machines (the summary backfill, the
+ * daily self-heal) advance one bounded page per tick and run outside this gate.
  */
 function isDailyMaintenanceWindow(now: Date) {
   return now.getUTCHours() === 0 && now.getUTCMinutes() < 15

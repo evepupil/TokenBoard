@@ -1186,3 +1186,61 @@ func TestBackupPathSkipsANameThatAlreadyExists(t *testing.T) {
 		t.Fatalf("backupPath = %s, want the next free sequence", fresh)
 	}
 }
+
+// gitOutput runs git as a child process, and git executes the checkout's hooks
+// and credential helpers. The upload token and the feed variables must not
+// reach that child — the same rule every other spawn in this program follows.
+func TestGitOutputScrubsCredentialEnvironment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake git is a POSIX shell script")
+	}
+	dir := t.TempDir()
+	dump := filepath.Join(dir, "env.txt")
+	fakeGit := filepath.Join(dir, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nenv > \"$TB_TEST_ENV_DUMP\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TB_TEST_ENV_DUMP", dump)
+	t.Setenv("TOKENBOARD_UPLOAD_TOKEN", "upload-token-value")
+	t.Setenv("TOKENBOARD_RELEASE_BASE_URL", "https://user:secret@example.invalid")
+
+	if _, err := gitOutput(dir, "status"); err != nil {
+		t.Fatalf("gitOutput: %v", err)
+	}
+	content, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := string(content)
+	for _, name := range []string{"TOKENBOARD_UPLOAD_TOKEN", "TOKENBOARD_RELEASE_BASE_URL"} {
+		if strings.Contains(env, name) {
+			t.Fatalf("git child environment leaked %s", name)
+		}
+	}
+	if !strings.Contains(env, "GIT_TERMINAL_PROMPT=0") {
+		t.Fatal("git child environment is missing GIT_TERMINAL_PROMPT=0")
+	}
+}
+
+// A git that never returns must fail the pull within the budget instead of
+// stalling the scheduled sync that holds sync.lock.
+func TestGitOutputTimesOut(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake git is a POSIX shell script")
+	}
+	dir := t.TempDir()
+	fakeGit := filepath.Join(dir, "git")
+	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	previous := gitCommandTimeout
+	gitCommandTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { gitCommandTimeout = previous })
+
+	_, err := gitOutput(dir, "status")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("gitOutput = %v, want a timeout error", err)
+	}
+}

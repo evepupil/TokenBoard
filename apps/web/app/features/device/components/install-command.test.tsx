@@ -266,6 +266,29 @@ describe('InstallCommand', () => {
     expect(commands.powerShell).toContain('--repo-ref "docs/device-identity-reconnect-plan"')
   })
 
+  test('does not forward a default-branch collector ref to setup', () => {
+    // The deployed page sets TOKENBOARD_COLLECTOR_REF=master. Forwarding it to
+    // setup would record a repoRef that the installer treats as an explicit
+    // source choice, forcing official installs onto the git client.
+    const prompt = createInstallPrompt({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      pairingCode: 'pair_123',
+      collectorRepoRef: 'master'
+    })
+    const reconnect = createDeviceLinkReconnectCommands({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      collectorRepoRef: 'main'
+    })
+
+    expect(prompt).not.toContain("--repo-ref 'master'")
+    expect(prompt).not.toContain('--repo-ref "master"')
+    expect(prompt).not.toContain('--repo-ref master')
+    expect(reconnect.bash).not.toContain('--repo-ref')
+    expect(reconnect.powerShell).not.toContain('--repo-ref')
+  })
+
   test('generates branch-pinned hook install instructions when configured', () => {
     const commands = createInstallHookCommands({
       collectorRepoUrl: 'https://github.com/example/TokenBoard.git',

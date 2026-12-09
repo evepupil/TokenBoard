@@ -301,6 +301,14 @@ func TestRetryAfterFloorCapsAbsurdValuesAndReadsBothFormats(t *testing.T) {
 	if got := retryAfterFloor(response("120", http.StatusTooManyRequests), now); got != 120*time.Second {
 		t.Errorf("seconds %v, want 2m uncapped", got)
 	}
+	// Number.parseFloat reads the leading number, so the TS collector honours
+	// "120s" as two minutes; the same value must not fall back to the default.
+	if got := retryAfterFloor(response("120s", http.StatusTooManyRequests), now); got != 120*time.Second {
+		t.Errorf("suffixed seconds %v, want 2m like the TS parseFloat reading", got)
+	}
+	if got := retryAfterFloor(response("later", http.StatusTooManyRequests), now); got != defaultRateLimitDeferral {
+		t.Errorf("garbage %v, want the one-minute default", got)
+	}
 	if got := retryAfterFloor(response("Sun, 29 Nov 2026 10:05:00 GMT", http.StatusServiceUnavailable), now); got != 5*time.Minute {
 		t.Errorf("http date %v, want 5m", got)
 	}

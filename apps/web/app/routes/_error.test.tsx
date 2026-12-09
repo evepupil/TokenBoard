@@ -73,6 +73,8 @@ describe('error route', () => {
     expect(html).toContain('Internal Server Error')
     // The error surface renders no `AppNav`, so it must carry the skip-link anchor itself.
     expect(html).toContain('id="app-content"')
+    // An error is a momentary state; a cached page would keep showing it.
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
   })
 
   test('renders the skip-link anchor on the ApiError HTML page', async () => {
@@ -81,10 +83,14 @@ describe('error route', () => {
     const html = await response.text()
     expect(html).toContain('Profile not found')
     expect(html).toContain('id="app-content"')
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
   })
 })
 
 function createContext(path: string, accept = 'text/html') {
+  // Rendered pages carry the headers the handler sets through c.header, the
+  // way the real Hono context copies them onto the rendered response.
+  const headers = new Headers()
   return {
     req: {
       path,
@@ -97,7 +103,9 @@ function createContext(path: string, accept = 'text/html') {
         headers: { location }
       }),
     status() {},
-    header() {},
-    render: (body: unknown) => new Response(renderToString(body as never))
+    header: (name: string, value: string) => {
+      headers.set(name, value)
+    },
+    render: (body: unknown) => new Response(renderToString(body as never), { headers })
   } as never
 }

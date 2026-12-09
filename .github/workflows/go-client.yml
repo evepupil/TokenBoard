@@ -9,7 +9,9 @@ on:
   # workflow_dispatch exists so the gates can be run against a branch that the
   # push filter does not cover (a feature branch, or a change to this file
   # itself, which otherwise only gets verified once it reaches master). The
-  # release job is tag-gated, so a dispatch never publishes.
+  # release job requires a tag *push* (`github.event_name == 'push'`), so a
+  # dispatch never publishes — not even one that selects a tag ref, which
+  # GitHub allows.
   workflow_dispatch:
   push:
     branches: [master]
@@ -29,17 +31,44 @@ on:
       - 'scripts/clients-go-gen-goldens.mjs'
       - 'scripts/clients-go-gen-pricing-goldens.mts'
       # The release job validates this file; a change to it that never ran the
-      # dry run would be discovered at tag time instead.
+      # dry run would be discovered at tag time instead. The skills archive
+      # builder produces a checksummed release asset the dry run verifies.
       - '.goreleaser.yaml'
-      # The skill scripts drive this client and run their own suite below.
+      - 'scripts/build-skills-archive.sh'
+      # The skill scripts drive this client and run their own suite below;
+      # the agents directory is copied into the skills archive the release
+      # dry-run verifies, so it must re-run the gates too.
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
+      - 'skills/tokenboard/agents/**'
       # A dependency bump changes what those suites run against even when no
       # source file moves.
       - 'pnpm-lock.yaml'
       - 'package.json'
       - '.node-version'
-      - '.github/workflows/go-client.yml'
+      - '.github/workflows/go-client.yml'      # The gates below read these files even though no source under them
+      # moves: format:check uses the prettier config, typecheck follows
+      # tsconfig.base.json and collector's tsconfig, the skill suite reads
+      # .npmrc / README / the package.json engines, and the workspace file
+      # shapes installs. A change to any of them must re-run the gates it
+      # feeds, or the invariant ships unchecked.
+      - '.npmrc'
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
+      - '.prettierrc.json'
+      - '.prettierignore'
+      - 'README.md'
+      - 'apps/web/package.json'
+      # The collector and Go tests mirror server contract files (the ingest error-detail
+      # cap and the ingest row-outcome statuses) by reading them directly; a server-side
+      # edit alone must re-run those mirror tests or the copies drift unchecked.
+      - 'apps/web/app/features/ingest/error-details.ts'
+      - 'apps/web/app/features/ingest/repository/outcomes.ts'
+      - 'packages/collector/tsconfig.json'
+      # Prettier reads .gitignore as a default ignore path, so it shapes what
+      # format:check actually formats.
+      - '.gitignore'
+
   pull_request:
     paths:
       - 'clients/go/**'
@@ -54,12 +83,36 @@ on:
       - 'scripts/clients-go-gen-goldens.mjs'
       - 'scripts/clients-go-gen-pricing-goldens.mts'
       - '.goreleaser.yaml'
+      - 'scripts/build-skills-archive.sh'
       - 'skills/tokenboard/scripts/**'
       - 'skills/tokenboard/SKILL.md'
+      - 'skills/tokenboard/agents/**'
       - 'pnpm-lock.yaml'
       - 'package.json'
       - '.node-version'
-      - '.github/workflows/go-client.yml'
+      - '.github/workflows/go-client.yml'      # The gates below read these files even though no source under them
+      # moves: format:check uses the prettier config, typecheck follows
+      # tsconfig.base.json and collector's tsconfig, the skill suite reads
+      # .npmrc / README / the package.json engines, and the workspace file
+      # shapes installs. A change to any of them must re-run the gates it
+      # feeds, or the invariant ships unchecked.
+      - '.npmrc'
+      - 'tsconfig.base.json'
+      - 'pnpm-workspace.yaml'
+      - '.prettierrc.json'
+      - '.prettierignore'
+      - 'README.md'
+      - 'apps/web/package.json'
+      # The collector and Go tests mirror server contract files (the ingest error-detail
+      # cap and the ingest row-outcome statuses) by reading them directly; a server-side
+      # edit alone must re-run those mirror tests or the copies drift unchecked.
+      - 'apps/web/app/features/ingest/error-details.ts'
+      - 'apps/web/app/features/ingest/repository/outcomes.ts'
+      - 'packages/collector/tsconfig.json'
+      # Prettier reads .gitignore as a default ignore path, so it shapes what
+      # format:check actually formats.
+      - '.gitignore'
+
 
 permissions:
   contents: read
@@ -131,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -157,7 +210,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -253,7 +306,7 @@ jobs:
 
       # Before setup-node: `cache: pnpm` resolves the store with `pnpm store
       # path`, so pnpm must already be on PATH. Version comes from package.json.
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -396,7 +449,7 @@ jobs:
           go-version-file: clients/go/go.mod
           cache-dependency-path: clients/go/go.sum
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
       - uses: actions/setup-node@v5
         with:
@@ -502,13 +555,13 @@ jobs:
           go-version-file: clients/go/go.mod
           cache-dependency-path: clients/go/go.sum
 
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
           version: v2.12.7
           args: check
 
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
           version: v2.12.7
@@ -531,6 +584,30 @@ jobs:
           # name and verifies it against this manifest.
           grep -q '  tokenboard_skills.tar.gz$' checksums.txt
           test "$(wc -l < checksums.txt)" -eq 7
+          # The Go installer only accepts members under a single `tokenboard/`
+          # root (it refuses `..`, a leading `/`, or any other prefix). A
+          # layout drift here - `./tokenboard/...` from `tar -C stage .`, say -
+          # would still pass every checksum gate and ship an asset no client
+          # can install. Check the source the before-hook builds: snapshot runs
+          # never copy the top-level skills asset into dist (goreleaser only
+          # renames and attaches it at release), so the file to verify is the
+          # repository-root one the checksum and release entries glob. List it
+          # into a file first: in a pipeline a broken tar would leave grep with
+          # nothing to match and the `if` would pass. The digest must equal the
+          # checksums entry too - `self-update skill` rejects the downloaded
+          # asset if they disagree.
+          test -f ../skills-archive.tar.gz || { echo "skills-archive.tar.gz was not built"; exit 1; }
+          tar -tzf ../skills-archive.tar.gz > "$RUNNER_TEMP/skills-members.txt"
+          if grep -v '^tokenboard/' "$RUNNER_TEMP/skills-members.txt" | grep -q .; then
+            echo "skills-archive.tar.gz carries members outside the tokenboard/ root"
+            exit 1
+          fi
+          expected_skills_sum=$(grep '  tokenboard_skills.tar.gz$' checksums.txt | awk '{print $1}')
+          actual_skills_sum=$(sha256sum ../skills-archive.tar.gz | awk '{print $1}')
+          test -n "$expected_skills_sum" && test "$expected_skills_sum" = "$actual_skills_sum" || {
+            echo "checksums.txt does not describe skills-archive.tar.gz"
+            exit 1
+          }
           # The top-level tokenboard_skills.tar.gz is a release asset, not a
           # platform archive; only the six platform tarballs carry the client.
           for archive in ./tokenboard_darwin_*.tar.gz ./tokenboard_linux_*.tar.gz ./tokenboard_windows_*.tar.gz; do
@@ -575,7 +652,7 @@ jobs:
   # anything is published.
   release:
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [test, typecheck, baseline-test, skill-windows, deps, native-pricing, shadow, release-dry-run]
     runs-on: ubuntu-latest
     permissions:
@@ -600,6 +677,39 @@ jobs:
             echo "::error::tag $TAG is not a bare vMAJOR.MINOR.PATCH release version"
             exit 1
           fi
+          # Annotated only: a lightweight tag is a bare branch pointer, and the
+          # project's tag rule (AGENTS.md) is that release tags are created
+          # with `git tag -a`.
+          if [ "$(git cat-file -t "$TAG")" != "tag" ]; then
+            echo "::error::tag $TAG is not an annotated tag; create release tags with 'git tag -a'"
+            exit 1
+          fi
+          # The tag must agree with the version face its commit ships. The
+          # release commit moves clientVersion, the CHANGELOG section and the
+          # SKILL.md latest-release line together; a tag on a commit that
+          # missed the bump would publish binaries that disagree with every
+          # other surface, and no other automated gate runs on tag pushes.
+          version="${TAG#v}"
+          client_version=$(sed -n "s/^export const clientVersion = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" apps/web/app/lib/version.ts)
+          if [ "$client_version" != "$version" ]; then
+            echo "::error::tag $TAG does not match clientVersion '$client_version' in apps/web/app/lib/version.ts; cut the tag from the release commit"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$version]' section for this tag"
+            exit 1
+          fi
+          if ! grep -q "> v$version " skills/tokenboard/SKILL.md; then
+            echo "::error::skills/tokenboard/SKILL.md does not carry '> v$version' in its latest release line"
+            exit 1
+          fi
+          # The README client badge is part of the same version face; web.yml
+          # pins it against clientVersion, but that check never runs on a tag
+          # push, so the tag gate repeats it for the one surface it is missing.
+          if ! grep -q "badge/Client-v$version-" README.md; then
+            echo "::error::README.md client badge does not carry 'Client-v$version'; bump it in the release commit"
+            exit 1
+          fi
 
       - uses: actions/setup-go@v6
         with:
@@ -609,7 +719,7 @@ jobs:
       # Pinned rather than `~> v2`: the config's archive and checksum names are
       # a contract with `internal/release`, and a template change across
       # GoReleaser minors must be a deliberate, tested bump.
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
           version: v2.12.7

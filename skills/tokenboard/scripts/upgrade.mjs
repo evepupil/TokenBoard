@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from './is-main.mjs'
 import {
+  cleanStateDirPath,
   collectorDir as defaultCollectorDir,
   configDir as defaultConfigDir,
   mergeConfig,
@@ -40,6 +41,7 @@ import {
   buildFetchAndCheckoutRefSteps,
   corepackCommand,
   errorMessage,
+  isDefaultBranchRef,
   joinForPlatform,
   runStep,
   samePath
@@ -172,9 +174,10 @@ export async function migrateToBinaryClient({
 // nothing is deleted and no feed override is read from a custom mirror.
 //
 // Deliberately narrow: a non-default releaseRepo, a perSource map (the
-// operator is staged/mixed on purpose), an explicit --client git, or any
-// recorded clientType (including a rollback to git) are all left alone. Only
-// an install with no clientType on record — the legacy shape this migration
+// operator is staged/mixed on purpose), a recorded checkout source (a fork
+// repoUrl or a pinned repoRef), an explicit --client git, or any recorded
+// clientType (including a rollback to git) are all left alone. Only an
+// install with no clientType on record — the legacy shape this migration
 // exists for — is switched, once. A failed install throws and the caller's
 // warning path keeps this run on git for the next sync to retry.
 export async function maybeMigrateToBinaryAfterUpgrade({
@@ -194,6 +197,15 @@ export async function maybeMigrateToBinaryAfterUpgrade({
   if (config.clientType === 'git') return null
   if (flags.client === 'git' || env.TOKENBOARD_CLIENT === 'git') return null
   if (config.perSource && Object.keys(config.perSource).length > 0) return null
+  // A recorded checkout source is an explicit choice too: a fork (the binary
+  // would silently stop carrying that fork's code) or a pinned ref (the
+  // default feed does not track it). A ref naming the default branch is not a
+  // pin: the deployed install page passes --repo-ref master to every official
+  // install, and blocking on it would keep exactly the legacy installs this
+  // migration exists for from ever migrating. Same reason the feed keys below
+  // block.
+  if (config.repoUrl && config.repoUrl !== defaultRepoUrl) return null
+  if (config.repoRef && !isDefaultBranchRef(config.repoRef)) return null
   const saved = readSavedConfig()
   if (saved.clientType === 'binary' || saved.clientType === 'git') return null
   const feed = resolveReleaseFeedForInstall({ flags, env, saved })
@@ -315,7 +327,9 @@ export async function runUpgrade(options = {}) {
   const {
     env = process.env,
     automatic = false,
+    flags = {},
     log = (line) => console.log(redactUrlCredentials(line)),
+    warn = (line) => console.warn(redactUrlCredentials(line)),
     // The migration must read exactly the config this run upgraded against:
     // readConfig() resolves through process.env, which a caller that injected
     // its own env (tests, an embedder) does not control — it would read the
@@ -323,23 +337,7 @@ export async function runUpgrade(options = {}) {
     readConfigFile = readConfig,
     // Injected by tests; production migrates a default-feed git install once
     // the checkout upgrade has finished and the self-update lock is free.
-    autoMigrate = async ({ collectDir }) => {
-      let config = {}
-      try {
-        config = readConfigFile()
-      } catch (error) {
-        // A missing config is a normal state (the switch may be the first
-        // thing anyone runs); an unreadable one must surface.
-        if (error?.code !== 'ENOENT') throw error
-      }
-      return maybeMigrateToBinaryAfterUpgrade({
-        env,
-        config,
-        collectDir,
-        configDirectory: resolveStateDir(env),
-        readSavedConfig: () => config
-      })
-    }
+    autoMigrate = defaultAutoMigrate
   } = options
   const lockDir = resolveStateDir(env)
   const lockPath = join(lockDir, selfUpdateLockFileName)
@@ -387,12 +385,79 @@ export async function runUpgrade(options = {}) {
       // lives on the binding, and options.autoMigrate is undefined for every
       // caller that does not pass one — which silently skipped the GA
       // migration in production until a probe caught it.
-      upgraded.migration = await autoMigrate({ collectDir: upgraded.collectorDir })
+      //
+      // The bindings the upgrade ran with are forwarded, not captured: a
+      // closure built before destructuring never saw `flags`, so an explicit
+      // `--client git` did not reach the migration guard and the checkout was
+      // migrated anyway.
+      upgraded.migration = await autoMigrate({
+        collectDir: upgraded.collectorDir,
+        flags,
+        env,
+        readConfigFile,
+        log
+      })
     } catch (error) {
-      log(`TokenBoard Go client migration skipped: ${errorMessage(error)}`)
+      warn(`TokenBoard Go client migration skipped: ${errorMessage(error)}`)
     }
   }
   return upgraded
+}
+
+// defaultAutoMigrate is the production migration step, exported so its wiring
+// (flags forwarding, the config reader, directory semantics) is testable
+// without standing up a whole upgrade.
+export async function defaultAutoMigrate({
+  env = process.env,
+  flags = {},
+  collectDir,
+  install,
+  readConfigFile = readConfig,
+  log = () => {}
+} = {}) {
+  let config = {}
+  try {
+    config = readConfigFile()
+  } catch (error) {
+    // A missing config is a normal state (the switch may be the first
+    // thing anyone runs); an unreadable one must surface.
+    if (error?.code !== 'ENOENT') throw error
+  }
+  return maybeMigrateToBinaryAfterUpgrade({
+    flags,
+    env,
+    config,
+    collectDir,
+    configDirectory: configDirFromEnv(env),
+    readSavedConfig: () => config,
+    ...(install ? { install } : {}),
+    log
+  })
+}
+
+// CONFIG_DIR semantics, matching where every other path installs and spawns
+// the binary from (client-binary.mjs, sync.mjs, and the Go side's
+// bundledBinDir). TOKENBOARD_STATE_DIR deliberately does not participate —
+// resolveStateDir prefers it, but the manual `--to-binary` and
+// install-collector both install into the config directory, and the Go client
+// never looks for a binary in the state directory.
+function configDirFromEnv(env) {
+  const configDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim()
+  // Clean the same way resolveStateDir does: the swap-lock directory list
+  // dedupes by string, and a trailing separator or `.` segment would otherwise
+  // name one directory twice, nesting the lock on itself until the second
+  // acquisition times out against our own record.
+  return configDir ? cleanStateDirPath(configDir) : join(homedir(), '.tokenboard')
+}
+
+// The skill swap must hold its lock in every directory a launcher on this
+// machine might resolve. The launcher prefers STATE_DIR and falls back to
+// CONFIG_DIR; a scheduled launcher's environment exports CONFIG_DIR only,
+// while a manual upgrade from a shell that also exports STATE_DIR would
+// otherwise lock a different file than that launcher. Holding both closes the
+// mismatch without dictating which layout the launcher runs under.
+export function upgradeSwapLockDirs(env = process.env) {
+  return [...new Set([resolveStateDir(env), configDirFromEnv(env)])]
 }
 
 async function runUpgradeUnlocked({
@@ -417,6 +482,11 @@ async function runUpgradeUnlocked({
   // scheduled path already wraps its logger the same way.
   log = (line) => console.log(redactUrlCredentials(line))
 } = {}) {
+  const swapLockDirs = upgradeSwapLockDirs(env)
+  const withSwapLocks = (fn, index = 0) =>
+    index >= swapLockDirs.length
+      ? fn()
+      : withSkillSwapLock({ stateDir: swapLockDirs[index], fn: () => withSwapLocks(fn, index + 1), exists, log })
   const config = readConfigFile()
   const repoUrl = resolveRepoUrl({ flags, env, config })
   const repoRef = resolveRepoRef({ flags, env, config })
@@ -456,7 +526,7 @@ async function runUpgradeUnlocked({
       writeFile,
       log,
       platform,
-      withSwapLock: (fn) => withSkillSwapLock({ stateDir: configDirectory, fn, exists, log })
+      withSwapLock: (fn) => withSwapLocks(fn)
     }
     for (const step of buildUpgradePlan({
       collectorDir: collector,
@@ -491,7 +561,7 @@ async function runUpgradeUnlocked({
       remove,
       rename,
       writeFile,
-      withSwapLock: (fn) => withSkillSwapLock({ stateDir: configDirectory, fn, exists, log }),
+      withSwapLock: (fn) => withSwapLocks(fn),
       log
     })
   }

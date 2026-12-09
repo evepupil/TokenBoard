@@ -24,7 +24,7 @@ import { collectPiUsage } from './providers/pi'
 import { readCodexHookAcknowledgement, resolveCodexHookCursorPlan } from './providers/codex-hook-profiles'
 import { normalizeCodexSymlinkRoots } from './providers/codex-symlink-policy'
 import { clearPendingUploadCursors, cursorSnapshotGroupKey, warmHookCursorHighWater } from './providers/session-cursor'
-import { withCursorLock } from './providers/session-cursor-store'
+import { CursorLockTimeoutError, withCursorLock } from './providers/session-cursor-store'
 import { isTransientNetworkError } from './transient-error'
 import { assertSecureEndpoint } from './endpoint'
 import { isUploadPaused, recordUploadFailure, recordUploadSuccess, summarize } from './upload-backoff'
@@ -120,8 +120,8 @@ const defaultDeps: CliDeps = {
 // upload failure (DNS, TLS, reset connection, 5xx from the edge) is not a
 // collector defect: the snapshots are still pending in the cursor and the next
 // attempt can succeed, so the run reports itself as deferrable rather than
-// failed. A hook sync reports it only for a paused upload: a plain hook
-// failure is never retried, but a pause is the collector saying "not now",
+// failed. A run-lock timeout also defers every command. A hook sync reports
+// it for a paused upload too: a plain hook failure is never retried, but a pause says "not now",
 // and reporting success there would clear the source's queued signal. The
 // skill scripts mirror this literal; keep them in sync.
 export const transientSyncExitCode = 75
@@ -138,9 +138,18 @@ export async function runCollectorCli(
     let options = parseArgs(args, env)
     command = options.command
     if (deps.withCursorLock && env.TOKENBOARD_COLLECTOR_LOCK_HELD !== '1') {
-      return await deps.withCursorLock(join(resolveStateDir(env), 'collector-run'), () =>
-        runCollectorCli(args, { ...env, TOKENBOARD_COLLECTOR_LOCK_HELD: '1' }, deps)
-      )
+      const cursorPath = join(resolveStateDir(env), 'collector-run')
+      try {
+        return await deps.withCursorLock(cursorPath, () =>
+          runCollectorCli(args, { ...env, TOKENBOARD_COLLECTOR_LOCK_HELD: '1' }, deps)
+        )
+      } catch (error) {
+        if (error instanceof CursorLockTimeoutError && error.lockPath === `${cursorPath}.lock`) {
+          collectorDeps.stderr(errorMessage(error))
+          return transientSyncExitCode
+        }
+        throw error
+      }
     }
     options = await applyAutoSince(options, env)
     const startedAtMs = Date.now()
@@ -283,7 +292,14 @@ export async function runCollectorCli(
       throw error
     }
     if (uploadSucceeded) {
-      await recordUploadSuccess(uploadStateDir, options.source)
+      // The backoff bookkeeping must not fail a run whose upload already
+      // succeeded: a read-only or full disk would otherwise turn a delivered
+      // upload into a reported failure. The Go client warns and continues here.
+      try {
+        await recordUploadSuccess(uploadStateDir, options.source)
+      } catch (error) {
+        collectorDeps.stderr(`TokenBoard upload backoff could not be cleared: ${summarize(error)}`)
+      }
       try {
         await clearUploadDeferral(uploadStateDir, options.source)
       } catch (error) {

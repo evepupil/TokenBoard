@@ -1,8 +1,8 @@
 # Changelog
 
-本仓库的 release（`v*` tag）只发布 Go 客户端（6 平台 tarball + checksums）；Web/API 经
-`pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干分发、二进制经
-`tokenboard self-update` 更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
+本仓库的 release（`v*` tag）发布 Go 客户端（6 平台 tarball）、`tokenboard_skills.tar.gz`
+与 checksums；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
+分发、binary 安装经 `tokenboard self-update` 从 release 资产更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
 （`MisonL/TokenBoard`），v0.3.0 起发布在上游 `evepupil/TokenBoard`。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
@@ -16,10 +16,119 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 - Go 客户端成为缺省客户端：新装直接安装 release 二进制（不再要求 git checkout 与 `pnpm install`）；存量 git 安装在下次 checkout 升级成功后自动迁移到 Go 客户端，旧 checkout 保留作回滚（`--client git` 可切回）。自定义 release 源与 `perSource` 混合安装不自动迁移。
 - release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。
+- CI：`go-client.yml`/`web.yml` 的门禁路径补上它们实际读取的输入（`.npmrc`、
+  `tsconfig.base.json`、`pnpm-workspace.yaml`、prettier 配置、README、`apps/web/package.json`、
+  `packages/collector/tsconfig.json`、`CHANGELOG.md`、`skills/tokenboard/SKILL.md`、
+  `.gitignore`），这些文件的改动不再零检查合入；release job 在打 tag
+  时校验 annotated tag 及 `clientVersion`/CHANGELOG/SKILL.md/README 客户端徽章四处版本面
+  一致；`.goreleaser.yaml` 开启 `release.replace_existing_artifacts`，release job 半途
+  失败后重跑可替换同名资产；
+  `skills-archive.tar.gz` 加入 `.gitignore`（本地 goreleaser 运行不再弄脏 checkout 导致
+  自动升级被拒）。文档订正：缺省客户端为 Go 二进制（`--client git` 回退）、tag 命令改为
+  `git tag -a`、部署口径改为 Workers Builds/部署脚本。
 - `self-update` 检测包管理器安装（`Cellar/tokenboard/<版本>/bin/tokenboard` 与
   `apps/tokenboard/<版本|current>/tokenboard[.exe]` 布局，含自定义 Homebrew 前缀与
   `SCOOP`/`SCOOP_GLOBAL` 根目录）：不再替换包管理器持有的二进制，输出 `managedBy`
   并提示改用 `brew upgrade` / `scoop update`，避免双头更新（发布通道本身仍延后）。
+
+### Fixed
+
+- TS collector 撞进程采集锁（另一轮 sync/preview 在跑）超时后按瞬态退出码 75 上报而不再
+  报永久失败：任意命令与 hook 模式一致（Go 客户端 `withRunLock` 一直如此），调度器改为
+  延后重试而不是清队列信号并退避 10 分钟；来源游标锁超时仍按普通失败上报（与 Go
+  `classifyFailure` 一致）。上传成功后的 backoff 清理失败只告警，不再让整轮同步失败。
+- 日报历史卡片显示保留窗口内的全部行，不再把显示上限按「保留天数 × 单订阅时间点数」
+  推导（多订阅或改过 schedule 的账号会被静默截掉旧行、撤销分享入口不可达）；行内同时
+  标注时区，同一本地时刻的跨时区行可区分。历史列表测试改用单事务批量插入，
+  `reportHistoryCandidateCap` 的「保留最新 5000」由测试钉住。
+- 匿名 JSON 接口（设备配对、重连配对码、公开卡片预览）改用带上限的流式 body 读取
+  （16 KiB），不再在 schema 校验前整段缓冲平台 100 MiB 上限的请求体；
+  `POST /settings/devices` 与 `POST /settings/profile` 补每用户写限流（`devicesForm`
+  30/分、`profileForm` 20/分）：token 旋转每次插入新 token 行与 365 天审计行，此前
+  脚本循环可直接放大写入。
+- Go 会话根解析把 Windows junction 当链接根处理（Go 1.27 下 junction 经 Lstat 报
+  `ModeIrregular`，此前被误判为「不是目录」；TS 侧 libuv 报链接并接受）：无链接策略时
+  跟随，`RejectRootSymlink` 下与符号链接同样走允许清单；根解析跟随 junction 链到真实
+  目录，与 TS 行为对齐。
+- Go 自动 pull 与 launcher 的 collectorDir 解析对齐（`config.json` 的 `collectorDir` →
+  `TOKENBOARD_COLLECTOR_DIR` → `<configDir>/TokenBoard`，与 upgrade/sync 的 config
+  优先顺序一致；此前用 STATE_DIR 推导，分离安装下永远报「not the TokenBoard
+  checkout」）；支持 `repoRef` 钉定分支（`TOKENBOARD_REPO_REF` 环境变量优先、
+  `config.json` 的 `repoRef` 次之；tag 形 pin 拒绝自动 pull，与 Node 自动升级一致），
+  并显式 `git pull --ff-only origin <verifiedBranch>` 而不是让
+  `branch.<name>.merge` 决定目标。
+- Go 客户端对齐 TS 的 `Retry-After` 数字前缀解析（`Number.parseFloat` 语义，`"120s"`
+  按 120 秒生效而不是退回默认窗口）；http 端点的 loopback 主机名大小写不敏感
+  （`http://LOCALHOST:8787` 不再被拒）；skill 暂存树换入前同步全部目录项（更深一层的
+  掉电保护）。
+- CI 触发路径补上 collector/Go 镜像测试直接读取的两个 ingest 契约文件
+  （`apps/web/app/features/ingest/error-details.ts`、`repository/outcomes.ts`），
+  服务端单独修改时镜像测试会重跑；`web.yml` 增加 `pnpm --filter @tokenboard/web build`
+  步骤，打包期错误不再等到 Workers Builds 才暴露。文档订正：`docs/specs/go-client-spec.md`
+  §6.2 的 `release` needs 列表与文件型源数目、`AGENTS.md` 的
+  `apps/web/scripts/check-production-config.mjs` 路径与用户级限流策略清单。
+- binary 客户端保留 git checkout 时继续升级该 checkout：迁移后的 skill 脚本不再冻结在
+  迁移时的提交（官方安装都在 checkout 内运行 setup）；skill 树在 checkout 之外的安装
+  （`TOKENBOARD_SKILL_DIR`）不跑该升级，避免把 release 钉定的树覆盖成默认分支。Go 自动
+  刷新对 checkout 内的 skill 目录不覆盖，改为快进标准 TokenBoard checkout；launcher 认可
+  Go 写的 skill 备份名，Go 换入中断后可被自动恢复（恢复前延迟复检，不会撞进正在进行的
+  换入）；skill 换入后补目录 fsync、清理遗留暂存树。
+- GA 自动迁移守卫补齐：默认迁移回调转发 `--client git` 等运行参数、按 CONFIG_DIR 语义
+  安装二进制（不再误用 STATE_DIR）、跳过记录了 fork `repoUrl` 或 `repoRef` 的 checkout；
+  `install-collector` 与 `setup` 的裸重跑按 `perSource` 映射的共识选择缺省客户端
+  （checkout 向保持 git，binary 向维持 binary），不再把存量安装翻到与映射相反的一侧，
+  避免 `--source all` 因映射不一致而 fail-closed；具名 source 仍按映射。
+- 缺省分支 ref 不再算作显式源选择：官方安装页固定透传的 `--repo-ref master` 曾把新装
+  一律判为 git 安装，且 `upgrade` 的迁移守卫会跳过任何记录了 `repoRef` 的 checkout，
+  pre-GA 官方安装因此永远等不到自动迁移。`--repo-ref master`/`main` 现在按缺省源处理
+  （`install-collector`/`setup` 解析为 binary 缺省，迁移守卫放行），安装页与 device-link
+  重连命令不再向 `setup` 透传默认分支 ref。记录在案的 `clientType: 'git'` 仍是回滚标记，
+  照旧阻止自动迁移。
+- Web：`/api/v1/ingest` 与 `/api/v1/ingest/check` 的请求体上限改为流式计数，缺失或
+  少报的 `Content-Length` 不再绕过检查，超限请求在越过上限时即返回 413、不整段读入内存。
+- Web：日报历史唯一键把订阅时区编码进 schedule slot（`<timezone>#<date>T<time>`）：
+  同一属主两个订阅在不同时区、同一本地时刻投递时不再撞 `(user_id, report_date,
+  schedule_slot)` 唯一索引——此前第二份日报不写入历史、分享链接复用第一份的行。既有
+  行（无前缀）照旧解析与展示，pending slot 原样沿用。
+- Web：日报历史列表的 SQL 增加保守日期下界（UTC 当天 − 保留天数，任何时区的窗口都不
+  会早于它）与候选行上限，逐行时区过滤后再按调用方的显示上限截断——此前 LIMIT 先于
+  过滤执行，多订阅或时区切换后窗口内的旧行会被静默截掉。
+- Go：自动刷新 skill 时快进标准 checkout 前，与 TS 自动升级路径一致地检查工作树干净且
+  停留远端默认分支（脏工作树或非默认分支拒绝拉取，不再移动操作员 checkout 的 HEAD）；
+  skill 树暂存文件换入前逐文件 fsync。
+- CI：`release` job 改为只在 tag push 时运行（`github.event_name == 'push'`）——
+  workflow_dispatch 选择 tag ref 时不再触发发布（此前与「手动触发不可能发布」的承诺
+  相反）；go-client.yml 触发路径补 `skills/tokenboard/agents/**`（skills 归档资产的
+  输入）；发版 runbook 的 needs 列表与 web CI 状态注记同步至当前实现。
+- 测试：share gating 行为测试钉住 fixture 时钟（此前用真实时钟，行 fixture 出窗口后
+  shareEnabled/shareRevoked 分支从未被评估）；hook 的两个分词器合并为单一边界机
+  （rawQuoted 变体只改引号内转义拼写，转义判定共用同一谓词）。
+- Web：日报 webhook 投递中日期/时区计算失败的行改走正常失败记账（记录投递日志并推进
+  `next_run_at`），不再因异常跳过记账而永久占据批次头部、饿死后续订阅。
+- Web：日报 webhook 投递再加两道门：订阅时区无法解析时在投递前直接记失败并停泊（不再
+  每轮重试同一坏订阅）；到期运行不在 `schedule_times_local` 配置槽位上时跳过投递、重排
+  到下一个槽位（坏订阅修好后同日重复投递与无限回填不再发生）。
+- Web：日报历史的读取与列表截止日改按行内时区锚定（此前用 UTC 日期）：UTC 以西的属主
+  在 00:00Z 到本地午夜之间不再看不到自己窗口内最旧的一份日报，历史卡也不再列出点开即
+  404 的行。投递后的历史清理改用保守参考日（前一 UTC 日）计算窗口，不再按本次投递的
+  本地日期删——订阅跨时区或行内时区与订阅时区不一致时，不再提前删掉别的时区仍覆盖的
+  行（读取截止日继续按行内时区逐行判定，二者互补）。
+- skill：Claude hook 识别把解析不出 UNC 路径的原始命令按原样拼写重新分词后匹配：分词器
+  会把双引号内的 `\\` 折叠成单个反斜杠，UNC 路径永远匹配不上，导致安装重复堆叠
+  SessionEnd hook 且卸载无法移除。回退只认脚本参数位，命令在别的参数里顺带提到通知
+  路径（或执行的是另一个脚本）不会被误认。
+- Web：HTML 错误页同样带 `Cache-Control: no-store`，错误状态不会被缓存住。
+- skill：`setup`/`install-collector` 裸重跑在记录了 fork `repoUrl` 或 `repoRef` 时保持
+  checkout 安装（缺省 binary 会静默丢掉自定义源）；`install-collector` 对既有 checkout
+  执行 `checkout -B` 前先锚定本地提交；`upgrade` 的 skill 换入锁落在 STATE_DIR（与
+  launcher 的解析一致，STATE_DIR≠CONFIG_DIR 时不再与恢复流程互斥失效）；`setup` 的配对
+  与重连请求加 15s 超时；Go 自动 skill 刷新对 `TOKENBOARD_SKILL_DIR` 与 CLI 一样先 trim。
+- skill：Windows 上以反斜杠结尾的状态行/通知命令路径按 `CommandLineToArgvW` 规则加倍尾
+  反斜杠，引号不再被吞；skill 换入锁同时覆盖 STATE_DIR 与 CONFIG_DIR（两目录分离时升级
+  与 launcher 恢复的互斥仍生效）；launcher 解析目录参数前先 trim。
+- `self-update skill`：`--force=true/false` 被正确解析（此前静默按未强制处理）、
+  `self-update --force skill` 按用法错误拒绝、显式修复与自动更新共用 self-update.lock
+  互斥、修复版本高于运行中二进制时告警并提示 `--tag` 钉版。
 
 ### Changed
 

@@ -17,6 +17,7 @@ import {
   type ProfileSettings
 } from '../../features/settings/service'
 import { jsonError } from '../../lib/http'
+import { enforceRequestRateLimit, writeRateLimitPolicies } from '../../lib/rate-limit'
 import {
   findMismatchedUsageTimezones,
   listActiveUsageTimezones
@@ -46,6 +47,12 @@ export const GET = createRoute(async (c) => {
 export const POST = createRoute(async (c) => {
   try {
     const user = await requireUser(c)
+    // Every save writes D1; a person submits this form a handful of times per
+    // session, so the ceiling bounds a scripted loop without constraining use.
+    await enforceRequestRateLimit(c.env, {
+      policy: writeRateLimitPolicies.profileForm,
+      subject: { kind: 'user', value: user.id }
+    })
     const input = parseProfilePageForm(await c.req.parseBody())
     await updateProfilePageSettings(c.env.DB, user.id, input)
     return c.redirect('/settings/profile?saved=1', 303)

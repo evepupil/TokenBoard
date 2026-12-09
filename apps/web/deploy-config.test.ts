@@ -996,34 +996,30 @@ describe('Wrangler deploy config', () => {
     }
   }, 60_000)
 
-  // The self-heal limit has no placeholder in the example config, so it is injected the same
-  // way an operator would add it. The runtime (selfheal.ts) already throws on an out-of-range
-  // value, but only when the daily maintenance window first runs; a deploy-time rejection is
-  // what keeps a typo from shipping.
-  test('production config checker rejects an out-of-range self-heal limit', () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-bad-selfheal-config-'))
+  // TOKENBOARD_USAGE_SELFHEAL_LIMIT was retired: no runtime code reads it since the
+  // paged self-heal rewrite, so the checker must not gate deploys on it either — a
+  // leftover value (even an out-of-range one) is inert, not a config error.
+  test('production config checker ignores the retired self-heal limit variable', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-retired-selfheal-config-'))
 
     try {
-      for (const value of ['0', '2001']) {
-        const outputFile = join(tempDir, `wrangler.production.selfheal-${value}.jsonc`)
-        const content = filledProductionExample().replace(
-          '"BETTER_AUTH_URL": "https://tokenboard.example.com",',
-          `"BETTER_AUTH_URL": "https://tokenboard.example.com",\n    "TOKENBOARD_USAGE_SELFHEAL_LIMIT": "${value}",`
-        )
-        writeFileSync(outputFile, content)
+      const outputFile = join(tempDir, 'wrangler.production.selfheal-retired.jsonc')
+      const content = filledProductionExample().replace(
+        '"BETTER_AUTH_URL": "https://tokenboard.example.com",',
+        `"BETTER_AUTH_URL": "https://tokenboard.example.com",\n    "TOKENBOARD_USAGE_SELFHEAL_LIMIT": "5000",`
+      )
+      writeFileSync(outputFile, content)
 
-        const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
-          cwd: packageDir,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            TOKENBOARD_WRANGLER_CONFIG: outputFile
-          }
-        })
+      const result = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          TOKENBOARD_WRANGLER_CONFIG: outputFile
+        }
+      })
 
-        expect(result.status).not.toBe(0)
-        expect(result.stderr).toContain('vars.TOKENBOARD_USAGE_SELFHEAL_LIMIT must be an integer from 1 to 2000')
-      }
+      expect(result.status).toBe(0)
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
