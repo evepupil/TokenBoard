@@ -17,13 +17,14 @@ async function heldLock(name: string) {
   await writeFile(join(dir, `${name}.lock`), JSON.stringify({ pid: process.pid, token: 'held-fixture' }))
   // The first two reads pin the acquisition window's start at 0; every later
   // read sits past the 35s deadline, so the lock attempt collides once and the
-  // deadline check then ends the loop. The later values strictly increase, so
-  // even if future code adds a Date.now call before the lock (shifting which
-  // read becomes `startedAt`), the loop still terminates instead of spinning.
+  // deadline check then ends the loop. Later values grow by 60s per read, so
+  // however many extra Date.now calls future code adds before the lock, any
+  // shifted `startedAt` still leaves the deadline read a full minute ahead and
+  // the loop terminates instead of spinning.
   let reads = 0
   vi.spyOn(Date, 'now').mockImplementation(() => {
     reads += 1
-    return reads <= 2 ? 0 : 60_000 + reads
+    return reads <= 2 ? 0 : 60_000 * reads
   })
   return dir
 }
