@@ -11,7 +11,7 @@
 [![Live Demo](https://img.shields.io/badge/Live-tokenboard.chaosyn.com-6C50F6?style=flat-square&labelColor=121116)](https://tokenboard.chaosyn.com/)
 [![Sources](https://img.shields.io/badge/AI%20Tools-21%20Sources-E2492C?style=flat-square&labelColor=121116)](#21-个工具源适配矩阵)
 [![Stack](https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-C04BD9?style=flat-square&labelColor=121116)](#架构与原理)
-[![Server](https://img.shields.io/badge/Server-v0.2.7-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
+[![Server](https://img.shields.io/badge/Server-v0.2.8-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
 [![Client](https://img.shields.io/badge/Client-v0.4.0-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Prompt%20Upload-121116?style=flat-square&labelColor=E8E6EF)](#隐私与安全护栏)
 
