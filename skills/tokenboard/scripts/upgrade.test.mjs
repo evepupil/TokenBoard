@@ -1470,6 +1470,11 @@ test('prepares a replacement checkout before touching an existing non-git collec
         options: {}
       },
       {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.tokenboard/upgrade-work/TokenBoard',
@@ -1482,11 +1487,6 @@ test('prepares a replacement checkout before touching an existing non-git collec
         command: 'remove',
         args: ['/home/user/.tokenboard/upgrade-work'],
         options: { recursive: true, force: true }
-      },
-      {
-        command: 'corepack',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
       },
       {
         command: 'remove',
@@ -1556,6 +1556,11 @@ test('prepares a replacement checkout at the configured ref before touching an e
         options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
       },
       {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.tokenboard/upgrade-work/TokenBoard',
@@ -1568,11 +1573,6 @@ test('prepares a replacement checkout at the configured ref before touching an e
         command: 'remove',
         args: ['/home/user/.tokenboard/upgrade-work'],
         options: { recursive: true, force: true }
-      },
-      {
-        command: 'corepack',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: '/home/user/.tokenboard/TokenBoard' }
       },
       {
         command: 'remove',

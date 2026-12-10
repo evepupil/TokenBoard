@@ -486,14 +486,14 @@ test('replaces an existing non-git collector directory only after a staged clone
         options: {}
       },
       {
+        command: 'corepack',
+        args: ['pnpm', 'install', '--frozen-lockfile'],
+        options: { cwd: stagingDir }
+      },
+      {
         command: 'replace',
         args: [stagingDir, dir, backupDir],
         options: {}
-      },
-      {
-        command: 'corepack',
-        args: ['pnpm', 'install', '--frozen-lockfile'],
-        options: { cwd: dir }
       }
     ]
   )

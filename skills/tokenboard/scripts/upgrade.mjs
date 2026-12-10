@@ -275,6 +275,15 @@ export function buildUpgradePlan({
           ? [
               { command: 'remove', args: [workDir], options: { recursive: true, force: true } },
               ...buildCloneSteps({ repoUrl, repoRef, dir: replacementDir }),
+              // Install while the tree is still staged. The replace below drops the
+              // previous tree's backup once it succeeds, so an install failure after
+              // the swap would leave the live checkout without node_modules and no
+              // copy left to roll back to.
+              {
+                command: corepackCommand(platform),
+                args: ['pnpm', 'install', '--frozen-lockfile'],
+                options: { cwd: replacementDir }
+              },
               { command: 'replace', args: [replacementDir, collectorDir, resolvedBackupDir], options: {} },
               { command: 'remove', args: [workDir], options: { recursive: true, force: true } }
             ]
@@ -285,15 +294,19 @@ export function buildUpgradePlan({
         : [...buildCloneSteps({ repoUrl, repoRef, dir: collectorDir })]
 
   const collectorSkillDir = joinForPlatform(collectorDir, 'skills', 'tokenboard')
-  // Install dependencies before the swap, not after: a failed install must leave
-  // the live skill tree exactly as it was, and a swap that already happened would
+  // Install dependencies before any swap, not after: a failed install must leave
+  // the live tree exactly as it was, and a swap that already happened would
   // otherwise be followed by a broken node_modules state the next scheduled run
-  // has to trip over.
-  steps.push({
-    command: corepackCommand(platform),
-    args: ['pnpm', 'install', '--frozen-lockfile'],
-    options: { cwd: collectorDir }
-  })
+  // has to trip over. The staged-replacement path above already installed inside
+  // the staging tree; every other path installs in the live checkout before the
+  // skill directory swap below.
+  if (!(collectorExists && !collectorIsGitRepo && replacementDir)) {
+    steps.push({
+      command: corepackCommand(platform),
+      args: ['pnpm', 'install', '--frozen-lockfile'],
+      options: { cwd: collectorDir }
+    })
+  }
 
   if (!samePath(collectorSkillDir, skillDir, platform)) {
     // A merge copy (`recursive + force`) leaves files the upstream deleted behind forever,
