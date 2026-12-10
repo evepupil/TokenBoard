@@ -88,7 +88,7 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 
 	for _, entry := range entries {
 		entryPath := filepath.Join(currentDir, entry.Name())
-		if entry.Type()&os.ModeSymlink != 0 {
+		if isLinkEntry(entry.Type()) {
 			// Never follow a link: a cycle under the root would recurse
 			// forever.
 			options.OnSkipped(entryPath, "symlink")
@@ -189,6 +189,15 @@ func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bo
 	// Stable order keeps repeated scans and their diagnostics reproducible.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	return entries, true, nil
+}
+
+// isLinkEntry reports whether an entry must be skipped like a symbolic link.
+// Besides real symlinks it covers Windows junctions and volume mount points
+// (reparse points Lstat reports as ModeIrregular): skipping them silently
+// would leave the user with no diagnostic, while the TS scanner reports the
+// same trees as `symlink`. Mirrored by sessionwalk.isLinkEntry.
+func isLinkEntry(mode os.FileMode) bool {
+	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
 }
 
 func scanDirectoryError(currentDir string, err error) error {

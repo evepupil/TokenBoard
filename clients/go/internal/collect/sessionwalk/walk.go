@@ -141,7 +141,11 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	if isRootSymlink && options.RejectRootSymlink {
 		allowedTargets := make([]string, 0, len(options.AllowedRootSymlinks))
 		for _, allowedRoot := range options.AllowedRootSymlinks {
-			resolvedAllowed, err := filepath.EvalSymlinks(allowedRoot)
+			// resolveRootLinks, not filepath.EvalSymlinks: an allowlisted target can be a
+			// junction too, and EvalSymlinks leaves those in place — the comparison
+			// below would then compare the root's real target against the junction
+			// itself and refuse a root the policy allows.
+			resolvedAllowed, err := resolveRootLinks(allowedRoot)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					return "", false, fmt.Errorf("Configured Codex symlink root does not exist: %s", allowedRoot)
@@ -166,7 +170,7 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	}
 
 	if options.RootBoundary != "" {
-		boundary, err := filepath.EvalSymlinks(options.RootBoundary)
+		boundary, err := resolveRootLinks(options.RootBoundary)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return "", false, fmt.Errorf(
@@ -180,6 +184,18 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 		}
 	}
 	return resolved, true, nil
+}
+
+// isLinkEntry reports whether an entry must be refused like a symbolic link.
+// Besides real symlinks it covers Windows junctions and volume mount points:
+// those are reparse points that are neither directories nor regular files, so
+// Lstat/DirEntry report them as ModeIrregular. The TS walker sees the same
+// entries through libuv as links and refuses them the same way; letting Go
+// treat them as ordinary non-.jsonl entries would silently skip the subtree
+// instead of failing closed. On Unix the irregular branch is unreachable —
+// Lstat sets it only for mode bits the platform does not classify.
+func isLinkEntry(mode os.FileMode) bool {
+	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
 }
 
 // resolveRootLinks resolves the root through symlinks and Windows junctions
@@ -252,7 +268,7 @@ func walkDirectory(
 			}
 			return fmt.Errorf("Unable to inspect session entry %s: %s", entryPath, errorText(err))
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isLinkEntry(info.Mode()) {
 			return fmt.Errorf("Unable to read session entry %s: symbolic links are not supported", entryPath)
 		}
 		if entry.isDir {
