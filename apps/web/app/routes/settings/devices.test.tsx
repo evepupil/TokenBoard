@@ -1,6 +1,6 @@
 import { renderToString } from 'hono/jsx/dom/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { DeviceDetailsDialogContent, DevicesPage } from './devices'
+import { DeviceDetailsDialogContent, DevicesPage, summarizeDevices } from './devices'
 
 describe('DevicesPage layout', () => {
   beforeEach(() => {
@@ -115,6 +115,30 @@ describe('DevicesPage layout', () => {
     expect(html).not.toContain('xl:-translate-x-')
     expect(html).not.toContain('data-devices-card-grid="true"')
     expect(html).not.toContain('data-device-card-mode="card"')
+  })
+
+  // The overview must agree with the dashboard after a revoke: a device whose
+  // upload tokens are all revoked (or that never had one) is no longer connected,
+  // and its old sync timestamp must not feed the stale-sync counter either.
+  test('the overview counts only devices with a live upload token', () => {
+    const device = (overrides: Record<string, unknown>) => ({
+      id: 'device',
+      name: 'Device',
+      platform: 'darwin',
+      lastSyncedAt: null,
+      createdAt: '2026-04-29T10:03:36.232Z',
+      activeTokenCount: 0,
+      installations: [],
+      uploadTokens: [],
+      ...overrides
+    })
+    const summary = summarizeDevices([
+      device({ id: 'live', lastSyncedAt: '2026-05-29T01:00:00.000Z', activeTokenCount: 1 }),
+      device({ id: 'revoked', lastSyncedAt: '2026-05-01T01:00:00.000Z', activeTokenCount: 0 }),
+      device({ id: 'never', activeTokenCount: 0 })
+    ])
+    expect(summary.deviceCount).toBe(1)
+    expect(summary.staleDeviceCount).toBe(0)
   })
 
   test('renders device details as a deferred dialog fragment', async () => {

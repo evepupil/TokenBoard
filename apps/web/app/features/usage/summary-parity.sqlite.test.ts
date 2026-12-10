@@ -54,6 +54,32 @@ describe('summary cache parity', () => {
     expect(fallback.todayTokens).toBe(100)
   })
 
+  // The connected-device count derives from live upload tokens: a revoked
+  // device keeps its row but has no channel, and a device that never had a
+  // token was never connected. Flipping the EXISTS to NOT EXISTS (or dropping
+  // it) changes these numbers, which the SQL-literal assertion elsewhere
+  // cannot catch.
+  test('deviceCount follows the live upload token, not the device row', async () => {
+    const { db, path } = createDb(tempDirs)
+    runSql(
+      path,
+      `
+      INSERT INTO devices (id, user_id, name, platform, last_synced_at, created_at, updated_at) VALUES
+        ('dev_live','seed-user','Live','linux','2026-04-28T06:00:00.000Z','2026-01-01','2026-01-01'),
+        ('dev_revoked','seed-user','Revoked','linux','2026-04-27T06:00:00.000Z','2026-01-01','2026-01-01'),
+        ('dev_never','seed-user','Never','linux',NULL,'2026-01-01','2026-01-01');
+      INSERT INTO upload_tokens (id, user_id, device_id, name, token_hash, last_used_at, created_at, revoked_at) VALUES
+        ('tok_live','seed-user','dev_live','live','hash-live','2026-04-28T06:00:00.000Z','2026-01-01',NULL),
+        ('tok_dead','seed-user','dev_revoked','dead','hash-dead','2026-04-27T06:00:00.000Z','2026-01-01','2026-01-02T00:00:00.000Z');
+      `
+    )
+    const summary = await getUsageSummary(db, summaryInput())
+    expect(summary.deviceCount).toBe(1)
+    // The last-sync read travels through the same gate: the revoked device's
+    // stale timestamp must not surface as the account's latest sync.
+    expect(summary.lastSyncedAt).toBe('2026-04-28T06:00:00.000Z')
+  })
+
   test('both modes agree when only a legacy row exists', async () => {
     const { db } = createDb(tempDirs)
     await refreshSummary(db, [
