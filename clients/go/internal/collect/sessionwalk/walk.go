@@ -205,10 +205,11 @@ func isLinkLikeEntry(path string, mode os.FileMode) bool {
 	}
 	target, err := statFollowedEntry(path)
 	if err != nil {
-		// A reparse point whose target is gone is a dangling link; any other
-		// failure leaves the entry on the file path, where a later read
-		// surfaces the real error.
-		return errors.Is(err, fs.ErrNotExist)
+		// Unknown target (dangling, or the stat itself failed): fail closed
+		// like the dirent-only TS view, which refuses the link without
+		// following it. Leaving it on the file path would silently skip a
+		// non-.jsonl junction whose target cannot be inspected.
+		return true
 	}
 	return target.IsDir()
 }

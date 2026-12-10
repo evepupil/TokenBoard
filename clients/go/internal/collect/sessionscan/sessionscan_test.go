@@ -303,6 +303,8 @@ func TestLinkLikeEntryClassification(t *testing.T) {
 			return classifiedInfo{dir: true}, nil
 		case "dangling":
 			return nil, fs.ErrNotExist
+		case "denied":
+			return nil, fs.ErrPermission
 		default:
 			return classifiedInfo{}, nil
 		}
@@ -318,9 +320,29 @@ func TestLinkLikeEntryClassification(t *testing.T) {
 		{"junction", "junction", os.ModeIrregular, true},
 		{"cloud placeholder", "cloud", os.ModeIrregular, false},
 		{"dangling reparse", "dangling", os.ModeIrregular, true},
+		{"unreadable reparse", "denied", os.ModeIrregular, true},
 	} {
 		if got := isLinkLikeEntry(tc.path, tc.mode); got != tc.want {
 			t.Errorf("%s: isLinkLikeEntry(%q, %v) = %v, want %v", tc.name, tc.path, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestScannableFileType(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want bool
+	}{
+		{"regular", 0, true},
+		{"cloud placeholder", os.ModeIrregular, true},
+		{"directory", os.ModeDir, false},
+		{"named pipe", os.ModeNamedPipe, false},
+		{"socket", os.ModeSocket, false},
+		{"device", os.ModeDevice, false},
+	} {
+		if got := isScannableFileType(tc.mode); got != tc.want {
+			t.Errorf("%s: isScannableFileType(%v) = %v, want %v", tc.name, tc.mode, got, tc.want)
 		}
 	}
 }

@@ -48,7 +48,7 @@ func TestLinkLikeEntryClassification(t *testing.T) {
 		// the entry a link.
 		{"cloud placeholder", "cloud", os.ModeIrregular, false},
 		{"dangling reparse", "dangling", os.ModeIrregular, true},
-		{"unreadable reparse", "denied", os.ModeIrregular, false},
+		{"unreadable reparse", "denied", os.ModeIrregular, true},
 	} {
 		if got := isLinkLikeEntry(tc.path, tc.mode); got != tc.want {
 			t.Errorf("%s: isLinkLikeEntry(%q, %v) = %v, want %v", tc.name, tc.path, tc.mode, got, tc.want)

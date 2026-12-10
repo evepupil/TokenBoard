@@ -116,8 +116,13 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 		}
 		// Info().Mode() rather than entry.Type(): on filesystems that
 		// return DT_UNKNOWN, the dirent type bits are zero and a regular
-		// file would be indistinguishable from an unknown one.
-		if !info.Mode().IsRegular() {
+		// file would be indistinguishable from an unknown one. An irregular
+		// non-directory entry that reached this point is a reparse-point
+		// file — a cloud placeholder (OneDrive/Dropbox Files On-Demand) —
+		// which libuv reports as a regular file and the TS scanner reads;
+		// FIFOs, sockets and devices keep their own type bits and stay
+		// skipped.
+		if !isScannableFileType(info.Mode()) {
 			continue
 		}
 		maxBytes := options.MaxFileBytes
@@ -207,9 +212,19 @@ func isLinkLikeEntry(path string, mode os.FileMode) bool {
 	}
 	target, err := statFollowedEntry(path)
 	if err != nil {
-		return errors.Is(err, fs.ErrNotExist)
+		// Unknown target (dangling, or the stat itself failed): fail closed
+		// like the dirent-only TS view, which refuses the link without
+		// following it.
+		return true
 	}
 	return target.IsDir()
+}
+
+// isScannableFileType reports whether an entry that is neither a link nor a
+// directory carries file content: regular files, and reparse-point files
+// (cloud placeholders) that libuv reports as regular files.
+func isScannableFileType(mode os.FileMode) bool {
+	return mode.IsRegular() || mode&os.ModeIrregular != 0
 }
 
 // statFollowedEntry follows reparse points when classifying an entry. It is a
