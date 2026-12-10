@@ -934,6 +934,34 @@ func TestPullTokenBoardCheckoutSurvivesADanglingOriginHead(t *testing.T) {
 	}
 }
 
+func TestPullTokenBoardCheckoutRefusesANonOriginDefaultHead(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	branch := strings.TrimSpace(gitRun(t, checkout, "symbolic-ref", "--short", "HEAD"))
+	// Point origin/HEAD at a local branch ref: symbolic-ref still succeeds, but
+	// the value no longer names an origin branch, and the Node launcher treats
+	// that as unresolvable rather than pulling it.
+	gitRun(t, checkout, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/"+branch)
+	gitCommitFile(t, origin, "two.txt", "two\n")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "does not name an origin branch") {
+		t.Fatalf("pull with a non-origin origin/HEAD = %v, want the refusal", err)
+	}
+}
+
 func configDirEnv(configDir string) func(string) string {
 	return func(key string) string {
 		if key == "TOKENBOARD_CONFIG_DIR" {

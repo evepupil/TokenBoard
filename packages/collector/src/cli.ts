@@ -320,7 +320,13 @@ export async function runCollectorCli(
     // session files, not to a log. The rows are pending, not lost.
     if (blocked !== undefined && blocked.length > 0) {
       const counts = new Map<string, number>()
-      for (const entry of blocked) counts.set(entry.code, (counts.get(entry.code) ?? 0) + 1)
+      // The rejection `code` is a server-supplied string; strip anything that
+      // could forge log lines before it reaches the sync log, the same
+      // sanitization the withheld statuses get below.
+      for (const entry of blocked) {
+        const code = entry.code.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 32)
+        counts.set(code, (counts.get(code) ?? 0) + 1)
+      }
       const summary = [...counts.entries()]
         .sort(([left], [right]) => left.localeCompare(right))
         .map(([code, count]) => `${code} x${count}`)

@@ -57,6 +57,38 @@ func TestResolveJunctionRootPolicy(t *testing.T) {
 		})
 	}
 
+	// A junction inside the tree must be refused like a symlink (the TS walker
+	// sees the same entry through libuv as a link). Skipping it as an ordinary
+	// non-.jsonl entry would silently drop the subtree.
+	treeRoot := filepath.Join(root, "tree")
+	treeTarget := filepath.Join(root, "tree-target")
+	for _, dir := range []string{treeRoot, treeTarget} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("create tree dir: %v", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(treeTarget, "inner.jsonl"), nil, 0o600); err != nil {
+		t.Fatalf("write tree fixture: %v", err)
+	}
+	treeLink := filepath.Join(treeRoot, "child")
+	if output, err := exec.Command("cmd", "/c", "mklink", "/J", treeLink, treeTarget).CombinedOutput(); err != nil {
+		t.Fatalf("create tree junction: %v (%s)", err, output)
+	}
+	if _, _, err := Resolve(treeRoot, Options{}); err == nil || !strings.Contains(err.Error(), "symbolic links are not supported") {
+		t.Fatalf("in-tree junction error = %v, want the symlink refusal", err)
+	}
+
+	// An allowlisted target may itself be a junction pointing at the same real
+	// directory the root resolves to; the containment check must resolve both
+	// sides through the junction, not compare a real path with a junction.
+	aliasLink := filepath.Join(root, "alias")
+	if output, err := exec.Command("cmd", "/c", "mklink", "/J", aliasLink, target).CombinedOutput(); err != nil {
+		t.Fatalf("create alias junction: %v (%s)", err, output)
+	}
+	if files, ok, err := Resolve(link, Options{RejectRootSymlink: true, AllowedRootSymlinks: []string{aliasLink}}); err != nil || !ok || len(files.Paths) != 1 {
+		t.Fatalf("junction allowlist resolve = %v, %v, %v; want the allowed target to match", files.Paths, ok, err)
+	}
+
 	// A reparse link that outlived its target must be refused as a dangling
 	// link (the TS view of the same state), not misreported as "not a directory".
 	if err := os.RemoveAll(target); err != nil {

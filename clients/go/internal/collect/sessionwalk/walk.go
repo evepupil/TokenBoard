@@ -141,7 +141,11 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	if isRootSymlink && options.RejectRootSymlink {
 		allowedTargets := make([]string, 0, len(options.AllowedRootSymlinks))
 		for _, allowedRoot := range options.AllowedRootSymlinks {
-			resolvedAllowed, err := filepath.EvalSymlinks(allowedRoot)
+			// resolveRootLinks, not filepath.EvalSymlinks: an allowlisted target can be a
+			// junction too, and EvalSymlinks leaves those in place — the comparison
+			// below would then compare the root's real target against the junction
+			// itself and refuse a root the policy allows.
+			resolvedAllowed, err := resolveRootLinks(allowedRoot)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					return "", false, fmt.Errorf("Configured Codex symlink root does not exist: %s", allowedRoot)
@@ -166,7 +170,7 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	}
 
 	if options.RootBoundary != "" {
-		boundary, err := filepath.EvalSymlinks(options.RootBoundary)
+		boundary, err := resolveRootLinks(options.RootBoundary)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return "", false, fmt.Errorf(
@@ -180,6 +184,25 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 		}
 	}
 	return resolved, true, nil
+}
+
+// isLinkLikeEntry reports whether the entry must be handled like a symbolic
+// link. Every Windows reparse point is refused: libuv classifies any entry
+// with FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
+// fs__opendir (the reparse check short-circuits the directory check), so the
+// TS walker sees symlinks, junctions, volume mount points and cloud
+// placeholders (OneDrive/Dropbox Files On-Demand) all as links and refuses
+// every one of them; this walker keeps the same rule so a shadow comparison
+// cannot diverge on such a tree. Go maps a reparse entry to a mode this
+// predicate catches in every case: symlinks carry ModeSymlink; junctions and
+// cloud file placeholders carry ModeIrregular; a cloud directory placeholder
+// carries ModeDir|ModeIrregular (the directory attribute survives because a
+// cloud tag is not a name surrogate, and the unknown tag still adds
+// ModeIrregular), so the test must not require the directory bit to be
+// absent. On Unix the irregular branch is effectively unreachable: Lstat
+// sets it only for mode bits the platform does not classify.
+func isLinkLikeEntry(mode os.FileMode) bool {
+	return mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0
 }
 
 // resolveRootLinks resolves the root through symlinks and Windows junctions
@@ -252,7 +275,7 @@ func walkDirectory(
 			}
 			return fmt.Errorf("Unable to inspect session entry %s: %s", entryPath, errorText(err))
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isLinkLikeEntry(info.Mode()) {
 			return fmt.Errorf("Unable to read session entry %s: symbolic links are not supported", entryPath)
 		}
 		if entry.isDir {

@@ -1244,3 +1244,20 @@ func TestGitOutputTimesOut(t *testing.T) {
 		t.Fatalf("gitOutput = %v, want a timeout error", err)
 	}
 }
+
+func TestGitFailureLinePrefersTheFatalLine(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{"warning before fatal", "warning: redirecting to https://example.invalid/\nfatal: unable to access\n", "fatal: unable to access"},
+		{"error line", "error: pathspec 'x' did not match\n", "error: pathspec 'x' did not match"},
+		{"warning only", "warning: something\n", "warning: something"},
+		{"empty", "  \n", ""},
+	} {
+		if got := gitFailureLine(tc.stderr); got != tc.want {
+			t.Errorf("%s: gitFailureLine = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmod, readFile, rm, stat, writeFile, mkdtemp } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rm, stat, writeFile, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -193,6 +193,43 @@ test('statusline CLI preserves successful original output when the original comm
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test(
+  'statusline error log records an errno code instead of a path-bearing message',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tokenboard-agy-statusline-redact-'))
+    const readOnly = join(root, 'readonly')
+    try {
+      const errorPath = join(root, 'errors.log')
+      await mkdir(readOnly, { recursive: true })
+      // A log path under a read-only directory fails at mkdir with EACCES, whose
+      // raw message names the full path; the error log must keep only the code.
+      await chmod(readOnly, 0o500)
+      const logPath = join(readOnly, 'nested', 'events.jsonl')
+
+      const result = spawnSync(
+        process.execPath,
+        [scriptPath, '--state-dir', root, '--log-path', logPath, '--error-path', errorPath],
+        {
+          input: JSON.stringify(statuslinePayload({ conversation_id: 'redact-session' })),
+          encoding: 'utf8',
+          timeout: 8000
+        }
+      )
+
+      assert.equal(result.status, 0)
+      const errors = await readErrorRecords(errorPath)
+      const record = errors.find((entry) => entry.stage === 'capture')
+      assert.ok(record, 'expected a capture-stage error record')
+      assert.equal(record.message, 'EACCES')
+      assert.ok(!record.message.includes(root))
+    } finally {
+      await chmod(readOnly, 0o700).catch(() => {})
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+)
 
 test('statusline CLI force-terminates an original command that ignores its timeout signal', async () => {
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-agy-statusline-timeout-'))

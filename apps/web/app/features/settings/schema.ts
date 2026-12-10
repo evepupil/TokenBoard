@@ -1,4 +1,4 @@
-﻿import { z } from 'zod'
+import { z } from 'zod'
 import { isValidTimezone } from '../../lib/timezone'
 
 export const publicProfileSchema = z.object({

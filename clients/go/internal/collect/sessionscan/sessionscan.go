@@ -88,7 +88,7 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 
 	for _, entry := range entries {
 		entryPath := filepath.Join(currentDir, entry.Name())
-		if entry.Type()&os.ModeSymlink != 0 {
+		if isLinkLikeEntry(entry.Type()) {
 			// Never follow a link: a cycle under the root would recurse
 			// forever.
 			options.OnSkipped(entryPath, "symlink")
@@ -116,7 +116,9 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 		}
 		// Info().Mode() rather than entry.Type(): on filesystems that
 		// return DT_UNKNOWN, the dirent type bits are zero and a regular
-		// file would be indistinguishable from an unknown one.
+		// file would be indistinguishable from an unknown one. Reparse
+		// points were already refused as links above, so anything that is
+		// not a regular file here (a FIFO, socket or device) is skipped.
 		if !info.Mode().IsRegular() {
 			continue
 		}
@@ -189,6 +191,23 @@ func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bo
 	// Stable order keeps repeated scans and their diagnostics reproducible.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	return entries, true, nil
+}
+
+// isLinkLikeEntry reports whether the entry must be skipped like a symbolic
+// link. Every Windows reparse point is one: libuv classifies any entry with
+// FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
+// fs__opendir (the reparse check short-circuits the directory check), so the
+// TS scanner skips symlinks, junctions, volume mount points and cloud
+// placeholders (OneDrive/Dropbox Files On-Demand) all alike — and so does
+// this scanner, so a shadow comparison cannot diverge on such a tree. Go
+// maps every reparse entry to a mode this predicate catches: symlinks carry
+// ModeSymlink; junctions and cloud files carry ModeIrregular; cloud
+// directories carry ModeDir|ModeIrregular (a cloud tag is not a name
+// surrogate, so the directory attribute survives, and the unknown tag adds
+// ModeIrregular), which is why the test must not require the directory bit
+// to be absent. Mirrored by sessionwalk.isLinkLikeEntry.
+func isLinkLikeEntry(mode os.FileMode) bool {
+	return mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0
 }
 
 func scanDirectoryError(currentDir string, err error) error {

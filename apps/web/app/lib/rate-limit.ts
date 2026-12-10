@@ -50,8 +50,9 @@ export const writeRateLimitPolicies = {
   modelPricingSyncToken: { id: 'model-pricing-sync-token', maxRequests: 5, windowSeconds: 15 * 60 }
 } satisfies Record<string, RateLimitPolicy>
 
-// Read-side policies for the unauthenticated GETs. A cached public response costs
-// nothing to serve, but a cache miss — and every 404/private-slug lookup, which is
+// Read-side policies for the unauthenticated GETs. A cache hit still pays the
+// one constant-cost slug-visibility read the cache key is built from, but no
+// counter or aggregate work; a cache miss — and every 404/private-slug lookup, which is
 // `no-store` by policy and so never cached — reaches D1. Without a ceiling anyone
 // can turn anonymous traffic into unbounded aggregate D1 reads; the ceiling bounds
 // those aggregate queries and the responses. Past it, a policy backed by an edge

@@ -1,6 +1,7 @@
 package upload
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -142,5 +143,37 @@ func TestRecordDeferralKeepsSubSecondPrecision(t *testing.T) {
 	}
 	if !at.Equal(now.Add(1500 * time.Millisecond)) {
 		t.Errorf("round trip %v, want %v", at, now.Add(1500*time.Millisecond))
+	}
+}
+
+func TestRecordDeferralDropsUnparseableEntries(t *testing.T) {
+	stateDir := t.TempDir()
+	seed := `{"version":1,"sources":{"broken":{"resumeNotBefore":"not-a-time","reason":"x"},"valid":{"resumeNotBefore":"2026-01-01T00:00:00Z","reason":"y"}}}`
+	if err := os.WriteFile(filepath.Join(stateDir, "upload-deferral.json"), []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordDeferral(stateDir, "codex", time.Minute, "", time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "upload-deferral.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Sources map[string]struct {
+			ResumeNotBefore string `json:"resumeNotBefore"`
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := file.Sources["broken"]; exists {
+		t.Fatalf("unparseable entry survived the rewrite: %s", data)
+	}
+	if _, exists := file.Sources["valid"]; !exists {
+		t.Fatalf("valid sibling entry was dropped: %s", data)
+	}
+	if _, exists := file.Sources["codex"]; !exists {
+		t.Fatalf("new entry missing: %s", data)
 	}
 }

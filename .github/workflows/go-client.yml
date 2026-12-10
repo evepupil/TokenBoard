@@ -602,6 +602,19 @@ jobs:
             echo "skills-archive.tar.gz carries members outside the tokenboard/ root"
             exit 1
           fi
+          # The prefix check alone passes for an archive whose copy loop failed
+          # before adding anything but the root; require the files the skill
+          # channel actually installs and runs.
+          for required in tokenboard/SKILL.md tokenboard/scripts/sync.mjs tokenboard/scripts/setup.mjs tokenboard/agents/openai.yaml; do
+            grep -qx "$required" "$RUNNER_TEMP/skills-members.txt" || {
+              echo "skills-archive.tar.gz is missing $required"
+              exit 1
+            }
+          done
+          if grep -q 'test-helpers' "$RUNNER_TEMP/skills-members.txt"; then
+            echo "skills-archive.tar.gz ships test-only helpers"
+            exit 1
+          fi
           expected_skills_sum=$(grep '  tokenboard_skills.tar.gz$' checksums.txt | awk '{print $1}')
           actual_skills_sum=$(sha256sum ../skills-archive.tar.gz | awk '{print $1}')
           test -n "$expected_skills_sum" && test "$expected_skills_sum" = "$actual_skills_sum" || {
@@ -708,6 +721,15 @@ jobs:
           # push, so the tag gate repeats it for the one surface it is missing.
           if ! grep -q "badge/Client-v$version-" README.md; then
             echo "::error::README.md client badge does not carry 'Client-v$version'; bump it in the release commit"
+            exit 1
+          fi
+          # A tag on a branch commit would publish a client that never went
+          # through the default branch's CI history; v0.1.0 was cut from an
+          # unmerged branch (docs/specs/go-client-spec.md), so the rule is
+          # enforced rather than assumed.
+          git fetch --no-tags origin master:refs/remotes/origin/master --quiet
+          if ! git merge-base --is-ancestor "$TAG" refs/remotes/origin/master; then
+            echo "::error::tag $TAG is not an ancestor of origin/master; cut releases from merged commits"
             exit 1
           fi
 

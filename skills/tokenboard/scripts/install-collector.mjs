@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { cpSync, existsSync, renameSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { isMainModule } from './is-main.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
@@ -12,9 +12,13 @@ import {
   perSourceConsensusClient,
   readClientType,
   readConfig,
-  readPackageManager
+  readPackageManager,
+  resolveStateDir
 } from './config.mjs'
 import { defaultReleaseRepo, installClientBinary, resolveReleaseFeedForInstall } from './client-binary.mjs'
+import { acquireLock, releaseLock } from './coordinator-lock.mjs'
+import { assertStateDirNotSymlink } from './state-dir.mjs'
+import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.mjs'
 import { resolveReleaseTag } from './release-feed.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { warnUnsupportedNodeVersion } from './node-version.mjs'
@@ -84,6 +88,7 @@ export function buildInstallCollectorPlan({
     throw new Error(`Refusing to replace TokenBoard config directory as collector checkout: ${dir}`)
   }
 
+  const stagedReplacement = exists && !isGitRepo
   const steps =
     exists && isGitRepo
       ? [
@@ -105,16 +110,44 @@ export function buildInstallCollectorPlan({
             return [
               { command: 'remove', args: [stagingDir], options: { recursive: true, force: true } },
               ...buildCloneSteps({ repoUrl, repoRef, dir: stagingDir }),
-              { command: 'replace', args: [stagingDir, dir, backupDir], options: {} }
+              // Install while the tree is still staged: the replace below drops the
+              // previous tree's backup once it succeeds, so an install failure after
+              // the swap would leave the live checkout without node_modules and no
+              // copy left to roll back to.
+              {
+                command: corepackCommand(platform),
+                args: ['pnpm', 'install', '--frozen-lockfile'],
+                options: { cwd: stagingDir }
+              },
+              { command: 'replace', args: [stagingDir, dir, backupDir], options: {} },
+              // Windows reparse points carry absolute targets: on a machine without
+              // developer mode pnpm links node_modules through junctions, and the
+              // rename above leaves every one of them pointing at the staging path
+              // that no longer exists. One more install in the final location
+              // re-links them; POSIX symlinks are relative and survive the rename,
+              // so this is win32-only.
+              ...(platform === 'win32'
+                ? [
+                    {
+                      command: corepackCommand(platform),
+                      args: ['pnpm', 'install', '--frozen-lockfile'],
+                      options: { cwd: dir }
+                    }
+                  ]
+                : [])
             ]
           })()
         : [...buildCloneSteps({ repoUrl, repoRef, dir })]
 
-  steps.push({
-    command: corepackCommand(platform),
-    args: ['pnpm', 'install', '--frozen-lockfile'],
-    options: { cwd: dir }
-  })
+  // The staged-replacement path above already installed inside the staging tree
+  // before the swap; every other path installs in the live checkout.
+  if (!stagedReplacement) {
+    steps.push({
+      command: corepackCommand(platform),
+      args: ['pnpm', 'install', '--frozen-lockfile'],
+      options: { cwd: dir }
+    })
+  }
   return steps
 }
 
@@ -245,16 +278,45 @@ function runCli() {
 
   const { repoUrl, repoRef, packageManager } = resolveGitInstallOptions({ flags, env: process.env, saved })
 
-  for (const step of buildInstallCollectorPlan({
-    dir,
-    repoUrl,
-    repoRef,
-    exists: existsSync(dir),
-    isGitRepo: existsSync(join(dir, '.git')),
-    configDir: configDir(),
-    platform: process.platform
-  })) {
-    run(step.command, step.args, step.options)
+  // Serialize the checkout rewrite with every other update entrypoint: the
+  // scheduled upgrade, self-update and the Go bootstrap all take this same
+  // self-update lock, and a concurrent `pnpm install` or replace against the
+  // same directory would interleave with this one. The lock is written before
+  // any sync guard runs, so the state directory gets the same double
+  // symlink check those entrypoints apply.
+  const lockDir = resolveStateDir(process.env)
+  const lockRuntime = stateLockRuntime({ lockTimeoutMs: 0 })
+  try {
+    assertStateDirNotSymlink(lockDir)
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+    assertStateDirNotSymlink(lockDir)
+  } catch (error) {
+    if (error?.code === 'ENOTDIR') {
+      console.error(`TokenBoard state directory is not a directory: ${lockDir}`)
+      process.exit(1)
+    }
+    throw error
+  }
+  const lockPath = join(lockDir, selfUpdateLockFileName)
+  const lock = acquireLock(lockPath, lockRuntime)
+  if (!lock) {
+    console.error(`another TokenBoard update is running (${lockPath}); try again when it finishes`)
+    process.exit(1)
+  }
+  try {
+    for (const step of buildInstallCollectorPlan({
+      dir,
+      repoUrl,
+      repoRef,
+      exists: existsSync(dir),
+      isGitRepo: existsSync(join(dir, '.git')),
+      configDir: configDir(),
+      platform: process.platform
+    })) {
+      run(step.command, step.args, step.options)
+    }
+  } finally {
+    releaseLock(lockPath, lockRuntime, lock)
   }
 
   mergeConfig({

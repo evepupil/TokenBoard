@@ -15,7 +15,7 @@ cp skills/tokenboard/SKILL.md "$stage/tokenboard/"
 cp -R skills/tokenboard/agents "$stage/tokenboard/"
 mkdir -p "$stage/tokenboard/scripts"
 for file in skills/tokenboard/scripts/*.mjs; do
-  case "$file" in *.test.mjs) continue ;; esac
+  case "$file" in *.test.mjs|*test-helpers.mjs) continue ;; esac
   cp "$file" "$stage/tokenboard/scripts/"
 done
 tar -czf skills-archive.tar.gz -C "$stage" tokenboard

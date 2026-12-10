@@ -127,6 +127,34 @@ test('coordinator skips within cooldown without running sync', () => {
   assert.deepEqual(trailing, [{ trigger: { kind: 'notify', source: 'codex' }, delayMs: 240000 }])
 })
 
+test('coordinator lets a transient retry run through an active cooldown', () => {
+  // The cooldown exists to avoid re-scanning usage another run just collected;
+  // a transient retry's sources were *not* collected (the previous attempt lost
+  // the collector lock), so the retry chain must not be debounced behind it.
+  const fs = memoryRuntime({
+    '/state/last-success.json': '2026-05-22T10:00:00.000Z'
+  })
+  let runs = 0
+  const result = coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      now: () => Date.parse('2026-05-22T10:01:00.000Z'),
+      process: fakeProcess(101),
+      transientAttempts: 1,
+      scheduleTrailing: () => true,
+      executeSync: () => {
+        runs += 1
+        return {}
+      }
+    }
+  )
+
+  assert.equal(runs, 1)
+  assert.notEqual(result.skippedReason, 'cooldown')
+})
+
 // A damaged checkpoint must not wedge the coordinator. The checkpoint only decides whether
 // to debounce, and the sync is what rewrites it — so refusing to run on unreadable content
 // leaves the damage in place permanently, with no recovery but deleting the file by hand.

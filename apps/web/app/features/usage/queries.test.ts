@@ -80,6 +80,8 @@ describe('getUsageSummary', () => {
     // Device stats are an aggregate scoped to the signed-in user, so they always produce exactly
     // one row and join unconditionally rather than by user id.
     expect(sqlStatements[0]).toContain('FROM devices\n          WHERE user_id = (SELECT user_id FROM params)')
+    // A revoked device keeps its row; the count must follow the live channel.
+    expect(sqlStatements[0]).toContain('upload_tokens.revoked_at IS NULL')
     expect(sqlStatements[0]).toContain('CROSS JOIN device_stats')
   })
 

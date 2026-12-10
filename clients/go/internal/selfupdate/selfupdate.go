@@ -480,7 +480,15 @@ func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("refusing to pull %s: cannot resolve the origin default branch", checkout)
 	}
-	return strings.TrimPrefix(strings.TrimSpace(defaultRef), "origin/"), nil
+	// symbolic-ref succeeds even when origin/HEAD points somewhere unusual
+	// (refs/heads/..., a bare name). The Node side only accepts an origin
+	// branch and treats anything else as unresolvable, so the pull refuses
+	// rather than fast-forwarding a branch the launcher would have skipped.
+	ref := strings.TrimSpace(defaultRef)
+	if !strings.HasPrefix(ref, "origin/") || len(ref) == len("origin/") {
+		return "", fmt.Errorf("refusing to pull %s: origin/HEAD does not name an origin branch", checkout)
+	}
+	return strings.TrimPrefix(ref, "origin/"), nil
 }
 
 // gitCommandTimeout bounds each git invocation, matching the per-step budget
@@ -509,16 +517,34 @@ func gitOutput(dir string, args ...string) (string, error) {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("git %s timed out after %s", strings.Join(args, " "), gitCommandTimeout)
 		}
-		message := strings.TrimSpace(stderr.String())
-		if index := strings.IndexByte(message, '\n'); index >= 0 {
-			message = message[:index]
-		}
+		message := gitFailureLine(stderr.String())
 		if message == "" {
 			message = err.Error()
 		}
 		return "", errors.New(message)
 	}
 	return stdout.String(), nil
+}
+
+// gitFailureLine picks the line a scheduled log should carry. git often leads
+// with warnings (redirect notices, advice) before the fatal/error line that
+// says why the command actually failed, so the first line alone can hide the
+// cause from whoever reads the sync log.
+func gitFailureLine(stderr string) string {
+	fallback := ""
+	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = line
+		}
+		if strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:") {
+			return line
+		}
+	}
+	return fallback
 }
 
 // InsideGitWorktree reports whether dir sits inside a git checkout. The

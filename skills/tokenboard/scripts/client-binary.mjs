@@ -37,7 +37,7 @@ import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.m
 export const defaultReleaseRepo = 'evepupil/TokenBoard'
 export const defaultReleaseBaseUrl = 'https://github.com'
 
-const loopbackReleaseHostnames = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+export const loopbackReleaseHostnames = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 
 // assertReleaseBaseUrl refuses a plain-http feed unless it names this machine.
 // A remote http feed lets an on-path attacker replace both the tarball and the
@@ -1063,11 +1063,17 @@ function listBackups(directory, matchesPrefix, readDir) {
     if (error?.code === 'ENOENT') return []
     throw error
   }
-  return names.filter(matchesPrefix).sort((left, right) => {
-    const a = backupStamp(left)
-    const b = backupStamp(right)
-    return a < b ? -1 : a > b ? 1 : 0
-  })
+  // Only names recovery understands count: a sibling that merely shares the
+  // prefix has an empty stamp, sorts first, and would otherwise be picked as
+  // this binary's newest backup — the same rule pruneInstallBackups applies.
+  return names
+    .filter(matchesPrefix)
+    .filter((name) => backupStamp(name) !== '')
+    .sort((left, right) => {
+      const a = backupStamp(left)
+      const b = backupStamp(right)
+      return a < b ? -1 : a > b ? 1 : 0
+    })
 }
 
 // isStagedOlderThanBackup compares the versions two runnable binaries print.

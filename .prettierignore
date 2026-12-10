@@ -23,3 +23,9 @@ clients/go/internal/collect/providers/ccusagetool/copilot-goldens/
 # byte-compares every file from its own definitions; reflowing them here would
 # report drift on every check-deps.sh run.
 clients/go/testdata/tool-goldens-fixtures/
+
+# The contract and pricing goldens are minted by scripts/clients-go-gen-goldens.mjs
+# and scripts/clients-go-gen-pricing-goldens.mts and diffed byte for byte in CI;
+# reformatting them here could make the two gates unsatisfiable at once.
+clients/go/internal/contract/goldens/
+clients/go/internal/pricing/goldens/
