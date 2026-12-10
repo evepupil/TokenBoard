@@ -7,6 +7,7 @@ import { printHelpIfRequested } from './cli-help.mjs'
 import { isMainModule } from './is-main.mjs'
 import { startOriginalStatuslineCommand } from './antigravity-statusline-original.mjs'
 import { errorMessage } from './error-message.mjs'
+import { redactPath } from './redact-path.mjs'
 
 const defaultMaxInputBytes = 256 * 1024
 const maxTokenValue = 1_000_000_000
@@ -290,12 +291,21 @@ function recordStatuslineError(filePath, stage, error, maxBytes) {
       filePath,
       {
         stage,
-        message: errorMessage(error),
+        // An errno code is safe verbatim; any other message can carry absolute
+        // paths (spawn ENOENT and mkdir EACCES both name the file), and this
+        // log must not record local paths — the same rule that redacts status
+        // output applies to the error JSONL.
+        message: statuslineErrorSummary(error),
         capturedAt: new Date().toISOString()
       },
       maxBytes
     )
   } catch (_) {}
+}
+
+function statuslineErrorSummary(error) {
+  const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(error.code) ? error.code : ''
+  return code || redactPath(errorMessage(error))
 }
 
 function readFlags(args) {
