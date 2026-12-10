@@ -114,11 +114,12 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 			}
 			return err
 		}
-		// Info().Mode() rather than entry.Type(): on filesystems that
-		// return DT_UNKNOWN, the dirent type bits are zero and a regular
-		// file would be indistinguishable from an unknown one. Reparse
-		// points were already refused as links above, so anything that is
-		// not a regular file here (a FIFO, socket or device) is skipped.
+		// Info().Mode() rather than entry.Type(): a dirent classified as
+		// unknown is reported by Go with a sentinel ModeType and then
+		// lstat-backed by newUnixDirent, so the authoritative type comes
+		// from Info(). Reparse points were already refused as links above,
+		// so anything that is not a regular file here (a FIFO, socket or
+		// device) is skipped.
 		if !info.Mode().IsRegular() {
 			continue
 		}
@@ -194,14 +195,16 @@ func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bo
 }
 
 // isLinkLikeEntry reports whether the entry must be skipped like a symbolic
-// link. Every Windows reparse point is one: libuv classifies any entry with
+// link. Every Windows reparse point is one: libuv 1.49.2+ (the version
+// shipped by the supported Node 22.23.4/24.22.1) classifies any entry with
 // FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
 // fs__opendir (the reparse check short-circuits the directory check), so the
 // TS scanner skips symlinks, junctions, volume mount points and cloud
 // placeholders (OneDrive/Dropbox Files On-Demand) all alike — and so does
 // this scanner, so a shadow comparison cannot diverge on such a tree. Go
-// maps every reparse entry to a mode this predicate catches: symlinks carry
-// ModeSymlink; junctions and cloud files carry ModeIrregular; cloud
+// maps the reparse entries this scanner cares about to a mode this predicate
+// catches: symlinks carry ModeSymlink; junctions and cloud files carry
+// ModeIrregular; cloud
 // directories carry ModeDir|ModeIrregular (a cloud tag is not a name
 // surrogate, so the directory attribute survives, and the unknown tag adds
 // ModeIrregular), which is why the test must not require the directory bit

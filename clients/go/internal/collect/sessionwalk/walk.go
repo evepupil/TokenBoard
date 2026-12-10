@@ -187,14 +187,15 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 }
 
 // isLinkLikeEntry reports whether the entry must be handled like a symbolic
-// link. Every Windows reparse point is refused: libuv classifies any entry
-// with FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
+// link. Every Windows reparse point is refused: libuv 1.49.2+ (the version
+// shipped by the supported Node 22.23.4/24.22.1) classifies any entry with
+// FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
 // fs__opendir (the reparse check short-circuits the directory check), so the
 // TS walker sees symlinks, junctions, volume mount points and cloud
 // placeholders (OneDrive/Dropbox Files On-Demand) all as links and refuses
 // every one of them; this walker keeps the same rule so a shadow comparison
-// cannot diverge on such a tree. Go maps a reparse entry to a mode this
-// predicate catches in every case: symlinks carry ModeSymlink; junctions and
+// cannot diverge on such a tree. Go maps the reparse entries this walker
+// cares about to a mode this predicate catches: symlinks carry ModeSymlink; junctions and
 // cloud file placeholders carry ModeIrregular; a cloud directory placeholder
 // carries ModeDir|ModeIrregular (the directory attribute survives because a
 // cloud tag is not a name surrogate, and the unknown tag still adds
@@ -206,31 +207,83 @@ func isLinkLikeEntry(mode os.FileMode) bool {
 }
 
 // resolveRootLinks resolves the root through symlinks and Windows junctions
-// alike. filepath.EvalSymlinks follows symlinks but, since junctions report as
-// irregular reparse points, leaves a junction in place; the walker would then
-// try to list the junction itself and refuse it as a non-directory. os.Readlink
-// returns a junction's target, so each resolved path is checked for one more
-// link hop until the chain ends in a real directory. The hop cap mirrors the
-// kernel's own ELOOP bound.
+// alike, component by component. filepath.EvalSymlinks cannot do this job on
+// Windows: it only follows ModeSymlink components, and a junction is
+// ModeIrregular with IsDir() false, so a junction in the middle of the path
+// makes EvalSymlinks fail with ENOTDIR — which Windows maps to
+// ERROR_PATH_NOT_FOUND, i.e. fs.ErrNotExist — and a layout as ordinary as a
+// `~/.codex` junction would surface as "tool is not installed" instead of a
+// resolved root (upstream golang/go#82447). os.Readlink returns the target of
+// any reparse point, so every reparse component is expanded in place until no
+// component is one; the cap mirrors the kernel's own ELOOP bound.
 func resolveRootLinks(rootPath string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(rootPath)
+	current, err := filepath.Abs(rootPath)
 	if err != nil {
 		return "", err
 	}
 	for hop := 0; hop < 32; hop++ {
-		target, readErr := os.Readlink(resolved)
-		if readErr != nil {
-			return resolved, nil
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(resolved), target)
-		}
-		resolved, err = filepath.EvalSymlinks(target)
+		expanded, found, err := expandFirstReparseComponent(current)
 		if err != nil {
 			return "", err
 		}
+		if !found {
+			return current, nil
+		}
+		current = expanded
 	}
 	return "", errors.New("too many links while resolving the session directory")
+}
+
+// expandFirstReparseComponent walks the components of an absolute path from
+// the volume root and expands the first one that is a reparse point (a
+// symlink, a junction, or a volume mount point) into its Readlink target,
+// restarting the scan afterwards because the target may itself pass through
+// reparse components. found=false means the path holds no reparse component
+// and is returned as the resolved form. A component os.Readlink cannot read
+// (a cloud directory placeholder, say) is left in place rather than refused:
+// it is not a path alias, and the caller's Stat decides what it is.
+func expandFirstReparseComponent(path string) (string, bool, error) {
+	volume := filepath.VolumeName(path)
+	remainder := strings.TrimPrefix(path, volume)
+	if remainder == "" {
+		return path, false, nil
+	}
+	separator := string(filepath.Separator)
+	prefix := volume + separator
+	parts := strings.Split(strings.TrimPrefix(remainder, separator), separator)
+	for index, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		prefix = filepath.Join(prefix, part)
+		info, err := os.Lstat(prefix)
+		if err != nil {
+			return "", false, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeIrregular == 0 {
+			continue
+		}
+		target, err := os.Readlink(prefix)
+		if err != nil {
+			// Not a resolvable link (a cloud placeholder, DEDUP tag, ...):
+			// leave the component alone and keep scanning below it.
+			continue
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(prefix), target)
+		}
+		// Replace the expanded component inside the full path: everything
+		// after it still belongs to the root being resolved.
+		expanded := target
+		for _, rest := range parts[index+1:] {
+			if rest == "" || rest == "." {
+				continue
+			}
+			expanded = filepath.Join(expanded, rest)
+		}
+		return filepath.Clean(expanded), true, nil
+	}
+	return path, false, nil
 }
 
 func isPathInside(parent, child string) bool {

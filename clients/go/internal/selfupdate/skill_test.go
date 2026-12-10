@@ -962,6 +962,40 @@ func TestPullTokenBoardCheckoutRefusesANonOriginDefaultHead(t *testing.T) {
 	}
 }
 
+// A local branch literally named `origin/<topic>` abbreviates to the same
+// string a remote-tracking branch would under `symbolic-ref --short`. Reading
+// the full ref must still refuse it: only refs/remotes/origin/... may name the
+// automatic pull target.
+func TestPullTokenBoardCheckoutRefusesALocalOriginNamedBranch(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	gitInit(t, origin)
+	gitCommitFile(t, origin, "one.txt", "one\n")
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(configDir, "TokenBoard")
+	gitRun(t, root, "clone", origin, checkout)
+	branch := strings.TrimSpace(gitRun(t, checkout, "symbolic-ref", "--short", "HEAD"))
+	localMimic := "origin/" + branch
+	gitRun(t, checkout, "branch", localMimic)
+	gitRun(t, checkout, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/"+localMimic)
+	if short := strings.TrimSpace(gitRun(t, checkout, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")); short != localMimic {
+		t.Fatalf("precondition: --short = %q, want %q", short, localMimic)
+	}
+	gitCommitFile(t, origin, "two.txt", "two\n")
+	skillDir := filepath.Join(checkout, "skills", "tokenboard")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := pullTokenBoardCheckout(Input{Env: configDirEnv(configDir)}, skillDir)
+	if err == nil || !strings.Contains(err.Error(), "does not name an origin branch") {
+		t.Fatalf("pull with a local origin/... HEAD = %v, want the refusal", err)
+	}
+}
+
 func configDirEnv(configDir string) func(string) string {
 	return func(key string) string {
 		if key == "TOKENBOARD_CONFIG_DIR" {

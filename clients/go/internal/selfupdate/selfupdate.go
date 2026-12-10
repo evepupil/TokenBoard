@@ -476,7 +476,11 @@ func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
 	// names is gone (a dangling origin/HEAD makes rev-parse fail instead); the
 	// Node side reads the same way, and the subsequent fetch/pull repairs the
 	// missing ref.
-	defaultRef, err := gitOutput(checkout, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+	// The full ref, not --short: --short abbreviates a local refs/heads/origin/x
+	// to "origin/x", which would pass a prefix check meant for remote-tracking
+	// refs and let the pull fast-forward a local branch the launcher never
+	// resolves. Refs outside refs/remotes/origin/ are refused below.
+	defaultRef, err := gitOutput(checkout, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
 	if err != nil {
 		return "", fmt.Errorf("refusing to pull %s: cannot resolve the origin default branch", checkout)
 	}
@@ -485,10 +489,10 @@ func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
 	// branch and treats anything else as unresolvable, so the pull refuses
 	// rather than fast-forwarding a branch the launcher would have skipped.
 	ref := strings.TrimSpace(defaultRef)
-	if !strings.HasPrefix(ref, "origin/") || len(ref) == len("origin/") {
+	if !strings.HasPrefix(ref, "refs/remotes/origin/") || len(ref) == len("refs/remotes/origin/") {
 		return "", fmt.Errorf("refusing to pull %s: origin/HEAD does not name an origin branch", checkout)
 	}
-	return strings.TrimPrefix(ref, "origin/"), nil
+	return strings.TrimPrefix(ref, "refs/remotes/origin/"), nil
 }
 
 // gitCommandTimeout bounds each git invocation, matching the per-step budget
