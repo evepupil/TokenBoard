@@ -1519,6 +1519,49 @@ test('prepares a replacement checkout before touching an existing non-git collec
   )
 })
 
+// Same repair as the installer plan: after the swap the staging-tree junctions
+// point at a path that no longer exists, so a win32 plan needs one more install
+// in the final location between the replace and the work-dir cleanup.
+test('re-links dependencies after the staged replacement on Windows', () => {
+  const collectorDir = 'C:\\Users\\example\\.tokenboard\\TokenBoard'
+  const workDir = 'C:\\Users\\example\\.tokenboard\\upgrade-work'
+  const steps = buildUpgradePlan({
+    collectorDir,
+    skillDir: 'C:\\Users\\example\\.codex\\skills\\tokenboard',
+    repoUrl: 'https://github.com/example/TokenBoard.git',
+    packageManager: 'pnpm',
+    collectorExists: true,
+    collectorIsGitRepo: false,
+    workDir,
+    platform: 'win32'
+  })
+  const replaceIndex = steps.findIndex((step) => step.command === 'replace')
+  assert.notEqual(replaceIndex, -1)
+  const repair = steps[replaceIndex + 1]
+  assert.deepEqual(repair, {
+    command: 'corepack.cmd',
+    args: ['pnpm', 'install', '--frozen-lockfile'],
+    options: { cwd: collectorDir }
+  })
+  assert.deepEqual(steps[replaceIndex + 2], {
+    command: 'remove',
+    args: [workDir],
+    options: { recursive: true, force: true }
+  })
+  const linuxSteps = buildUpgradePlan({
+    collectorDir: '/home/user/.tokenboard/TokenBoard',
+    skillDir: '/home/user/.codex/skills/tokenboard',
+    repoUrl: 'https://github.com/example/TokenBoard.git',
+    packageManager: 'pnpm',
+    collectorExists: true,
+    collectorIsGitRepo: false,
+    workDir: '/home/user/.tokenboard/upgrade-work',
+    platform: 'linux'
+  })
+  const linuxReplace = linuxSteps.findIndex((step) => step.command === 'replace')
+  assert.equal(linuxSteps[linuxReplace + 1].command, 'remove', 'POSIX goes straight from swap to cleanup')
+})
+
 test('prepares a replacement checkout at the configured ref before touching an existing non-git collector', () => {
   assert.deepEqual(
     buildUpgradePlan({

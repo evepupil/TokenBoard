@@ -499,6 +499,41 @@ test('replaces an existing non-git collector directory only after a staged clone
   )
 })
 
+// Windows reparse points carry absolute targets: on a machine without developer
+// mode pnpm links node_modules through junctions, and the swap rename leaves
+// them pointing at the staging path. The final-location install repairs that,
+// so a win32 plan must carry one more install step AFTER the replace.
+test('re-links dependencies after the staged swap on Windows', () => {
+  const dir = 'C:\\Users\\example\\.tokenboard\\TokenBoard'
+  const stagingDir = `${dir}.tokenboard-install-staging-${process.pid}`
+  const backupDir = `${dir}.tokenboard-upgrade-backup-${process.pid}`
+  const steps = buildInstallCollectorPlan({
+    dir,
+    repoUrl: 'https://github.com/example/TokenBoard.git',
+    packageManager: 'pnpm',
+    exists: true,
+    isGitRepo: false,
+    platform: 'win32'
+  })
+  const replaceIndex = steps.findIndex((step) => step.command === 'replace')
+  assert.notEqual(replaceIndex, -1)
+  assert.deepEqual(steps.at(-1), {
+    command: 'corepack.cmd',
+    args: ['pnpm', 'install', '--frozen-lockfile'],
+    options: { cwd: dir }
+  })
+  assert.ok(replaceIndex < steps.length - 1, 'the repair install must follow the swap')
+  const linuxSteps = buildInstallCollectorPlan({
+    dir,
+    repoUrl: 'https://github.com/example/TokenBoard.git',
+    packageManager: 'pnpm',
+    exists: true,
+    isGitRepo: false,
+    platform: 'linux'
+  })
+  assert.equal(linuxSteps.at(-1).command, 'replace', 'POSIX keeps the swap as the last step — no repair install')
+})
+
 test('uses corepack pnpm for workspace dependency install on Windows', () => {
   assert.deepEqual(
     buildInstallCollectorPlan({

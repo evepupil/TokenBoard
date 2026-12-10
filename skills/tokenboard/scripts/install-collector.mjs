@@ -119,7 +119,22 @@ export function buildInstallCollectorPlan({
                 args: ['pnpm', 'install', '--frozen-lockfile'],
                 options: { cwd: stagingDir }
               },
-              { command: 'replace', args: [stagingDir, dir, backupDir], options: {} }
+              { command: 'replace', args: [stagingDir, dir, backupDir], options: {} },
+              // Windows reparse points carry absolute targets: on a machine without
+              // developer mode pnpm links node_modules through junctions, and the
+              // rename above leaves every one of them pointing at the staging path
+              // that no longer exists. One more install in the final location
+              // re-links them; POSIX symlinks are relative and survive the rename,
+              // so this is win32-only.
+              ...(platform === 'win32'
+                ? [
+                    {
+                      command: corepackCommand(platform),
+                      args: ['pnpm', 'install', '--frozen-lockfile'],
+                      options: { cwd: dir }
+                    }
+                  ]
+                : [])
             ]
           })()
         : [...buildCloneSteps({ repoUrl, repoRef, dir })]

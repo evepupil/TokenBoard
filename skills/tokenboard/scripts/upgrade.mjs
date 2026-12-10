@@ -285,6 +285,22 @@ export function buildUpgradePlan({
                 options: { cwd: replacementDir }
               },
               { command: 'replace', args: [replacementDir, collectorDir, resolvedBackupDir], options: {} },
+              // Windows reparse points carry absolute targets: on a machine without
+              // developer mode pnpm links node_modules through junctions, and the
+              // rename above leaves every one of them pointing at the staging path
+              // that no longer exists. One more install in the final location
+              // re-links them (verified on a real Windows host: the junction
+              // dangles after the rename and `pnpm install` repairs it). POSIX
+              // symlinks are relative and survive the rename, so this is win32-only.
+              ...(platform === 'win32'
+                ? [
+                    {
+                      command: corepackCommand(platform),
+                      args: ['pnpm', 'install', '--frozen-lockfile'],
+                      options: { cwd: collectorDir }
+                    }
+                  ]
+                : []),
               { command: 'remove', args: [workDir], options: { recursive: true, force: true } }
             ]
           : [
