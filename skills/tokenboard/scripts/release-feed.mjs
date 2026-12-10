@@ -76,10 +76,9 @@ export function assertReleaseInputs({ flags = {}, clientType, env = process.env 
   resolveReleaseTag({ flags, env })
 }
 
-// Mirrors client-binary.mjs's set: that module applies the same loopback rule
-// again at install time, and the dependency runs one way (release-feed imports
-// client-binary), so the two lists are kept side by side rather than shared.
-const loopbackReleaseHostnames = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+// The install-time assert in client-binary applies the same loopback rule; the
+// set is shared so the preflight cannot drift looser than the installer.
+import { loopbackReleaseHostnames } from './client-binary.mjs'
 
 function releaseBaseUrl(value) {
   let parsed
