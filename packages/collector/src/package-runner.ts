@@ -32,8 +32,8 @@ export function resolvePackageRunner(
   }
 
   // A hook runs inside the editor's own lifecycle and must not reach the network, so a missing
-  // local ccusage is an error there rather than a prompt to fetch one. The Go client refuses the
-  // download in hook mode for the same reason (`ccusage/acquire.go`); without this the TS side
+  // local ccusage is an error there rather than a prompt to fetch one. The Go client never
+  // downloads ccusage at all (it collects in-process since S5); without this guard the TS side
   // would quietly run `npx ccusage@…` mid-session. `TOKENBOARD_FORCE_PACKAGE_RUNNER` is an
   // explicit operator override and still wins.
   if (hookMode && !forcePackageRunner) {

@@ -9,7 +9,13 @@ import { usageSources, type UsageSnapshot } from '@tokenboard/usage-core'
 import { runCollectorCli, transientSyncExitCode } from './cli'
 import { attachCodexHookAcknowledgement } from './providers/codex-hook-profiles'
 import { cursorSnapshotGroupKey } from './providers/session-cursor'
-import { attachUploadRetryAfter, uploadDeliveredSymbol, uploadRejectedSymbol, uploadWithheldSymbol } from './upload'
+import {
+  attachUploadRetryAfter,
+  uploadBlockedSymbol,
+  uploadDeliveredSymbol,
+  uploadRejectedSymbol,
+  uploadWithheldSymbol
+} from './upload'
 import { loadUploadDeferral, recordUploadDeferral } from './upload-deferral'
 
 const claudeSnapshot: UsageSnapshot = {
@@ -797,6 +803,42 @@ describe('runCollectorCli', () => {
       }
     }
   )
+
+  test('sanitizes server validation codes before they reach the sync log', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-blocked-codes-'))
+    try {
+      const stderr: string[] = []
+      const result = await runCollectorCli(
+        ['sync', '--source', 'codex'],
+        {
+          TOKENBOARD_ENDPOINT: 'https://tokenboard.example.com/api/v1/ingest',
+          TOKENBOARD_UPLOAD_TOKEN: 'test-upload-token',
+          TOKENBOARD_TIMEZONE: 'Asia/Shanghai',
+          TOKENBOARD_STATE_DIR: stateDir
+        },
+        {
+          stdout: () => undefined,
+          stderr: (line) => stderr.push(line),
+          collectClaudeCodeUsage: async () => [],
+          collectCodexUsage: async () => [codexSnapshot],
+          uploadSnapshots: async () => ({
+            upserted: 0,
+            // The code is a server-supplied string; a hostile one must not be
+            // able to forge log lines in daily-sync.err.log.
+            [uploadBlockedSymbol]: [{ snapshot: codexSnapshot, code: 'evil\ncode{}' }]
+          }),
+          clearPendingUploadCursors: async () => undefined
+        }
+      )
+
+      expect(result).toBe(0)
+      const log = stderr.join('\n')
+      expect(log).toContain('evil_code__ x1')
+      expect(log).not.toContain('evil\ncode')
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
+  })
 
   test('reports a retryable gateway status as a deferrable sync exit code', async () => {
     const result = await runCollectorCli(
