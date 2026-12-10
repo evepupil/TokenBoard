@@ -14,6 +14,14 @@ test('the schedule window comes from the config only when the config has one', (
     '09:00',
     '18:00'
   ])
+  // An exported-but-empty variable means "unset", not "no schedule": falling
+  // through to the config keeps the window armed, where treating '' as a value
+  // would let a stray `TOKENBOARD_SCHEDULE_TIMES=` disable it entirely.
+  assert.deepEqual(
+    readNotifyScheduleWindow(undefined, { TOKENBOARD_SCHEDULE_TIMES: '' }, ['09:00']).times,
+    ['09:00'],
+    'an empty environment value must fall back to the config'
+  )
 })
 
 // The schedule is local wall-clock time, so the test has to build local
