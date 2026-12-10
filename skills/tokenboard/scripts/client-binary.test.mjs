@@ -364,6 +364,11 @@ test('installClientBinary keeps one rollback copy of the binary it replaces', as
   writeFileSync(staleBackup, 'ancient')
   const operatorNote = join(dirname(target), 'tokenboard.backup-notes.txt')
   writeFileSync(operatorNote, 'keep me')
+  // A file from a differently named binary: it shares this target's prefix AND
+  // carries a stamp, but its head names another binary's backup — neither
+  // pruning nor recovery may treat it as a backup of this one.
+  const foreignBackup = join(dirname(target), 'tokenboard.backup-old.backup-20210101T000000Z')
+  writeFileSync(foreignBackup, 'not this binary')
 
   const second = await withServer(t, { platform: 'darwin_amd64', version: '1.2.4', tag: 'v1.2.4' })
   await installClientBinary({
@@ -381,6 +386,31 @@ test('installClientBinary keeps one rollback copy of the binary it replaces', as
   assert.match(readFileSync(join(dirname(target), backups[0]), 'utf8'), /1\.2\.3/)
   assert.equal(existsSync(staleBackup), false, 'older backups must be pruned')
   assert.equal(existsSync(operatorNote), true, 'a file sharing the prefix is not a backup')
+  assert.equal(existsSync(foreignBackup), true, 'a stamp under a foreign backup name is not this binary backup')
+})
+
+// Recovery must apply the same exact-name rule as pruning: a sibling whose
+// stamp belongs to a differently named binary\'s backup naming is not a
+// restorable copy of this target, so a missing binary is reported missing
+// instead of being replaced by a stranger.
+test('recovery ignores a stamp under a foreign backup name', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-recover-foreign-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  const foreignBackup = join(dir, 'tokenboard.backup-old.backup-20210101T000000Z')
+  writeFileSync(foreignBackup, 'not this binary', { mode: 0o755 })
+
+  const recovered = recoverOrphanedBinary({
+    binaryPath,
+    readDir: readdirSync,
+    rename: renameSync,
+    remove: rmSync,
+    spawn: () => ({ status: 0, stdout: 'tokenboard (go) 9.9.9\n', stderr: '' })
+  })
+
+  assert.equal(recovered, null, 'a foreign backup must not be restored')
+  assert.equal(existsSync(binaryPath), false)
+  assert.equal(existsSync(foreignBackup), true)
 })
 
 // The install copies the old binary before the atomic rename. A rename that

@@ -102,7 +102,7 @@ test('captures git output with stdin closed rather than inherited', () => {
     '', // config --replace-all remote.origin.fetch
     '', // fetch origin +refs/heads/main:refs/remotes/origin/main
     '', // remote set-head origin --auto
-    'origin/main\n', // symbolic-ref --short refs/remotes/origin/HEAD
+    'refs/remotes/origin/main\n', // symbolic-ref refs/remotes/origin/HEAD
     'main\n', // branch --show-current
     '', // config branch.main.remote
     '' // config branch.main.merge
@@ -746,9 +746,7 @@ test('automatic upgrade refuses to guess when the remote default branch cannot b
           if (args.join('\u0000') === ['branch', '--show-current'].join('\u0000')) {
             return { status: 0, stdout: 'master\n' }
           }
-          if (
-            args.join('\u0000') === ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'].join('\u0000')
-          ) {
+          if (args.join('\u0000') === ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'].join('\u0000')) {
             return { status: 1, stdout: '' }
           }
           throw new Error(`unexpected git arguments: ${args.join(' ')}`)
@@ -1013,7 +1011,7 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
             return { status: 0, stdout: 'ref: refs/heads/master\tHEAD\nabc123\tHEAD\n' }
           }
           if (command === 'git' && args[0] === 'symbolic-ref') {
-            return { status: 0, stdout: 'origin/master\n' }
+            return { status: 0, stdout: 'refs/remotes/origin/master\n' }
           }
           if (command === 'git' && args[0] === 'branch') {
             return { status: 0, stdout: 'master\n' }
@@ -1039,7 +1037,7 @@ test('does not archive-replace an existing git checkout after git upgrade fails'
       ['config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
       ['fetch', 'origin', '+refs/heads/master:refs/remotes/origin/master'],
       ['remote', 'set-head', 'origin', '--auto'],
-      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      ['symbolic-ref', 'refs/remotes/origin/HEAD'],
       ['branch', '--show-current'],
       ['config', 'branch.master.remote', 'origin'],
       ['config', 'branch.master.merge', 'refs/heads/master'],
@@ -1133,7 +1131,7 @@ test('default branch guard checks out origin default branch from detached head',
         calls.push({ command, args, options })
         if (args[0] === 'ls-remote') return { status: 0, stdout: 'ref: refs/heads/main\tHEAD\nabc123\tHEAD\n' }
         if (args[0] === 'branch') return { status: 0, stdout: '' }
-        if (args[0] === 'symbolic-ref') return { status: 0, stdout: 'origin/main\n' }
+        if (args[0] === 'symbolic-ref') return { status: 0, stdout: 'refs/remotes/origin/main\n' }
         if (args[0] === 'show-ref') return { status: 1 }
         return { status: 0 }
       }
@@ -1147,7 +1145,7 @@ test('default branch guard checks out origin default branch from detached head',
       ['config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
       ['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
       ['remote', 'set-head', 'origin', '--auto'],
-      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      ['symbolic-ref', 'refs/remotes/origin/HEAD'],
       ['branch', '--show-current'],
       ['show-ref', '--verify', '--quiet', 'refs/heads/main'],
       ['checkout', '-B', 'main', 'origin/main'],
@@ -1170,7 +1168,7 @@ test('default branch guard switches off a pinned branch when repoRef is unset', 
       spawn: (command, args, options) => {
         calls.push({ command, args, options })
         if (args[0] === 'ls-remote') return { status: 0, stdout: 'ref: refs/heads/main\tHEAD\nabc123\tHEAD\n' }
-        if (args[0] === 'symbolic-ref') return { status: 0, stdout: 'origin/main\n' }
+        if (args[0] === 'symbolic-ref') return { status: 0, stdout: 'refs/remotes/origin/main\n' }
         if (args[0] === 'branch') return { status: 0, stdout: 'feature/ref\n' }
         if (args[0] === 'show-ref') return { status: 0 }
         return { status: 0 }
@@ -1185,7 +1183,7 @@ test('default branch guard switches off a pinned branch when repoRef is unset', 
       ['config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
       ['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
       ['remote', 'set-head', 'origin', '--auto'],
-      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      ['symbolic-ref', 'refs/remotes/origin/HEAD'],
       ['branch', '--show-current'],
       ['show-ref', '--verify', '--quiet', 'refs/heads/main'],
       ['checkout', 'main'],
@@ -1211,7 +1209,7 @@ test('default branch guard does not use stale single-branch fetch refspec before
           return { status: 1 }
         }
         if (args[0] === 'ls-remote') return { status: 0, stdout: 'ref: refs/heads/main\tHEAD\nabc123\tHEAD\n' }
-        if (args[0] === 'symbolic-ref') return { status: 0, stdout: 'origin/main\n' }
+        if (args[0] === 'symbolic-ref') return { status: 0, stdout: 'refs/remotes/origin/main\n' }
         if (args[0] === 'branch') return { status: 0, stdout: 'feature/deleted\n' }
         if (args[0] === 'show-ref') return { status: 1 }
         return { status: 0 }
@@ -1226,7 +1224,7 @@ test('default branch guard does not use stale single-branch fetch refspec before
       ['config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
       ['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
       ['remote', 'set-head', 'origin', '--auto'],
-      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      ['symbolic-ref', 'refs/remotes/origin/HEAD'],
       ['branch', '--show-current'],
       ['show-ref', '--verify', '--quiet', 'refs/heads/main'],
       ['checkout', '-B', 'main', 'origin/main'],
@@ -1537,6 +1535,8 @@ test('re-links dependencies after the staged replacement on Windows', () => {
   })
   const replaceIndex = steps.findIndex((step) => step.command === 'replace')
   assert.notEqual(replaceIndex, -1)
+  // The swap keeps the old tree until the repair has relinked the new one.
+  assert.deepEqual(steps[replaceIndex].options, { keepBackup: true })
   const repair = steps[replaceIndex + 1]
   assert.deepEqual(repair, {
     command: 'corepack.cmd',
@@ -1544,6 +1544,11 @@ test('re-links dependencies after the staged replacement on Windows', () => {
     options: { cwd: collectorDir }
   })
   assert.deepEqual(steps[replaceIndex + 2], {
+    command: 'remove',
+    args: [`${collectorDir}.tokenboard-upgrade-backup-${process.pid}`],
+    options: { recursive: true, force: true }
+  })
+  assert.deepEqual(steps[replaceIndex + 3], {
     command: 'remove',
     args: [workDir],
     options: { recursive: true, force: true }
@@ -1560,6 +1565,7 @@ test('re-links dependencies after the staged replacement on Windows', () => {
   })
   const linuxReplace = linuxSteps.findIndex((step) => step.command === 'replace')
   assert.equal(linuxSteps[linuxReplace + 1].command, 'remove', 'POSIX goes straight from swap to cleanup')
+  assert.deepEqual(linuxSteps[linuxReplace].options, {}, 'POSIX drops the backup inside the swap as before')
 })
 
 test('prepares a replacement checkout at the configured ref before touching an existing non-git collector', () => {
@@ -1905,6 +1911,72 @@ test('archive fallback restores the existing collector when install fails', () =
 
     assert.equal(readFileSync(join(collectorDir, 'sentinel.txt'), 'utf8'), 'old collector')
     assert.equal(existsSync(join(collectorDir, 'skills', 'tokenboard')), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// Windows junctions carry absolute targets, so the archive fallback must
+// relink dependencies once the staged tree has been moved into place — the
+// same repair the git plans carry. The second install runs against the final
+// location, after the move.
+test('archive fallback relinks dependencies after the move on Windows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-archive-relink-'))
+  const collectorDir = join(root, 'TokenBoard')
+  const configDir = join(root, 'config')
+  const skillDir = join(root, 'skill')
+  const workDir = join(configDir, 'upgrade-work')
+
+  try {
+    mkdirSync(join(collectorDir, 'skills', 'tokenboard'), { recursive: true })
+    writeFileSync(join(collectorDir, 'sentinel.txt'), 'old collector')
+
+    const corepackCalls = []
+    runArchiveFallback({
+      archiveUrls: ['https://example.test/tokenboard.zip'],
+      collectorDir,
+      configDir,
+      skillDir,
+      workDir,
+      platform: 'win32',
+      spawn: (command, args, options = {}) => {
+        if (command === 'curl') {
+          writeFileSync(args[args.indexOf('-o') + 1], 'archive')
+          return { status: 0 }
+        }
+        if (command === 'powershell.exe') {
+          const script = String(args.at(-1))
+          if (script.includes('Invoke-WebRequest')) {
+            // win32 downloads through powershell too: satisfy the -OutFile.
+            const match = /-OutFile '([^']+)'/.exec(script)
+            writeFileSync(match[1], 'archive')
+            return { status: 0 }
+          }
+          // win32 extracts through Expand-Archive.
+          const match = /-DestinationPath '([^']+)'/.exec(script)
+          const extractedRoot = join(match[1], 'TokenBoard-main')
+          mkdirSync(join(extractedRoot, 'skills', 'tokenboard'), { recursive: true })
+          writeFileSync(join(extractedRoot, 'sentinel.txt'), 'new collector')
+          return { status: 0 }
+        }
+        if (command === 'corepack.cmd' || command === 'corepack') {
+          corepackCalls.push({ command, options })
+          return { status: 0 }
+        }
+        return { status: 0 }
+      },
+      copy: cpSync,
+      mkdir: mkdirSync,
+      readDir: readdirSync,
+      remove: rmSync,
+      rename: renameSync,
+      log: () => {}
+    })
+
+    assert.equal(readFileSync(join(collectorDir, 'sentinel.txt'), 'utf8'), 'new collector')
+    assert.equal(corepackCalls.length, 2, 'the fallback must install before and after the move')
+    assert.notEqual(corepackCalls[0].options.cwd, collectorDir, 'the first install runs in the staging tree')
+    assert.equal(corepackCalls[1].options.cwd, collectorDir, 'the repair install runs in the final location')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

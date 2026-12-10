@@ -829,7 +829,7 @@ async function installClientBinaryLocked({
       }
       throw error
     }
-    if (backup) pruneInstallBackups(target, backup, readDir)
+    if (backup) pruneInstallBackups(target, backup, readDir, platform)
     const staleCcusage = join(configDir, 'bin', ccusageName)
     const kept = backup ? ` (previous binary kept at ${backup})` : ''
     if (existsSync(staleCcusage)) {
@@ -956,8 +956,6 @@ export function recoverOrphanedBinary({
   // resolved $PATH entry, say), and "TokenBoard.exe.backup-…" is a backup of
   // this same target there.
   const prefix = `${basename(binaryPath)}.backup-`
-  const matchesPrefix = (name) =>
-    platform === 'win32' ? name.toLowerCase().startsWith(prefix.toLowerCase()) : name.startsWith(prefix)
 
   // The staged copy is the newer binary, but a kill during its write leaves a
   // truncated file. It is restored only if it still answers `version`; the
@@ -969,7 +967,7 @@ export function recoverOrphanedBinary({
   // beside it. The staged copy is taken only when it is at least as new as the
   // newest backup; otherwise the backup wins and the stale `.new` is dropped.
   const staged = `${binaryPath}.new`
-  const backups = listBackups(directory, matchesPrefix, readDir)
+  const backups = listBackups(directory, prefix, platform, readDir)
   const newestBackup = backups.at(-1)
   if (existsSync(staged) && runsVersion(staged, spawn)) {
     if (!newestBackup || !isStagedOlderThanBackup(staged, join(directory, newestBackup), spawn)) {
@@ -1011,7 +1009,7 @@ function nextBackupPath(target) {
 // pruneInstallBackups keeps the backup this install just made and removes the
 // older ones. Each is a full copy of the binary, and a machine that reinstalls
 // often would otherwise accumulate one per install.
-function pruneInstallBackups(target, keep, readDir) {
+function pruneInstallBackups(target, keep, readDir, platform = process.platform) {
   const directory = dirname(target)
   const prefix = `${basename(target)}.backup-`
   let names
@@ -1021,10 +1019,7 @@ function pruneInstallBackups(target, keep, readDir) {
     return
   }
   for (const name of names) {
-    if (name === basename(keep) || !name.startsWith(prefix)) continue
-    // Only names recovery understands (`…backup-<stamp>[-seq]`) are backups:
-    // a sibling the operator keeps beside the binary may share the prefix.
-    if (!backupStamp(name)) continue
+    if (name === basename(keep) || !isBackupOf(name, prefix, platform)) continue
     try {
       rmSync(join(directory, name), { force: true })
     } catch {
@@ -1051,7 +1046,21 @@ function backupStamp(name) {
   return match ? match[1] : ''
 }
 
-function listBackups(directory, matchesPrefix, readDir) {
+// isBackupOf reports whether name is a backup of the target that spells
+// prefix: exactly that prefix, followed by the stamp-shaped suffix. The head
+// comparison is the whole name minus the stamp — not the existence of some
+// `.backup-` segment — so a file such as `tokenboard.backup-old.backup-<stamp>`
+// (a sibling from a differently named binary) is not mistaken for a backup of
+// `tokenboard`, which recovery would otherwise offer to restore and pruning
+// would delete.
+function isBackupOf(name, prefix, platform) {
+  const stamp = backupStamp(name)
+  if (!stamp) return false
+  const head = name.slice(0, name.length - stamp.length)
+  return platform === 'win32' ? head.toLowerCase() === prefix.toLowerCase() : head === prefix
+}
+
+function listBackups(directory, prefix, platform, readDir) {
   let names
   try {
     names = readDir(directory)
@@ -1064,11 +1073,11 @@ function listBackups(directory, matchesPrefix, readDir) {
     throw error
   }
   // Only names recovery understands count: a sibling that merely shares the
-  // prefix has an empty stamp, sorts first, and would otherwise be picked as
-  // this binary's newest backup — the same rule pruneInstallBackups applies.
+  // prefix — or one whose stamp belongs to a different binary's backup naming
+  // — would otherwise be picked as this binary's newest backup; the same rule
+  // pruneInstallBackups applies.
   return names
-    .filter(matchesPrefix)
-    .filter((name) => backupStamp(name) !== '')
+    .filter((name) => isBackupOf(name, prefix, platform))
     .sort((left, right) => {
       const a = backupStamp(left)
       const b = backupStamp(right)

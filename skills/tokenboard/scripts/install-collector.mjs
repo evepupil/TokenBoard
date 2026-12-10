@@ -35,23 +35,19 @@ import {
 const defaultRepoUrl = 'https://github.com/evepupil/TokenBoard.git'
 
 function run(command, args, options = {}) {
-  try {
-    runStep(
-      { command, args, options },
-      {
-        spawn: spawnSync,
-        remove: rmSync,
-        rename: renameSync,
-        copy: cpSync,
-        platform: process.platform
-      }
-    )
-  } catch (error) {
-    // A failed clone or fetch echoes the repo URL, which may carry
-    // `user:token@host` userinfo.
-    console.error(redactUrlCredentials(errorMessage(error)))
-    process.exit(1)
-  }
+  // Errors propagate to the caller inside the lock scope on purpose: the
+  // self-update lock must be released before the process exits, which
+  // process.exit() here would skip (it does not unwind the stack).
+  runStep(
+    { command, args, options },
+    {
+      spawn: spawnSync,
+      remove: rmSync,
+      rename: renameSync,
+      copy: cpSync,
+      platform: process.platform
+    }
+  )
 }
 
 export function buildBinaryInstallConfig({ repo, baseUrl, explicitRepo = false, explicitBase = false, updatedAt }) {
@@ -119,12 +115,19 @@ export function buildInstallCollectorPlan({
                 args: ['pnpm', 'install', '--frozen-lockfile'],
                 options: { cwd: stagingDir }
               },
-              { command: 'replace', args: [stagingDir, dir, backupDir], options: {} },
+              {
+                command: 'replace',
+                args: [stagingDir, dir, backupDir],
+                // Keep the old tree on win32 until the repair install below has
+                // relinked the new one; other platforms drop it inside the swap.
+                options: platform === 'win32' ? { keepBackup: true } : {}
+              },
               // Windows reparse points carry absolute targets: on a machine without
               // developer mode pnpm links node_modules through junctions, and the
               // rename above leaves every one of them pointing at the staging path
               // that no longer exists. One more install in the final location
-              // re-links them; POSIX symlinks are relative and survive the rename,
+              // re-links them; if it fails, the untouched old tree is still at the
+              // backup path. POSIX symlinks are relative and survive the rename,
               // so this is win32-only.
               ...(platform === 'win32'
                 ? [
@@ -132,7 +135,8 @@ export function buildInstallCollectorPlan({
                       command: corepackCommand(platform),
                       args: ['pnpm', 'install', '--frozen-lockfile'],
                       options: { cwd: dir }
-                    }
+                    },
+                    { command: 'remove', args: [backupDir], options: { recursive: true, force: true } }
                   ]
                 : [])
             ]
@@ -291,11 +295,14 @@ function runCli() {
     mkdirSync(lockDir, { recursive: true, mode: 0o700 })
     assertStateDirNotSymlink(lockDir)
   } catch (error) {
-    if (error?.code === 'ENOTDIR') {
-      console.error(`TokenBoard state directory is not a directory: ${lockDir}`)
-      process.exit(1)
-    }
-    throw error
+    // The guard fails in shapes a CLI user can act on — a path that is not a
+    // directory (ENOTDIR), a symlinked state directory, an uncreatable
+    // directory. All of them print as the one-line CLI error instead of a
+    // stack trace, matching the upgrade entrypoint.
+    console.error(
+      error?.code === 'ENOTDIR' ? `TokenBoard state directory is not a directory: ${lockDir}` : errorMessage(error)
+    )
+    process.exit(1)
   }
   const lockPath = join(lockDir, selfUpdateLockFileName)
   const lock = acquireLock(lockPath, lockRuntime)
@@ -315,18 +322,27 @@ function runCli() {
     })) {
       run(step.command, step.args, step.options)
     }
+    // Written while the lock is still held: once it is released, the scheduled
+    // upgrade may read config.json, and a write landing after that read would
+    // leave it acting on settings that no longer describe the checkout.
+    mergeConfig({
+      collectorDir: dir,
+      repoUrl,
+      repoRef,
+      packageManager,
+      clientType: 'git',
+      updatedAt: new Date().toISOString()
+    })
+  } catch (error) {
+    // A failed clone or fetch echoes the repo URL, which may carry
+    // `user:token@host` userinfo.
+    console.error(redactUrlCredentials(errorMessage(error)))
+    process.exitCode = 1
   } finally {
     releaseLock(lockPath, lockRuntime, lock)
   }
+  if (process.exitCode) return
 
-  mergeConfig({
-    collectorDir: dir,
-    repoUrl,
-    repoRef,
-    packageManager,
-    clientType: 'git',
-    updatedAt: new Date().toISOString()
-  })
   console.log(`TokenBoard collector ready at ${dir}`)
 }
 

@@ -103,7 +103,8 @@ export function runStep(step, runtime) {
         rename: runtime.rename,
         copy: runtime.copy,
         remove: runtime.remove,
-        log: runtime.log
+        log: runtime.log,
+        keepBackup: step.options?.keepBackup === true
       })
     // A skill-directory swap marks its step `swapLock` so it runs under the same
     // lock the launcher's recovery takes: a launcher must never restore a backup
@@ -195,7 +196,11 @@ export function replaceDirectory({
   rename = renameSync,
   copy = cpSync,
   remove = rmSync,
-  log = () => {}
+  log = () => {},
+  // Windows callers keep the old tree until a post-swap install has relinked
+  // the new one (pnpm junctions carry absolute targets); the caller then
+  // removes the backup itself after that step succeeds.
+  keepBackup = false
 }) {
   let backupCreated = false
   let replacementInstalled = false
@@ -232,7 +237,7 @@ export function replaceDirectory({
     throw error
   }
 
-  if (backupCreated) {
+  if (backupCreated && !keepBackup) {
     try {
       remove(backupDir, { recursive: true, force: true })
     } catch (cleanupError) {
@@ -353,16 +358,15 @@ function ensureDefaultBranch(step, runtime) {
   fetchOriginDefaultBranch(runtime, defaultBranch, step.options)
   runGit(runtime, ['remote', 'set-head', 'origin', '--auto'], step.options)
 
-  const remoteBranch = runGitCapture(
-    runtime,
-    ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
-    step.options
-  ).trim()
-  if (!remoteBranch.startsWith('origin/')) {
-    throw new Error(`Unable to resolve origin default branch: ${remoteBranch || '(empty)'}`)
+  const fullRef = runGitCapture(runtime, ['symbolic-ref', 'refs/remotes/origin/HEAD'], step.options).trim()
+  // Full-ref check, not --short: --short abbreviates a local branch named
+  // origin/x to "origin/x", which must not be mistaken for a remote branch.
+  if (!fullRef.startsWith('refs/remotes/origin/') || fullRef === 'refs/remotes/origin/') {
+    throw new Error(`Unable to resolve origin default branch: ${fullRef || '(empty)'}`)
   }
 
-  const branchName = remoteBranch.slice('origin/'.length)
+  const branchName = fullRef.slice('refs/remotes/origin/'.length)
+  const remoteBranch = `origin/${branchName}`
   const currentBranch = runGitCapture(runtime, ['branch', '--show-current'], step.options).trim()
   if (currentBranch !== branchName) {
     checkoutDefaultBranch(runtime, branchName, remoteBranch, step.options)

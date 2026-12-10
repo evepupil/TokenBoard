@@ -284,21 +284,31 @@ export function buildUpgradePlan({
                 args: ['pnpm', 'install', '--frozen-lockfile'],
                 options: { cwd: replacementDir }
               },
-              { command: 'replace', args: [replacementDir, collectorDir, resolvedBackupDir], options: {} },
+              {
+                command: 'replace',
+                args: [replacementDir, collectorDir, resolvedBackupDir],
+                // The win32 swap keeps the old tree until the repair install
+                // below has relinked the new one; every other platform drops the
+                // backup inside the swap as before.
+                options: platform === 'win32' ? { keepBackup: true } : {}
+              },
               // Windows reparse points carry absolute targets: on a machine without
               // developer mode pnpm links node_modules through junctions, and the
               // rename above leaves every one of them pointing at the staging path
               // that no longer exists. One more install in the final location
               // re-links them (verified on a real Windows host: the junction
-              // dangles after the rename and `pnpm install` repairs it). POSIX
-              // symlinks are relative and survive the rename, so this is win32-only.
+              // dangles after the rename and `pnpm install` repairs it). If it
+              // fails, the untouched old tree is still at the backup path.
+              // POSIX symlinks are relative and survive the rename, so this is
+              // win32-only.
               ...(platform === 'win32'
                 ? [
                     {
                       command: corepackCommand(platform),
                       args: ['pnpm', 'install', '--frozen-lockfile'],
                       options: { cwd: collectorDir }
-                    }
+                    },
+                    { command: 'remove', args: [resolvedBackupDir], options: { recursive: true, force: true } }
                   ]
                 : []),
               { command: 'remove', args: [workDir], options: { recursive: true, force: true } }
@@ -760,7 +770,11 @@ function resolveAutomaticUpgradeBranch({ collectorDir, repoRef, spawn }) {
     return explicitRef.startsWith('refs/') ? '' : explicitRef
   }
 
-  const result = runGitProbe(spawn, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], {
+  // The full ref, not --short: --short abbreviates a local refs/heads/origin/x
+  // to "origin/x", which would pass a prefix check meant for remote-tracking
+  // refs and let the pull fast-forward a local branch the launcher never
+  // resolves. The Go side reads the same way.
+  const result = runGitProbe(spawn, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], {
     cwd: collectorDir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -768,7 +782,7 @@ function resolveAutomaticUpgradeBranch({ collectorDir, repoRef, spawn }) {
   })
   if (result.status !== 0) return ''
   const remoteHead = String(result.stdout ?? '').trim()
-  return remoteHead.startsWith('origin/') ? remoteHead.slice('origin/'.length) : ''
+  return remoteHead.startsWith('refs/remotes/origin/') ? remoteHead.slice('refs/remotes/origin/'.length) : ''
 }
 
 function readGitBranch({ collectorDir, spawn }) {
