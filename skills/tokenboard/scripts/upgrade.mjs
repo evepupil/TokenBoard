@@ -308,7 +308,11 @@ export function buildUpgradePlan({
                       args: ['pnpm', 'install', '--frozen-lockfile'],
                       options: { cwd: collectorDir }
                     },
-                    { command: 'remove', args: [resolvedBackupDir], options: { recursive: true, force: true, bestEffort: true } }
+                    {
+                      command: 'remove',
+                      args: [resolvedBackupDir],
+                      options: { recursive: true, force: true, bestEffort: true }
+                    }
                   ]
                 : []),
               { command: 'remove', args: [workDir], options: { recursive: true, force: true } }

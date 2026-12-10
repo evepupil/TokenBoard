@@ -137,7 +137,11 @@ export function buildInstallCollectorPlan({
                       args: ['pnpm', 'install', '--frozen-lockfile'],
                       options: { cwd: dir }
                     },
-                    { command: 'remove', args: [backupDir], options: { recursive: true, force: true, bestEffort: true } }
+                    {
+                      command: 'remove',
+                      args: [backupDir],
+                      options: { recursive: true, force: true, bestEffort: true }
+                    }
                   ]
                 : [])
             ]
