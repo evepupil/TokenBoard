@@ -186,17 +186,36 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	return resolved, true, nil
 }
 
-// isLinkEntry reports whether an entry must be refused like a symbolic link.
-// Besides real symlinks it covers Windows junctions and volume mount points:
-// those are reparse points that are neither directories nor regular files, so
-// Lstat/DirEntry report them as ModeIrregular. The TS walker sees the same
-// entries through libuv as links and refuses them the same way; letting Go
-// treat them as ordinary non-.jsonl entries would silently skip the subtree
-// instead of failing closed. On Unix the irregular branch is unreachable —
-// Lstat sets it only for mode bits the platform does not classify.
-func isLinkEntry(mode os.FileMode) bool {
-	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
+// isLinkLikeEntry reports whether the entry at path must be handled like a
+// symbolic link. A real symlink always is. A Windows reparse point that Lstat
+// reports as ModeIrregular — neither directory nor regular file — is one only
+// when following it lands on a directory (a junction or volume mount point) or
+// the target is gone (a dangling link). Cloud placeholders (OneDrive/Dropbox
+// Files On-Demand files) carry a reparse tag libuv reports as a regular file
+// and the TS walker reads them, so they must keep flowing through the file
+// path here too; reading one hydrates it exactly as the TS side does. On Unix
+// the irregular branch is unreachable: Lstat sets it only for mode bits the
+// platform does not classify.
+func isLinkLikeEntry(path string, mode os.FileMode) bool {
+	if mode&os.ModeSymlink != 0 {
+		return true
+	}
+	if mode&(os.ModeDir|os.ModeIrregular) != os.ModeIrregular {
+		return false
+	}
+	target, err := statFollowedEntry(path)
+	if err != nil {
+		// A reparse point whose target is gone is a dangling link; any other
+		// failure leaves the entry on the file path, where a later read
+		// surfaces the real error.
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	return target.IsDir()
 }
+
+// statFollowedEntry follows reparse points when classifying an entry. It is a
+// seam so the irregular branch (unreachable on Unix) stays testable there.
+var statFollowedEntry = os.Stat
 
 // resolveRootLinks resolves the root through symlinks and Windows junctions
 // alike. filepath.EvalSymlinks follows symlinks but, since junctions report as
@@ -268,7 +287,7 @@ func walkDirectory(
 			}
 			return fmt.Errorf("Unable to inspect session entry %s: %s", entryPath, errorText(err))
 		}
-		if isLinkEntry(info.Mode()) {
+		if isLinkLikeEntry(entryPath, info.Mode()) {
 			return fmt.Errorf("Unable to read session entry %s: symbolic links are not supported", entryPath)
 		}
 		if entry.isDir {

@@ -2,11 +2,13 @@ package sessionscan
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The scanner reads roots outside TokenBoard's control, so an over-large
@@ -280,5 +282,45 @@ func TestStripsCarriageReturnsFromCRLF(t *testing.T) {
 	}
 	if len(lines) != 2 || lines[0] != `{"a":1}` || lines[1] != `{"b":2}` {
 		t.Fatalf("lines = %q, want CR stripped", lines)
+	}
+}
+
+type classifiedInfo struct{ dir bool }
+
+func (info classifiedInfo) Name() string       { return "fixture" }
+func (info classifiedInfo) Size() int64        { return 0 }
+func (info classifiedInfo) Mode() os.FileMode  { return 0 }
+func (info classifiedInfo) ModTime() time.Time { return time.Time{} }
+func (info classifiedInfo) IsDir() bool        { return info.dir }
+func (info classifiedInfo) Sys() any           { return nil }
+
+func TestLinkLikeEntryClassification(t *testing.T) {
+	original := statFollowedEntry
+	t.Cleanup(func() { statFollowedEntry = original })
+	statFollowedEntry = func(path string) (os.FileInfo, error) {
+		switch path {
+		case "junction":
+			return classifiedInfo{dir: true}, nil
+		case "dangling":
+			return nil, fs.ErrNotExist
+		default:
+			return classifiedInfo{}, nil
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+		mode os.FileMode
+		want bool
+	}{
+		{"plain file", "plain", 0, false},
+		{"real symlink", "plain", os.ModeSymlink, true},
+		{"junction", "junction", os.ModeIrregular, true},
+		{"cloud placeholder", "cloud", os.ModeIrregular, false},
+		{"dangling reparse", "dangling", os.ModeIrregular, true},
+	} {
+		if got := isLinkLikeEntry(tc.path, tc.mode); got != tc.want {
+			t.Errorf("%s: isLinkLikeEntry(%q, %v) = %v, want %v", tc.name, tc.path, tc.mode, got, tc.want)
+		}
 	}
 }

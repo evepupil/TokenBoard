@@ -88,7 +88,7 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 
 	for _, entry := range entries {
 		entryPath := filepath.Join(currentDir, entry.Name())
-		if isLinkEntry(entry.Type()) {
+		if isLinkLikeEntry(entryPath, entry.Type()) {
 			// Never follow a link: a cycle under the root would recurse
 			// forever.
 			options.OnSkipped(entryPath, "symlink")
@@ -191,14 +191,30 @@ func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bo
 	return entries, true, nil
 }
 
-// isLinkEntry reports whether an entry must be skipped like a symbolic link.
-// Besides real symlinks it covers Windows junctions and volume mount points
-// (reparse points Lstat reports as ModeIrregular): skipping them silently
-// would leave the user with no diagnostic, while the TS scanner reports the
-// same trees as `symlink`. Mirrored by sessionwalk.isLinkEntry.
-func isLinkEntry(mode os.FileMode) bool {
-	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
+// isLinkLikeEntry reports whether the entry at path must be skipped like a
+// symbolic link. A real symlink always is. A Windows reparse point that Lstat
+// reports as ModeIrregular is one only when following it lands on a directory
+// (a junction or volume mount point) or the target is gone (a dangling link);
+// cloud placeholders (OneDrive/Dropbox Files On-Demand files) carry a reparse
+// tag the TS scanner reads as a regular file and must flow through unchanged.
+// Mirrored by sessionwalk.isLinkLikeEntry.
+func isLinkLikeEntry(path string, mode os.FileMode) bool {
+	if mode&os.ModeSymlink != 0 {
+		return true
+	}
+	if mode&(os.ModeDir|os.ModeIrregular) != os.ModeIrregular {
+		return false
+	}
+	target, err := statFollowedEntry(path)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	return target.IsDir()
 }
+
+// statFollowedEntry follows reparse points when classifying an entry. It is a
+// seam so the irregular branch (unreachable on Unix) stays testable there.
+var statFollowedEntry = os.Stat
 
 func scanDirectoryError(currentDir string, err error) error {
 	message := err.Error()
