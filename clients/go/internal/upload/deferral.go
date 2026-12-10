@@ -77,7 +77,18 @@ func RecordDeferral(stateDir string, source string, retryAfter time.Duration, re
 	// ISO strings, and truncating the fraction here would end a Go-written floor up to
 	// a second before the instant the server named.
 	entry := DeferralEntry{ResumeNotBefore: resume.Format(time.RFC3339Nano), Reason: reason}
-	file.Sources[source] = entry
+	// Rewrite only the entries LoadDeferral would accept: an unparseable instant can
+	// never become active again, so carrying it forward would leave a dead line in a
+	// file that is a shared three-way protocol. The TS side validates entries the
+	// same way before it rewrites.
+	pruned := make(map[string]DeferralEntry, len(file.Sources)+1)
+	for name, existing := range file.Sources {
+		if _, err := time.Parse(time.RFC3339, existing.ResumeNotBefore); err == nil {
+			pruned[name] = existing
+		}
+	}
+	pruned[source] = entry
+	file.Sources = pruned
 	file.Version = 1
 	return entry, writeDeferralFile(stateDir, file)
 }
