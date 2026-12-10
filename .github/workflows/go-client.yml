@@ -611,6 +611,10 @@ jobs:
               exit 1
             }
           done
+          if grep -q 'test-helpers' "$RUNNER_TEMP/skills-members.txt"; then
+            echo "skills-archive.tar.gz ships test-only helpers"
+            exit 1
+          fi
           expected_skills_sum=$(grep '  tokenboard_skills.tar.gz$' checksums.txt | awk '{print $1}')
           actual_skills_sum=$(sha256sum ../skills-archive.tar.gz | awk '{print $1}')
           test -n "$expected_skills_sum" && test "$expected_skills_sum" = "$actual_skills_sum" || {
