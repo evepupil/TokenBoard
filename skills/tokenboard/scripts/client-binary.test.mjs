@@ -1662,3 +1662,21 @@ test('installClientBinary refuses a symlinked state directory before taking the 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('orphan recovery refuses a prefix-sharing sibling that is not a backup', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'tokenboard-recover-stamp-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  const renamed = []
+  const result = recoverOrphanedBinary({
+    binaryPath,
+    readDir: () => ['tokenboard.backup-notabackup'],
+    rename: (from, to) => {
+      renamed.push([from, to])
+    },
+    remove: () => {},
+    spawn: () => ({ status: 0, stdout: '', stderr: '' })
+  })
+  assert.deepEqual(renamed, [])
+  assert.equal(result, null)
+})
