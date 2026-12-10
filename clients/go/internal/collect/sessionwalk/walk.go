@@ -193,11 +193,16 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 // TS walker sees symlinks, junctions, volume mount points and cloud
 // placeholders (OneDrive/Dropbox Files On-Demand) all as links and refuses
 // every one of them; this walker keeps the same rule so a shadow comparison
-// cannot diverge on such a tree. On Unix the irregular branch is effectively
-// unreachable: Lstat sets it only for mode bits the platform does not
-// classify.
+// cannot diverge on such a tree. Go maps a reparse entry to a mode this
+// predicate catches in every case: symlinks carry ModeSymlink; junctions and
+// cloud file placeholders carry ModeIrregular; a cloud directory placeholder
+// carries ModeDir|ModeIrregular (the directory attribute survives because a
+// cloud tag is not a name surrogate, and the unknown tag still adds
+// ModeIrregular), so the test must not require the directory bit to be
+// absent. On Unix the irregular branch is effectively unreachable: Lstat
+// sets it only for mode bits the platform does not classify.
 func isLinkLikeEntry(mode os.FileMode) bool {
-	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
+	return mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0
 }
 
 // resolveRootLinks resolves the root through symlinks and Windows junctions

@@ -199,10 +199,15 @@ func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bo
 // fs__opendir (the reparse check short-circuits the directory check), so the
 // TS scanner skips symlinks, junctions, volume mount points and cloud
 // placeholders (OneDrive/Dropbox Files On-Demand) all alike — and so does
-// this scanner, so a shadow comparison cannot diverge on such a tree.
-// Mirrored by sessionwalk.isLinkLikeEntry.
+// this scanner, so a shadow comparison cannot diverge on such a tree. Go
+// maps every reparse entry to a mode this predicate catches: symlinks carry
+// ModeSymlink; junctions and cloud files carry ModeIrregular; cloud
+// directories carry ModeDir|ModeIrregular (a cloud tag is not a name
+// surrogate, so the directory attribute survives, and the unknown tag adds
+// ModeIrregular), which is why the test must not require the directory bit
+// to be absent. Mirrored by sessionwalk.isLinkLikeEntry.
 func isLinkLikeEntry(mode os.FileMode) bool {
-	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
+	return mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0
 }
 
 func scanDirectoryError(currentDir string, err error) error {

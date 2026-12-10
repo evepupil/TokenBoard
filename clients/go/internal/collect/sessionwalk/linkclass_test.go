@@ -18,8 +18,11 @@ func TestLinkLikeEntryClassification(t *testing.T) {
 		{"plain file", 0, false},
 		{"directory", os.ModeDir, false},
 		{"real symlink", os.ModeSymlink, true},
-		{"junction or cloud placeholder", os.ModeIrregular, true},
-		{"irregular with dir bit", os.ModeDir | os.ModeIrregular, false},
+		{"junction or cloud file placeholder", os.ModeIrregular, true},
+		// A cloud directory placeholder keeps the directory attribute (a
+		// cloud tag is not a name surrogate), so Go reports ModeDir too;
+		// libuv still reports it as UV__DT_LINK.
+		{"cloud directory placeholder", os.ModeDir | os.ModeIrregular, true},
 	} {
 		if got := isLinkLikeEntry(tc.mode); got != tc.want {
 			t.Errorf("%s: isLinkLikeEntry(%v) = %v, want %v", tc.name, tc.mode, got, tc.want)
