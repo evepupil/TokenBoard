@@ -88,7 +88,7 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 
 	for _, entry := range entries {
 		entryPath := filepath.Join(currentDir, entry.Name())
-		if isLinkLikeEntry(entryPath, entry.Type()) {
+		if isLinkLikeEntry(entry.Type()) {
 			// Never follow a link: a cycle under the root would recurse
 			// forever.
 			options.OnSkipped(entryPath, "symlink")
@@ -116,13 +116,10 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 		}
 		// Info().Mode() rather than entry.Type(): on filesystems that
 		// return DT_UNKNOWN, the dirent type bits are zero and a regular
-		// file would be indistinguishable from an unknown one. An irregular
-		// non-directory entry that reached this point is a reparse-point
-		// file — a cloud placeholder (OneDrive/Dropbox Files On-Demand) —
-		// which libuv reports as a regular file and the TS scanner reads;
-		// FIFOs, sockets and devices keep their own type bits and stay
-		// skipped.
-		if !isScannableFileType(info.Mode()) {
+		// file would be indistinguishable from an unknown one. Reparse
+		// points were already refused as links above, so anything that is
+		// not a regular file here (a FIFO, socket or device) is skipped.
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		maxBytes := options.MaxFileBytes
@@ -196,40 +193,17 @@ func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bo
 	return entries, true, nil
 }
 
-// isLinkLikeEntry reports whether the entry at path must be skipped like a
-// symbolic link. A real symlink always is. A Windows reparse point that Lstat
-// reports as ModeIrregular is one only when following it lands on a directory
-// (a junction or volume mount point) or the target is gone (a dangling link);
-// cloud placeholders (OneDrive/Dropbox Files On-Demand files) carry a reparse
-// tag the TS scanner reads as a regular file and must flow through unchanged.
+// isLinkLikeEntry reports whether the entry must be skipped like a symbolic
+// link. Every Windows reparse point is one: libuv classifies any entry with
+// FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
+// fs__opendir (the reparse check short-circuits the directory check), so the
+// TS scanner skips symlinks, junctions, volume mount points and cloud
+// placeholders (OneDrive/Dropbox Files On-Demand) all alike — and so does
+// this scanner, so a shadow comparison cannot diverge on such a tree.
 // Mirrored by sessionwalk.isLinkLikeEntry.
-func isLinkLikeEntry(path string, mode os.FileMode) bool {
-	if mode&os.ModeSymlink != 0 {
-		return true
-	}
-	if mode&(os.ModeDir|os.ModeIrregular) != os.ModeIrregular {
-		return false
-	}
-	target, err := statFollowedEntry(path)
-	if err != nil {
-		// Unknown target (dangling, or the stat itself failed): fail closed
-		// like the dirent-only TS view, which refuses the link without
-		// following it.
-		return true
-	}
-	return target.IsDir()
+func isLinkLikeEntry(mode os.FileMode) bool {
+	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
 }
-
-// isScannableFileType reports whether an entry that is neither a link nor a
-// directory carries file content: regular files, and reparse-point files
-// (cloud placeholders) that libuv reports as regular files.
-func isScannableFileType(mode os.FileMode) bool {
-	return mode.IsRegular() || mode&os.ModeIrregular != 0
-}
-
-// statFollowedEntry follows reparse points when classifying an entry. It is a
-// seam so the irregular branch (unreachable on Unix) stays testable there.
-var statFollowedEntry = os.Stat
 
 func scanDirectoryError(currentDir string, err error) error {
 	message := err.Error()

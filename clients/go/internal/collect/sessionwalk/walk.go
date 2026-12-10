@@ -186,37 +186,19 @@ func resolveRoot(rootPath string, options Options) (string, bool, error) {
 	return resolved, true, nil
 }
 
-// isLinkLikeEntry reports whether the entry at path must be handled like a
-// symbolic link. A real symlink always is. A Windows reparse point that Lstat
-// reports as ModeIrregular — neither directory nor regular file — is one only
-// when following it lands on a directory (a junction or volume mount point) or
-// the target is gone (a dangling link). Cloud placeholders (OneDrive/Dropbox
-// Files On-Demand files) carry a reparse tag libuv reports as a regular file
-// and the TS walker reads them, so they must keep flowing through the file
-// path here too; reading one hydrates it exactly as the TS side does. On Unix
-// the irregular branch is unreachable: Lstat sets it only for mode bits the
-// platform does not classify.
-func isLinkLikeEntry(path string, mode os.FileMode) bool {
-	if mode&os.ModeSymlink != 0 {
-		return true
-	}
-	if mode&(os.ModeDir|os.ModeIrregular) != os.ModeIrregular {
-		return false
-	}
-	target, err := statFollowedEntry(path)
-	if err != nil {
-		// Unknown target (dangling, or the stat itself failed): fail closed
-		// like the dirent-only TS view, which refuses the link without
-		// following it. Leaving it on the file path would silently skip a
-		// non-.jsonl junction whose target cannot be inspected.
-		return true
-	}
-	return target.IsDir()
+// isLinkLikeEntry reports whether the entry must be handled like a symbolic
+// link. Every Windows reparse point is refused: libuv classifies any entry
+// with FILE_ATTRIBUTE_REPARSE_POINT as UV__DT_LINK in both fs__scandir and
+// fs__opendir (the reparse check short-circuits the directory check), so the
+// TS walker sees symlinks, junctions, volume mount points and cloud
+// placeholders (OneDrive/Dropbox Files On-Demand) all as links and refuses
+// every one of them; this walker keeps the same rule so a shadow comparison
+// cannot diverge on such a tree. On Unix the irregular branch is effectively
+// unreachable: Lstat sets it only for mode bits the platform does not
+// classify.
+func isLinkLikeEntry(mode os.FileMode) bool {
+	return mode&os.ModeSymlink != 0 || mode&(os.ModeDir|os.ModeIrregular) == os.ModeIrregular
 }
-
-// statFollowedEntry follows reparse points when classifying an entry. It is a
-// seam so the irregular branch (unreachable on Unix) stays testable there.
-var statFollowedEntry = os.Stat
 
 // resolveRootLinks resolves the root through symlinks and Windows junctions
 // alike. filepath.EvalSymlinks follows symlinks but, since junctions report as
@@ -288,7 +270,7 @@ func walkDirectory(
 			}
 			return fmt.Errorf("Unable to inspect session entry %s: %s", entryPath, errorText(err))
 		}
-		if isLinkLikeEntry(entryPath, info.Mode()) {
+		if isLinkLikeEntry(info.Mode()) {
 			return fmt.Errorf("Unable to read session entry %s: symbolic links are not supported", entryPath)
 		}
 		if entry.isDir {

@@ -2,13 +2,11 @@ package sessionscan
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 // The scanner reads roots outside TokenBoard's control, so an over-large
@@ -285,64 +283,26 @@ func TestStripsCarriageReturnsFromCRLF(t *testing.T) {
 	}
 }
 
-type classifiedInfo struct{ dir bool }
-
-func (info classifiedInfo) Name() string       { return "fixture" }
-func (info classifiedInfo) Size() int64        { return 0 }
-func (info classifiedInfo) Mode() os.FileMode  { return 0 }
-func (info classifiedInfo) ModTime() time.Time { return time.Time{} }
-func (info classifiedInfo) IsDir() bool        { return info.dir }
-func (info classifiedInfo) Sys() any           { return nil }
-
+// The classification is pure: every Windows reparse point is refused as a
+// link, matching the TS scanner's view through libuv (fs__scandir and
+// fs__opendir report any FILE_ATTRIBUTE_REPARSE_POINT entry as UV__DT_LINK,
+// including junctions and cloud placeholders). See isLinkLikeEntry.
 func TestLinkLikeEntryClassification(t *testing.T) {
-	original := statFollowedEntry
-	t.Cleanup(func() { statFollowedEntry = original })
-	statFollowedEntry = func(path string) (os.FileInfo, error) {
-		switch path {
-		case "junction":
-			return classifiedInfo{dir: true}, nil
-		case "dangling":
-			return nil, fs.ErrNotExist
-		case "denied":
-			return nil, fs.ErrPermission
-		default:
-			return classifiedInfo{}, nil
-		}
-	}
-	for _, tc := range []struct {
-		name string
-		path string
-		mode os.FileMode
-		want bool
-	}{
-		{"plain file", "plain", 0, false},
-		{"real symlink", "plain", os.ModeSymlink, true},
-		{"junction", "junction", os.ModeIrregular, true},
-		{"cloud placeholder", "cloud", os.ModeIrregular, false},
-		{"dangling reparse", "dangling", os.ModeIrregular, true},
-		{"unreadable reparse", "denied", os.ModeIrregular, true},
-	} {
-		if got := isLinkLikeEntry(tc.path, tc.mode); got != tc.want {
-			t.Errorf("%s: isLinkLikeEntry(%q, %v) = %v, want %v", tc.name, tc.path, tc.mode, got, tc.want)
-		}
-	}
-}
-
-func TestScannableFileType(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode os.FileMode
 		want bool
 	}{
-		{"regular", 0, true},
-		{"cloud placeholder", os.ModeIrregular, true},
+		{"plain file", 0, false},
 		{"directory", os.ModeDir, false},
+		{"real symlink", os.ModeSymlink, true},
+		{"junction or cloud placeholder", os.ModeIrregular, true},
 		{"named pipe", os.ModeNamedPipe, false},
 		{"socket", os.ModeSocket, false},
 		{"device", os.ModeDevice, false},
 	} {
-		if got := isScannableFileType(tc.mode); got != tc.want {
-			t.Errorf("%s: isScannableFileType(%v) = %v, want %v", tc.name, tc.mode, got, tc.want)
+		if got := isLinkLikeEntry(tc.mode); got != tc.want {
+			t.Errorf("%s: isLinkLikeEntry(%v) = %v, want %v", tc.name, tc.mode, got, tc.want)
 		}
 	}
 }
