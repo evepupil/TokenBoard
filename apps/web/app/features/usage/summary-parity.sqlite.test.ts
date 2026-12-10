@@ -56,9 +56,10 @@ describe('summary cache parity', () => {
 
   // The connected-device count derives from live upload tokens: a revoked
   // device keeps its row but has no channel, and a device that never had a
-  // token was never connected. Flipping the EXISTS to NOT EXISTS (or dropping
-  // it) changes these numbers, which the SQL-literal assertion elsewhere
-  // cannot catch.
+  // token was never connected. Inverting the EXISTS or dropping it changes
+  // deviceCount (which the SQL-literal assertion elsewhere cannot catch), and
+  // the timestamp assertion pins the inversion specifically: with NOT EXISTS
+  // the MAX would follow the revoked device instead of the live one.
   test('deviceCount follows the live upload token, not the device row', async () => {
     const { db, path } = createDb(tempDirs)
     runSql(
