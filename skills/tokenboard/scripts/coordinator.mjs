@@ -236,7 +236,12 @@ function runCoordinator(trigger, runtime, result) {
       }
     }
     const remainingMs = cooldownRemainingMs(runtime)
-    if (remainingMs > 0) {
+    // A transient retry is outside the cooldown's purpose: the cooldown exists to
+    // avoid re-scanning usage another run just collected, but these sources were
+    // *not* collected — the previous attempt lost the collector lock. Honouring the
+    // cooldown here would stretch the documented one-minute retry into a wait of up
+    // to the full cooldown window, so the retry chain skips this gate.
+    if (remainingMs > 0 && !(numberOrDefault(runtime.transientAttempts, 0) > 0)) {
       return skipForCooldown({ trigger, runtime, result, pendingSources, syncSources, remainingMs, lock, coveredSet })
     }
     // Checked after the cooldown because it is the same decision: a skipped
