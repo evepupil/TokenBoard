@@ -45,7 +45,8 @@ function run(command, args, options = {}) {
       remove: rmSync,
       rename: renameSync,
       copy: cpSync,
-      platform: process.platform
+      platform: process.platform,
+      log: (line) => console.log(line)
     }
   )
 }
@@ -136,7 +137,7 @@ export function buildInstallCollectorPlan({
                       args: ['pnpm', 'install', '--frozen-lockfile'],
                       options: { cwd: dir }
                     },
-                    { command: 'remove', args: [backupDir], options: { recursive: true, force: true } }
+                    { command: 'remove', args: [backupDir], options: { recursive: true, force: true, bestEffort: true } }
                   ]
                 : [])
             ]

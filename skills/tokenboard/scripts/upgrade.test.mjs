@@ -261,6 +261,34 @@ test('redaction covers a webhook secret carried as a URL path segment', () => {
 
 // The archive fallback error carries the repo URL and reaches `console.error` on both the manual
 // and scheduled paths, which never go through `log()`. It must redact the userinfo itself.
+// Cleanup after a completed swap must not fail the operation: with bestEffort
+// a held file logs and continues, without it the error still fails the step.
+test('a best-effort remove step logs instead of failing', () => {
+  const logged = []
+  runStep(
+    { command: 'remove', args: ['/old/tree'], options: { recursive: true, force: true, bestEffort: true } },
+    {
+      remove: () => {
+        throw new Error('EPERM: resource busy')
+      },
+      log: (line) => logged.push(line)
+    }
+  )
+  assert.equal(logged.length, 1)
+  assert.match(logged[0], /cleanup of \/old\/tree failed: EPERM/)
+  assert.throws(() =>
+    runStep(
+      { command: 'remove', args: ['/old/tree'], options: { recursive: true, force: true } },
+      {
+        remove: () => {
+          throw new Error('EPERM: resource busy')
+        },
+        log: () => {}
+      }
+    )
+  )
+})
+
 test('the archive fallback error redacts a credentialed repo URL', () => {
   assert.throws(
     () => resolveArchiveUrls({ repoUrl: 'https://ci-user:ci-token@gitlab.com/org/repo.git' }),
@@ -1546,7 +1574,9 @@ test('re-links dependencies after the staged replacement on Windows', () => {
   assert.deepEqual(steps[replaceIndex + 2], {
     command: 'remove',
     args: [`${collectorDir}.tokenboard-upgrade-backup-${process.pid}`],
-    options: { recursive: true, force: true }
+    // Best-effort: a moment of AV/indexer custody over the old tree must not
+    // turn a completed upgrade into a failure (or a whole fallback retry).
+    options: { recursive: true, force: true, bestEffort: true }
   })
   assert.deepEqual(steps[replaceIndex + 3], {
     command: 'remove',

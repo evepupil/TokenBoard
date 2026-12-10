@@ -68,6 +68,17 @@ function forwardCapturedOutput(stream, text) {
 
 export function runStep(step, runtime) {
   if (step.command === 'remove') {
+    const { bestEffort, ...removeOptions } = step.options ?? {}
+    if (bestEffort) {
+      // Leftover-state cleanup must never fail the operation that completed:
+      // Windows antivirus or the indexer can hold a file for a moment.
+      try {
+        runtime.remove(step.args[0], removeOptions)
+      } catch (error) {
+        runtime.log?.(`cleanup of ${step.args[0]} failed: ${errorMessage(error)}`)
+      }
+      return
+    }
     runtime.remove(step.args[0], step.options)
     return
   }

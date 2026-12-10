@@ -528,7 +528,7 @@ test('re-links dependencies after the staged swap on Windows', () => {
   assert.deepEqual(steps[replaceIndex + 2], {
     command: 'remove',
     args: [backupDir],
-    options: { recursive: true, force: true }
+    options: { recursive: true, force: true, bestEffort: true }
   })
   assert.equal(steps.length, replaceIndex + 3, 'the backup cleanup is the last step')
   const linuxSteps = buildInstallCollectorPlan({

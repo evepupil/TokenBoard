@@ -308,7 +308,7 @@ export function buildUpgradePlan({
                       args: ['pnpm', 'install', '--frozen-lockfile'],
                       options: { cwd: collectorDir }
                     },
-                    { command: 'remove', args: [resolvedBackupDir], options: { recursive: true, force: true } }
+                    { command: 'remove', args: [resolvedBackupDir], options: { recursive: true, force: true, bestEffort: true } }
                   ]
                 : []),
               { command: 'remove', args: [workDir], options: { recursive: true, force: true } }
@@ -603,6 +603,16 @@ async function runUpgradeUnlocked({
       withSwapLock: (fn) => withSwapLocks(fn),
       log
     })
+    // The failed git plan may have left its kept backup behind (the win32
+    // repair install runs before the backup is deleted); the fallback has
+    // committed, so the old tree is dead weight. Cleanup never fails the run.
+    if (backupDir) {
+      try {
+        remove(backupDir, { recursive: true, force: true })
+      } catch (error) {
+        log(`old checkout cleanup after archive fallback failed: ${errorMessage(error)}`)
+      }
+    }
   }
 
   const refreshScriptPath = joinForPlatform(
