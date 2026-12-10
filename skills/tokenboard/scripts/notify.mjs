@@ -548,7 +548,11 @@ export function readNotifyScheduleWindow(
   configValue,
   windowMs = defaultScheduleWindowMs
 ) {
-  const raw = explicitTimes ?? env.TOKENBOARD_SCHEDULE_TIMES ?? configValue
+  // An exported-but-empty variable means "unset" here too: treating it as a
+  // value would let a stray `TOKENBOARD_SCHEDULE_TIMES=` silently disable the
+  // window and let hook runs re-scan right around the scheduled sync.
+  const envTimes = env.TOKENBOARD_SCHEDULE_TIMES
+  const raw = explicitTimes ?? (envTimes !== undefined && envTimes !== '' ? envTimes : configValue)
   if (raw === undefined || raw === null || raw === '') return undefined
   const times = Array.isArray(raw) ? raw : parseScheduleTimes(raw)
   if (times.length === 0) return undefined

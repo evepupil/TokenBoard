@@ -248,3 +248,21 @@ test('the scheme error does not echo the parsed scheme', () => {
     (error) => error.message === '--release-base-url must use http or https'
   )
 })
+
+test('refuses a remote plain-http feed at preflight, before pairing', () => {
+  assert.throws(
+    () =>
+      assertReleaseInputs({
+        flags: { 'release-base-url': 'http://mirror.example.com/releases' },
+        clientType: 'binary',
+        env: {}
+      }),
+    /plain http is allowed only for a loopback host/
+  )
+  // Loopback mirrors stay legal, exactly as the install-time assert allows.
+  assertReleaseInputs({
+    flags: { 'release-base-url': 'http://127.0.0.1:8787/releases' },
+    clientType: 'binary',
+    env: {}
+  })
+})

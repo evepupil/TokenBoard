@@ -76,6 +76,11 @@ export function assertReleaseInputs({ flags = {}, clientType, env = process.env 
   resolveReleaseTag({ flags, env })
 }
 
+// Mirrors client-binary.mjs's set: that module applies the same loopback rule
+// again at install time, and the dependency runs one way (release-feed imports
+// client-binary), so the two lists are kept side by side rather than shared.
+const loopbackReleaseHostnames = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+
 function releaseBaseUrl(value) {
   let parsed
   try {
@@ -90,6 +95,13 @@ function releaseBaseUrl(value) {
     // No protocol in the message either: a value like `glpat-...:@host` parses that
     // token as its scheme, and this error reaches unredacted sinks.
     throw new Error('--release-base-url must use http or https')
+  }
+  // Refuse a remote plain-http feed here, before the pairing code is consumed:
+  // setup's preflight reaches this function, while the install-time assert in
+  // client-binary would only run after the code is spent. Loopback stays legal
+  // (local mirrors and tests).
+  if (parsed.protocol === 'http:' && !loopbackReleaseHostnames.has(parsed.hostname.toLowerCase())) {
+    throw new Error('--release-base-url must use https; plain http is allowed only for a loopback host')
   }
   return value
 }
