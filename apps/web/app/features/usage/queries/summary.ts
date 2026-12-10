@@ -53,13 +53,20 @@ export async function getUsageSummary(db: D1Database, input: UsageSummaryInput):
         ),
         -- Scoped to the signed-in user rather than the whole table: the dashboard renders one
         -- user's row, so materialising every user's device list on each render is work that
-        -- scales with the platform rather than with the request.
+        -- scales with the platform rather than with the request. A revoked device keeps its
+        -- row (revoke only clears its tokens/installation), so the count follows the live
+        -- channel: the label says "connected devices", and a device with no active upload
+        -- token is not connected.
         device_stats AS (
           SELECT
             MAX(last_synced_at) as lastSyncedAt,
             COUNT(*) as deviceCount
           FROM devices
           WHERE user_id = (SELECT user_id FROM params)
+            AND EXISTS (
+              SELECT 1 FROM upload_tokens
+              WHERE upload_tokens.device_id = devices.id AND upload_tokens.revoked_at IS NULL
+            )
         )
         SELECT
           COALESCE(SUM(CASE WHEN month_usage.usage_date = params.today THEN month_usage.total_tokens ELSE 0 END), 0) as todayTokens,

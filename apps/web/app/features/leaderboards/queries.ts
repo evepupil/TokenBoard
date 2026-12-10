@@ -68,8 +68,6 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
   // in floating point, the same precision the D1 driver hands back as a JS number anyway, so no
   // displayed total loses information it would otherwise have kept. Costs stay on `SUM()`: the
   // column is REAL, which never takes the integer path.
-  const viewerUserId = input.viewerUserId ?? null
-
   const rows = await db
     .prepare(
       `
