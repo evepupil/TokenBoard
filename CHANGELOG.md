@@ -1,7 +1,7 @@
 # Changelog
 
 本仓库的 release（`v*` tag）发布 Go 客户端（6 平台 tarball）与 checksums；
-`tokenboard_skills.tar.gz` 自 v0.5.0 起随 release 发布；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
+`tokenboard_skills.tar.gz` 自首个带该资产的 release 起随 release 发布（计划 v0.5.0）；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
 分发、binary 安装经 `tokenboard self-update` 从 release 资产更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
 （`MisonL/TokenBoard`），v0.3.0 起发布在上游 `evepupil/TokenBoard`。
 
