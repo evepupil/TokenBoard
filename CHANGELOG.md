@@ -1,7 +1,7 @@
 # Changelog
 
-本仓库的 release（`v*` tag）发布 Go 客户端（6 平台 tarball）、`tokenboard_skills.tar.gz`
-与 checksums；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
+本仓库的 release（`v*` tag）发布 Go 客户端（6 平台 tarball）与 checksums；
+`tokenboard_skills.tar.gz` 自 v0.5.0 起随 release 发布；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
 分发、binary 安装经 `tokenboard self-update` 从 release 资产更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
 （`MisonL/TokenBoard`），v0.3.0 起发布在上游 `evepupil/TokenBoard`。
 
@@ -15,7 +15,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 ### Added
 
 - Go 客户端成为缺省客户端：新装直接安装 release 二进制（不再要求 git checkout 与 `pnpm install`）；存量 git 安装在下次 checkout 升级成功后自动迁移到 Go 客户端，旧 checkout 保留作回滚（`--client git` 可切回）。自定义 release 源与 `perSource` 混合安装不自动迁移。
-- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。该资产自下一个 release 起才会出现在下载页（v0.4.0 早于该通道，发布后需确认 latest release 含该资产）；release 闸门同时增加 tag 必须位于 origin/master 的祖先检查，避免从未合并的分支提交发布客户端。
+- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。该资产自下一个 release 起才会出现在下载页（v0.4.0 早于该通道，发布后需确认 latest release 含该资产）；在首个带资产 release 发布前，自动迁移到 binary 且停留在 v0.4.0 的机器 skill 树不自动更新（0.4.0 无该通道），需手动 pull checkout 或等待新 release；release 闸门同时增加 tag 必须位于 origin/master 的祖先检查，避免从未合并的分支提交发布客户端。
 - CI：`go-client.yml`/`web.yml` 的门禁路径补上它们实际读取的输入（`.npmrc`、
   `tsconfig.base.json`、`pnpm-workspace.yaml`、prettier 配置、README、`apps/web/package.json`、
   `packages/collector/tsconfig.json`、`CHANGELOG.md`、`skills/tokenboard/SKILL.md`、
@@ -32,6 +32,10 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
   并提示改用 `brew upgrade` / `scoop update`，避免双头更新（发布通道本身仍延后）。
 
 ### Fixed
+
+- 第九轮全维度评审修复（Go）：junction 位于会话根**中间组件**时（例如把 `~/.codex` 整体用 `mklink /J` 挪盘），`filepath.EvalSymlinks` 因 Windows 上 ENOTDIR=ERROR_PATH_NOT_FOUND 被 `fs.ErrNotExist` 吞成「工具未安装」而静默丢源；根解析改为逐组件展开 reparse 点并补 win32 中间 junction 测试。`symbolic-ref` 改读完整 ref，避免本地 `origin/topic` 分支冒充远端默认分支；`ClearDeferral` 写回时与 `RecordDeferral` 一样剪掉无法解析的条目；reparse 注释与 spec 限定 libuv 1.49.2+（Node 22.23.4+）。
+- 第九轮全维度评审修复（skill/脚本）：ZIP archive fallback 补上 win32 换名后的 relink（此前与主计划同构却漏掉，Windows + ZIP 镜像机器升级后依赖全断链）；win32 repair 期间保留旧目录，repair 成功后才删（此前 repair 失败无回滚）；`install-collector` 的配置写回移入 self-update 锁内、失败改为先释放锁再退出、state 目录守卫统一单行错误；备份匹配要求 stamp 前的头部与目标前缀完全一致（此前 `tokenboard.backup-old.backup-<stamp>` 会被恢复/误删）。
+- 第九轮全维度评审修复（Web 与文档）：设置页「设备/已连接」与「72h 未同步」只计仍有活动上传 token 的设备（与 dashboard 同口径），并补 sqlite 行为测试（EXISTS 翻转会红）与设置页单测；SKILL.md/CHANGELOG 订正 v0.4.0 的 skill 刷新描述：0.4.0 完全不刷新 skill 树（此前称「只 fast-forward checkout」与代码相反）。
 
 - 第八轮全维度评审修复（客户端/skill）：非 git collector 的替换改为在 staging 树内先 `pnpm install` 再换入（此前先换入、失败后 live 树无依赖且备份已删）；Windows 上换名会让 pnpm 创建的绝对目标 junction 悬空（真机验证：换名后 `require.resolve` 报 `MODULE_NOT_FOUND`，补跑一次 `pnpm install` 即修复），故 win32 在换入后追加一次同参数 install 重新链接；`install-collector` 的 git 安装链补 `self-update.lock`（与其它安装入口同锁，含 state 目录双重 symlink 检查）；hook 因采集锁忙（75）触发的 transient 重试不再被 cooldown 窗口拦下（恢复 SKILL.md 承诺的分钟级重试）；Antigravity statusline 错误日志只记 errno code 或脱敏消息（不再写入含本地路径的原文）；setup 的 feed 预检在消耗配对码前拒绝非 loopback 的 http 地址；`notify` 的空串 `TOKENBOARD_SCHEDULE_TIMES` 视为未设置（与同文件其它 env 规则一致）；`recoverOrphanedBinary` 只恢复带时间戳的真备份（共享前缀的兄弟文件不再可能被当成客户端恢复）；`build-skills-archive.sh` 排除测试辅助文件。
 - 第八轮全维度评审修复（Go 客户端）：会话树内的 Windows reparse point（junction、volume mount point、OneDrive/Dropbox 云占位）一律按链接拒绝（此前被当作普通非 .jsonl 条目静默跳过；libuv 把任何 reparse entry 都报成链接，TS 对同一布局整源 fail-closed/跳过，两侧口径一致），symlink 白名单与 `RootBoundary` 也经 junction 解析后再比对；SMB/NFS 上目录 fsync 的 EINVAL/ENOTSUP 不再阻断 skill 换入（fsync 降级为尽力而为）；`origin/HEAD` 不指向 `origin/` 分支时拒绝自动 pull（对齐 Node launcher）；git 失败消息优先取 `fatal:`/`error:` 行；`upload-deferral.json` 写回时丢弃无法解析的条目（与 TS 读侧校验一致）。
