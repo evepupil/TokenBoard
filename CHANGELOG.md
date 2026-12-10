@@ -15,7 +15,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 ### Added
 
 - Go 客户端成为缺省客户端：新装直接安装 release 二进制（不再要求 git checkout 与 `pnpm install`）；存量 git 安装在下次 checkout 升级成功后自动迁移到 Go 客户端，旧 checkout 保留作回滚（`--client git` 可切回）。自定义 release 源与 `perSource` 混合安装不自动迁移。
-- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。
+- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。该资产自下一个 release 起才会出现在下载页（v0.4.0 早于该通道，发布后需确认 latest release 含该资产）；release 闸门同时增加 tag 必须位于 origin/master 的祖先检查，避免从未合并的分支提交发布客户端。
 - CI：`go-client.yml`/`web.yml` 的门禁路径补上它们实际读取的输入（`.npmrc`、
   `tsconfig.base.json`、`pnpm-workspace.yaml`、prettier 配置、README、`apps/web/package.json`、
   `packages/collector/tsconfig.json`、`CHANGELOG.md`、`skills/tokenboard/SKILL.md`、
@@ -33,6 +33,9 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Fixed
 
+- 第八轮全维度评审修复（客户端/skill）：非 git collector 的替换改为在 staging 树内先 `pnpm install` 再换入（此前先换入、失败后 live 树无依赖且备份已删）；`install-collector` 的 git 安装链补 `self-update.lock`（与其它安装入口同锁，含 state 目录双重 symlink 检查）；hook 因采集锁忙（75）触发的 transient 重试不再被 cooldown 窗口拦下（恢复 SKILL.md 承诺的分钟级重试）；Antigravity statusline 错误日志只记 errno code 或脱敏消息（不再写入含本地路径的原文）；setup 的 feed 预检在消耗配对码前拒绝非 loopback 的 http 地址；`notify` 的空串 `TOKENBOARD_SCHEDULE_TIMES` 视为未设置（与同文件其它 env 规则一致）；`recoverOrphanedBinary` 只恢复带时间戳的真备份（共享前缀的兄弟文件不再可能被当成客户端恢复）；`build-skills-archive.sh` 排除测试辅助文件。
+- 第八轮全维度评审修复（Go 客户端）：会话树内的 Windows junction/volume mount point 按链接拒绝（此前被当作普通非 .jsonl 条目静默跳过；TS 侧对同一布局整源 fail-closed），symlink 白名单与 `RootBoundary` 也经 junction 解析后再比对；SMB/NFS 上目录 fsync 的 EINVAL/ENOTSUP 不再阻断 skill 换入（fsync 降级为尽力而为）；`origin/HEAD` 不指向 `origin/` 分支时拒绝自动 pull（对齐 Node launcher）；git 失败消息优先取 `fatal:`/`error:` 行；`upload-deferral.json` 写回时丢弃无法解析的条目（与 TS 读侧校验一致）。
+- 第八轮全维度评审修复（Web 与文档）：dashboard 的「已连设备」计数只算仍有活动上传 token 的设备（撤销后计数回落）；去掉两个源文件的 UTF-8 BOM；公开卡片限流注释订正（缓存命中仍付一次常量成本的可视性读）；AGENTS.md 的 shadow fixture 源数目与限流策略清单、SKILL.md 的 skills 资产时序订正。
 - TS collector 撞进程采集锁（另一轮 sync/preview 在跑）超时后按瞬态退出码 75 上报而不再
   报永久失败：任意命令与 hook 模式一致（Go 客户端 `withRunLock` 一直如此），调度器改为
   延后重试而不是清队列信号并退避 10 分钟；来源游标锁超时仍按普通失败上报（与 Go

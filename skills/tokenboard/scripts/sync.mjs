@@ -355,11 +355,11 @@ export async function runSyncInvocation({
 // A git client keeps the checkout upgrade, unchanged. A binary install that
 // kept its checkout still updates that checkout: the skill scripts live inside
 // it (every official install clones the repository and runs setup from it),
-// and the binary's archive-based skill sync deliberately refuses
-// checkout-resident trees so it cannot dirty the worktree — the checkout is
-// the only channel that keeps those scripts current, the model
-// `migrateToBinaryClient` documents when it says the skill keeps updating
-// itself from the checkout until it is gone. Hook syncs never upgrade at all:
+// and the binary's skill sync fast-forwards a checkout-resident tree
+// (`git pull --ff-only` in the Go client) instead of replacing it, so the
+// worktree is never dirtied — the checkout is the only channel that keeps
+// those scripts current, the model `migrateToBinaryClient` documents when it
+// says the skill keeps updating itself from the checkout until it is gone. Hook syncs never upgrade at all:
 // they only enqueue and reconcile usage, and a hook must not make a network
 // request it cannot afford.
 //
