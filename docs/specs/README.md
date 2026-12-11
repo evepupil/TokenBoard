@@ -9,7 +9,7 @@
 
 | Spec | 状态 | 一句话定位 |
 | --- | --- | --- |
-| `go-client-spec.md` | implemented（上游已合并并发布；skill 资产通道随首个带 `tokenboard_skills.tar.gz` 的 release 提供） | Go 客户端（`clients/go`）M0–M7 实施契约：契约层、上传、状态锁、21 源采集、原生定价、自更新发布通道；S1–S5 原生采集取代 ccusage。 |
+| `go-client-spec.md` | implemented（上游已合并并发布；skill 资产通道自 v0.5.0 起随 release 提供） | Go 客户端（`clients/go`）M0–M7 实施契约：契约层、上传、状态锁、21 源采集、原生定价、自更新发布通道；S1–S5 原生采集取代 ccusage。 |
 
 ## 设计记录（`docs/superpowers/specs/`）
 
