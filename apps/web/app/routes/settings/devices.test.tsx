@@ -139,6 +139,13 @@ describe('DevicesPage layout', () => {
     ])
     expect(summary.deviceCount).toBe(1)
     expect(summary.staleDeviceCount).toBe(0)
+
+    // The synthetic legacy group is a set of unbound credentials, not a devices
+    // row; the dashboard's device_stats can never count it, so the overview must
+    // not either — its tokens still add to the credential totals.
+    const legacySummary = summarizeDevices([device({ id: 'legacy', activeTokenCount: 2 })])
+    expect(legacySummary.deviceCount).toBe(0)
+    expect(legacySummary.activeTokenCount).toBe(2)
   })
 
   test('renders device details as a deferred dialog fragment', async () => {

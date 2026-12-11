@@ -164,7 +164,12 @@ async function writeState(db: D1Database, state: HealState) {
     .bind(
       dailySelfHealStateId,
       state.phase,
-      state.cursor?.userId ?? null,
+      // The two phases that page by user id (totals) and by key (summaries,
+      // orphans) share the cursor_user_id column. Dropping cursorUserId here
+      // made the totals cursor unreadable on the next tick — listUserPage
+      // restarted from the first page forever, so a keyspace larger than one
+      // user page never reached the pages behind it or the orphan phase.
+      state.cursor?.userId ?? state.cursorUserId ?? null,
       state.cursor?.usageDate ?? null,
       state.cursor?.source ?? null,
       state.cursor?.model ?? null,
