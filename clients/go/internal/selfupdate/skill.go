@@ -55,6 +55,13 @@ func SelfUpdateSkill(input Input, skillDir string) (Result, error) {
 // the binary-version equality gate so an operator can rebuild a missing or
 // damaged skill tree at the version the binary already runs. The automatic
 // caller never uses it — there, equality really does mean "nothing to do".
+//
+// Unlike the Node upgrade path's assertReplaceableSkillDir, the swap here
+// deliberately does not require the existing directory to look like a
+// TokenBoard tree (empty or holding SKILL.md): this command is the repair
+// channel for exactly the damaged trees that check would refuse, and the swap
+// keeps the previous directory as a backup instead of deleting it, so even a
+// wrong target stays recoverable.
 func SelfUpdateSkillRepair(input Input, skillDir string) (Result, error) {
 	return selfUpdateSkill(input, skillDir, true)
 }
@@ -115,6 +122,18 @@ func selfUpdateSkill(input Input, skillDir string, repair bool) (Result, error) 
 		return Result{Version: version}, nil
 	}
 	if !pinned(input.Tag) && compareReleaseVersions(version, release.Version(CurrentVersion())) < 0 {
+		finished = true
+		return Result{Version: release.Version(CurrentVersion())}, nil
+	}
+	// Two differently-suffixed pre-releases of one core cannot be ordered
+	// (compareReleaseVersions answers 0), so an unpinned refresh must leave the
+	// installed tree alone rather than let the feed walk it between them — the
+	// same rule Run applies to the binary swap. A pinned --tag stays the
+	// operator's explicit choice.
+	if !pinned(input.Tag) && ambiguousSameCoreRelease(version, release.Version(CurrentVersion())) {
+		input.stderr()(fmt.Sprintf(
+			"TokenBoard %s and the released skill %s share a version core and cannot be ordered; leaving the installed skill tree in place",
+			release.Version(CurrentVersion()), version))
 		finished = true
 		return Result{Version: release.Version(CurrentVersion())}, nil
 	}

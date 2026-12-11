@@ -490,6 +490,37 @@ func TestSelfUpdateSkillRepairStillRefusesADowngrade(t *testing.T) {
 	}
 }
 
+// Two differently-suffixed pre-releases of one core cannot be ordered; an
+// unpinned automatic refresh must leave the installed tree alone rather than
+// let the feed walk it back and forth (1.2.3-rc2 → 1.2.3-rc1). Same rule the
+// binary swap applies.
+func TestSelfUpdateSkillRefusesAmbiguousSameCoreRelease(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "SKILL.md"), []byte("rc2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asset := skillsFixture(t)
+	server := skillsReleaseServer(t, "v1.2.3-rc1", asset, skillsChecksums(asset))
+	SetCurrentVersion("1.2.3-rc2")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	result, err := SelfUpdateSkill(skillsInput(server, filepath.Join(dir, "tokenboard")), old)
+	if err != nil {
+		t.Fatalf("SelfUpdateSkill: %v", err)
+	}
+	if result.Updated || result.Version != "1.2.3-rc2" {
+		t.Fatalf("an unordered pre-release must be ignored, got %+v", result)
+	}
+	installed, err := os.ReadFile(filepath.Join(old, "SKILL.md"))
+	if err != nil || string(installed) != "rc2\n" {
+		t.Fatalf("the tree must be left alone: %q, %v", installed, err)
+	}
+}
+
 // Backups are full directory copies: keeping one per update piles up forever
 // beside the install. Only the newest survives.
 func TestSelfUpdateSkillPrunesOlderBackups(t *testing.T) {
