@@ -10,6 +10,12 @@
 MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
 （代码内），不使用截短写法。
 
+## [Unreleased]
+
+### Added
+
+- CI：release 产物附带 GitHub build provenance。`go-client.yml` 的 `release` job 在 goreleaser 发布后用 `actions/attest-build-provenance`（SHA 固定）为 `dist/checksums.txt` 列出的 7 个资产签发来源证明；`release-dry-run` 上传同一清单，新增的 `attest-precheck` job 在每次触发本 workflow 的 master push（及手动 workflow_dispatch 演练）以该清单预检 OIDC/权限链路，避免配置问题首次暴露在 tag 发布中途。客户端不消费 attestation：`self-update` 仍只校验 `checksums.txt`，来源证明属带外核验（验证命令见 README「校验 release 产物（可选）」）。
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
