@@ -672,7 +672,10 @@ jobs:
       # above just verified. The upload runs exactly where the precheck does
       # (master pushes and branch-ref rehearsals): on pull requests and tag
       # pushes nothing consumes the artifact, and an upload hiccup there
-      # must not be able to block a release.
+      # must not be able to block a release. Kept for one day, so a
+      # same-day rerun of only the precheck job works; a later rerun must
+      # rerun the whole workflow instead (the download would fail on the
+      # expired artifact).
       - name: Upload the checksums manifest
         if: (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')) || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -812,19 +815,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Build provenance for exactly the assets the release publishes: the
-      # subjects come from the checksums manifest release-dry-run already pins
-      # at 7 entries, so a naming drift fails loudly instead of silently
-      # attesting fewer files. Consumers verify out of band with the README's
-      # 校验 release 产物 section (tag=<version> then a quoted
-      # --source-ref "refs/tags/$tag" — an unquoted <placeholder> would parse
-      # as a redirect).
-      # The client itself never reads attestations; self-update keeps
-      # verifying checksums.txt only. Pinned by SHA like the action above.
-      # Assert the same seven-name contract the dry run pins: a pure line
-      # count would let a malformed or renamed entry through, and attest
-      # would silently sign fewer subjects (a nonexistent subject-checksums
-      # path parses as zero subjects).
+      # Assert the same seven-name contract the dry run pins, immediately
+      # before signing: a pure line count would let a malformed or renamed
+      # entry through, and attest would then sign fewer subjects (a
+      # nonexistent subject-checksums path parses as zero subjects).
       - name: Verify the checksums manifest
         run: |
           set -euo pipefail
@@ -843,6 +837,15 @@ jobs:
               || { echo "checksums.txt has no well-formed entry for $name"; exit 1; }
           done
 
+      # Build provenance for exactly the assets the release publishes: the
+      # subjects come from the checksums manifest verified above, which the
+      # dry run pins at 7 entries, so a naming drift fails loudly instead of
+      # silently attesting fewer files. Consumers verify out of band with the
+      # README's 校验 release 产物（可选）section (tag=<version> then a quoted
+      # --source-ref "refs/tags/$tag" — an unquoted <placeholder> would parse
+      # as a redirect). The client itself never reads attestations;
+      # self-update keeps verifying checksums.txt only. Pinned by SHA like
+      # the action above.
       - name: Attest the release artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
