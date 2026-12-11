@@ -292,7 +292,12 @@ export function buildUpgradePlan({
               // coincidence) could have left a directory there and turned the
               // swap's rename into a failure. Clearing it first is best-effort:
               // if the removal itself is blocked, the replace reports the real
-              // error.
+              // error. Accepted trade-off: if the earlier crash happened between
+              // the swap's two renames (the collector is missing and this path
+              // holds the only copy of the old tree), the cleanup deletes that
+              // copy before the new swap — but the replacement tree is already
+              // staged in the work directory, so the recovery is rerunning this
+              // upgrade, not reading the backup.
               {
                 command: 'remove',
                 args: [resolvedBackupDir],
@@ -370,6 +375,11 @@ export function buildUpgradePlan({
       { command: 'remove', args: [skillStagingDir], options: { recursive: true, force: true } },
       { command: 'copy', args: [collectorSkillDir, skillStagingDir], options: { recursive: true, force: true } },
       { command: 'mark-skill-complete', args: [skillStagingDir], options: {} },
+      // Same PID-reuse leftover hazard as the collector swap above: an earlier
+      // run that shared this pid can have left something at the backup name,
+      // which would fail the replace's first rename. Clearing it first is
+      // best-effort.
+      { command: 'remove', args: [skillBackupDir], options: { recursive: true, force: true, bestEffort: true } },
       { command: 'replace', args: [skillStagingDir, skillDir, skillBackupDir], options: { swapLock: true } }
     )
   }

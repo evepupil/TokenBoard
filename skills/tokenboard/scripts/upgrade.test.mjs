@@ -438,6 +438,12 @@ test('updates collector and installed skill from the collector checkout', () => 
         options: {}
       },
       {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
@@ -940,6 +946,12 @@ test('clones collector before installing skill when collector is missing', () =>
         options: {}
       },
       {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
@@ -1005,6 +1017,12 @@ test('clones a configured collector ref before installing skill when collector i
         command: 'mark-skill-complete',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: {}
+      },
+      {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -1580,6 +1598,12 @@ test('prepares a replacement checkout before touching an existing non-git collec
         options: {}
       },
       {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
@@ -1727,6 +1751,12 @@ test('prepares a replacement checkout at the configured ref before touching an e
         command: 'mark-skill-complete',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: {}
+      },
+      {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
