@@ -669,12 +669,12 @@ jobs:
         run: node clients/go/scripts/e2e-self-update.mjs
 
       # The provenance precheck needs the exact manifest the contract step
-      # above just verified. The upload runs only where the precheck does
-      # (master pushes and dispatched rehearsals): on pull requests and tag
+      # above just verified. The upload runs exactly where the precheck does
+      # (master pushes and branch-ref rehearsals): on pull requests and tag
       # pushes nothing consumes the artifact, and an upload hiccup there
       # must not be able to block a release.
       - name: Upload the checksums manifest
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        if: (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')) || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-checksums
@@ -685,15 +685,19 @@ jobs:
   # A tag-only release job gives the attestation step no rehearsal: an OIDC or
   # permission misconfiguration would first surface after goreleaser has
   # already published the release (draft:false). This job runs the same
-  # attestation against the dry-run's snapshot manifest on every master push
-  # (so the same failure surfaces on merge day) and on workflow_dispatch (so a
-  # branch can be rehearsed before it merges). It is skipped on pull requests
-  # (whose token is read-only anyway) and on tag pushes. It exercises its own
-  # job block; a regression that only strips id-token from the release job
-  # still first fails at tag time — the two blocks have no shared surface.
+  # attestation against the dry-run's snapshot manifest on every push to
+  # master that triggers this workflow (so the same failure surfaces on merge
+  # day) and on workflow_dispatch from a branch ref (so a branch can be
+  # rehearsed before it merges). Dispatch from a tag ref is excluded: those
+  # snapshot subjects would be signed under the tag's source ref, the same
+  # repo + workflow + source-ref identity README verification trusts for the
+  # real assets. It is skipped on pull requests (whose token is read-only
+  # anyway) and on tag pushes. It exercises its own job block; a regression
+  # that only strips id-token from the release job still first fails at tag
+  # time — the two blocks have no shared surface.
   attest-precheck:
     name: Attestation precheck
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    if: (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')) || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     needs: release-dry-run
     runs-on: ubuntu-latest
     permissions:
@@ -811,10 +815,10 @@ jobs:
       # Build provenance for exactly the assets the release publishes: the
       # subjects come from the checksums manifest release-dry-run already pins
       # at 7 entries, so a naming drift fails loudly instead of silently
-      # attesting fewer files. Consumers verify out of band with:
-      #   gh attestation verify <asset> --repo evepupil/TokenBoard \
-      #     --signer-workflow evepupil/TokenBoard/.github/workflows/go-client.yml \
-      #     --source-ref refs/tags/<tag>
+      # attesting fewer files. Consumers verify out of band with the README's
+      # 校验 release 产物 section (tag=<version> then a quoted
+      # --source-ref "refs/tags/$tag" — an unquoted <placeholder> would parse
+      # as a redirect).
       # The client itself never reads attestations; self-update keeps
       # verifying checksums.txt only. Pinned by SHA like the action above.
       # Assert the same seven-name contract the dry run pins: a pure line
@@ -824,7 +828,11 @@ jobs:
       - name: Verify the checksums manifest
         run: |
           set -euo pipefail
+          # Count matching entries separately from raw newlines: a trailing
+          # entry without a final newline would not raise the wc count but is
+          # still a line to the attest parser.
           test "$(wc -l < dist/checksums.txt)" -eq 7
+          test "$(grep -cE '^[0-9a-f]{64}  ' dist/checksums.txt)" -eq 7
           for name in \
             tokenboard_darwin_amd64.tar.gz tokenboard_darwin_arm64.tar.gz \
             tokenboard_linux_amd64.tar.gz tokenboard_linux_arm64.tar.gz \

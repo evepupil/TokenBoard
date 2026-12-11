@@ -172,7 +172,7 @@ TypeScript 检出采集器可通过 `TOKENBOARD_PACKAGE_MANAGER` 覆盖包管理
 
 ### 3. 校验 release 产物（可选）
 
-自下一个 release tag 起，release 资产附带 GitHub build provenance（构建来源证明；记录存放于仓库的 attestation 服务，经在线检索核验，不是资产内的文件）。下载方可在资产所在目录、已登录 GitHub CLI 的环境里独立验证产物确由本仓库的发布工作流从对应 tag 构建：
+自 v0.5.0 之后的下一个 release tag 起，release 资产附带 GitHub build provenance（构建来源证明；记录存放于仓库的 attestation 服务，经在线检索核验，不是资产内的文件）。下载方可在资产所在目录、已登录 GitHub CLI 的环境里独立验证产物确由本仓库的发布工作流从对应 tag 构建：
 
 ```bash
 # 自下一个 release tag 起签发；示例版本按实际替换
@@ -183,7 +183,7 @@ gh attestation verify tokenboard_linux_amd64.tar.gz \
   --source-ref "refs/tags/$tag"
 ```
 
-严格模式可追加 `--deny-self-hosted-runners`。`checksums.txt` 本身不是签发对象；`tokenboard self-update` 只校验 `checksums.txt`，不读取 provenance，上述验证属带外核验。v0.5.0 及更早的资产没有 attestation 记录；fork/镜像渠道的产物需把 `--repo` 指向实际签发仓库。
+严格模式可追加 `--deny-self-hosted-runners`。`checksums.txt` 本身不是签发对象；`tokenboard self-update` 只校验 `checksums.txt`，不读取 provenance，上述验证属带外核验。v0.5.0 及更早的资产没有 attestation 记录；fork/镜像自建签发渠道的产物需把 `--repo` 与 `--signer-workflow` 一并指向实际签发仓库（纯字节镜像转发上游资产时仍核上游证明）。
 
 ---
 
