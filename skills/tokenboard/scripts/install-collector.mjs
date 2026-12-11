@@ -106,6 +106,14 @@ export function buildInstallCollectorPlan({
             const backupDir = `${dir}.tokenboard-upgrade-backup-${process.pid}`
             return [
               { command: 'remove', args: [stagingDir], options: { recursive: true, force: true } },
+              // A PID-reused leftover at the backup name would fail the swap's
+              // rename; clearing it up front is best-effort, same as the
+              // upgrade plan.
+              {
+                command: 'remove',
+                args: [backupDir],
+                options: { recursive: true, force: true, bestEffort: true }
+              },
               ...buildCloneSteps({ repoUrl, repoRef, dir: stagingDir }),
               // Install while the tree is still staged: the replace below drops the
               // previous tree's backup once it succeeds, so an install failure after
@@ -342,6 +350,13 @@ function runCli() {
     // A failed clone or fetch echoes the repo URL, which may carry
     // `user:token@host` userinfo.
     console.error(redactUrlCredentials(errorMessage(error)))
+    // The win32 repair install runs after the swap; when it fails, the old
+    // checkout is still beside the new one, and the operator cannot act on an
+    // error that never names it. Phrased as a condition: earlier failures
+    // (clone, fetch) never produced a backup.
+    console.error(
+      `If the failure came after the checkout swap, the previous checkout is kept beside ${dir} (a sibling matching ${dir}.tokenboard-upgrade-backup-*); re-run install-collector once the cause is cleared.`
+    )
     process.exitCode = 1
   } finally {
     releaseLock(lockPath, lockRuntime, lock)

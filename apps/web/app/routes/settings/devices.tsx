@@ -1500,8 +1500,10 @@ export function summarizeDevices(devices: DeviceViewModel[]) {
     (summary, device) => {
       // Only a device with a live upload token is connected; a revoked one keeps
       // its row for history but can no longer sync. The dashboard's device_stats
-      // applies the same gate, so both pages agree after a revoke.
-      if (device.activeTokenCount > 0) {
+      // applies the same gate, so both pages agree after a revoke. The synthetic
+      // legacy group is a set of unbound credentials, not a devices row, and the
+      // dashboard can never count it — so the overview must not either.
+      if (device.id !== legacyDeviceGroupId && device.activeTokenCount > 0) {
         summary.deviceCount += 1
         if (device.lastSyncedAt && isStaleSync(device.lastSyncedAt)) {
           summary.staleDeviceCount += 1

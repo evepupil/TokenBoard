@@ -36,6 +36,7 @@ import { scrubbedChildEnv } from './child-env.mjs'
 import { warnUnsupportedNodeVersion } from './node-version.mjs'
 import { recoverOrphanedBackup, runArchiveFallback, selectAvailableBackupPath } from './upgrade-archive.mjs'
 import {
+  assertReplaceableSkillDir,
   buildCloneSteps,
   buildDefaultBranchPullSteps,
   buildFetchAndCheckoutRefSteps,
@@ -250,7 +251,8 @@ export function buildUpgradePlan({
   collectorIsGitRepo = collectorExists,
   workDir,
   backupDir,
-  platform = process.platform
+  platform = process.platform,
+  inspectSkillDir = assertReplaceableSkillDir
 }) {
   if (configDir && samePath(skillDir, configDir, platform)) {
     throw new Error(`Refusing to replace TokenBoard config directory as skill install: ${skillDir}`)
@@ -284,6 +286,23 @@ export function buildUpgradePlan({
                 args: ['pnpm', 'install', '--frozen-lockfile'],
                 options: { cwd: replacementDir }
               },
+              // The staging install below can fail and fall back to the ZIP
+              // archive; the backup name is derived from this process's PID, so
+              // a crash in an earlier run that shared the PID (or a PID-reuse
+              // coincidence) could have left a directory there and turned the
+              // swap's rename into a failure. Clearing it first is best-effort:
+              // if the removal itself is blocked, the replace reports the real
+              // error. Accepted trade-off: if the earlier crash happened between
+              // the swap's two renames (the collector is missing and this path
+              // holds the only copy of the old tree), the cleanup deletes that
+              // copy before the new swap — but the replacement tree is already
+              // staged in the work directory, so the recovery is rerunning this
+              // upgrade, not reading the backup.
+              {
+                command: 'remove',
+                args: [resolvedBackupDir],
+                options: { recursive: true, force: true, bestEffort: true }
+              },
               {
                 command: 'replace',
                 args: [replacementDir, collectorDir, resolvedBackupDir],
@@ -315,7 +334,10 @@ export function buildUpgradePlan({
                     }
                   ]
                 : []),
-              { command: 'remove', args: [workDir], options: { recursive: true, force: true } }
+              // The replacement has already been committed and repaired (win32);
+              // a staging tree Windows still holds open (EPERM from AV/indexers)
+              // must not turn the finished upgrade into a fallback re-run.
+              { command: 'remove', args: [workDir], options: { recursive: true, force: true, bestEffort: true } }
             ]
           : [
               { command: 'remove', args: [collectorDir], options: { recursive: true, force: true } },
@@ -339,6 +361,7 @@ export function buildUpgradePlan({
   }
 
   if (!samePath(collectorSkillDir, skillDir, platform)) {
+    inspectSkillDir(skillDir)
     // A merge copy (`recursive + force`) leaves files the upstream deleted behind forever,
     // and a failure mid-copy leaves a half-updated skill with no way back. Stage the new
     // copy beside the target and swap it in with a backup kept until the swap succeeds —
@@ -352,6 +375,11 @@ export function buildUpgradePlan({
       { command: 'remove', args: [skillStagingDir], options: { recursive: true, force: true } },
       { command: 'copy', args: [collectorSkillDir, skillStagingDir], options: { recursive: true, force: true } },
       { command: 'mark-skill-complete', args: [skillStagingDir], options: {} },
+      // Same PID-reuse leftover hazard as the collector swap above: an earlier
+      // run that shared this pid can have left something at the backup name,
+      // which would fail the replace's first rename. Clearing it first is
+      // best-effort.
+      { command: 'remove', args: [skillBackupDir], options: { recursive: true, force: true, bestEffort: true } },
       { command: 'replace', args: [skillStagingDir, skillDir, skillBackupDir], options: { swapLock: true } }
     )
   }
@@ -590,23 +618,33 @@ async function runUpgradeUnlocked({
       throw error
     }
     log(`TokenBoard git upgrade failed, trying archive fallback: ${errorMessage(error)}`)
-    runArchiveFallback({
-      archiveUrls: resolveArchiveUrls({ flags, env, config, repoUrl, repoRef }),
-      collectorDir: collector,
-      configDir: configDirectory,
-      skillDir,
-      workDir,
-      platform,
-      spawn,
-      copy,
-      mkdir,
-      readDir,
-      remove,
-      rename,
-      writeFile,
-      withSwapLock: (fn) => withSwapLocks(fn),
-      log
-    })
+    try {
+      runArchiveFallback({
+        archiveUrls: resolveArchiveUrls({ flags, env, config, repoUrl, repoRef }),
+        collectorDir: collector,
+        configDir: configDirectory,
+        skillDir,
+        workDir,
+        platform,
+        spawn,
+        copy,
+        mkdir,
+        readDir,
+        remove,
+        rename,
+        writeFile,
+        withSwapLock: (fn) => withSwapLocks(fn),
+        log
+      })
+    } catch (fallbackError) {
+      // When the git plan failed after its swap (the win32 repair install), the
+      // previous checkout is still beside the new one; an error that never
+      // names it leaves the operator no way to find the rollback.
+      log(
+        `If the failure came after the checkout swap, the previous checkout is kept beside ${collector} (a sibling matching ${collector}.tokenboard-upgrade-backup-*).`
+      )
+      throw fallbackError
+    }
     // The failed git plan may have left its kept backup behind (the win32
     // repair install runs before the backup is deleted); the fallback has
     // committed, so the old tree is dead weight. Cleanup never fails the run.

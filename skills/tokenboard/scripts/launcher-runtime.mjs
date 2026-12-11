@@ -109,9 +109,14 @@ function newestFirst(candidates) {
 const backupPrefixes = ['tokenboard-upgrade-backup-', 'tokenboard-skill-backup-']
 const stagingPrefix = 'tokenboard-upgrade-staging-'
 
-export function findRecoverySources({ skillDir, fs }) {
+export function findRecoverySources({ skillDir, fs, platform = process.platform }) {
   const parent = dirname(skillDir)
-  const prefix = `${basename(skillDir)}.`
+  // Windows reports on-disk names with their real casing, while the configured
+  // path can spell a component differently (a configured `...\tokenboard` over
+  // an on-disk `TokenBoard` is the same directory there). Comparing with that
+  // casing difference ignored keeps the recovery sources findable.
+  const fold = platform === 'win32' ? (value) => value.toLowerCase() : (value) => value
+  const prefix = fold(`${basename(skillDir)}.`)
   let names = []
   try {
     names = fs.readDir(parent)
@@ -121,8 +126,9 @@ export function findRecoverySources({ skillDir, fs }) {
   const backups = []
   const stagings = []
   for (const name of names) {
-    if (!name.startsWith(prefix)) continue
-    const rest = name.slice(prefix.length)
+    const folded = fold(name)
+    if (!folded.startsWith(prefix)) continue
+    const rest = folded.slice(prefix.length)
     const path = join(parent, name)
     let stat
     try {
@@ -177,7 +183,7 @@ function lockRuntimeFor(runtime) {
 // Renames the best recovery source into place. Returns null on success or a
 // diagnosable message. The caller holds the swap lock for the whole call.
 function recoverSkillDir({ skillDir, scriptRelative, runtime }) {
-  const { backups, stagings } = findRecoverySources({ skillDir, fs: runtime.fs })
+  const { backups, stagings } = findRecoverySources({ skillDir, fs: runtime.fs, platform: runtime.platform })
   const source = backups[0] ?? stagings[0]
   if (!source) {
     return `no upgrade backup or staging found to recover ${skillDir}`

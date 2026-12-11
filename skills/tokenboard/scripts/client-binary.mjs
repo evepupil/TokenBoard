@@ -741,6 +741,37 @@ async function installClientBinaryLocked({
   log
 }) {
   const release = await resolveRelease({ repo, tag, baseUrl, platform, arch, fetcher })
+  // A feed whose "latest" points below the installed client is not an update: a
+  // tag rolled back or a release yanked is exactly when that happens, and a
+  // bootstrap re-run (setup, install-collector, or the one-time migration)
+  // would otherwise silently roll the machine back below whatever the newer
+  // binary fixed — the Go self-update leaves the installed binary alone in the
+  // same situation. An explicit tag is the operator's choice and still
+  // installs. The core comparison also treats two different same-core strings
+  // as unordered, matching Go's ambiguousSameCoreRelease: official releases
+  // carry no pre-release suffixes (the release workflow rejects them), but a
+  // custom feed may, and an unpinned rerun must not walk the binary between
+  // 1.2.3-rc1 and 1.2.3-rc2.
+  if (!tag) {
+    const installed = readVersion(target, spawn, ['version'])
+    const installedParts = versionParts(installed)
+    const releaseParts = versionParts(release.version)
+    if (installedParts && releaseParts) {
+      const order = compareVersionParts(installedParts, releaseParts)
+      if (order > 0) {
+        log(
+          `TokenBoard client ${installed} is newer than the published release ${release.version}; leaving the installed binary in place`
+        )
+        return { version: installed, path: target, tag: release.tag }
+      }
+      if (order === 0 && installed !== release.version) {
+        log(
+          `TokenBoard client ${installed} and the published release ${release.version} share a version core and cannot be ordered; leaving the installed binary in place`
+        )
+        return { version: installed, path: target, tag: release.tag }
+      }
+    }
+  }
   const archivePath = join(work, release.archive.name)
   const extractDir = join(work, 'extract')
 
@@ -856,7 +887,15 @@ async function installClientBinaryLocked({
 // it cannot race a Go swap that is between its two renames. With no lock
 // directory yet, no update can be running, so recovery proceeds directly; a
 // lock that is held is respected and the caller decides what to do next.
-export function recoverUnderInstallLock({ binaryPath, env, readDir, rename, log, recover = recoverOrphanedBinary }) {
+export function recoverUnderInstallLock({
+  binaryPath,
+  env,
+  readDir,
+  rename,
+  log,
+  spawn,
+  recover = recoverOrphanedBinary
+}) {
   const lockDir = configDirFromEnvironment(env)
   const lockPath = join(lockDir, selfUpdateLockFileName)
   const runtime = stateLockRuntime({ lockTimeoutMs: 0 })
@@ -866,7 +905,7 @@ export function recoverUnderInstallLock({ binaryPath, env, readDir, rename, log,
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
       // No usable lock directory: nothing can be mid-swap here.
-      recover({ binaryPath, readDir, rename, log })
+      recover({ binaryPath, readDir, rename, log, spawn })
       return
     }
     throw error
@@ -876,7 +915,7 @@ export function recoverUnderInstallLock({ binaryPath, env, readDir, rename, log,
     return
   }
   try {
-    recover({ binaryPath, readDir, rename, log })
+    recover({ binaryPath, readDir, rename, log, spawn })
   } finally {
     releaseLock(lockPath, runtime, lock)
   }
@@ -982,9 +1021,21 @@ export function recoverOrphanedBinary({
   if (!newestBackup) {
     return null
   }
-  renameWithRetry(join(directory, newestBackup), binaryPath, rename)
-  log(`TokenBoard client was missing; restored ${binaryPath} from ${newestBackup}`)
-  return join(directory, newestBackup)
+  // A backup is a copy, and a copy interrupted by a full disk or a kill leaves a
+  // truncated file under a perfectly valid backup name. Restoring it would make
+  // "client missing" recover into a dead binary, so each candidate must answer
+  // `version` before it is promoted; otherwise the next-oldest backup is tried.
+  for (let index = backups.length - 1; index >= 0; index -= 1) {
+    const candidate = join(directory, backups[index])
+    if (!runsVersion(candidate, spawn)) {
+      log(`TokenBoard backup ${backups[index]} does not answer version; trying an older backup`)
+      continue
+    }
+    renameWithRetry(candidate, binaryPath, rename)
+    log(`TokenBoard client was missing; restored ${binaryPath} from ${backups[index]}`)
+    return candidate
+  }
+  return null
 }
 
 // nextBackupPath names the rollback copy an install makes before it replaces
@@ -1121,6 +1172,16 @@ function versionParts(output) {
   return parts.length > 0 ? parts : null
 }
 
+function compareVersionParts(left, right) {
+  const length = Math.max(left.length, right.length)
+  for (let index = 0; index < length; index += 1) {
+    const l = left[index] ?? 0
+    const r = right[index] ?? 0
+    if (l !== r) return l - r
+  }
+  return 0
+}
+
 // runsVersion reports whether an executable answers `version` at all. The
 // output is not compared to a release: the point is only to reject a file that
 // a truncated write left unrunnable. With `withOutput` it returns the printed
@@ -1195,7 +1256,7 @@ export function runSelfUpdate({
     // that process's backup away mid-swap. When the lock is held the absence is
     // explained and the caller reports "not installed" for this run.
     try {
-      recoverUnderInstallLock({ binaryPath, env, readDir, rename, log })
+      recoverUnderInstallLock({ binaryPath, env, readDir, rename, log, spawn })
     } catch (error) {
       // A recovery that cannot run (permissions, a read-only directory) must
       // not mask the real outcome: the check below reports "not installed",

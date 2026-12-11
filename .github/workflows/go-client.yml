@@ -615,6 +615,14 @@ jobs:
             echo "skills-archive.tar.gz ships test-only helpers"
             exit 1
           fi
+          # Every *.test.mjs must stay out too: the exclusion lives in one case
+          # pattern in build-skills-archive.sh, and a regression there would
+          # ship ~57 test files (and their test-only imports) without any
+          # other gate noticing.
+          if grep -q '\.test\.mjs$' "$RUNNER_TEMP/skills-members.txt"; then
+            echo "skills-archive.tar.gz ships *.test.mjs files"
+            exit 1
+          fi
           expected_skills_sum=$(grep '  tokenboard_skills.tar.gz$' checksums.txt | awk '{print $1}')
           actual_skills_sum=$(sha256sum ../skills-archive.tar.gz | awk '{print $1}')
           test -n "$expected_skills_sum" && test "$expected_skills_sum" = "$actual_skills_sum" || {

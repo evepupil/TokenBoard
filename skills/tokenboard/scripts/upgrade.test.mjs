@@ -35,7 +35,14 @@ import {
   withSkillSwapLock
 } from './upgrade.mjs'
 import { installSkillFromCopy, runArchiveFallback } from './upgrade-archive.mjs'
-import { buildFetchAndCheckoutRefSteps, errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
+import {
+  assertReplaceableSkillDir,
+  buildFetchAndCheckoutRefSteps,
+  errorMessage,
+  movePath,
+  runStep,
+  samePath
+} from './upgrade-utils.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
 
@@ -429,6 +436,12 @@ test('updates collector and installed skill from the collector checkout', () => 
         command: 'mark-skill-complete',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: {}
+      },
+      {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -933,6 +946,12 @@ test('clones collector before installing skill when collector is missing', () =>
         options: {}
       },
       {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid,
@@ -998,6 +1017,12 @@ test('clones a configured collector ref before installing skill when collector i
         command: 'mark-skill-complete',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: {}
+      },
+      {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -1287,6 +1312,8 @@ test('short repo ref uses a tracking branch when the branch exists', () => {
       // Before checkout -B moves the branch, the current tip is anchored.
       ['rev-parse', '--verify', '--quiet', 'HEAD'],
       ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
+      // After writing the anchor, the retention sweep lists the existing ones.
+      ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/'],
       ['checkout', '-B', 'research/agy-token-support-plan', 'FETCH_HEAD'],
       ['config', 'branch.research/agy-token-support-plan.remote', 'origin'],
       ['config', 'branch.research/agy-token-support-plan.merge', 'refs/heads/research/agy-token-support-plan']
@@ -1318,6 +1345,8 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
       ['fetch', '--depth', '1', 'origin', 'refs/heads/deadbeef'],
       ['rev-parse', '--verify', '--quiet', 'HEAD'],
       ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
+      // After writing the anchor, the retention sweep lists the existing ones.
+      ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/'],
       ['checkout', '-B', 'deadbeef', 'FETCH_HEAD'],
       ['config', 'branch.deadbeef.remote', 'origin'],
       ['config', 'branch.deadbeef.merge', 'refs/heads/deadbeef']
@@ -1384,8 +1413,35 @@ test('anchors the current tip before checkout -B', () => {
 
   assert.deepEqual(calls, [
     ['rev-parse', '--verify', '--quiet', 'HEAD'],
-    ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD']
+    ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
+    // After writing the anchor, the retention sweep lists the existing ones.
+    ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/']
   ])
+})
+
+test('prunes anchors beyond the retention limit after writing the new one', () => {
+  const calls = []
+  const existing = Array.from({ length: 22 }, (_, index) => {
+    const day = String(index + 1).padStart(2, '0')
+    return `refs/tokenboard/pre-upgrade/202612${day}T050000Z`
+  })
+  runStep(
+    { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+    {
+      platform: 'linux',
+      now: () => new Date('2026-12-31T05:00:00Z'),
+      spawn: (command, args) => {
+        calls.push(args)
+        if (args[0] === 'for-each-ref') {
+          return { status: 0, stdout: [...existing, 'refs/tokenboard/pre-upgrade/20261231T050000Z'].join('\n') + '\n' }
+        }
+        return { status: 0 }
+      }
+    }
+  )
+  // 22 old anchors plus the new one is 23; the newest 20 stay.
+  const deleted = calls.filter((args) => args[0] === 'update-ref' && args[1] === '-d').map((args) => args[2])
+  assert.deepEqual(deleted, existing.slice(0, 3))
 })
 
 test('leaves an unborn HEAD alone when anchoring', () => {
@@ -1501,6 +1557,13 @@ test('prepares a replacement checkout before touching an existing non-git collec
         options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
       },
       {
+        // A PID-reused leftover at the backup name would fail the swap's
+        // rename; it is cleared (best-effort) right before the replace.
+        command: 'remove',
+        args: [`/home/user/.tokenboard/TokenBoard.tokenboard-upgrade-backup-${process.pid}`],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.tokenboard/upgrade-work/TokenBoard',
@@ -1512,7 +1575,9 @@ test('prepares a replacement checkout before touching an existing non-git collec
       {
         command: 'remove',
         args: ['/home/user/.tokenboard/upgrade-work'],
-        options: { recursive: true, force: true }
+        // Best-effort: the replacement is already committed; a held staging
+        // tree must not drag the finished upgrade into the archive fallback.
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'remove',
@@ -1531,6 +1596,12 @@ test('prepares a replacement checkout before touching an existing non-git collec
         command: 'mark-skill-complete',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: {}
+      },
+      {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -1581,7 +1652,8 @@ test('re-links dependencies after the staged replacement on Windows', () => {
   assert.deepEqual(steps[replaceIndex + 3], {
     command: 'remove',
     args: [workDir],
-    options: { recursive: true, force: true }
+    // Best-effort here too: the repair above already landed the new tree.
+    options: { recursive: true, force: true, bestEffort: true }
   })
   const linuxSteps = buildUpgradePlan({
     collectorDir: '/home/user/.tokenboard/TokenBoard',
@@ -1640,6 +1712,13 @@ test('prepares a replacement checkout at the configured ref before touching an e
         options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
       },
       {
+        // A PID-reused leftover at the backup name would fail the swap's
+        // rename; it is cleared (best-effort) right before the replace.
+        command: 'remove',
+        args: [`/home/user/.tokenboard/TokenBoard.tokenboard-upgrade-backup-${process.pid}`],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'replace',
         args: [
           '/home/user/.tokenboard/upgrade-work/TokenBoard',
@@ -1651,7 +1730,9 @@ test('prepares a replacement checkout at the configured ref before touching an e
       {
         command: 'remove',
         args: ['/home/user/.tokenboard/upgrade-work'],
-        options: { recursive: true, force: true }
+        // Best-effort: the replacement is already committed; a held staging
+        // tree must not drag the finished upgrade into the archive fallback.
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'remove',
@@ -1670,6 +1751,12 @@ test('prepares a replacement checkout at the configured ref before touching an e
         command: 'mark-skill-complete',
         args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-staging-' + process.pid],
         options: {}
+      },
+      {
+        // PID-reused leftover at the backup name, cleared before the swap.
+        command: 'remove',
+        args: ['/home/user/.codex/skills/tokenboard.tokenboard-upgrade-backup-' + process.pid],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -2093,6 +2180,7 @@ test('archive fallback restores an existing skill after a partial replacement fa
     mkdirSync(join(collectorDir, 'skills', 'tokenboard'), { recursive: true })
     writeFileSync(join(collectorDir, 'sentinel.txt'), 'old collector')
     mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), '# old skill')
     writeFileSync(join(skillDir, 'sentinel.txt'), 'old skill')
 
     assert.throws(
@@ -3585,6 +3673,7 @@ test('installs the archive skill through a marked staging swap', () => {
     mkdirSync(join(collectorDir, 'skills', 'tokenboard'), { recursive: true })
     writeFileSync(join(collectorDir, 'skills', 'tokenboard', 'sentinel.txt'), 'new skill')
     mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), '# old skill')
     writeFileSync(join(skillDir, 'sentinel.txt'), 'old skill')
 
     const renames = []
@@ -3772,6 +3861,7 @@ test('the skill swap holds the launcher lock in every directory a launcher could
     mkdirSync(join(collectorDir, '.git'), { recursive: true })
     mkdirSync(join(collectorDir, 'skills', 'tokenboard', 'scripts'), { recursive: true })
     writeFileSync(join(collectorDir, 'skills', 'tokenboard', 'scripts', 'sync.mjs'), 'new skill tree')
+    writeFileSync(join(skillDir, 'SKILL.md'), '# old skill')
     writeFileSync(join(skillDir, 'sync.mjs'), 'old skill tree')
 
     const lockSeen = { state: null, config: null }
@@ -3816,4 +3906,150 @@ test('the skill swap holds the launcher lock in every directory a launcher could
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('refuses to replace a non-empty directory that is not a TokenBoard skill tree', () => {
+  // The skill swap replaces its target wholesale and deletes the backup once it
+  // succeeds; a misconfigured --skill-dir / TOKENBOARD_SKILL_DIR must not be
+  // able to point that at an unrelated directory.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-skill-dir-guard-'))
+  try {
+    const skillDir = join(root, 'skill')
+    mkdirSync(skillDir)
+    // First install (absent) and an empty directory are both replaceable.
+    assertReplaceableSkillDir(join(root, 'missing'))
+    assertReplaceableSkillDir(skillDir)
+    // A real skill tree carries SKILL.md at its root.
+    writeFileSync(join(skillDir, 'SKILL.md'), '# tree')
+    assertReplaceableSkillDir(skillDir)
+    const other = join(root, 'other')
+    mkdirSync(other)
+    writeFileSync(join(other, 'config.toml'), 'x')
+    assert.throws(() => assertReplaceableSkillDir(other), /has no SKILL\.md/)
+    // A regular file where the tree should be is refused as not a directory.
+    const plainFile = join(root, 'plain-file')
+    writeFileSync(plainFile, 'x')
+    assert.throws(() => assertReplaceableSkillDir(plainFile), /not a directory/)
+    assert.throws(
+      () =>
+        buildUpgradePlan({
+          collectorDir: '/home/user/.tokenboard/TokenBoard',
+          skillDir: other,
+          repoUrl: 'https://github.com/example/TokenBoard.git',
+          packageManager: 'pnpm',
+          collectorExists: true,
+          collectorIsGitRepo: true,
+          platform: 'linux'
+        }),
+      /has no SKILL\.md/,
+      'the plan must refuse before any step can move the directory aside'
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('archive skill install clears a PID-stale backup before the swap', () => {
+  // The pre-clean is best-effort, so without a direct assertion removing it
+  // would keep every test green while a PID-reused leftover could fail the
+  // swap's first rename in the field.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-skill-copy-clean-'))
+  try {
+    const skillDir = join(root, 'skill')
+    mkdirSync(skillDir)
+    writeFileSync(join(skillDir, 'SKILL.md'), '# tree')
+    const stagingDir = `${skillDir}.tokenboard-upgrade-staging-${process.pid}`
+    const backupDir = `${skillDir}.tokenboard-upgrade-backup-${process.pid}`
+    const removals = []
+    installSkillFromCopy({
+      collectorSkillDir: join(root, 'checkout-skill'),
+      skillDir,
+      copy: () => {},
+      remove: (path) => removals.push(path),
+      rename: () => {}
+    })
+    // staging pre-clean, backup pre-clean, then the post-success backup drop
+    // replaceDirectory performs itself.
+    assert.deepEqual(
+      removals,
+      [stagingDir, backupDir, backupDir],
+      'staging and the stale backup are cleared before the copy'
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('archive skill install refuses a non-skill directory before copying', () => {
+  // The archive fallback replaces the skill tree through the same guard as the
+  // git plan; deleting the guard wiring in installSkillFromCopy would leave a
+  // misconfigured target replaceable by this path only.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-skill-copy-guard-'))
+  try {
+    const skillDir = join(root, 'not-a-skill')
+    mkdirSync(skillDir)
+    writeFileSync(join(skillDir, 'README.txt'), 'x')
+    let copied = false
+    assert.throws(
+      () =>
+        installSkillFromCopy({
+          collectorSkillDir: join(root, 'checkout-skill'),
+          skillDir,
+          copy: () => {
+            copied = true
+          },
+          remove: () => {},
+          rename: () => {}
+        }),
+      /has no SKILL\.md/
+    )
+    assert.equal(copied, false, 'nothing may be copied before the guard passes')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('automatic upgrade refuses a local branch posed as origin/HEAD', () => {
+  // `symbolic-ref --short` abbreviates a local branch named origin/<x> to
+  // "origin/<x>", which a prefix check would mistake for a remote-tracking
+  // branch. The full ref must name refs/remotes/origin/ or the upgrade refuses.
+  const collectorDir = process.cwd()
+  assert.throws(
+    () =>
+      assertAutomaticUpgradeBranch({
+        collectorDir,
+        repoRef: null,
+        spawn: (command, args) => {
+          if (command !== 'git') throw new Error(`unexpected command: ${command}`)
+          if (args.join('\u0000') === ['branch', '--show-current'].join('\u0000')) {
+            return { status: 0, stdout: 'master\n' }
+          }
+          if (args.join('\u0000') === ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'].join('\u0000')) {
+            return { status: 0, stdout: 'refs/heads/origin/main\n' }
+          }
+          throw new Error(`unexpected git arguments: ${args.join(' ')}`)
+        }
+      }),
+    /unable to resolve the remote default branch/
+  )
+})
+
+test('ensureDefaultBranch refuses a symbolic-ref that names no origin branch', () => {
+  const responses = [
+    'ref: refs/heads/main\tHEAD\n', // ls-remote --symref origin HEAD
+    '', // config --replace-all remote.origin.fetch
+    '', // fetch origin +refs/heads/main:refs/remotes/origin/main
+    '', // remote set-head origin --auto
+    'refs/remotes/origin/\n' // symbolic-ref refs/remotes/origin/HEAD — empty suffix
+  ]
+  let index = 0
+  const runtime = {
+    platform: 'linux',
+    log: () => {},
+    spawn: () => ({ status: 0, stdout: responses[index++] ?? '', stderr: '' })
+  }
+  assert.throws(
+    () => runStep({ command: 'git-ensure-default-branch', args: [], options: {} }, runtime),
+    /Unable to resolve origin default branch/
+  )
 })

@@ -136,6 +136,43 @@ describe('daily usage self-heal', () => {
     expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe('done')
   }, 30000)
 
+  test('advances the totals cursor across user pages and heals a user past the first page', async () => {
+    // The totals phase pages users by id at dailySelfHealUserLimit per tick. Its cursor
+    // lives in the shared cursor_user_id column, and a writeState that dropped it left
+    // every tick starting from page one: users sorted past the first page were never
+    // healed and the orphan phase was never reached.
+    const db = await createHealDb(tempDirs)
+    const userCount = dailySelfHealUserLimit + 1
+    await seedTotalsUsers(db, userCount)
+
+    // The user sorted onto the second page carries a wrong totals row.
+    const driftedUser = totalUserName(userCount - 1)
+    await db.prepare(`UPDATE user_usage_totals SET total_tokens = 7 WHERE user_id = ?`).bind(driftedUser).run()
+
+    // Tick 1: the summaries phase finishes its single page and hands over to totals.
+    await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:00:00.000Z') })
+    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe(
+      'totals'
+    )
+
+    // Tick 2: the first user page is processed and the cursor must persist.
+    await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:15:00.000Z') })
+    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).toBe(
+      'totals'
+    )
+    expect(
+      await scalar(db, `SELECT cursor_user_id FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)
+    ).toBe(totalUserName(dailySelfHealUserLimit - 1))
+
+    // Tick 3: the second page is reached and the drifted user is repaired.
+    const tickThree = await runDailyUsageSelfHeal({ db, now: new Date('2026-11-25T02:30:00.000Z') })
+    expect(tickThree.totalsHealed).toBe(1)
+    expect(await scalar(db, `SELECT total_tokens FROM user_usage_totals WHERE user_id = '${driftedUser}'`)).toBe(100)
+    expect(await scalar(db, `SELECT phase FROM usage_summary_backfill_state WHERE id = 'daily-self-heal'`)).not.toBe(
+      'totals'
+    )
+  })
+
   test('carries a half-finished sweep across the UTC day boundary instead of restarting', async () => {
     // Only a completed sweep may reset at the day rollover. Restarting a mid-sweep state
     // would re-check page one every midnight, so any keyspace larger than one day's tick
@@ -237,6 +274,35 @@ async function seedUser(db: D1Database, userId: string) {
     )
     .bind(userId, null, userId, null, '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z', 0)
     .run()
+}
+
+function totalUserName(index: number) {
+  return `totals-user-${String(index).padStart(3, '0')}`
+}
+
+// seedTotalsUsers seeds one consistent summary and totals row per user, so the
+// totals phase sees exactly one page-break decision per dailySelfHealUserLimit users.
+async function seedTotalsUsers(db: D1Database, userCount: number) {
+  for (let index = 0; index < userCount; index += 1) {
+    const userId = totalUserName(index)
+    await db
+      .prepare(
+        `INSERT INTO daily_usage_summary (
+           user_id, usage_date, source, model, timezone, input_tokens, output_tokens,
+           cache_creation_tokens, cache_read_tokens, total_tokens,
+           total_tokens_without_cache_read, cost_usd, session_count, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(userId, '2026-11-20', 'codex', 'gpt-5', 'UTC', 70, 20, 0, 10, 100, 90, 1.25, 1, '2026-11-20T10:00:00.000Z')
+      .run()
+    await db
+      .prepare(
+        `INSERT INTO user_usage_totals (user_id, total_tokens, total_tokens_without_cache_read, cost_usd, session_count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind(userId, 100, 90, 1.25, 1, '2026-11-20T10:00:00.000Z')
+      .run()
+  }
 }
 
 async function drainSelfHeal(db: D1Database, now: Date) {

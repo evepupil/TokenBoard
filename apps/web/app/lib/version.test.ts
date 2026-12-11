@@ -37,7 +37,9 @@ describe('version constants', () => {
       fileURLToPath(new URL('../../../../skills/tokenboard/SKILL.md', import.meta.url)),
       'utf8'
     )
-    expect(skill).toContain(`v${clientVersion} (`)
+    // Same anchor as the tag gate's `> v<version> ` grep: a looser match here
+    // would pass pre-tag and only fail once the tag is being cut.
+    expect(skill).toContain(`> v${clientVersion} (`)
   })
 
   test('the CHANGELOG has a section for clientVersion', () => {

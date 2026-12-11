@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,23 +120,23 @@ func TestExpiredOrForeignLookupCacheIsRefreshed(t *testing.T) {
 	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 	cases := map[string]map[string]any{
 		"expired": {
-			"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": "PLACEHOLDER",
+			"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": "PLACEHOLDER",
 			"tag": "v0.0.9", "checkedAt": now.Add(-releaseCheckTTL - time.Minute).Format(time.RFC3339),
 		},
 		"future": {
-			"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": "PLACEHOLDER",
+			"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": "PLACEHOLDER",
 			"tag": "v0.0.9", "checkedAt": now.Add(time.Hour).Format(time.RFC3339),
 		},
 		"other feed": {
-			"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": "https://elsewhere.example",
+			"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": "https://elsewhere.example",
 			"tag": "v0.0.9", "checkedAt": now.Format(time.RFC3339),
 		},
 		"wrong repo": {
-			"version": 1, "repo": "someone/else", "baseUrl": "PLACEHOLDER",
+			"version": 1, "repo": "someone/else", "baseUrlHash": "PLACEHOLDER",
 			"tag": "v0.0.9", "checkedAt": now.Format(time.RFC3339),
 		},
 		"empty tag": {
-			"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": "PLACEHOLDER",
+			"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": "PLACEHOLDER",
 			"tag": "", "checkedAt": now.Format(time.RFC3339),
 		},
 	}
@@ -151,8 +152,8 @@ func TestExpiredOrForeignLookupCacheIsRefreshed(t *testing.T) {
 		fake.lookups = lookups
 		server := fake.server(t)
 		configDir := t.TempDir()
-		if record["baseUrl"] == "PLACEHOLDER" {
-			record["baseUrl"] = server.URL
+		if record["baseUrlHash"] == "PLACEHOLDER" {
+			record["baseUrlHash"] = hashBaseURL(server.URL)
 		}
 		writeLookupCache(t, configDir, record)
 
@@ -197,7 +198,7 @@ func TestPinnedTagBypassesTheLookupCache(t *testing.T) {
 
 	// A fresh cache naming another tag must not win over an explicit pin.
 	writeLookupCache(t, configDir, map[string]any{
-		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": server.URL,
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": hashBaseURL(server.URL),
 		"tag": "v9.9.9", "checkedAt": time.Now().UTC().Format(time.RFC3339),
 	})
 	result, err := runAgainstWithConfigDir(t, server, target, "v1.2.3", configDir)
@@ -231,6 +232,50 @@ func TestLookupFailureIsNotCached(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(configDir, releaseCheckFileName)); !os.IsNotExist(err) {
 		t.Fatalf("a failed lookup was cached: %v", err)
+	}
+}
+
+// Older clients stored the release base URL verbatim in the lookup cache —
+// and that URL can carry credentials. A record in the old shape has no
+// baseUrlHash, so it must read as a miss (exactly one feed lookup), and the
+// successful run that follows must rewrite the file without the plaintext.
+func TestLegacyPlaintextBaseURLCacheIsAMissAndIsScrubbed(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("0.0.1")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	fake := fakeRelease{tag: "v1.2.3", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3"))}
+	lookups := &atomic.Int32{}
+	fake.lookups = lookups
+	server := fake.server(t)
+	configDir := t.TempDir()
+	writeLookupCache(t, configDir, map[string]any{
+		"version":   1,
+		"repo":      "evepupil/TokenBoard",
+		"baseUrl":   server.URL,
+		"tag":       "v1.2.3",
+		"checkedAt": time.Now().UTC().Format(time.RFC3339),
+	})
+
+	if _, err := runAgainstWithConfigDir(t, server, target, "", configDir); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups = %d, want the legacy record to fall through to the feed", lookups.Load())
+	}
+	raw, err := os.ReadFile(filepath.Join(configDir, releaseCheckFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), server.URL) {
+		t.Fatalf("the rewrite kept the legacy plaintext base URL: %s", raw)
+	}
+	if !strings.Contains(string(raw), hashBaseURL(server.URL)) {
+		t.Fatalf("the rewrite did not store the hashed base URL: %s", raw)
 	}
 }
 
@@ -283,7 +328,7 @@ func TestCachedLookupIsDroppedWhenTheInstallFails(t *testing.T) {
 	broken.lookups = brokenLookups
 	brokenServer := broken.server(t)
 	writeLookupCache(t, configDir, map[string]any{
-		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": brokenServer.URL,
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": hashBaseURL(brokenServer.URL),
 		"tag": "v1.2.3", "checkedAt": time.Now().UTC().Format(time.RFC3339),
 	})
 	if _, err := runAgainstWithConfigDir(t, brokenServer, target, "", configDir); err == nil {
@@ -321,8 +366,12 @@ func TestCachedLookupIsDroppedWhenTheInstallFails(t *testing.T) {
 		t.Fatalf("the successful run did not record its lookup: %v", err)
 	}
 	var record releaseCheckRecord
-	if json.Unmarshal(raw, &record) != nil || record.Tag != "v1.2.3" || record.BaseURL != healthyServer.URL {
+	if json.Unmarshal(raw, &record) != nil || record.Tag != "v1.2.3" || record.BaseURLHash != hashBaseURL(healthyServer.URL) {
 		t.Fatalf("recorded lookup %s", raw)
+	}
+	// The feed URL can carry `user:token@host` userinfo; the on-disk record must not.
+	if strings.Contains(string(raw), healthyServer.URL) {
+		t.Fatalf("the recorded lookup stores the feed URL verbatim: %s", raw)
 	}
 }
 
@@ -344,7 +393,7 @@ func TestPinnedRunNeverWritesTheLookupCache(t *testing.T) {
 	// alone — neither refreshed nor dropped.
 	seeded := t.TempDir()
 	writeLookupCache(t, seeded, map[string]any{
-		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": server.URL,
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": hashBaseURL(server.URL),
 		"tag": "v9.9.9", "checkedAt": "2026-11-29T09:00:00Z",
 	})
 	before, err := os.ReadFile(filepath.Join(seeded, releaseCheckFileName))
@@ -502,7 +551,7 @@ func TestTrailingSlashBaseURLHitsTheSameCacheEntry(t *testing.T) {
 	server := fake.server(t)
 	configDir := t.TempDir()
 	writeLookupCache(t, configDir, map[string]any{
-		"version": 1, "repo": "evepupil/TokenBoard", "baseUrl": server.URL,
+		"version": 1, "repo": "evepupil/TokenBoard", "baseUrlHash": hashBaseURL(server.URL),
 		"tag": "v1.2.3", "checkedAt": time.Now().UTC().Format(time.RFC3339),
 	})
 	result, err := Run(Input{

@@ -1,4 +1,5 @@
 import {
+  assertReplaceableSkillDir,
   corepackCommand,
   errorMessage,
   escapePowerShellSingleQuoted,
@@ -339,11 +340,21 @@ export function installSkillFromCopy({
   rename,
   mkdir = mkdirSync,
   writeFile = writeFileSync,
+  inspectSkillDir = assertReplaceableSkillDir,
   log = () => {}
 }) {
+  inspectSkillDir(skillDir)
   const stagingDir = `${skillDir}.tokenboard-upgrade-staging-${process.pid}`
   const backupDir = `${skillDir}.tokenboard-upgrade-backup-${process.pid}`
   remove(stagingDir, { recursive: true, force: true })
+  // A PID-reused leftover at the backup name would fail the swap's first
+  // rename. Best-effort: when the removal itself is blocked, the replace
+  // reports the real error.
+  try {
+    remove(backupDir, { recursive: true, force: true })
+  } catch (error) {
+    log(`cleanup of ${backupDir} failed: ${error?.message ?? error}`)
+  }
   copy(collectorSkillDir, stagingDir, { recursive: true, force: true })
   writeCompletionMarker({ stagingDir, mkdir, writeFile })
   replaceDirectory({

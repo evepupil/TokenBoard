@@ -253,6 +253,26 @@ func TestReadSkillArchiveRejectsTraversal(t *testing.T) {
 	}
 }
 
+// An archive holding exactly the cap is complete, not oversized: the extra
+// Next() past the loop budget must find EOF, and every member must survive.
+func TestReadSkillArchiveAcceptsExactlyTheEntryCap(t *testing.T) {
+	previous := maxTarballEntries
+	maxTarballEntries = 4
+	t.Cleanup(func() { maxTarballEntries = previous })
+	files := map[string][]byte{}
+	for index := 0; index < maxTarballEntries; index += 1 {
+		files["tokenboard/f"+string(rune('a'+index))] = []byte("x")
+	}
+	asset := buildTarballWithFiles(t, files)
+	got, err := readSkillArchive(bytes.NewReader(asset))
+	if err != nil {
+		t.Fatalf("an archive holding exactly %d entries must be accepted: %v", maxTarballEntries, err)
+	}
+	if len(got) != maxTarballEntries {
+		t.Fatalf("read %d files, want %d", len(got), maxTarballEntries)
+	}
+}
+
 func TestReadSkillArchiveRefusesTooManyEntries(t *testing.T) {
 	previous := maxTarballEntries
 	maxTarballEntries = 4
@@ -467,6 +487,37 @@ func TestSelfUpdateSkillRepairStillRefusesADowngrade(t *testing.T) {
 	installed, err := os.ReadFile(filepath.Join(old, "SKILL.md"))
 	if err != nil || string(installed) != "newer\n" {
 		t.Fatalf("a refused downgrade must leave the tree alone: %q, %v", installed, err)
+	}
+}
+
+// Two differently-suffixed pre-releases of one core cannot be ordered; an
+// unpinned automatic refresh must leave the installed tree alone rather than
+// let the feed walk it back and forth (1.2.3-rc2 → 1.2.3-rc1). Same rule the
+// binary swap applies.
+func TestSelfUpdateSkillRefusesAmbiguousSameCoreRelease(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "SKILL.md"), []byte("rc2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asset := skillsFixture(t)
+	server := skillsReleaseServer(t, "v1.2.3-rc1", asset, skillsChecksums(asset))
+	SetCurrentVersion("1.2.3-rc2")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	result, err := SelfUpdateSkill(skillsInput(server, filepath.Join(dir, "tokenboard")), old)
+	if err != nil {
+		t.Fatalf("SelfUpdateSkill: %v", err)
+	}
+	if result.Updated || result.Version != "1.2.3-rc2" {
+		t.Fatalf("an unordered pre-release must be ignored, got %+v", result)
+	}
+	installed, err := os.ReadFile(filepath.Join(old, "SKILL.md"))
+	if err != nil || string(installed) != "rc2\n" {
+		t.Fatalf("the tree must be left alone: %q, %v", installed, err)
 	}
 }
 

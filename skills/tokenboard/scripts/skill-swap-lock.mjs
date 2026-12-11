@@ -53,6 +53,12 @@ function isStale(record, runtime) {
   // A corrupt record cannot name its holder — never probe a pid it does not have.
   if (!record || record.corrupt) return true
   if (runtime.isProcessAlive && !runtime.isProcessAlive(record.pid)) return true
+  // A holder suspended longer than the lease (laptop sleep, a SIGSTOP) is
+  // indistinguishable from a hung one without adding clock-skew hazards of its
+  // own, so the lease deliberately breaks the tie toward takeover. The
+  // takeover is safe rather than destructive: every clear/release path
+  // quarantine-verifies the record it acts on, so an overlap fails one side
+  // and leaves the other's tree intact.
   const started = Date.parse(record.startedAt)
   if (!Number.isFinite(started)) return true
   return runtime.now() - started > skillSwapLockLeaseMs

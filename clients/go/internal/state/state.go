@@ -71,6 +71,19 @@ func EnsurePrivateDir(dir string) error {
 	if err := os.MkdirAll(cleaned, 0o700); err != nil {
 		return err
 	}
+	// Re-inspect right after MkdirAll: the guard above ran on a path that may
+	// not have existed yet, so a component swapped for a link in between would
+	// otherwise send the chmod below (and every lock write after it) through
+	// the link into a directory this user does not own.
+	if info, err = os.Lstat(cleaned); err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("state directory %s must not be a symbolic link", dir)
+	}
+	if err := refuseReparsePoint(info, dir); err != nil {
+		return err
+	}
 	_ = os.Chmod(cleaned, 0o700)
 	info, err = os.Stat(cleaned)
 	if err != nil {

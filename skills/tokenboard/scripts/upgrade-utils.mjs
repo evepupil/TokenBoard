@@ -1,5 +1,5 @@
 import { join, resolve, win32 as windowsPath } from 'node:path'
-import { cpSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { scrubbedChildEnv } from './child-env.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
@@ -257,6 +257,34 @@ export function replaceDirectory({
   }
 }
 
+// A TokenBoard skill tree always carries SKILL.md at its root. The skill swap
+// replaces its target wholesale and deletes the backup once it succeeds, so a
+// target that cannot be a skill tree must be refused before anything moves: a
+// misconfigured TOKENBOARD_SKILL_DIR / --skill-dir (an export pointing at
+// ~/.codex, say) would otherwise have that directory replaced and its previous
+// contents deleted.
+export function assertReplaceableSkillDir(skillDir, { readDir = readdirSync } = {}) {
+  let entries
+  try {
+    entries = readDir(skillDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return // first install: nothing to replace
+    if (error?.code === 'ENOTDIR') {
+      throw new Error(
+        `Refusing to replace ${skillDir} as a TokenBoard skill tree: not a directory. ` +
+          'Remove the file or point --skill-dir / TOKENBOARD_SKILL_DIR at the real skill tree.'
+      )
+    }
+    throw error
+  }
+  if (entries.length === 0 || entries.includes('SKILL.md')) return
+  throw new Error(
+    `Refusing to replace ${skillDir} as a TokenBoard skill tree: the directory is not empty and has no SKILL.md. ` +
+      'If this is a damaged TokenBoard skill tree, remove it (or run `tokenboard self-update skill`) so the upgrade can install a fresh copy; ' +
+      'if it is an unrelated directory, point --skill-dir / TOKENBOARD_SKILL_DIR at the real skill tree instead.'
+  )
+}
+
 export function escapePowerShellSingleQuoted(value) {
   return String(value).replaceAll("'", "''")
 }
@@ -470,6 +498,45 @@ function anchorHead(step, runtime) {
   }
   if (typeof runtime.log === 'function') {
     runtime.log(`TokenBoard anchored the pre-upgrade tip at ${ref}`)
+  }
+  pruneAnchors(runtime, step.options)
+}
+
+// The anchor refs accumulate one per upgrade and are never read by the suite;
+// their job is keeping a recently moved branch tip reachable by name. Retain
+// the newest few so a fresh anchor cannot grow the ref database forever, and
+// treat the cleanup as best-effort: the anchor itself is already written.
+const anchorRetentionLimit = 20
+
+function pruneAnchors(runtime, options) {
+  let listed
+  try {
+    listed = spawnRedacted(runtime, 'git', ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/'], {
+      forwardStdout: false,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      shell: false,
+      ...options
+    })
+  } catch {
+    return
+  }
+  if (listed.status !== 0) return
+  const refs = String(listed.stdout ?? '')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .sort()
+  if (refs.length <= anchorRetentionLimit) return
+  for (const stale of refs.slice(0, refs.length - anchorRetentionLimit)) {
+    try {
+      spawnRedacted(runtime, 'git', ['update-ref', '-d', stale], {
+        forwardStdout: false,
+        stdio: ['ignore', 'ignore', 'ignore'],
+        shell: false,
+        ...options
+      })
+    } catch {
+      // Best-effort: a failed prune only leaves one more reachable tip.
+    }
   }
 }
 
