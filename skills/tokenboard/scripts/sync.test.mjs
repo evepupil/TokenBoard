@@ -35,7 +35,7 @@ import {
   writeRedactedOutput
 } from './sync.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
-import { clientBinaryPath } from './client-binary.mjs'
+import { clientBinaryPath, recoverOrphanedBinary } from './client-binary.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
 import { normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 
@@ -2250,9 +2250,19 @@ test('recovery runs when the lock directory does not exist yet', () => {
   assert.deepEqual(warnings, [])
 })
 
+// Windows' CreateProcess cannot execute a shebang fixture, so recovery's
+// version probe is stubbed there; on POSIX it is undefined and the fixture
+// script runs for real. Everything else in recovery (lock, backup selection,
+// rename) stays real in both cases.
+function recoveryProbeSpawn(version) {
+  if (process.platform !== 'win32') return undefined
+  return () => ({ status: 0, stdout: `tokenboard (go) ${version}\n`, stderr: '' })
+}
+
 // The sync path must actually repair the file, not only take the lock: this
-// drives the real recoverOrphanedBinary through runPreCollectUpgrade with no
-// stubs, so a broken wiring between the two would fail here.
+// drives the real recoverOrphanedBinary through runPreCollectUpgrade; only the
+// `version` probe's spawn is platform-picked (see recoveryProbeSpawn), so a
+// broken wiring between the two would still fail here.
 test('a hook run repairs a missing binary from its backup end to end', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tokenboard-e2e-recover-'))
   const binaryDir = join(dir, 'bin')
@@ -2265,6 +2275,7 @@ test('a hook run repairs a missing binary from its backup end to end', () => {
     flags: { hook: true },
     env: { TOKENBOARD_STATE_DIR: dir },
     invocation: { clientType: 'binary', command: binaryPath },
+    recover: (options) => recoverOrphanedBinary({ ...options, spawn: recoveryProbeSpawn('0.2.0') }),
     selfUpdate: () => {
       throw new Error('a hook must not self-update')
     },
@@ -2304,7 +2315,9 @@ test('recovery warns instead of failing when the state directory is not writable
 // the real recoverUnderInstallLock: a regular file where the state directory
 // should be makes the lock acquisition fail with ENOTDIR on every platform,
 // which is the "no usable lock directory" branch — recovery must still run
-// directly instead of the sync losing its client.
+// directly instead of the sync losing its client. The recovery function is the
+// real recoverOrphanedBinary too; only its version probe's spawn is
+// platform-picked (see recoveryProbeSpawn).
 test('recovery runs directly when the lock directory is a file', () => {
   const base = mkdtempSync(join(tmpdir(), 'tokenboard-file-state-'))
   const statePath = join(base, 'state')
@@ -2325,6 +2338,7 @@ test('recovery runs directly when the lock directory is a file', () => {
     env: { TOKENBOARD_STATE_DIR: statePath },
     invocation: { clientType: 'binary', command: binaryPath },
     binaryPresent: () => false,
+    recover: (options) => recoverOrphanedBinary({ ...options, spawn: recoveryProbeSpawn('1.2.3') }),
     selfUpdate: () => {},
     log: () => {},
     warn: (line) => warn.push(line)

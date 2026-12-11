@@ -558,7 +558,10 @@ test('recovery follows the configured file name, not the platform default', () =
   const binaryPath = join(dir, 'custom-client')
   writeFileSync(`${binaryPath}.backup-20260101T000000Z`, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
 
-  recoverOrphanedBinary({ binaryPath })
+  // Recovery probes the backup with `version`; Windows cannot execute the
+  // shebang fixture, so the probe is stubbed there (fixtureSpawn returns
+  // undefined on POSIX, where the fixture itself runs).
+  recoverOrphanedBinary({ binaryPath, spawn: fixtureSpawn({ tokenboard: '1.2.3' }) })
 
   assert.equal(existsSync(binaryPath), true)
 })
