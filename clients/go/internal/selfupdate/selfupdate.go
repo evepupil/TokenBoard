@@ -1098,5 +1098,11 @@ func readTarballEntry(archive *tar.Reader, name string) ([]byte, bool, error) {
 		}
 		return data, true, nil
 	}
+	// An archive holding exactly the cap runs out of loop budget without
+	// reaching EOF; one more step tells that shape apart from an archive that
+	// really carries more members (and the name may simply be absent).
+	if _, err := archive.Next(); err == io.EOF {
+		return nil, false, nil
+	}
 	return nil, false, fmt.Errorf("TokenBoard release tarball has more than %d entries", maxTarballEntries)
 }

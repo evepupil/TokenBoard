@@ -2,6 +2,8 @@ package selfupdate
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -28,11 +30,22 @@ const (
 )
 
 type releaseCheckRecord struct {
-	Version   int    `json:"version"`
-	Repo      string `json:"repo"`
-	BaseURL   string `json:"baseUrl"`
-	Tag       string `json:"tag"`
-	CheckedAt string `json:"checkedAt"`
+	Version int    `json:"version"`
+	Repo    string `json:"repo"`
+	// The feed URL can carry `user:token@host` userinfo (the credential
+	// scrubber lists TOKENBOARD_RELEASE_BASE_URL for exactly that reason), and
+	// this record outlives the run on disk. The cache only ever compares the
+	// URL for identity, so it stores a digest instead of the URL itself; a
+	// record from an older binary still carries the plaintext under the old
+	// `baseUrl` key, matches no hash and is treated as a cache miss.
+	BaseURLHash string `json:"baseUrlHash"`
+	Tag         string `json:"tag"`
+	CheckedAt   string `json:"checkedAt"`
+}
+
+func hashBaseURL(baseURL string) string {
+	sum := sha256.Sum256([]byte(baseURL))
+	return hex.EncodeToString(sum[:])
 }
 
 // releaseCheckStateDir resolves the state directory exactly the way the
@@ -79,7 +92,7 @@ func readReleaseCheck(stateDir, repo, baseURL string, now time.Time) (string, bo
 	if json.Unmarshal(raw, &record) != nil {
 		return "", false
 	}
-	if record.Version != releaseCheckVersion || record.Repo != repo || record.BaseURL != baseURL {
+	if record.Version != releaseCheckVersion || record.Repo != repo || record.BaseURLHash != hashBaseURL(baseURL) {
 		return "", false
 	}
 	if strings.TrimSpace(record.Tag) == "" {
@@ -98,11 +111,11 @@ func readReleaseCheck(stateDir, repo, baseURL string, now time.Time) (string, bo
 
 func writeReleaseCheck(stateDir, repo, baseURL, tag string, now time.Time) error {
 	record := releaseCheckRecord{
-		Version:   releaseCheckVersion,
-		Repo:      repo,
-		BaseURL:   baseURL,
-		Tag:       tag,
-		CheckedAt: now.UTC().Format(time.RFC3339Nano),
+		Version:     releaseCheckVersion,
+		Repo:        repo,
+		BaseURLHash: hashBaseURL(baseURL),
+		Tag:         tag,
+		CheckedAt:   now.UTC().Format(time.RFC3339Nano),
 	}
 	payload, err := json.Marshal(record)
 	if err != nil {

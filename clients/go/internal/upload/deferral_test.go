@@ -203,3 +203,25 @@ func TestRecordDeferralDropsUnparseableEntries(t *testing.T) {
 		t.Fatalf("new entry missing: %s", data)
 	}
 }
+
+// A structurally malformed sibling (an entry that is not an object, an instant that is
+// not a string) must drop only that entry. The old whole-file unmarshal voided every
+// floor in the file, and the next RecordDeferral then rebuilt it without them — the TS
+// loader filters entry by entry and keeps the rest.
+func TestLoadDeferralDropsOnlyTheMalformedEntries(t *testing.T) {
+	dir := t.TempDir()
+	payload := `{"version":1,"sources":{"scalar":42,"instant":{"resumeNotBefore":123},"good":{"resumeNotBefore":"2026-11-29T10:01:00Z","reason":"ok"}}}`
+	if err := os.WriteFile(filepath.Join(dir, deferralFileName), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := LoadDeferral(dir, "good")
+	if !ok || entry.ResumeNotBefore != "2026-11-29T10:01:00Z" || entry.Reason != "ok" {
+		t.Fatalf("good entry lost: %+v ok=%v", entry, ok)
+	}
+	if _, err := RecordDeferral(dir, "codex", time.Minute, "r", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadDeferral(dir, "good"); !ok {
+		t.Error("good sibling was not carried through the rewrite")
+	}
+}

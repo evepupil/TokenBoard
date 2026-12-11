@@ -284,6 +284,14 @@ func readSkillArchive(reader io.Reader) (map[string][]byte, error) {
 		files[relative] = body
 	}
 	if entries >= maxTarballEntries {
+		// An archive holding exactly the cap ran out of loop budget without
+		// reaching EOF; one more step tells that shape apart from an archive
+		// that really carries more members.
+		if _, err := archive.Next(); err == io.EOF {
+			return files, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("invalid TokenBoard skills tarball: %w", err)
+		}
 		return nil, fmt.Errorf("TokenBoard skills tarball has more than %d entries", maxTarballEntries)
 	}
 	return files, nil

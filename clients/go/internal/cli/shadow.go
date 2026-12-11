@@ -363,8 +363,9 @@ func shadowFieldDiffs(tsSnapshot, goSnapshot contract.Snapshot) []shadowFieldDif
 
 // execShadowTS runs `node --import tsx src/cli.ts preview` in the checkout
 // and parses the snapshot array it prints. The child sees the process
-// environment with its own state directory, and never sees hook mode: shadow
-// always compares full preview semantics.
+// environment with its own state directory; hook mode is forwarded through
+// TOKENBOARD_HOOK_MODE (see shadowChildEnv) so both implementations run the
+// same collection path a shadow --hook comparison asks about.
 func execShadowTS(ctx context.Context, input shadowTSInput) ([]contract.Snapshot, error) {
 	node, err := exec.LookPath("node")
 	if err != nil {
