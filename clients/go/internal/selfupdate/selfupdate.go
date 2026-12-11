@@ -1100,9 +1100,12 @@ func readTarballEntry(archive *tar.Reader, name string) ([]byte, bool, error) {
 	}
 	// An archive holding exactly the cap runs out of loop budget without
 	// reaching EOF; one more step tells that shape apart from an archive that
-	// really carries more members (and the name may simply be absent).
+	// really carries more members (and the name may simply be absent). A parse
+	// error at that step is neither shape: it is a malformed archive.
 	if _, err := archive.Next(); err == io.EOF {
 		return nil, false, nil
+	} else if err != nil {
+		return nil, false, fmt.Errorf("invalid TokenBoard release tarball: %w", err)
 	}
 	return nil, false, fmt.Errorf("TokenBoard release tarball has more than %d entries", maxTarballEntries)
 }

@@ -492,6 +492,69 @@ func TestCompareReleaseVersionsPrecedence(t *testing.T) {
 
 // An archive stuffed with filler members must not be walked indefinitely: the
 // cap refuses it before the binary has to appear.
+// buildRawTarball assembles an uncompressed tar stream for readTarballEntry,
+// with the Close skipped when the test wants to control what follows the last
+// member (Close is what appends the EOF zero blocks).
+func buildRawTarball(t *testing.T, count int, closeWriter bool) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	writer := tar.NewWriter(&raw)
+	for index := 0; index < count; index++ {
+		if err := writer.WriteHeader(&tar.Header{
+			Name:     fmt.Sprintf("filler-%d", index),
+			Mode:     0o755,
+			Size:     1,
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if closeWriter {
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return raw.Bytes()
+}
+
+// An archive holding exactly the cap is complete, not oversized: the extra
+// Next() past the loop budget must find EOF and read as a plain miss. One
+// more member is the real overflow.
+func TestReadTarballEntryEntryCapBoundary(t *testing.T) {
+	original := maxTarballEntries
+	maxTarballEntries = 4
+	t.Cleanup(func() { maxTarballEntries = original })
+
+	atCap := tar.NewReader(bytes.NewReader(buildRawTarball(t, maxTarballEntries, true)))
+	if data, found, err := readTarballEntry(atCap, "tokenboard"); err != nil || found || data != nil {
+		t.Fatalf("an archive with exactly the cap must read as a clean miss: data=%q found=%v err=%v", data, found, err)
+	}
+
+	overCap := tar.NewReader(bytes.NewReader(buildRawTarball(t, maxTarballEntries+1, true)))
+	if _, _, err := readTarballEntry(overCap, "tokenboard"); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("an archive over the cap must be refused as oversized, got %v", err)
+	}
+}
+
+// Garbage where the entry after the cap would start is a malformed archive,
+// not an oversized one; the two must not be conflated in the error.
+func TestReadTarballEntryReportsCorruptionAtTheCapBoundary(t *testing.T) {
+	original := maxTarballEntries
+	maxTarballEntries = 4
+	t.Cleanup(func() { maxTarballEntries = original })
+
+	// No EOF zero blocks after the cap-th member: Next() meets the garbage
+	// block instead, which parses as neither a member nor end-of-archive.
+	corrupt := append(buildRawTarball(t, maxTarballEntries, false), bytes.Repeat([]byte{'A'}, 512)...)
+	if _, _, err := readTarballEntry(tar.NewReader(bytes.NewReader(corrupt)), "tokenboard"); err == nil ||
+		!strings.Contains(err.Error(), "invalid TokenBoard release tarball") {
+		t.Fatalf("corruption past the cap must be reported as invalid, got %v", err)
+	}
+}
+
 func TestExtractBinaryRefusesTooManyEntries(t *testing.T) {
 	files := map[string][]byte{}
 	for index := 0; index < 8; index++ {

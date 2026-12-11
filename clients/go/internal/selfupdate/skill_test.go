@@ -253,6 +253,26 @@ func TestReadSkillArchiveRejectsTraversal(t *testing.T) {
 	}
 }
 
+// An archive holding exactly the cap is complete, not oversized: the extra
+// Next() past the loop budget must find EOF, and every member must survive.
+func TestReadSkillArchiveAcceptsExactlyTheEntryCap(t *testing.T) {
+	previous := maxTarballEntries
+	maxTarballEntries = 4
+	t.Cleanup(func() { maxTarballEntries = previous })
+	files := map[string][]byte{}
+	for index := 0; index < maxTarballEntries; index += 1 {
+		files["tokenboard/f"+string(rune('a'+index))] = []byte("x")
+	}
+	asset := buildTarballWithFiles(t, files)
+	got, err := readSkillArchive(bytes.NewReader(asset))
+	if err != nil {
+		t.Fatalf("an archive holding exactly %d entries must be accepted: %v", maxTarballEntries, err)
+	}
+	if len(got) != maxTarballEntries {
+		t.Fatalf("read %d files, want %d", len(got), maxTarballEntries)
+	}
+}
+
 func TestReadSkillArchiveRefusesTooManyEntries(t *testing.T) {
 	previous := maxTarballEntries
 	maxTarballEntries = 4
