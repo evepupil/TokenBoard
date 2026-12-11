@@ -77,7 +77,9 @@ func RecordDeferral(stateDir string, source string, retryAfter time.Duration, re
 	// Rewrite only the entries LoadDeferral would accept: an unparseable instant can
 	// never become active again, so carrying it forward would leave a dead line in a
 	// file that is a shared three-way protocol. The TS side validates entries the
-	// same way before it rewrites.
+	// same way before it rewrites. The loader has already filtered these lines, so
+	// this loop normally copies everything; it stays as the guard for any future
+	// caller that hands this function an unfiltered file.
 	pruned := make(map[string]DeferralEntry, len(file.Sources)+1)
 	for name, existing := range file.Sources {
 		if _, err := time.Parse(time.RFC3339, existing.ResumeNotBefore); err == nil {
@@ -100,10 +102,13 @@ func ClearDeferral(stateDir string, source string) error {
 	if !target && !dropped {
 		return nil
 	}
-	// A target that was itself malformed is already gone from the filtered view; the
-	// rewrite below still clears the dead lines the filter dropped, so clearing a
-	// corrupt entry leaves no trace in the shared file (the TS side defers that
-	// cleanup to its next write).
+	// dropped is file-level, not target-level: it says the filtered view hid at
+	// least one on-disk line, which may be a different source's. The rewrite below
+	// therefore also runs when the cleared source was never present — that is what
+	// prunes the dead lines the filter dropped, so clearing the corrupt entry
+	// leaves no trace in the shared file (the TS side defers that cleanup to its
+	// next write). When the file held nothing else malformed, the rewrite simply
+	// reproduces the same entries.
 	delete(file.Sources, source)
 	if len(file.Sources) == 0 {
 		err := os.Remove(filepath.Join(stateDir, deferralFileName))

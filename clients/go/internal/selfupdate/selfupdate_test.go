@@ -490,8 +490,6 @@ func TestCompareReleaseVersionsPrecedence(t *testing.T) {
 	}
 }
 
-// An archive stuffed with filler members must not be walked indefinitely: the
-// cap refuses it before the binary has to appear.
 // buildRawTarball assembles an uncompressed tar stream for readTarballEntry,
 // with the Close skipped when the test wants to control what follows the last
 // member (Close is what appends the EOF zero blocks).
@@ -555,6 +553,8 @@ func TestReadTarballEntryReportsCorruptionAtTheCapBoundary(t *testing.T) {
 	}
 }
 
+// An archive stuffed with filler members must not be walked indefinitely: the
+// cap refuses it before the binary has to appear.
 func TestExtractBinaryRefusesTooManyEntries(t *testing.T) {
 	files := map[string][]byte{}
 	for index := 0; index < 8; index++ {

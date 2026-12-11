@@ -235,6 +235,50 @@ func TestLookupFailureIsNotCached(t *testing.T) {
 	}
 }
 
+// Older clients stored the release base URL verbatim in the lookup cache —
+// and that URL can carry credentials. A record in the old shape has no
+// baseUrlHash, so it must read as a miss (exactly one feed lookup), and the
+// successful run that follows must rewrite the file without the plaintext.
+func TestLegacyPlaintextBaseURLCacheIsAMissAndIsScrubbed(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "tokenboard")
+	if err := os.WriteFile(target, stubBinary("0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	SetCurrentVersion("0.0.1")
+	t.Cleanup(func() { SetCurrentVersion("dev") })
+
+	fake := fakeRelease{tag: "v1.2.3", platform: "darwin_arm64", tarball: buildTarball(t, "tokenboard", stubBinary("1.2.3"))}
+	lookups := &atomic.Int32{}
+	fake.lookups = lookups
+	server := fake.server(t)
+	configDir := t.TempDir()
+	writeLookupCache(t, configDir, map[string]any{
+		"version":   1,
+		"repo":      "evepupil/TokenBoard",
+		"baseUrl":   server.URL,
+		"tag":       "v1.2.3",
+		"checkedAt": time.Now().UTC().Format(time.RFC3339),
+	})
+
+	if _, err := runAgainstWithConfigDir(t, server, target, "", configDir); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups = %d, want the legacy record to fall through to the feed", lookups.Load())
+	}
+	raw, err := os.ReadFile(filepath.Join(configDir, releaseCheckFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), server.URL) {
+		t.Fatalf("the rewrite kept the legacy plaintext base URL: %s", raw)
+	}
+	if !strings.Contains(string(raw), hashBaseURL(server.URL)) {
+		t.Fatalf("the rewrite did not store the hashed base URL: %s", raw)
+	}
+}
+
 func TestMalformedLookupCacheIsIgnored(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "tokenboard")
