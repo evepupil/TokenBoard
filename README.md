@@ -170,6 +170,19 @@ node skills/tokenboard/scripts/uninstall.mjs --all
 
 TypeScript 检出采集器可通过 `TOKENBOARD_PACKAGE_MANAGER` 覆盖包管理器（可选 `pnpm`、`bun`、`npm`）；Go 单二进制客户端安装与采集均不依赖任何包管理器。
 
+### 3. 校验 release 产物（可选）
+
+release 资产附带 GitHub build provenance（构建来源证明），下载方可独立验证产物确由本仓库的发布工作流从对应 tag 构建：
+
+```bash
+gh attestation verify tokenboard_linux_amd64.tar.gz \
+  --repo evepupil/TokenBoard \
+  --signer-workflow evepupil/TokenBoard/.github/workflows/go-client.yml \
+  --source-ref refs/tags/<版本tag>
+```
+
+严格模式可追加 `--deny-self-hosted-runners`。`checksums.txt` 本身不是签发对象；`tokenboard self-update` 只校验 `checksums.txt`，不读取 provenance，上述验证属带外核验。
+
 ---
 
 ## 公开展示与 GitHub README SVG 卡片
