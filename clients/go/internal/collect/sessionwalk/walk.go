@@ -227,6 +227,17 @@ func resolveRootLinks(rootPath string) (string, error) {
 			return "", err
 		}
 		if !found {
+			// Canonicalize with EvalSymlinks now that no junction component is
+			// left: on Windows it is a handle-level realpath that also expands
+			// 8.3 short names (C:\Users\RUNNER~1 -> C:\Users\runneradmin),
+			// and callers compare resolved roots against configured paths that
+			// may be spelled either way. A path whose remaining components are
+			// unreadable to EvalSymlinks (a cloud directory placeholder in the
+			// middle) keeps the expanded form instead of failing: the caller's
+			// Stat decides what it is.
+			if canonical, evalErr := filepath.EvalSymlinks(current); evalErr == nil {
+				return canonical, nil
+			}
 			return current, nil
 		}
 		current = expanded
