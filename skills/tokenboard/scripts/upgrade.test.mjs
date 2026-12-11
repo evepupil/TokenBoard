@@ -3949,6 +3949,37 @@ test('refuses to replace a non-empty directory that is not a TokenBoard skill tr
   }
 })
 
+test('archive skill install clears a PID-stale backup before the swap', () => {
+  // The pre-clean is best-effort, so without a direct assertion removing it
+  // would keep every test green while a PID-reused leftover could fail the
+  // swap's first rename in the field.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-skill-copy-clean-'))
+  try {
+    const skillDir = join(root, 'skill')
+    mkdirSync(skillDir)
+    writeFileSync(join(skillDir, 'SKILL.md'), '# tree')
+    const stagingDir = `${skillDir}.tokenboard-upgrade-staging-${process.pid}`
+    const backupDir = `${skillDir}.tokenboard-upgrade-backup-${process.pid}`
+    const removals = []
+    installSkillFromCopy({
+      collectorSkillDir: join(root, 'checkout-skill'),
+      skillDir,
+      copy: () => {},
+      remove: (path) => removals.push(path),
+      rename: () => {}
+    })
+    // staging pre-clean, backup pre-clean, then the post-success backup drop
+    // replaceDirectory performs itself.
+    assert.deepEqual(
+      removals,
+      [stagingDir, backupDir, backupDir],
+      'staging and the stale backup are cleared before the copy'
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('archive skill install refuses a non-skill directory before copying', () => {
   // The archive fallback replaces the skill tree through the same guard as the
   // git plan; deleting the guard wiring in installSkillFromCopy would leave a
