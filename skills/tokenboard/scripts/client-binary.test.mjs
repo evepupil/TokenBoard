@@ -572,7 +572,11 @@ test('recovery matches a backup prefix case-insensitively only on Windows', () =
   const binaryPath = join(dir, 'tokenboard.exe')
   writeFileSync(join(dir, 'TokenBoard.exe.backup-20260101T000000Z'), 'previous', { mode: 0o755 })
 
-  const restored = recoverOrphanedBinary({ binaryPath, platform: 'win32' })
+  const restored = recoverOrphanedBinary({
+    binaryPath,
+    platform: 'win32',
+    spawn: () => ({ status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' })
+  })
 
   assert.equal(restored, join(dir, 'TokenBoard.exe.backup-20260101T000000Z'))
   assert.equal(readFileSync(binaryPath, 'utf8'), 'previous')
@@ -588,7 +592,11 @@ test('recovery picks the newest backup across differently cased prefixes', () =>
   writeFileSync(join(dir, 'TokenBoard.exe.backup-20260102T000000Z'), 'newer', { mode: 0o755 })
   writeFileSync(join(dir, 'tokenboard.exe.backup-20260101T000000Z'), 'older', { mode: 0o755 })
 
-  const restored = recoverOrphanedBinary({ binaryPath, platform: 'win32' })
+  const restored = recoverOrphanedBinary({
+    binaryPath,
+    platform: 'win32',
+    spawn: () => ({ status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' })
+  })
 
   assert.equal(restored, join(dir, 'TokenBoard.exe.backup-20260102T000000Z'))
   assert.equal(readFileSync(binaryPath, 'utf8'), 'newer')
@@ -604,7 +612,11 @@ test('recovery orders backups whose prefix changes length when folded', () => {
   writeFileSync(join(dir, 'i̇.exe.backup-20260102T000000Z'), 'newer', { mode: 0o755 })
   writeFileSync(join(dir, 'İ.exe.backup-20260101T000000Z'), 'older', { mode: 0o755 })
 
-  const restored = recoverOrphanedBinary({ binaryPath, platform: 'win32' })
+  const restored = recoverOrphanedBinary({
+    binaryPath,
+    platform: 'win32',
+    spawn: () => ({ status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' })
+  })
 
   assert.equal(restored, join(dir, 'i̇.exe.backup-20260102T000000Z'))
   assert.equal(readFileSync(binaryPath, 'utf8'), 'newer')
@@ -940,7 +952,14 @@ test('recovery ignores a staged binary that does not run', () => {
   writeFileSync(`${binaryPath}.new`, 'truncated', { mode: 0o755 })
   writeFileSync(`${binaryPath}.backup-20260101T000000Z`, 'previous', { mode: 0o755 })
 
-  recoverOrphanedBinary({ binaryPath })
+  recoverOrphanedBinary({
+    binaryPath,
+    // The staged copy is truncated and fails its probe; the backup still runs.
+    spawn: (path) =>
+      path.endsWith('.new')
+        ? { status: 127, stdout: '', stderr: '' }
+        : { status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' }
+  })
 
   assert.equal(readFileSync(binaryPath, 'utf8'), 'previous')
 })
@@ -955,7 +974,10 @@ test('recovery picks the newest backup across both name shapes', () => {
   writeFileSync(`${binaryPath}.backup-20260101T000000Z-000001`, 'newer first', { mode: 0o755 })
   writeFileSync(`${binaryPath}.backup-20260101T000000Z-000002`, 'newer second', { mode: 0o755 })
 
-  recoverOrphanedBinary({ binaryPath })
+  recoverOrphanedBinary({
+    binaryPath,
+    spawn: () => ({ status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' })
+  })
 
   assert.equal(readFileSync(binaryPath, 'utf8'), 'newer second')
 })
@@ -1709,4 +1731,59 @@ test('orphan recovery refuses a prefix-sharing sibling that is not a backup', as
   })
   assert.deepEqual(renamed, [])
   assert.equal(result, null)
+})
+
+// The Go self-update leaves the installed client alone when the feed's "latest"
+// points below it (a rolled-back tag, a yanked release). A bootstrap re-run
+// (setup, install-collector, the one-time migration) must apply the same rule
+// or it silently rolls the machine back below what the newer binary fixed.
+test('a bootstrap rerun keeps a newer installed client than the feed offers', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  t.after(() => rmSync(configDir, { recursive: true, force: true }))
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, stubBinary('2.0.0'), { mode: 0o755 })
+
+  const server = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  const logs = []
+  const result = await installClientBinary({
+    baseUrl: server.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '2.0.0' }),
+    log: (line) => logs.push(line)
+  })
+
+  assert.equal(result.version, '2.0.0')
+  assert.equal(readFileSync(target, 'utf8'), stubBinary('2.0.0'), 'the newer binary must stay in place')
+  assert.ok(logs.some((line) => /newer than the published release/.test(line)))
+})
+
+// A copy interrupted by a full disk leaves a truncated file under a valid
+// backup name. Recovery must probe each candidate and promote the newest one
+// that actually answers `version`, not the newest name on disk.
+test('recovery skips a truncated backup and restores the older runnable one', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-recover-truncated-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  const good = `${binaryPath}.backup-20260102T000000Z-000001`
+  const truncated = `${binaryPath}.backup-20260103T000000Z-000001`
+  writeFileSync(good, stubBinary('1.2.3'), { mode: 0o755 })
+  writeFileSync(truncated, 'partial', { mode: 0o755 })
+
+  const recovered = recoverOrphanedBinary({
+    binaryPath,
+    readDir: readdirSync,
+    rename: renameSync,
+    remove: rmSync,
+    spawn: (path) =>
+      path === truncated
+        ? { status: 127, stdout: '', stderr: '' }
+        : { status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' }
+  })
+
+  assert.equal(recovered, good)
+  assert.equal(readFileSync(binaryPath, 'utf8'), stubBinary('1.2.3'))
+  assert.equal(existsSync(truncated), true, 'the unusable backup is left for inspection')
 })

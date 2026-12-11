@@ -36,6 +36,7 @@ import { scrubbedChildEnv } from './child-env.mjs'
 import { warnUnsupportedNodeVersion } from './node-version.mjs'
 import { recoverOrphanedBackup, runArchiveFallback, selectAvailableBackupPath } from './upgrade-archive.mjs'
 import {
+  assertReplaceableSkillDir,
   buildCloneSteps,
   buildDefaultBranchPullSteps,
   buildFetchAndCheckoutRefSteps,
@@ -250,7 +251,8 @@ export function buildUpgradePlan({
   collectorIsGitRepo = collectorExists,
   workDir,
   backupDir,
-  platform = process.platform
+  platform = process.platform,
+  inspectSkillDir = assertReplaceableSkillDir
 }) {
   if (configDir && samePath(skillDir, configDir, platform)) {
     throw new Error(`Refusing to replace TokenBoard config directory as skill install: ${skillDir}`)
@@ -315,7 +317,10 @@ export function buildUpgradePlan({
                     }
                   ]
                 : []),
-              { command: 'remove', args: [workDir], options: { recursive: true, force: true } }
+              // The replacement has already been committed and repaired (win32);
+              // a staging tree Windows still holds open (EPERM from AV/indexers)
+              // must not turn the finished upgrade into a fallback re-run.
+              { command: 'remove', args: [workDir], options: { recursive: true, force: true, bestEffort: true } }
             ]
           : [
               { command: 'remove', args: [collectorDir], options: { recursive: true, force: true } },
@@ -339,6 +344,7 @@ export function buildUpgradePlan({
   }
 
   if (!samePath(collectorSkillDir, skillDir, platform)) {
+    inspectSkillDir(skillDir)
     // A merge copy (`recursive + force`) leaves files the upstream deleted behind forever,
     // and a failure mid-copy leaves a half-updated skill with no way back. Stage the new
     // copy beside the target and swap it in with a backup kept until the swap succeeds —
@@ -590,23 +596,33 @@ async function runUpgradeUnlocked({
       throw error
     }
     log(`TokenBoard git upgrade failed, trying archive fallback: ${errorMessage(error)}`)
-    runArchiveFallback({
-      archiveUrls: resolveArchiveUrls({ flags, env, config, repoUrl, repoRef }),
-      collectorDir: collector,
-      configDir: configDirectory,
-      skillDir,
-      workDir,
-      platform,
-      spawn,
-      copy,
-      mkdir,
-      readDir,
-      remove,
-      rename,
-      writeFile,
-      withSwapLock: (fn) => withSwapLocks(fn),
-      log
-    })
+    try {
+      runArchiveFallback({
+        archiveUrls: resolveArchiveUrls({ flags, env, config, repoUrl, repoRef }),
+        collectorDir: collector,
+        configDir: configDirectory,
+        skillDir,
+        workDir,
+        platform,
+        spawn,
+        copy,
+        mkdir,
+        readDir,
+        remove,
+        rename,
+        writeFile,
+        withSwapLock: (fn) => withSwapLocks(fn),
+        log
+      })
+    } catch (fallbackError) {
+      // When the git plan failed after its swap (the win32 repair install), the
+      // previous checkout is still beside the new one; an error that never
+      // names it leaves the operator no way to find the rollback.
+      log(
+        `If the failure came after the checkout swap, the previous checkout is kept beside ${collector} (a sibling matching ${collector}.tokenboard-upgrade-backup-*).`
+      )
+      throw fallbackError
+    }
     // The failed git plan may have left its kept backup behind (the win32
     // repair install runs before the backup is deleted); the fallback has
     // committed, so the old tree is dead weight. Cleanup never fails the run.

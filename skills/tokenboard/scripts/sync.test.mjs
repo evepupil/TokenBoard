@@ -2313,7 +2313,11 @@ test('recovery runs directly when the lock directory is a file', () => {
   mkdirSync(binaryDir, { recursive: true })
   const binaryPath = join(binaryDir, 'tokenboard')
   const backup = `${binaryPath}.backup-20260101T000000Z-000001`
-  writeFileSync(backup, 'previous', { mode: 0o755 })
+  // Recovery probes each backup with `version` before restoring it, so the
+  // fixture must answer like the real binary.
+  writeFileSync(backup, '#!/bin/sh\nif [ "$1" = version ]; then echo "tokenboard (go) 1.2.3"; exit 0; fi\nexit 0\n', {
+    mode: 0o755
+  })
   const warn = []
 
   runPreCollectUpgrade({

@@ -1,4 +1,5 @@
 import {
+  assertReplaceableSkillDir,
   corepackCommand,
   errorMessage,
   escapePowerShellSingleQuoted,
@@ -339,8 +340,10 @@ export function installSkillFromCopy({
   rename,
   mkdir = mkdirSync,
   writeFile = writeFileSync,
+  inspectSkillDir = assertReplaceableSkillDir,
   log = () => {}
 }) {
+  inspectSkillDir(skillDir)
   const stagingDir = `${skillDir}.tokenboard-upgrade-staging-${process.pid}`
   const backupDir = `${skillDir}.tokenboard-upgrade-backup-${process.pid}`
   remove(stagingDir, { recursive: true, force: true })

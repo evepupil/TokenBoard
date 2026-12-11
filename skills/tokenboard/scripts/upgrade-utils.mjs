@@ -1,5 +1,5 @@
 import { join, resolve, win32 as windowsPath } from 'node:path'
-import { cpSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { scrubbedChildEnv } from './child-env.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
@@ -255,6 +255,29 @@ export function replaceDirectory({
       log(`TokenBoard collector upgraded, but old checkout cleanup failed: ${errorMessage(cleanupError)}`)
     }
   }
+}
+
+// A TokenBoard skill tree always carries SKILL.md at its root. The skill swap
+// replaces its target wholesale and deletes the backup once it succeeds, so a
+// target that cannot be a skill tree must be refused before anything moves: a
+// misconfigured TOKENBOARD_SKILL_DIR / --skill-dir (an export pointing at
+// ~/.codex, say) would otherwise have that directory replaced and its previous
+// contents deleted.
+export function assertReplaceableSkillDir(skillDir, { readDir = readdirSync } = {}) {
+  let entries
+  try {
+    entries = readDir(skillDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return // first install: nothing to replace
+    if (error?.code === 'ENOTDIR') {
+      throw new Error(`Refusing to replace ${skillDir} as a TokenBoard skill tree: not a directory`)
+    }
+    throw error
+  }
+  if (entries.length === 0 || entries.includes('SKILL.md')) return
+  throw new Error(
+    `Refusing to replace ${skillDir} as a TokenBoard skill tree: the directory is not empty and has no SKILL.md`
+  )
 }
 
 export function escapePowerShellSingleQuoted(value) {
