@@ -57,6 +57,35 @@ func TestResolveJunctionRootPolicy(t *testing.T) {
 		})
 	}
 
+	// A junction in the MIDDLE of the root path — a `~/.codex` moved to another
+	// drive with `mklink /J`, so the walker root is <link>\sessions — must be
+	// resolved through, not reported as an uninstalled tool: EvalSymlinks
+	// refuses middle junction components (ENOTDIR / ERROR_PATH_NOT_FOUND /
+	// fs.ErrNotExist), which the old root resolution mapped to "not installed".
+	middleRoot := filepath.Join(root, "middle")
+	middleTarget := filepath.Join(root, "middle-target")
+	sessions := filepath.Join(middleTarget, "sessions", "2026")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatalf("create middle sessions: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "session.jsonl"), nil, 0o600); err != nil {
+		t.Fatalf("write middle fixture: %v", err)
+	}
+	if err := os.MkdirAll(middleRoot, 0o700); err != nil {
+		t.Fatalf("create middle root: %v", err)
+	}
+	middleLink := filepath.Join(middleRoot, "codex")
+	if output, err := exec.Command("cmd", "/c", "mklink", "/J", middleLink, middleTarget).CombinedOutput(); err != nil {
+		t.Fatalf("create middle junction: %v (%s)", err, output)
+	}
+	middleFiles, middleOk, resolveErr := Resolve(filepath.Join(middleLink, "sessions"), Options{})
+	if resolveErr != nil || !middleOk {
+		t.Fatalf("Resolve through a middle junction = %v, %v; want the resolved tree", middleOk, resolveErr)
+	}
+	if len(middleFiles.Paths) != 1 || middleFiles.Paths[0] != "2026/session.jsonl" {
+		t.Fatalf("middle junction paths = %q, want [2026/session.jsonl]", middleFiles.Paths)
+	}
+
 	// A junction inside the tree must be refused like a symlink (the TS walker
 	// sees the same entry through libuv as a link). Skipping it as an ordinary
 	// non-.jsonl entry would silently drop the subtree.

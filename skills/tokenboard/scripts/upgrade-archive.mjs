@@ -89,6 +89,23 @@ export function runArchiveFallback({
       throw error
     }
 
+    // Windows reparse points carry absolute targets: on a machine without
+    // developer mode pnpm links node_modules through junctions, and the rename
+    // above leaves every one of them pointing at the extraction path. One more
+    // install in the final location re-links them; a failure here throws into
+    // the rollback below, which still has the old tree at the backup path.
+    // POSIX symlinks are relative and survive the rename, so this is win32-only.
+    if (platform === 'win32') {
+      runStep(
+        {
+          command: corepackCommand(platform),
+          args: ['pnpm', 'install', '--frozen-lockfile'],
+          options: { cwd: collectorDir }
+        },
+        { spawn, copy, remove, platform, log }
+      )
+    }
+
     const collectorSkillDir = joinForPlatform(collectorDir, 'skills', 'tokenboard')
     if (!samePath(collectorSkillDir, skillDir, platform)) {
       withSwapLock(() =>

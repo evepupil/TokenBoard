@@ -103,6 +103,16 @@ func ClearDeferral(stateDir string, source string) error {
 		return nil
 	}
 	delete(file.Sources, source)
+	// Same rule as RecordDeferral: an unparseable instant can never become
+	// active again, and this file is a shared three-way protocol — carry
+	// forward only what LoadDeferral would accept.
+	pruned := make(map[string]DeferralEntry, len(file.Sources))
+	for name, existing := range file.Sources {
+		if _, err := time.Parse(time.RFC3339, existing.ResumeNotBefore); err == nil {
+			pruned[name] = existing
+		}
+	}
+	file.Sources = pruned
 	if len(file.Sources) == 0 {
 		err := os.Remove(filepath.Join(stateDir, deferralFileName))
 		if os.IsNotExist(err) {

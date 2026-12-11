@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -66,6 +67,31 @@ func TestRecordDeferralKeepsTheLaterFloorAndOtherSources(t *testing.T) {
 	}
 	if got, ok := LoadDeferral(dir, "codex"); !ok || got.ResumeNotBefore != "2026-11-29T10:00:30Z" {
 		t.Errorf("codex entry %+v ok=%v", got, ok)
+	}
+}
+
+func TestClearDeferralPrunesUnparseableEntries(t *testing.T) {
+	dir := t.TempDir()
+	stamp := "2026-01-02T03:04:05.000Z"
+	payload := `{"version":1,"sources":{"alive":{"resumeNotBefore":"` + stamp + `","reason":"ok"},"corrupt":{"resumeNotBefore":"not-a-date","reason":"bad"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "upload-deferral.json"), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearDeferral(dir, "corrupt"); err != nil {
+		t.Fatal(err)
+	}
+	if alive, ok := LoadDeferral(dir, "alive"); !ok || alive.Reason != "ok" {
+		t.Fatal("a valid entry must survive clearing a different source")
+	}
+	if _, ok := LoadDeferral(dir, "corrupt"); ok {
+		t.Fatal("a cleared entry must be gone")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "upload-deferral.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "not-a-date") {
+		t.Fatalf("an unparseable entry must be dropped from the shared file: %s", data)
 	}
 }
 

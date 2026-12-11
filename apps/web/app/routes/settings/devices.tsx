@@ -1495,16 +1495,21 @@ function formatAbsoluteDeviceTimestamp(date: Date) {
   return `${value('year')}-${value('month')}-${value('day')} ${value('hour')}:${value('minute')} UTC`
 }
 
-function summarizeDevices(devices: DeviceViewModel[]) {
+export function summarizeDevices(devices: DeviceViewModel[]) {
   return devices.reduce(
     (summary, device) => {
-      summary.deviceCount += 1
+      // Only a device with a live upload token is connected; a revoked one keeps
+      // its row for history but can no longer sync. The dashboard's device_stats
+      // applies the same gate, so both pages agree after a revoke.
+      if (device.activeTokenCount > 0) {
+        summary.deviceCount += 1
+        if (device.lastSyncedAt && isStaleSync(device.lastSyncedAt)) {
+          summary.staleDeviceCount += 1
+        }
+      }
       summary.installationCount += device.installations.length
       summary.uploadTokenCount += device.uploadTokens.length
       summary.activeTokenCount += device.activeTokenCount
-      if (device.lastSyncedAt && isStaleSync(device.lastSyncedAt)) {
-        summary.staleDeviceCount += 1
-      }
       return summary
     },
     {

@@ -517,12 +517,20 @@ test('re-links dependencies after the staged swap on Windows', () => {
   })
   const replaceIndex = steps.findIndex((step) => step.command === 'replace')
   assert.notEqual(replaceIndex, -1)
-  assert.deepEqual(steps.at(-1), {
+  // The swap keeps the old tree until the repair has relinked the new one, so
+  // a failed repair still leaves the previous checkout at the backup path.
+  assert.deepEqual(steps[replaceIndex].options, { keepBackup: true })
+  assert.deepEqual(steps[replaceIndex + 1], {
     command: 'corepack.cmd',
     args: ['pnpm', 'install', '--frozen-lockfile'],
     options: { cwd: dir }
   })
-  assert.ok(replaceIndex < steps.length - 1, 'the repair install must follow the swap')
+  assert.deepEqual(steps[replaceIndex + 2], {
+    command: 'remove',
+    args: [backupDir],
+    options: { recursive: true, force: true, bestEffort: true }
+  })
+  assert.equal(steps.length, replaceIndex + 3, 'the backup cleanup is the last step')
   const linuxSteps = buildInstallCollectorPlan({
     dir,
     repoUrl: 'https://github.com/example/TokenBoard.git',
@@ -532,6 +540,7 @@ test('re-links dependencies after the staged swap on Windows', () => {
     platform: 'linux'
   })
   assert.equal(linuxSteps.at(-1).command, 'replace', 'POSIX keeps the swap as the last step — no repair install')
+  assert.deepEqual(linuxSteps.at(-1).options, {}, 'POSIX drops the backup inside the swap as before')
 })
 
 test('uses corepack pnpm for workspace dependency install on Windows', () => {
