@@ -669,10 +669,12 @@ jobs:
         run: node clients/go/scripts/e2e-self-update.mjs
 
       # The provenance precheck needs the exact manifest the contract step
-      # above just verified. Uploading it on every run (PR included) is
-      # harmless, keeps the precheck honest, and avoids rebuilding in a job
-      # whose token should carry attestation permissions only on master.
+      # above just verified. The upload runs only where the precheck does
+      # (master pushes and dispatched rehearsals): on pull requests and tag
+      # pushes nothing consumes the artifact, and an upload hiccup there
+      # must not be able to block a release.
       - name: Upload the checksums manifest
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-checksums
@@ -815,11 +817,23 @@ jobs:
       #     --source-ref refs/tags/<tag>
       # The client itself never reads attestations; self-update keeps
       # verifying checksums.txt only. Pinned by SHA like the action above.
-      # The same contract the dry run pins is re-asserted here so the attest
-      # step never sees a missing or short manifest (a nonexistent
-      # subject-checksums path would otherwise parse as zero subjects).
+      # Assert the same seven-name contract the dry run pins: a pure line
+      # count would let a malformed or renamed entry through, and attest
+      # would silently sign fewer subjects (a nonexistent subject-checksums
+      # path parses as zero subjects).
       - name: Verify the checksums manifest
-        run: test -f dist/checksums.txt && test "$(wc -l < dist/checksums.txt)" -eq 7
+        run: |
+          set -euo pipefail
+          test "$(wc -l < dist/checksums.txt)" -eq 7
+          for name in \
+            tokenboard_darwin_amd64.tar.gz tokenboard_darwin_arm64.tar.gz \
+            tokenboard_linux_amd64.tar.gz tokenboard_linux_arm64.tar.gz \
+            tokenboard_windows_amd64.tar.gz tokenboard_windows_arm64.tar.gz \
+            tokenboard_skills.tar.gz; do
+            escaped=${name//./[.]}
+            grep -qE "^[0-9a-f]{64}  ${escaped}$" dist/checksums.txt \
+              || { echo "checksums.txt has no well-formed entry for $name"; exit 1; }
+          done
 
       - name: Attest the release artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
