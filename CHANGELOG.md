@@ -1,7 +1,7 @@
 # Changelog
 
 本仓库的 release（`v*` tag）发布 Go 客户端（6 平台 tarball）与 checksums；
-`tokenboard_skills.tar.gz` 自首个带该资产的 release 起随 release 发布（计划 v0.5.0）；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
+`tokenboard_skills.tar.gz` 自 v0.5.0 起随 release 发布；Web/API 经 `pnpm run deploy` 独立部署，不在此列。skill 脚本随仓库主干
 分发、binary 安装经 `tokenboard self-update` 从 release 资产更新，两者按同一版本号记录。v0.1.0/v0.2.0 发布在 fork 通道
 （`MisonL/TokenBoard`），v0.3.0 起发布在上游 `evepupil/TokenBoard`。
 
@@ -10,12 +10,12 @@
 MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
 （代码内），不使用截短写法。
 
-## [Unreleased]
+## [0.5.0] - 2026-12-11
 
 ### Added
 
 - Go 客户端成为缺省客户端：新装直接安装 release 二进制（不再要求 git checkout 与 `pnpm install`）；存量 git 安装在下次 checkout 升级成功后自动迁移到 Go 客户端，旧 checkout 保留作回滚（`--client git` 可切回）。自定义 release 源与 `perSource` 混合安装不自动迁移。
-- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。该资产自下一个 release 起才会出现在下载页（v0.4.0 早于该通道，发布后需确认 latest release 含该资产）；在首个带资产 release 发布前，自动迁移到 binary 且停留在 v0.4.0 的机器 skill 树不自动更新（0.4.0 无该通道），需手动 pull checkout 或等待新 release；release 闸门同时增加 tag 必须位于 origin/master 的祖先检查，避免从未合并的分支提交发布客户端。
+- release 增加 `tokenboard_skills.tar.gz` 资产：skill 编排层随同 tag 发布，`tokenboard self-update skill` 可在无 checkout 时更新 skill；二进制自更新成功后自动同步 skill 树，失败只告警不影响采集。该资产随本 release（v0.5.0）首次发布；在此之前自动迁移到 binary 且停留在 v0.4.0 的机器 skill 树不自动更新（0.4.0 无该通道），升级到 0.5.0 后运行一次 `tokenboard self-update skill`（或手动 pull checkout）即解除；release 闸门同时增加 tag 必须位于 origin/master 的祖先检查，避免从未合并的分支提交发布客户端。
 - CI：`go-client.yml`/`web.yml` 的门禁路径补上它们实际读取的输入（`.npmrc`、
   `tsconfig.base.json`、`pnpm-workspace.yaml`、prettier 配置、README、`apps/web/package.json`、
   `packages/collector/tsconfig.json`、`CHANGELOG.md`、`skills/tokenboard/SKILL.md`、
