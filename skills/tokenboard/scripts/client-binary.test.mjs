@@ -1763,6 +1763,56 @@ test('a bootstrap rerun keeps a newer installed client than the feed offers', as
   assert.ok(logs.some((line) => /newer than the published release/.test(line)))
 })
 
+// An explicit --tag stays the operator's choice: the downgrade guard exists to
+// stop silent rollbacks, not pinned installs.
+test('a pinned bootstrap tag installs even over a newer installed client', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  t.after(() => rmSync(configDir, { recursive: true, force: true }))
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, stubBinary('2.0.0'), { mode: 0o755 })
+
+  const server = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  const result = await installClientBinary({
+    baseUrl: server.baseUrl,
+    tag: 'v1.2.3',
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '2.0.0' }),
+    log: () => {}
+  })
+
+  assert.equal(result.version, '1.2.3')
+  assert.equal(readFileSync(target, 'utf8'), stubBinary('1.2.3'), 'a pinned tag must install')
+})
+
+// Two differently-suffixed same-core versions cannot be ordered; an unpinned
+// rerun must not walk the binary from one pre-release to another, matching
+// Go's ambiguousSameCoreRelease.
+test('a bootstrap rerun keeps an installed pre-release the feed cannot order against', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  t.after(() => rmSync(configDir, { recursive: true, force: true }))
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, stubBinary('1.2.3-rc2'), { mode: 0o755 })
+
+  const server = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3-rc1' })
+  const logs = []
+  const result = await installClientBinary({
+    baseUrl: server.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    spawn: fixtureSpawn({ tokenboard: '1.2.3-rc2' }),
+    log: (line) => logs.push(line)
+  })
+
+  assert.equal(result.version, '1.2.3-rc2')
+  assert.equal(readFileSync(target, 'utf8'), stubBinary('1.2.3-rc2'), 'the unordered pre-release must stay in place')
+  assert.ok(logs.some((line) => /cannot be ordered/.test(line)))
+})
+
 // A copy interrupted by a full disk leaves a truncated file under a valid
 // backup name. Recovery must probe each candidate and promote the newest one
 // that actually answers `version`, not the newest name on disk.

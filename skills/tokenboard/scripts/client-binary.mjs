@@ -747,17 +747,29 @@ async function installClientBinaryLocked({
   // would otherwise silently roll the machine back below whatever the newer
   // binary fixed — the Go self-update leaves the installed binary alone in the
   // same situation. An explicit tag is the operator's choice and still
-  // installs. Releases carry no prerelease suffixes (the release workflow
-  // rejects them), so comparing the numeric core is sufficient.
+  // installs. The core comparison also treats two different same-core strings
+  // as unordered, matching Go's ambiguousSameCoreRelease: official releases
+  // carry no pre-release suffixes (the release workflow rejects them), but a
+  // custom feed may, and an unpinned rerun must not walk the binary between
+  // 1.2.3-rc1 and 1.2.3-rc2.
   if (!tag) {
     const installed = readVersion(target, spawn, ['version'])
     const installedParts = versionParts(installed)
     const releaseParts = versionParts(release.version)
-    if (installedParts && releaseParts && compareVersionParts(installedParts, releaseParts) > 0) {
-      log(
-        `TokenBoard client ${installed} is newer than the published release ${release.version}; leaving the installed binary in place`
-      )
-      return { version: installed, path: target, tag: release.tag }
+    if (installedParts && releaseParts) {
+      const order = compareVersionParts(installedParts, releaseParts)
+      if (order > 0) {
+        log(
+          `TokenBoard client ${installed} is newer than the published release ${release.version}; leaving the installed binary in place`
+        )
+        return { version: installed, path: target, tag: release.tag }
+      }
+      if (order === 0 && installed !== release.version) {
+        log(
+          `TokenBoard client ${installed} and the published release ${release.version} share a version core and cannot be ordered; leaving the installed binary in place`
+        )
+        return { version: installed, path: target, tag: release.tag }
+      }
     }
   }
   const archivePath = join(work, release.archive.name)
