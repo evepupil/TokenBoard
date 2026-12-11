@@ -1787,6 +1787,38 @@ test('a pinned bootstrap tag installs even over a newer installed client', async
   assert.equal(readFileSync(target, 'utf8'), stubBinary('1.2.3'), 'a pinned tag must install')
 })
 
+// A rerun at the same version is how a damaged copy is repaired (rerunning
+// setup over a truncated file), so the unordered-release guard must compare
+// strings, not just cores: with `order === 0` alone it would mistake "same
+// version" for "ambiguous" and leave the damage in place.
+test('a bootstrap rerun at the same version reinstalls a damaged binary', async (t) => {
+  const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))
+  t.after(() => rmSync(configDir, { recursive: true, force: true }))
+  const target = clientBinaryPath({ configDir, platform: 'darwin' })
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, 'damaged') // not the stub: a reinstall must replace it
+
+  const server = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
+  const result = await installClientBinary({
+    baseUrl: server.baseUrl,
+    configDir,
+    platform: 'darwin',
+    arch: 'x64',
+    // The damaged file cannot answer `version` itself; the probe reports the
+    // version a healthy install of this release would. `tar` must still run
+    // for real — the unpack and the staged-binary check go through the same
+    // spawn.
+    spawn: (command, args, options) => {
+      if (command === 'tar') return spawnSync(command, args, options)
+      return { status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' }
+    },
+    log: () => {}
+  })
+
+  assert.equal(result.version, '1.2.3')
+  assert.equal(readFileSync(target, 'utf8'), stubBinary('1.2.3'), 'the same-version rerun must reinstall')
+})
+
 // Two differently-suffixed same-core versions cannot be ordered; an unpinned
 // rerun must not walk the binary from one pre-release to another, matching
 // Go's ambiguousSameCoreRelease.

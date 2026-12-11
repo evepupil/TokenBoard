@@ -35,6 +35,11 @@ test('stale lock rollback preserves both owners and reports the conflict', async
 // carries the holder's start identity, so a known different identity marks
 // the pid as reused and the lock recoverable — without it, the reused pid
 // would look alive and every acquire would time out.
+// Note: lockOwnerLiveness re-probes the current process's start identity at
+// recovery time, so this test depends on that probe answering within its 2s
+// budget on the platform running it. A transient probe failure downgrades to
+// the liveness path (pid alive → the lock is kept), turning the assertion red
+// spuriously; the probe has been reliable on the macOS/Linux/Windows runners.
 test('a lock whose pid was reused is recovered by start identity', async () => {
   const { currentProcessStartIdentity } = await import('./process-liveness.mjs')
   if (!currentProcessStartIdentity()) {
