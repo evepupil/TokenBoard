@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { probeProcessLiveness } from './process-liveness.mjs'
+import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
 
 const lockRetryDelayMs = 20
 const lockWaitTimeoutMs = 2_000
@@ -37,8 +37,13 @@ export function withCredentialsLock(root, callback) {
 
 function acquireCredentialsLock(lockPath) {
   const deadline = Date.now() + lockWaitTimeoutMs
+  const processStartIdentity = currentProcessStartIdentity()
   while (Date.now() < deadline) {
-    const owner = { pid: process.pid, token: randomBytes(16).toString('hex') }
+    const owner = {
+      pid: process.pid,
+      token: randomBytes(16).toString('hex'),
+      ...(processStartIdentity ? { processStartIdentity } : {})
+    }
     const pendingPath = `${lockPath}.pending-${process.pid}-${owner.token}`
     try {
       writeFileSync(pendingPath, JSON.stringify(owner), { flag: 'wx', mode: 0o600 })
@@ -78,8 +83,7 @@ function recoverCredentialsLock(lockPath) {
     removeCredentialsLock(lockPath, identity)
     return
   }
-  const liveness = probeProcessLiveness(owner.pid)
-  if (liveness !== 'dead') return
+  if (lockOwnerLiveness(owner) !== 'dead') return
   removeCredentialsLock(lockPath, identity, owner)
 }
 
@@ -126,10 +130,29 @@ function readLockOwner(lockPath) {
     const owner = JSON.parse(readFileSync(lockPath, 'utf8'))
     if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0) return null
     if (typeof owner.token !== 'string' || !owner.token) return null
-    return owner
+    const result = { pid: owner.pid, token: owner.token }
+    if (typeof owner.processStartIdentity === 'string' && owner.processStartIdentity) {
+      result.processStartIdentity = owner.processStartIdentity
+    }
+    return result
   } catch {
     return null
   }
+}
+
+// A bare pid can be reused by an unrelated process after the holder exits, and
+// the reused pid would keep the stale lock in place until every acquire times
+// out. When the record carries the holder's start identity, a known different
+// identity is a reused pid (dead for our purposes) and a matching one is
+// alive; only records without an identity fall back to the plain liveness
+// probe. Mirrors the coordinator lock's identity handling.
+function lockOwnerLiveness(owner) {
+  if (owner.processStartIdentity) {
+    const identity = probeProcessStartIdentity(owner.pid)
+    if (identity.status === 'dead') return 'dead'
+    if (identity.status === 'known') return identity.value === owner.processStartIdentity ? 'alive' : 'dead'
+  }
+  return probeProcessLiveness(owner.pid)
 }
 
 function sameLockOwner(lockPath, expected) {

@@ -16,7 +16,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test from 'node:test'
-import { launcherConfigDir, runLauncherCli } from './launcher-runtime.mjs'
+import { findRecoverySources, launcherConfigDir, runLauncherCli } from './launcher-runtime.mjs'
 import {
   ensureLauncher,
   launcherFileName,
@@ -495,4 +495,26 @@ test('an upgrade killed between its two renames is recovered by a scheduled tick
   assert.ok(existsSync(join(skillDir, 'scripts', 'sync.mjs')), 'skillDir restored from the backup')
   assert.equal(existsSync(backup), false, 'the backup was consumed by the rename')
   assert.equal(existsSync(join(configDir, 'skill-swap.lock')), false, 'no lock left behind')
+})
+
+// Windows answers directory listings with the on-disk casing, while the
+// configured path may spell a component differently. The same directory then
+// produces sibling names whose prefix no longer string-matches; recovery must
+// still find them there, and must stay case-sensitive on POSIX where the two
+// spellings are different directories.
+test('win32 recovery finds backups despite cfg/disk path casing differences', () => {
+  const names = [
+    'TokenBoard.tokenboard-skill-backup-20261207T031500Z-42',
+    'TokenBoard.tokenboard-upgrade-backup-1',
+    'unrelated-directory'
+  ]
+  const fs = {
+    readDir: () => names,
+    stat: () => ({ isDirectory: () => true, mtimeMs: 1 }),
+    exists: () => true
+  }
+  const win32 = findRecoverySources({ skillDir: '/state/tokenboard', fs, platform: 'win32' })
+  assert.equal(win32.backups.length, 2, 'win32 must fold the casing difference')
+  const linux = findRecoverySources({ skillDir: '/state/tokenboard', fs, platform: 'linux' })
+  assert.equal(linux.backups.length, 0, 'POSIX keeps the case-sensitive match')
 })
