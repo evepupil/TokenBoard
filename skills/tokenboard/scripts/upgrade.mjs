@@ -286,6 +286,18 @@ export function buildUpgradePlan({
                 args: ['pnpm', 'install', '--frozen-lockfile'],
                 options: { cwd: replacementDir }
               },
+              // The staging install below can fail and fall back to the ZIP
+              // archive; the backup name is derived from this process's PID, so
+              // a crash in an earlier run that shared the PID (or a PID-reuse
+              // coincidence) could have left a directory there and turned the
+              // swap's rename into a failure. Clearing it first is best-effort:
+              // if the removal itself is blocked, the replace reports the real
+              // error.
+              {
+                command: 'remove',
+                args: [resolvedBackupDir],
+                options: { recursive: true, force: true, bestEffort: true }
+              },
               {
                 command: 'replace',
                 args: [replacementDir, collectorDir, resolvedBackupDir],

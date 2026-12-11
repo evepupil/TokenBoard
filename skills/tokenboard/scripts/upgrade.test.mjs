@@ -1294,6 +1294,8 @@ test('short repo ref uses a tracking branch when the branch exists', () => {
       // Before checkout -B moves the branch, the current tip is anchored.
       ['rev-parse', '--verify', '--quiet', 'HEAD'],
       ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
+      // After writing the anchor, the retention sweep lists the existing ones.
+      ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/'],
       ['checkout', '-B', 'research/agy-token-support-plan', 'FETCH_HEAD'],
       ['config', 'branch.research/agy-token-support-plan.remote', 'origin'],
       ['config', 'branch.research/agy-token-support-plan.merge', 'refs/heads/research/agy-token-support-plan']
@@ -1325,6 +1327,8 @@ test('all-hex repo ref uses a tracking branch when the branch exists', () => {
       ['fetch', '--depth', '1', 'origin', 'refs/heads/deadbeef'],
       ['rev-parse', '--verify', '--quiet', 'HEAD'],
       ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
+      // After writing the anchor, the retention sweep lists the existing ones.
+      ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/'],
       ['checkout', '-B', 'deadbeef', 'FETCH_HEAD'],
       ['config', 'branch.deadbeef.remote', 'origin'],
       ['config', 'branch.deadbeef.merge', 'refs/heads/deadbeef']
@@ -1391,8 +1395,35 @@ test('anchors the current tip before checkout -B', () => {
 
   assert.deepEqual(calls, [
     ['rev-parse', '--verify', '--quiet', 'HEAD'],
-    ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD']
+    ['update-ref', 'refs/tokenboard/pre-upgrade/20261201T050000Z', 'HEAD'],
+    // After writing the anchor, the retention sweep lists the existing ones.
+    ['for-each-ref', '--format=%(refname)', 'refs/tokenboard/pre-upgrade/']
   ])
+})
+
+test('prunes anchors beyond the retention limit after writing the new one', () => {
+  const calls = []
+  const existing = Array.from({ length: 22 }, (_, index) => {
+    const day = String(index + 1).padStart(2, '0')
+    return `refs/tokenboard/pre-upgrade/202612${day}T050000Z`
+  })
+  runStep(
+    { command: 'git-anchor-head', args: ['main'], options: { cwd: '/repo' } },
+    {
+      platform: 'linux',
+      now: () => new Date('2026-12-31T05:00:00Z'),
+      spawn: (command, args) => {
+        calls.push(args)
+        if (args[0] === 'for-each-ref') {
+          return { status: 0, stdout: [...existing, 'refs/tokenboard/pre-upgrade/20261231T050000Z'].join('\n') + '\n' }
+        }
+        return { status: 0 }
+      }
+    }
+  )
+  // 22 old anchors plus the new one is 23; the newest 20 stay.
+  const deleted = calls.filter((args) => args[0] === 'update-ref' && args[1] === '-d').map((args) => args[2])
+  assert.deepEqual(deleted, existing.slice(0, 3))
 })
 
 test('leaves an unborn HEAD alone when anchoring', () => {
@@ -1506,6 +1537,13 @@ test('prepares a replacement checkout before touching an existing non-git collec
         command: 'corepack',
         args: ['pnpm', 'install', '--frozen-lockfile'],
         options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
+      },
+      {
+        // A PID-reused leftover at the backup name would fail the swap's
+        // rename; it is cleared (best-effort) right before the replace.
+        command: 'remove',
+        args: [`/home/user/.tokenboard/TokenBoard.tokenboard-upgrade-backup-${process.pid}`],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -1648,6 +1686,13 @@ test('prepares a replacement checkout at the configured ref before touching an e
         command: 'corepack',
         args: ['pnpm', 'install', '--frozen-lockfile'],
         options: { cwd: '/home/user/.tokenboard/upgrade-work/TokenBoard' }
+      },
+      {
+        // A PID-reused leftover at the backup name would fail the swap's
+        // rename; it is cleared (best-effort) right before the replace.
+        command: 'remove',
+        args: [`/home/user/.tokenboard/TokenBoard.tokenboard-upgrade-backup-${process.pid}`],
+        options: { recursive: true, force: true, bestEffort: true }
       },
       {
         command: 'replace',
@@ -3851,6 +3896,10 @@ test('refuses to replace a non-empty directory that is not a TokenBoard skill tr
     mkdirSync(other)
     writeFileSync(join(other, 'config.toml'), 'x')
     assert.throws(() => assertReplaceableSkillDir(other), /has no SKILL\.md/)
+    // A regular file where the tree should be is refused as not a directory.
+    const plainFile = join(root, 'plain-file')
+    writeFileSync(plainFile, 'x')
+    assert.throws(() => assertReplaceableSkillDir(plainFile), /not a directory/)
     assert.throws(
       () =>
         buildUpgradePlan({
@@ -3865,6 +3914,35 @@ test('refuses to replace a non-empty directory that is not a TokenBoard skill tr
       /has no SKILL\.md/,
       'the plan must refuse before any step can move the directory aside'
     )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('archive skill install refuses a non-skill directory before copying', () => {
+  // The archive fallback replaces the skill tree through the same guard as the
+  // git plan; deleting the guard wiring in installSkillFromCopy would leave a
+  // misconfigured target replaceable by this path only.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-skill-copy-guard-'))
+  try {
+    const skillDir = join(root, 'not-a-skill')
+    mkdirSync(skillDir)
+    writeFileSync(join(skillDir, 'README.txt'), 'x')
+    let copied = false
+    assert.throws(
+      () =>
+        installSkillFromCopy({
+          collectorSkillDir: join(root, 'checkout-skill'),
+          skillDir,
+          copy: () => {
+            copied = true
+          },
+          remove: () => {},
+          rename: () => {}
+        }),
+      /has no SKILL\.md/
+    )
+    assert.equal(copied, false, 'nothing may be copied before the guard passes')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

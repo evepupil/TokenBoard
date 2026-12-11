@@ -481,6 +481,12 @@ test('replaces an existing non-git collector directory only after a staged clone
         options: { recursive: true, force: true }
       },
       {
+        // A PID-reused leftover at the backup name would fail the swap's rename.
+        command: 'remove',
+        args: [backupDir],
+        options: { recursive: true, force: true, bestEffort: true }
+      },
+      {
         command: 'git',
         args: ['clone', '--depth', '1', 'https://github.com/example/TokenBoard.git', stagingDir],
         options: {}

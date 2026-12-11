@@ -106,6 +106,14 @@ export function buildInstallCollectorPlan({
             const backupDir = `${dir}.tokenboard-upgrade-backup-${process.pid}`
             return [
               { command: 'remove', args: [stagingDir], options: { recursive: true, force: true } },
+              // A PID-reused leftover at the backup name would fail the swap's
+              // rename; clearing it up front is best-effort, same as the
+              // upgrade plan.
+              {
+                command: 'remove',
+                args: [backupDir],
+                options: { recursive: true, force: true, bestEffort: true }
+              },
               ...buildCloneSteps({ repoUrl, repoRef, dir: stagingDir }),
               // Install while the tree is still staged: the replace below drops the
               // previous tree's backup once it succeeds, so an install failure after
