@@ -1836,7 +1836,13 @@ test('a bootstrap rerun keeps an installed pre-release the feed cannot order aga
     configDir,
     platform: 'darwin',
     arch: 'x64',
-    spawn: fixtureSpawn({ tokenboard: '1.2.3-rc2' }),
+    // Not fixtureSpawn: its Windows stub truncates the suffix at the first
+    // non-digit, and the test needs the installed version to read as the full
+    // 1.2.3-rc2. `tar` still runs for real.
+    spawn: (command, args, options) => {
+      if (command === 'tar') return spawnSync(command, args, options)
+      return { status: 0, stdout: 'tokenboard (go) 1.2.3-rc2\n', stderr: '' }
+    },
     log: (line) => logs.push(line)
   })
 

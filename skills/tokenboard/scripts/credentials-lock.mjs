@@ -36,8 +36,11 @@ export function withCredentialsLock(root, callback) {
 }
 
 function acquireCredentialsLock(lockPath) {
-  const deadline = Date.now() + lockWaitTimeoutMs
+  // Probe the identity before starting the wait clock: on Windows it shells
+  // out to PowerShell, and charging that latency to the lock budget made a
+  // slow probe look like a timeout on a lock nobody held.
   const processStartIdentity = currentProcessStartIdentity()
+  const deadline = Date.now() + lockWaitTimeoutMs
   while (Date.now() < deadline) {
     const owner = {
       pid: process.pid,
