@@ -18,9 +18,15 @@ import (
 // (issue #59).
 func TestErrorDetailCapMirrorsTheServer(t *testing.T) {
 	source := readServerErrorDetailsSource(t)
-	declared := regexp.MustCompile(`export const maxIngestErrorDetails = (\d+)`).FindStringSubmatch(source)
+	// Line-anchored and end-anchored on purpose: an expression form
+	// (`= 32 - 10`) or a commented-out older declaration must fail loudly
+	// instead of letting the regex read a number the server does not use
+	// (reviews of issue #59 probed both). This file is read at runtime from
+	// outside the Go module, which the test cache does not track — CI runs
+	// this package with -count=1 for the same reason.
+	declared := regexp.MustCompile(`(?m)^export const maxIngestErrorDetails = (\d+)$`).FindStringSubmatch(source)
 	if declared == nil {
-		t.Fatal("server error-details.ts no longer declares `export const maxIngestErrorDetails = <n>` on one line")
+		t.Fatal("server error-details.ts no longer declares `export const maxIngestErrorDetails = <n>` as a single literal line")
 	}
 	declaredCap, err := strconv.Atoi(declared[1])
 	if err != nil {

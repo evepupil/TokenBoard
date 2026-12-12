@@ -147,7 +147,11 @@ jobs:
 
       - name: go test
         working-directory: clients/go
-        run: go test ./... -race
+        # -count=1: the upload tests read server sources from outside the Go
+        # module (apps/web/.../error-details.ts and outcomes.ts) at runtime,
+        # and the test cache does not track those reads — a cached pass could
+        # survive a mirror drift.
+        run: go test ./... -race -count=1
 
       - name: cross build
         if: runner.os == 'Linux'
