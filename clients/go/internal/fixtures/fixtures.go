@@ -256,7 +256,10 @@ func writeDeepSeekHarness(home string) (string, error) {
 	if err := os.MkdirAll(filepath.Join(sessions, "session-3"), 0o700); err != nil {
 		return "", err
 	}
-	overlapping := []byte(string(mustJSONLine(message(2, 1785528070000, 20, 2))))
+	// Different values from the plain copy on purpose: first-wins scanning
+	// (session.jsonl sorts before session.jsonl.zstd) must keep the plain
+	// row, and the golden pins that choice.
+	overlapping := []byte(string(mustJSONLine(message(2, 1785528075000, 25, 3))))
 	if err := writeJSONL(filepath.Join(sessions, "session-3", "session.jsonl"), []any{
 		message(2, 1785528070000, 20, 2),
 		message(3, 1785528071000, 30, 3),
@@ -397,6 +400,23 @@ func writeCodex(home string) (string, error) {
 				"last_token_usage": map[string]any{
 					"input_tokens": 1000, "cached_input_tokens": 400,
 					"output_tokens": 50, "reasoning_output_tokens": 10, "total_tokens": 1050,
+				},
+			},
+		}},
+		// A second event where the cumulative totals grow and the last-turn
+		// deltas differ from them: with identical values an implementation
+		// that read the wrong side, or summed the deltas, would match the
+		// golden anyway.
+		map[string]any{"timestamp": "2026-07-31T20:00:10.000Z", "type": "event_msg", "payload": map[string]any{
+			"type": "token_count",
+			"info": map[string]any{
+				"total_token_usage": map[string]any{
+					"input_tokens": 1500, "cached_input_tokens": 600,
+					"output_tokens": 80, "reasoning_output_tokens": 20, "total_tokens": 1580,
+				},
+				"last_token_usage": map[string]any{
+					"input_tokens": 500, "cached_input_tokens": 200,
+					"output_tokens": 30, "reasoning_output_tokens": 10, "total_tokens": 530,
 				},
 			},
 		}},

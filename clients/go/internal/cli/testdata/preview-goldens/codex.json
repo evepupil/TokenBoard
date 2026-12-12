@@ -1,15 +1,15 @@
 [
   {
     "cacheCreationTokens": 0,
-    "cacheReadTokens": 400,
-    "costUsd": 0.00174,
-    "inputTokens": 600,
+    "cacheReadTokens": 600,
+    "costUsd": 0.00266,
+    "inputTokens": 900,
     "model": "gpt-6.1-sol",
-    "outputTokens": 50,
+    "outputTokens": 80,
     "sessionCount": 1,
     "source": "codex",
     "timezone": "UTC",
-    "totalTokens": 1050,
+    "totalTokens": 1580,
     "usageDate": "2026-07-31"
   }
 ]

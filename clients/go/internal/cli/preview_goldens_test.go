@@ -116,7 +116,8 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 			}
 			env := func(key string) string { return envValues[key] }
 			options := Options{Source: testCase.source, Since: "all", Timezone: "UTC", HookMode: testCase.hook}
-			outcome, err := collectAll(context.Background(), options, env, t.TempDir(), "", io.Discard)
+			stateDir := t.TempDir()
+			outcome, err := collectAll(context.Background(), options, env, stateDir, "", io.Discard)
 			if err != nil {
 				t.Fatalf("collect %s: %v", testCase.source, err)
 			}
@@ -125,6 +126,24 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 			}
 			if len(outcome.snapshots) == 0 {
 				t.Fatalf("collect %s produced no snapshots from the fixtures", testCase.source)
+			}
+			if testCase.hook {
+				// The snapshots alone cannot tell the hook path from a full
+				// preview on this corpus (both cold starts yield the same
+				// rows), so the gate asserts the hook run's own side effects:
+				// it acknowledges through cursors, and the cursor file lands
+				// in the state directory. Without these, routing hook mode to
+				// the preview path would leave every assertion green.
+				cursor := map[string]string{"claude-code": "claude-code-cursor.json", "codex": "codex-cursor.json"}[testCase.source]
+				if cursor == "" {
+					t.Fatalf("no hook cursor known for %s", testCase.source)
+				}
+				if _, err := os.Stat(filepath.Join(stateDir, cursor)); err != nil {
+					t.Fatalf("hook run did not write %s: %v", cursor, err)
+				}
+				if testCase.source == "codex" && len(outcome.codexAcknowledgement) == 0 {
+					t.Fatalf("hook run for codex acknowledged no cursor scopes")
+				}
 			}
 			got := normalizePreviewSnapshots(t, outcome.snapshots)
 			goldenPath := filepath.Join("testdata", "preview-goldens", testCase.name+".json")
@@ -185,5 +204,13 @@ func diffPreview(got, want []byte) string {
 				":\n  got:  " + gotLines[index] + "\n  want: " + wantLines[index] + "\n"
 		}
 	}
-	return "lengths differ: got " + strconv.Itoa(len(gotLines)) + " lines, want " + strconv.Itoa(len(wantLines)) + " lines"
+	tail := func(lines []string) string {
+		start := len(lines) - 3
+		if start < 0 {
+			start = 0
+		}
+		return strings.Join(lines[start:], "\n")
+	}
+	return "no difference in the first " + strconv.Itoa(limit) + " lines; lengths got " + strconv.Itoa(len(gotLines)) +
+		" vs want " + strconv.Itoa(len(wantLines)) + "\n  got tail:  " + tail(gotLines) + "\n  want tail: " + tail(wantLines)
 }
