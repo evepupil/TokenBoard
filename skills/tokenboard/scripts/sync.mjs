@@ -1046,7 +1046,8 @@ export function resolveRuntimeClient({
   invocation,
   configReader = readConfig,
   buildInvocation = buildSyncInvocation,
-  pathEnv = process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+  env = process.env,
+  pathEnv = env.PATH || '/usr/local/bin:/usr/bin:/bin',
   homeDir = homedir(),
   nodePath = process.execPath,
   platform = process.platform,
@@ -1061,7 +1062,7 @@ export function resolveRuntimeClient({
     // stays the most actionable thing to print.
   }
   if (config) {
-    const rebuilt = buildInvocation({ flags, config, pathEnv, homeDir, nodePath, platform, fileExists })
+    const rebuilt = buildInvocation({ flags, config, env, pathEnv, homeDir, nodePath, platform, fileExists })
     if (rebuilt.clientType === 'binary') return rebuilt
   }
   throw tsCollectorRetiredError({

@@ -83,9 +83,10 @@ export function readPackageManager(flags = {}, config = {}) {
 
 // Which collector implementation this machine runs: the released Go binary
 // (the default since the client went GA) or the legacy git checkout. Existing
-// installs carry a recorded clientType and keep their choice; a recorded
-// 'git' is an explicit legacy choice, not a missing value. New installs default
-// to 'binary' and --client git stays available as the rollback.
+// installs carry a recorded clientType; a recorded 'git' is an explicit legacy
+// value, not a missing one. The git client was retired in v0.6.0 (issue #59):
+// the entry points refuse it (ts-retirement.mjs), so this resolver keeps
+// answering 'git' only so the refusal can name the shape and the migration.
 //
 // machineDefault overrides only the wiring default, never an explicit flag,
 // env or recorded value: sync passes 'git' for a legacy checkout install so the

@@ -350,7 +350,7 @@ clients/go/
 #### Go 客户端正式转正（2026-12-06）
 
 - **new installs**：`readClientType`/`resolveSetupInstallOptions` 缺省 `'binary'`；`--client git` 与记录值 `'git'` 保留旧路径（仅限 v0.5.x；v0.6.0 起三入口拒绝 git 客户端）。
-- **存量迁移**：`runUpgradeUnlocked` 在 checkout 升级成功后调用 `maybeMigrateToBinaryAfterUpgrade`——只迁移默认 feed、无 `perSource`、有 `.git` checkout 的 git 安装；安装失败告警、下次同步重试，不改已记录配置。回滚仍是 `mergeConfig({ clientType: 'git' })`，旧 checkout 不删。
+- **存量迁移**：`runUpgradeUnlocked` 在 checkout 升级成功后调用 `maybeMigrateToBinaryAfterUpgrade`——只迁移默认 feed、无 `perSource`、有 `.git` checkout 的 git 安装；安装失败告警、下次同步重试，不改已记录配置。v0.5.x 的回滚是 `mergeConfig({ clientType: 'git' })`、旧 checkout 不删；自 v0.6.0 起该回滚值会被三入口拒绝，冻结 `ts-collector-final` 树成为 git 模式参考。
 - **skill 资产通道**：`.goreleaser.yaml` 的 `before.hooks` 用 `scripts/build-skills-archive.sh` 产出 `tokenboard_skills.tar.gz`（同一 tag 的 checksums 覆盖），archive 内为 `tokenboard/...`，只含 SKILL.md、agents 与非测试脚本。Go 侧 `selfupdate.SelfUpdateSkill` 复用 release 解析/校验/包管理器拒绝逻辑，换入目录并保留备份；CLI 提供 `self-update skill`，二进制自更新成功后自动调用（失败只告警）。`sync.mjs` 向 Go 客户端注入 `TOKENBOARD_SKILL_DIR`，与 launcher 的解析路径一致。
 - **评审修复（2026-12-06）**：存量迁移在 self-update.lock 释放后执行（bootstrap 安装会重取同一把锁）；显式记录 `git` 不重迁移，回滚稳定；无记录但有 checkout 的旧安装按 git 跑，由迁移路径显式翻转；Go 自动刷新遇到 git checkout 内的 skill 目录不覆盖，改为快进该 checkout（仅标准 `<configDir>/TokenBoard`；异仓库或无法快进只告警，手动 `self-update skill --force` 可强制替换）；skill 自更新支持钉版 repair（等值门只拦无钉版运行）；备份只留最新一份；解包上限超限报错；换入走 renameatomic 抗 Windows 瞬时占用。
 - **已知残余（P3 级）**：Go 的 skill 换入未与 TS 的 skill-swap.lock 互通（并发手动 upgrade 时版本归属可能随机，两路各有回滚、不会丢树）；新装默认 binary 时配对成功但 release 不可达会消耗配对码，重跑需新码。

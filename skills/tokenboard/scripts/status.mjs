@@ -39,12 +39,12 @@ export function effectiveClientType(config, exists = existsSync, resolveDir = co
   return 'binary'
 }
 
-// The deprecation covers the two switches that can still route collection
-// through the checkout: the machine-wide git client (recorded, or detected
-// from the checkout) and any perSource entry left on ts/git. Issue #59 retired
-// the mode in v0.6.0 — setup, sync and install now refuse it — so status
-// reports the block as the failure state it is instead of letting a migrated-
-// to install keep syncing nothing silently.
+// The block covers the two switches that route collection through the
+// checkout: the machine-wide git client (recorded, or detected from the
+// checkout) and any perSource entry left on ts/git. Issue #59 retired the mode
+// in v0.6.0 — setup, sync and install now refuse it — so status reports the
+// block as the failure state it is instead of letting a migrated-to install
+// keep syncing nothing silently.
 //
 // The migration differs by shape: `--to-binary` flips only the machine-wide
 // clientType, while the perSource map is the operator's own staging
@@ -106,8 +106,8 @@ export function buildStatus({
     timezone: config.timezone,
     source: config.source,
     clientType,
-    // A deprecated install still collects, and nothing else in status would
-    // say it is on a mode that stops working: report it with the migration.
+    // A git-mode install no longer collects at all, and nothing else in
+    // status would say why: report the retirement with the migration.
     ...(tsDeprecation ? { tsCollectorDeprecated: tsDeprecation } : {}),
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.

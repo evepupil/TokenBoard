@@ -11,17 +11,12 @@
 const toBinaryCommand =
   'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
 
-export const tsCollectorRetirement = {
-  migrateCommand: toBinaryCommand,
-  rollbackBranch: 'ts-collector-final (v0.5.0)'
-}
-
 export function tsCollectorRetiredError({ surface, detail }) {
   return new Error(
     `The TypeScript collector (git-mode client) was retired in v0.6.0 (issue #59), so ${surface} refuses to continue: ${detail}. ` +
       `To migrate: 1) ${toBinaryCommand} installs the released Go client and flips clientType; ` +
       '2) remove any perSource ts/git entries — no upgrade rewrites that map (status.mjs prints the profile-scoped cleanup); ' +
-      '3) fork or mirror installs pass --release-repo/--release-base-url (and --release-tag to pin) so the binary comes from your release feed. ' +
+      '3) fork or mirror installs pass --release-repo/--release-base-url (and --release-tag to pin) so the binary comes from your release feed — when re-running setup or install-collector on a machine that still records a pinned source, add --client binary so the recorded pin does not resolve to the checkout again. ' +
       'The frozen rollback tree is the upstream branch ts-collector-final (v0.5.0).'
   )
 }

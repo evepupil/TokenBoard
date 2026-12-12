@@ -2582,6 +2582,9 @@ test('resolveRuntimeClient picks up a migration the upgrade step just recorded',
     flags: {},
     invocation,
     configReader: () => config,
+    // A sealed environment: the binary path would otherwise pick up an
+    // ambient TOKENBOARD_CONFIG_DIR from a developer's shell.
+    env: {},
     homeDir: '/home/u',
     pathEnv: '/usr/bin',
     nodePath: '/usr/bin/node',
