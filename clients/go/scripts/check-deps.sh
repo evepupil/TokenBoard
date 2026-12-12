@@ -10,8 +10,9 @@
 #
 # The tool-source goldens are the contract the Go client's in-process adapters
 # are written against. Since S5 (2026-11-10) the client no longer runs ccusage:
-# this gate now protects the TypeScript collector, which still does, and the
-# frozen 20.0.33 the adapters' own goldens were minted from. The binary comes
+# this gate now protects the frozen 20.0.33 the goldens (and the adapters'
+# own fixtures) were minted from; the TypeScript collector still runs ccusage
+# until v0.7.0, but its dependency no longer moves the version gate. The binary comes
 # from the workspace install because packages/collector still depends on it
 # (spec D6); the day that dependency goes, so does this gate's binary.
 #
@@ -67,8 +68,10 @@ fi
 # corpus) were minted from, pinned here as a literal. It used to be read from
 # the TypeScript collector's dependency pin; issue #59 stage 2 narrowed the
 # gate to what it still needs — the corpus version — so a change to the
-# retiring package's dependency no longer moves this gate. Bumping it is a
-# deliberate act: re-mint the goldens, then update this literal.
+# retiring package's dependency no longer moves this gate. Bumping the
+# version is a deliberate act with an ordered procedure: update this literal
+# and the five generators' literals first, then re-run with --update to
+# re-mint the goldens (the gate runs before any write).
 expected_version=20.0.33
 
 ccusage_bin="${CCUSAGE_BIN:-}"
@@ -161,7 +164,7 @@ for report in daily session; do
 done
 
 if [[ $status -ne 0 ]]; then
-  echo "check-deps: shape drift is a breaking change for the collector — review it before updating the goldens." >&2
+  echo "check-deps: shape drift breaks the frozen golden contract — review it before updating the goldens." >&2
   exit 1
 fi
 
