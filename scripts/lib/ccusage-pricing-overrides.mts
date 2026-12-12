@@ -16,11 +16,11 @@
 // implementation. Everything reachable from the generator entry is guarded
 // by the golden diff — CI regenerates
 // clients/go/internal/pricing/goldens/ccusage-overrides.json from this module
-// and compares bytes — with two honest limits: the fixture does not turn
-// every validation error branch inside the helpers, and the call the
-// generator makes always carries the fallback config, so the no-fallback
-// arm of createCcusagePricingOverrides keeps its signature for verbatim
-// fidelity without a consumer in this module. Changing parsing
+// and compares bytes — with two honest limits: the fixture does not
+// exercise every branch (unusual-input arms inside the helpers stay
+// unpinned), and the call the generator makes always carries the fallback
+// config, so the no-fallback arm of createCcusagePricingOverrides keeps its
+// signature for verbatim fidelity without a consumer in this module. Changing parsing
 // semantics here is a deliberate act that re-mints the golden. Do not import
 // from packages/collector.
 //
