@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -655,6 +655,8 @@ test('the installer refuses the retired git client', () => {
     assert.equal(result.status, 1)
     assert.match(result.stderr, /retired in v0\.6\.0/)
     assert.match(result.stderr, /--to-binary/)
+    // Refusal precedes the clone: the collector checkout was never created.
+    assert.equal(existsSync(join(directory, 'TokenBoard')), false)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

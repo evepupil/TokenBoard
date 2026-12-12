@@ -25,6 +25,13 @@ test('describeGitClientSource follows the resolvers precedence', () => {
   )
   assert.equal(describeGitClientSource({ env: { TOKENBOARD_CLIENT: 'git' }, flags: {} }), 'TOKENBOARD_CLIENT=git')
   assert.equal(describeGitClientSource({ config: { clientType: 'git' } }), 'the recorded clientType: "git"')
+  // A recorded clientType outranks the pinned-source fact, matching
+  // resolveSetupClientType — the shape every old fork install carries once it
+  // has been recorded.
+  assert.equal(
+    describeGitClientSource({ config: { clientType: 'git' }, pinned: true }),
+    'the recorded clientType: "git"'
+  )
   assert.match(describeGitClientSource({ config: {}, pinned: true }), /pinned checkout source/)
   // A source-specific detail names only that source; a map-only description
   // lists every entry still on the checkout.

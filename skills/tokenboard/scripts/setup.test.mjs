@@ -647,6 +647,45 @@ test('setup refuses the retired git client before pairing', async () => {
 test('setup refuses a recorded git profile before activating it', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-git-profile-'))
   try {
+    const configPath = join(directory, 'config.json')
+    const fixture = JSON.stringify({
+      activeServer: 'https://git.example.com',
+      servers: {
+        'https://git.example.com': {
+          endpoint: 'https://git.example.com/api/v1/ingest',
+          uploadToken: 'git-token',
+          clientType: 'git'
+        }
+      }
+    })
+    writeFileSync(configPath, fixture)
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        'https://git.example.com',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /recorded clientType/)
+    assert.match(result.stderr, /--to-binary/)
+    // The refusal precedes every write: the config file is byte-for-byte the
+    // fixture. The activation branch would add top-level packageManager and
+    // scheduleTimes, so a comparison of the server key set alone stays green
+    // even when the gate runs after the write.
+    assert.equal(readFileSync(configPath, 'utf8'), fixture)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('setup refuses a perSource-only checkout profile and names the map', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-git-persource-'))
+  try {
     writeFileSync(
       join(directory, 'config.json'),
       JSON.stringify({
@@ -655,7 +694,7 @@ test('setup refuses a recorded git profile before activating it', async () => {
           'https://git.example.com': {
             endpoint: 'https://git.example.com/api/v1/ingest',
             uploadToken: 'git-token',
-            clientType: 'git'
+            perSource: { codex: 'ts', pi: 'ts' }
           }
         }
       })
@@ -672,11 +711,7 @@ test('setup refuses a recorded git profile before activating it', async () => {
       { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
     )
     assert.equal(result.status, 1)
-    assert.match(result.stderr, /recorded clientType/)
-    assert.match(result.stderr, /--to-binary/)
-    // The refusal precedes every write: the profile is exactly as it was.
-    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
-    assert.deepEqual(Object.keys(config.servers), ['https://git.example.com'])
+    assert.match(result.stderr, /perSource entries still on ts\/git \(codex, pi\)/)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

@@ -2590,6 +2590,42 @@ test('resolveRuntimeClient picks up a migration the upgrade step just recorded',
   assert.equal(rebuilt.clientType, 'binary')
   assert.match(rebuilt.command, /bin[\\/]tokenboard$/)
   assert.deepEqual(rebuilt.args, ['sync', '--source', 'all'])
+  // The rebuilt invocation runs the binary from its own directory and carries
+  // the same collector contract the original build would have produced.
+  assert.equal(rebuilt.cwd, '/home/u/.tokenboard/bin')
+  assert.equal(rebuilt.env.TOKENBOARD_ENDPOINT, 'https://tokenboard.example/api/v1/ingest')
+  assert.equal(rebuilt.env.TOKENBOARD_UPLOAD_TOKEN, 'token')
+})
+
+test('resolveRuntimeClient still refuses when the config cannot be read', () => {
+  const invocation = { clientType: 'git', command: 'node', source: 'all' }
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: {},
+        invocation,
+        configReader: () => {
+          throw new Error('EACCES: permission denied')
+        }
+      }),
+    /retired in v0\.6\.0.*legacy checkout install/
+  )
+})
+
+// The same-run migration is only correct if runSync resolves the client after
+// the upgrade step (the migration writes clientType) and before the spawn.
+// runSync is not exported, so this pins the ordering in the source, the same
+// way the setup hook-order assertion does.
+test('runSync resolves the runtime client between the upgrade and the spawn', () => {
+  const source = readFileSync(new URL('./sync.mjs', import.meta.url), 'utf8')
+  const upgradeIndex = source.indexOf('await upgradeThenRecordVersion({ flags, invocation, logs })')
+  const resolveIndex = source.indexOf('resolveRuntimeClient({ flags, invocation })')
+  const spawnIndex = source.indexOf('runCollectorProcess(effectiveInvocation, logs')
+  assert.notEqual(upgradeIndex, -1)
+  assert.notEqual(resolveIndex, -1)
+  assert.notEqual(spawnIndex, -1)
+  assert.ok(upgradeIndex < resolveIndex)
+  assert.ok(resolveIndex < spawnIndex)
 })
 
 test('resolveRuntimeClient refuses an install the upgrade left on git', () => {

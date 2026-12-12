@@ -570,14 +570,12 @@ export async function upgradeThenRecordVersion({
 async function runSync({ flags, invocation, logs }) {
   await upgradeThenRecordVersion({ flags, invocation, logs })
 
-  // Refresh first (the git branch may materialize the bundled ccusage config),
-  // then hold the run to the binary client. A legacy install migrated by the
+  // Hold the run to the binary client. A legacy install migrated by the
   // upgrade step above resolves to the fresh binary here; one that is still on
-  // git gets the retirement error instead of a collector spawn.
-  const effectiveInvocation = resolveRuntimeClient({
-    flags,
-    invocation: refreshBundledCcusageConfig(invocation)
-  })
+  // git gets the retirement error instead of a collector spawn. (The bundled
+  // ccusage config used to be refreshed here for the git branch; binary
+  // invocations never needed it, and git is refused below.)
+  const effectiveInvocation = resolveRuntimeClient({ flags, invocation })
 
   // resolveRuntimeClient only returns binary invocations, so the only
   // missing-client case left is a binary that was never installed.
