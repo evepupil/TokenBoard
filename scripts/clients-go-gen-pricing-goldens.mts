@@ -1,9 +1,14 @@
 // Generates the cross-language golden for the dynamic ccusage pricing overrides.
 //
-// The TypeScript collector is the reference implementation, so it produces both
-// halves of the fixture: the raw `/api/v1/model-pricing` response the catalogue
-// is parsed from, and the overrides it must yield. The Go client parses the same
-// response and must reproduce the same map (clients/go/internal/pricing).
+// The override builder now lives in a standalone copy (./lib/ccusage-pricing-overrides.mts)
+// taken from the TypeScript collector when that package began its retirement
+// (issue #59 stage 2). The copy imports nothing from packages/collector, which is
+// deleted with v0.7.0; the accepted trade-off is that it no longer tracks the
+// collector's live implementation — the golden diff below is its only guard.
+// It produces both halves of the fixture: the raw `/api/v1/model-pricing`
+// response the catalogue is parsed from, and the overrides it must yield. The
+// Go client parses the same response and must reproduce the same map
+// (clients/go/internal/pricing).
 //
 // Regenerate after any intentional change to catalogue parsing, the collapse of
 // ambiguous model ids, the official anchor, or the case-variant aliases:
@@ -11,9 +16,9 @@
 //   node_modules/.bin/tsx scripts/clients-go-gen-pricing-goldens.mts \
 //     > clients/go/internal/pricing/goldens/ccusage-overrides.json
 //
-// Never hand-edit the output: the whole point is that TypeScript defines the
+// Never hand-edit the output: the whole point is that the builder defines the
 // expected values.
-import { createCcusagePricingOverrides, validateModelPricingResponse } from '../packages/collector/src/model-pricing.ts'
+import { createCcusagePricingOverrides, validateModelPricingResponse } from './lib/ccusage-pricing-overrides.mts'
 
 type Row = Record<string, unknown>
 
@@ -122,7 +127,17 @@ const models: Row[] = [
   //     is what lets it.
   row('xiaomi', 'stacked-base', 0.4, 1.1),
   row('vendor-y', 'stacked-base', 0.9, 2.2),
-  row('vendor', 'vendor/stacked-base-abliterated-uncensored', 3, 7)
+  row('vendor', 'vendor/stacked-base-abliterated-uncensored', 3, 7),
+
+  // 14. The legacy `context_over_200k` shape: no tiers array, so the rate
+  //     reader has to parse the single fallback tier. The tier is at the
+  //     200k threshold and alone, so the override keeps its above-200k keys
+  //     (the strip applies only to unrepresentable models). Without a row
+  //     shaped this way the legacy reader never runs and a regression in it
+  //     could not move the golden.
+  row('legacy', 'legacy-tier-model', 0.2, 0.6, {
+    pricing: { context_over_200k: { input: 0.4, output: 1.2 } }
+  })
 ]
 
 const response = { models, nextCursor: null }
