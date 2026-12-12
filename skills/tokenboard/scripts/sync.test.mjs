@@ -2597,7 +2597,9 @@ test('resolveRuntimeClient picks up a migration the upgrade step just recorded',
   assert.deepEqual(rebuilt.args, ['sync', '--source', 'all'])
   // The rebuilt invocation runs the binary from its own directory and carries
   // the same collector contract the original build would have produced.
-  assert.equal(rebuilt.cwd, '/sealed/state/bin')
+  // dirname follows the host's separator rules even for a linux platform
+  // override, so the expectation is built the same way (Windows CI runs this).
+  assert.equal(rebuilt.cwd, join('/sealed/state', 'bin'))
   assert.equal(rebuilt.env.TOKENBOARD_ENDPOINT, 'https://tokenboard.example/api/v1/ingest')
   assert.equal(rebuilt.env.TOKENBOARD_UPLOAD_TOKEN, 'token')
 })
