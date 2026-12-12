@@ -48,9 +48,33 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 		t.Fatalf("write fixtures: %v", err)
 	}
 
+	// Seal every configuration key the providers read. CI is clean, but the
+	// mint command is documented for developer machines, where an inherited
+	// TOKENBOARD_UNTIL or TOKENBOARD_CCUSAGE_CONFIG would fail an otherwise
+	// green run (or, worse, read the real environment). The fixture
+	// assignments below fill the keys that must point somewhere.
+	sealed := map[string]string{"TOKENBOARD_HOOK_MODE": ""}
+	for _, key := range []string{
+		"TOKENBOARD_ENDPOINT", "TOKENBOARD_UPLOAD_TOKEN",
+		"TOKENBOARD_CCUSAGE_CONFIG", "TOKENBOARD_CCUSAGE_TIMEOUT_MS",
+		"TOKENBOARD_CODEX_BATCH_SIZE", "TOKENBOARD_CODEX_HOMES_JSON",
+		"TOKENBOARD_CODEX_SYMLINK_ROOTS_JSON", "TOKENBOARD_CODEX_DAILY_TIMEOUT_MS",
+		"TOKENBOARD_CODEX_SESSION_TIMEOUT_MS",
+		"TOKENBOARD_DSH_SESSION_ROOT", "TOKENBOARD_DEFAULT_SINCE",
+		"TOKENBOARD_DYNAMIC_CCUSAGE_CONFIG", "TOKENBOARD_SINCE", "TOKENBOARD_UNTIL",
+		"TOKENBOARD_SQLITE_BIN", "TOKENBOARD_CONFIG_DIR", "TOKENBOARD_STATE_DIR",
+		"TOKENBOARD_COLLECTOR_DIAGNOSTICS",
+		"TOKENBOARD_ANTIGRAVITY_LANGUAGE_SERVER", "TOKENBOARD_ANTIGRAVITY_READY_TIMEOUT_MS",
+	} {
+		sealed[key] = ""
+	}
+
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			envValues := map[string]string{"TOKENBOARD_HOOK_MODE": ""}
+			envValues := make(map[string]string, len(sealed)+len(assignments))
+			for key, value := range sealed {
+				envValues[key] = value
+			}
 			for _, assignment := range assignments {
 				envValues[assignment.Name] = assignment.Value
 			}
@@ -69,13 +93,28 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 				}
 				t.Setenv("HOME", home)
 				t.Setenv("USERPROFILE", home)
-			}
-			env := func(key string) string {
-				if value, ok := envValues[key]; ok {
-					return value
+				// The writer must lay out every database and the ignore bait;
+				// deleting a row or a file from the corpus without noticing is
+				// exactly the drift the goldens cannot see on their own.
+				conversations := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+				entries, err := os.ReadDir(conversations)
+				if err != nil {
+					t.Fatalf("read antigravity fixture: %v", err)
 				}
-				return os.Getenv(key)
+				databases := 0
+				for _, entry := range entries {
+					if strings.HasSuffix(entry.Name(), ".db") {
+						databases++
+					}
+				}
+				if databases != 6 {
+					t.Fatalf("antigravity fixture has %d databases, want 6", databases)
+				}
+				if _, err := os.Stat(filepath.Join(conversations, "README.txt")); err != nil {
+					t.Fatalf("antigravity fixture is missing the ignore bait: %v", err)
+				}
 			}
+			env := func(key string) string { return envValues[key] }
 			options := Options{Source: testCase.source, Since: "all", Timezone: "UTC", HookMode: testCase.hook}
 			outcome, err := collectAll(context.Background(), options, env, t.TempDir(), "", io.Discard)
 			if err != nil {

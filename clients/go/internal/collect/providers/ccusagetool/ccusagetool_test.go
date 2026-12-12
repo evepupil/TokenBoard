@@ -276,7 +276,9 @@ func TestSkipsTheSessionReportWhenTheDailyReportIsEmpty(t *testing.T) {
 // uninstalled tool on every run, so it is pinned across the whole family —
 // one spawn (daily) and never the session report — rather than on a single
 // representative source (issue #59 stage 2 moves this coverage fully onto the
-// Go side, where it outlives the TypeScript collector).
+// Go side, where it outlives the TypeScript collector). The older single-source
+// cases above stay for their extra shapes (a `totals: null` envelope, a
+// snapshot-only assertion); this family test pins the call sequence itself.
 func TestEveryToolSourceSkipsTheSessionReportOnAnEmptyDaily(t *testing.T) {
 	for _, source := range contract.CcusageToolSources() {
 		command, ok := contract.CcusageToolCommand(source)

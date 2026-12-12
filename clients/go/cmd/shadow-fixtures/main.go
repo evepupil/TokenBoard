@@ -23,18 +23,32 @@ import (
 )
 
 func main() {
-	root := flag.String("root", "", "directory to write the fixtures under (required)")
+	root := flag.String("root", "", "directory to write the six file-source fixtures under")
+	antigravityRoot := flag.String("antigravity-root", "", "directory to write the antigravity-cli fixture under (the .gemini/antigravity-cli directory)")
 	format := flag.String("format", "shell", `output format: "shell" (export lines) or "env" (NAME=value, for $GITHUB_ENV)`)
 	flag.Parse()
-	if strings.TrimSpace(*root) == "" {
-		fmt.Fprintln(os.Stderr, "usage: shadow-fixtures -root <dir>")
+	if strings.TrimSpace(*root) == "" && strings.TrimSpace(*antigravityRoot) == "" {
+		fmt.Fprintln(os.Stderr, "usage: shadow-fixtures [-root <dir>] [-antigravity-root <dir>]")
 		os.Exit(2)
 	}
 
-	assignments, err := fixtures.Write(*root)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "shadow-fixtures:", err)
-		os.Exit(1)
+	var assignments []fixtures.Assignment
+	if *root != "" {
+		written, err := fixtures.Write(*root)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "shadow-fixtures:", err)
+			os.Exit(1)
+		}
+		assignments = written
+	}
+	if *antigravityRoot != "" {
+		// The conversations directory resolves under HOME for both
+		// implementations, so this writer only lays out files; the shadow step
+		// supplies the HOME override.
+		if err := fixtures.WriteAntigravityCLI(*antigravityRoot); err != nil {
+			fmt.Fprintln(os.Stderr, "shadow-fixtures:", err)
+			os.Exit(1)
+		}
 	}
 
 	var out strings.Builder

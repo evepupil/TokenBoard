@@ -482,8 +482,12 @@ func antigravityBlob(opts antigravityBlobInput) []byte {
 // alias and a duplicated nested usage block, a placeholder-only model, sparse
 // usage without output tokens, empty/truncated/null blobs, and an empty table
 // — plus files the reader must ignore (a foreign database name and a plain
-// text file). Ported from clients/go/scripts/antigravity-fixture.mts, whose
-// shapes mirror the TypeScript tests.
+// text file). Ported from the former clients/go/scripts/antigravity-fixture.mts
+// (retired in the same change so the shadow job and the Go-only golden test
+// share one writer); its shapes mirror the TypeScript tests. One nuance: the
+// .mts emitted a field whenever the value was not undefined, while this port
+// omits zero values — indistinguishable for this corpus, which never carries
+// an explicit zero.
 func WriteAntigravityCLI(dir string) error {
 	conversations := filepath.Join(dir, "conversations")
 	if err := os.MkdirAll(conversations, 0o700); err != nil {
