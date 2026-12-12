@@ -147,7 +147,11 @@ jobs:
 
       - name: go test
         working-directory: clients/go
-        run: go test ./... -race
+        # -count=1: the upload tests read server sources from outside the Go
+        # module (apps/web/.../error-details.ts and outcomes.ts) at runtime,
+        # and the test cache does not track those reads — a cached pass could
+        # survive a mirror drift.
+        run: go test ./... -race -count=1
 
       - name: cross build
         if: runner.os == 'Linux'
@@ -365,7 +369,9 @@ jobs:
       # whole package rather than a subset of the golden tests.
       - name: native pricing tests
         working-directory: clients/go
-        run: go test ./internal/nativepricing/... -race
+        # -count=1 mirrors the `test` job: findShippedConfig reads the
+        # shipped ccusage.json from outside the Go module at runtime.
+        run: go test ./internal/nativepricing/... -race -count=1
 
       # The Claude adapter is the in-process replacement for ccusage claude:
       # race-detect its parser, pricing pass, dedupe and report builders, and
