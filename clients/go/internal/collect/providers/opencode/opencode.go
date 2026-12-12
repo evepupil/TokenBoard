@@ -112,6 +112,7 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 		SQLiteBin:     options.SQLiteBin,
 		RunQuery:      options.RunQuery,
 		ForceExternal: options.ForceExternalSQLite,
+		LookupEnv:     sqlite.LookupFromString(options.Env),
 		Label:         label,
 	})
 	if err != nil {

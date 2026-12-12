@@ -48,11 +48,20 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 		t.Fatalf("write fixtures: %v", err)
 	}
 
-	// Seal every configuration key the providers read. CI is clean, but the
-	// mint command is documented for developer machines, where an inherited
-	// TOKENBOARD_UNTIL or TOKENBOARD_CCUSAGE_CONFIG would fail an otherwise
-	// green run (or, worse, read the real environment). The fixture
-	// assignments below fill the keys that must point somewhere.
+	// A hostile ambient value for the reader selector: every SQLite-backed
+	// provider must consult the injected environment, so a machine (or CI
+	// image) that exports TOKENBOARD_SQLITE_BIN cannot fail the gate or point
+	// it at a different executable.
+	t.Setenv("TOKENBOARD_SQLITE_BIN", "/nonexistent-sqlite")
+
+	// Seal every configuration key the providers read. The injected map below
+	// is the only environment the providers see — an unlisted (or non-sealed)
+	// key would still resolve to "" here, so the list is documentation of what
+	// the corpus depends on, not a switch. CI is clean, but the mint command
+	// is documented for developer machines, where an inherited TOKENBOARD_UNTIL
+	// or TOKENBOARD_CCUSAGE_CONFIG would fail an otherwise green run (or,
+	// worse, read the real environment). The fixture assignments below fill
+	// the keys that must point somewhere.
 	sealed := map[string]string{"TOKENBOARD_HOOK_MODE": ""}
 	for _, key := range []string{
 		"TOKENBOARD_ENDPOINT", "TOKENBOARD_UPLOAD_TOKEN",
@@ -134,6 +143,8 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 				// it acknowledges through cursors, and the cursor file lands
 				// in the state directory. Without these, routing hook mode to
 				// the preview path would leave every assertion green.
+				// The cursor file names are spelled out rather than imported
+				// from the providers so the artifact names are pinned as well.
 				cursor := map[string]string{"claude-code": "claude-code-cursor.json", "codex": "codex-cursor.json"}[testCase.source]
 				if cursor == "" {
 					t.Fatalf("no hook cursor known for %s", testCase.source)
@@ -195,22 +206,30 @@ func normalizePreviewSnapshots(t *testing.T, snapshots []contract.Snapshot) []by
 }
 
 func diffPreview(got, want []byte) string {
-	const limit = 20
 	gotLines := strings.Split(strings.TrimSuffix(string(got), "\n"), "\n")
 	wantLines := strings.Split(strings.TrimSuffix(string(want), "\n"), "\n")
-	for index := 0; index < len(gotLines) && index < len(wantLines) && index < limit; index++ {
+	common := len(gotLines)
+	if len(wantLines) < common {
+		common = len(wantLines)
+	}
+	for index := 0; index < common; index++ {
 		if gotLines[index] != wantLines[index] {
 			return "first difference at line " + strconv.Itoa(index+1) +
 				":\n  got:  " + gotLines[index] + "\n  want: " + wantLines[index] + "\n"
 		}
 	}
-	tail := func(lines []string) string {
-		start := len(lines) - 3
-		if start < 0 {
-			start = 0
+	if len(gotLines) != len(wantLines) {
+		longer, side := gotLines, "got"
+		if len(wantLines) > len(gotLines) {
+			longer, side = wantLines, "want"
 		}
-		return strings.Join(lines[start:], "\n")
+		end := common + 3
+		if end > len(longer) {
+			end = len(longer)
+		}
+		return "common " + strconv.Itoa(common) + " lines are identical; " + side + " has " +
+			strconv.Itoa(len(longer)-common) + " extra line(s) starting at line " +
+			strconv.Itoa(common+1) + ":\n  " + strings.Join(longer[common:end], "\n  ") + "\n"
 	}
-	return "no difference in the first " + strconv.Itoa(limit) + " lines; lengths got " + strconv.Itoa(len(gotLines)) +
-		" vs want " + strconv.Itoa(len(wantLines)) + "\n  got tail:  " + tail(gotLines) + "\n  want tail: " + tail(wantLines)
+	return "no difference in " + strconv.Itoa(len(gotLines)) + " lines\n"
 }

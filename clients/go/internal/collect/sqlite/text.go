@@ -27,7 +27,7 @@ func QueryText(dbFile, sql string, options QueryOptions) (string, error) {
 	if options.RunQuery != nil {
 		return options.RunQuery(dbFile, sql)
 	}
-	if !options.ForceExternal && !externalForced() {
+	if !options.ForceExternal && !externalForced(options) {
 		return queryTextEmbedded(dbFile, sql, options)
 	}
 	return queryTextExternal(dbFile, sql, options)

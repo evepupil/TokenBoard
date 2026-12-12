@@ -31,6 +31,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: shadow-fixtures [-root <dir>] [-antigravity-root <dir>]")
 		os.Exit(2)
 	}
+	if *format != "shell" && *format != "env" {
+		fmt.Fprintf(os.Stderr, "unknown -format %q\n", *format)
+		os.Exit(2)
+	}
 
 	var assignments []fixtures.Assignment
 	if *root != "" {
@@ -58,9 +62,6 @@ func main() {
 			fmt.Fprintf(&out, "export %s=%q\n", assignment.Name, assignment.Value)
 		case "env":
 			fmt.Fprintf(&out, "%s=%s\n", assignment.Name, assignment.Value)
-		default:
-			fmt.Fprintf(os.Stderr, "unknown -format %q\n", *format)
-			os.Exit(2)
 		}
 	}
 	fmt.Print(out.String())

@@ -67,6 +67,12 @@ type QueryOptions struct {
 	// also forces it, matching the TS collector — the variable is documented
 	// as selecting the reader, not as changing behaviour.
 	ForceExternal bool
+	// LookupEnv resolves TOKENBOARD_SQLITE_BIN; nil uses the process
+	// environment. Providers pass the collection's injected environment so a
+	// sealed test environment cannot be bypassed by the ambient value. The
+	// injected form reports a value as set only when it is non-empty, the
+	// same convention every other environment read in the Go client uses.
+	LookupEnv func(key string) (string, bool)
 	// Timeout bounds the external executable; zero means 20s.
 	Timeout time.Duration
 	// MaxOutputBytes is the output ceiling; zero means MaxOutputBytes.
@@ -85,26 +91,48 @@ func QueryJSONRows(dbFile, sql string, options QueryOptions) ([]map[string]any, 
 		}
 		return ParseJSONRows(text, dbFile, options.Label)
 	}
-	if !options.ForceExternal && !externalForced() {
+	if !options.ForceExternal && !externalForced(options) {
 		return queryEmbedded(dbFile, sql, options)
 	}
 	return queryExternal(dbFile, sql, options)
 }
 
 // externalForced reports whether TOKENBOARD_SQLITE_BIN is set at all. The TS
-// collector tests the variable's presence rather than its value, so an empty
-// value forces the external reader there too — and then fails, naming the
-// empty binary.
-func externalForced() bool {
-	_, ok := os.LookupEnv("TOKENBOARD_SQLITE_BIN")
+// collector tests the variable's presence rather than its value; the Go seam
+// treats an empty value as unset (LookupEnv's documented convention), which
+// only differs for an empty-valued variable — a configuration the TS side
+// fails on rather than honors.
+func externalForced(options QueryOptions) bool {
+	_, ok := lookupEnv(options)("TOKENBOARD_SQLITE_BIN")
 	return ok
 }
 
-func resolveSQLiteBin(explicit *string) string {
+func lookupEnv(options QueryOptions) func(string) (string, bool) {
+	if options.LookupEnv != nil {
+		return options.LookupEnv
+	}
+	return os.LookupEnv
+}
+
+// LookupFromString adapts a value-only environment probe — the providers'
+// Options.Env shape — to the presence-aware lookup this seam takes. A nil
+// probe means the process environment, and an empty value counts as unset,
+// the convention every injected environment in the client shares.
+func LookupFromString(env func(string) string) func(string) (string, bool) {
+	if env == nil {
+		return os.LookupEnv
+	}
+	return func(key string) (string, bool) {
+		value := env(key)
+		return value, value != ""
+	}
+}
+
+func resolveSQLiteBin(explicit *string, options QueryOptions) string {
 	if explicit != nil {
 		return *explicit
 	}
-	if value, ok := os.LookupEnv("TOKENBOARD_SQLITE_BIN"); ok {
+	if value, ok := lookupEnv(options)("TOKENBOARD_SQLITE_BIN"); ok {
 		return value
 	}
 	return "sqlite3"
@@ -207,7 +235,7 @@ func queryExternal(dbFile, sql string, options QueryOptions) ([]map[string]any, 
 // blocked on a locked database would otherwise hold the collector open
 // indefinitely, which is what the TS side's execFile timeout prevents.
 func runExternal(dbFile, sql string, jsonMode bool, options QueryOptions) (string, error) {
-	sqliteBin := resolveSQLiteBin(options.SQLiteBin)
+	sqliteBin := resolveSQLiteBin(options.SQLiteBin, options)
 	timeout := options.Timeout
 	if timeout == 0 {
 		timeout = defaultTimeout

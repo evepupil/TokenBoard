@@ -5,6 +5,7 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravityscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sqlite"
 )
 
 // LocalDBRead is one SQLite history read: the usage, or the error it failed
@@ -90,6 +91,7 @@ func readGuiLocalDbUsageOrThrow(
 		ConversationDir:               options.ConversationDir,
 		SQLiteBin:                     options.SQLiteBin,
 		ReadSQLite:                    options.ReadSQLite,
+		LookupEnv:                     sqlite.LookupFromString(options.Env),
 		LastSeenRowIndexByCascadeHash: lastSeen,
 		MaxDbFiles:                    budget.MaxDbFiles,
 		UnboundedDbFiles:              budget.Unbounded,

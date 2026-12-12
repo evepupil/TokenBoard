@@ -100,6 +100,10 @@ type Options struct {
 	// TOKENBOARD_SQLITE_BIN, then "sqlite3".
 	SQLiteBin  *string
 	ReadSQLite ReadSQLite
+	// LookupEnv resolves TOKENBOARD_SQLITE_BIN; nil uses the process
+	// environment. Providers pass the collection's injected environment so a
+	// sealed test environment cannot be bypassed by the ambient value.
+	LookupEnv func(key string) (string, bool)
 	// LastSeenRowIndexByCascadeHash is the acknowledged row cursor per
 	// conversation hash. Nil means none, so every database is unread.
 	LastSeenRowIndexByCascadeHash map[string]int64
@@ -224,8 +228,9 @@ func ReadUsageEvents(options Options) (Result, error) {
 		}
 
 		pageOptions := rowPageOptions{
-			sqliteBin:            resolveSQLiteBin(options.SQLiteBin),
+			sqliteBin:            resolveSQLiteBin(options.SQLiteBin, lookupHistoryEnv(options)),
 			readSQLite:           options.ReadSQLite,
+			lookupEnv:            lookupHistoryEnv(options),
 			lastSeenRowIndex:     lastSeenRowIndex,
 			detectRowCursorReset: !forceFullScan && options.DetectRowCursorReset,
 			previousHighWater:    dbFile.MetadataRowHighWater,
@@ -708,6 +713,7 @@ func validMetadataRowHash(value *string) *string {
 type rowPageOptions struct {
 	sqliteBin               string
 	readSQLite              ReadSQLite
+	lookupEnv               func(string) (string, bool)
 	lastSeenRowIndex        *int64
 	detectRowCursorReset    bool
 	previousHighWater       *int64
@@ -747,14 +753,14 @@ func readGeneratorMetadataRows(dbFile string, options rowPageOptions, yield func
 			anchorsChecked = true
 		}
 
-		rows, err := readGeneratorMetadataRowPage(dbFile, options.sqliteBin, options.readSQLite, lastSeenRowIndex)
+		rows, err := readGeneratorMetadataRowPage(dbFile, options.sqliteBin, options.readSQLite, options.lookupEnv, lastSeenRowIndex)
 		if err != nil {
 			return err
 		}
 		shouldCheckHighWater := !highWaterChecked && options.detectRowCursorReset && initialLastSeenRowIndex >= 0
 		var highestRowIndex *int64
 		if shouldCheckHighWater {
-			highestRowIndex, err = readHighestGeneratorMetadataRowIndex(dbFile, options.sqliteBin, options.readSQLite)
+			highestRowIndex, err = readHighestGeneratorMetadataRowIndex(dbFile, options.sqliteBin, options.readSQLite, options.lookupEnv)
 			if err != nil {
 				return err
 			}
@@ -842,7 +848,7 @@ func assertGeneratorMetadataAnchors(dbFile string, options rowPageOptions) error
 	}
 	sql := fmt.Sprintf("select idx, hex(data) from gen_metadata where idx in (%s) order by idx",
 		strings.Join(indexes, ", "))
-	stdout, err := readSQLiteOutput(dbFile, options.sqliteBin, sql, options.readSQLite)
+	stdout, err := readSQLiteOutput(dbFile, options.sqliteBin, sql, options.readSQLite, options.lookupEnv)
 	if err != nil {
 		return err
 	}
@@ -862,19 +868,19 @@ func assertGeneratorMetadataAnchors(dbFile string, options rowPageOptions) error
 	return &RowCursorResetError{DBFile: dbFile}
 }
 
-func readGeneratorMetadataRowPage(dbFile, sqliteBin string, readSQLite ReadSQLite, lastSeenRowIndex int64) ([]metadataRow, error) {
+func readGeneratorMetadataRowPage(dbFile, sqliteBin string, readSQLite ReadSQLite, lookupEnv func(string) (string, bool), lastSeenRowIndex int64) ([]metadataRow, error) {
 	sql := fmt.Sprintf(
 		"select idx, hex(data) from gen_metadata where idx > %d order by idx limit %d",
 		lastSeenRowIndex, GeneratorMetadataRowsPageSize)
-	stdout, err := readSQLiteOutput(dbFile, sqliteBin, sql, readSQLite)
+	stdout, err := readSQLiteOutput(dbFile, sqliteBin, sql, readSQLite, lookupEnv)
 	if err != nil {
 		return nil, err
 	}
 	return parseSQLiteRows(stdout, dbFile)
 }
 
-func readHighestGeneratorMetadataRowIndex(dbFile, sqliteBin string, readSQLite ReadSQLite) (*int64, error) {
-	stdout, err := readSQLiteOutput(dbFile, sqliteBin, "select max(idx) from gen_metadata", readSQLite)
+func readHighestGeneratorMetadataRowIndex(dbFile, sqliteBin string, readSQLite ReadSQLite, lookupEnv func(string) (string, bool)) (*int64, error) {
+	stdout, err := readSQLiteOutput(dbFile, sqliteBin, "select max(idx) from gen_metadata", readSQLite, lookupEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -897,8 +903,8 @@ func readHighestGeneratorMetadataRowIndex(dbFile, sqliteBin string, readSQLite R
 // The error strings keep their original shape because the collector classifies
 // sources by prefix: "reader unavailable" makes the whole source optional,
 // while a read failure is a real error.
-func readSQLiteOutput(dbFile, sqliteBin, sql string, readSQLite ReadSQLite) (string, error) {
-	text, err := queryText(dbFile, sql, metadataQueryOptions(sqliteBin, readSQLite))
+func readSQLiteOutput(dbFile, sqliteBin, sql string, readSQLite ReadSQLite, lookupEnv func(string) (string, bool)) (string, error) {
+	text, err := queryText(dbFile, sql, metadataQueryOptions(sqliteBin, readSQLite, lookupEnv))
 	if err != nil {
 		message := err.Error()
 		if strings.Contains(message, "SQLite reader unavailable") {
@@ -918,27 +924,35 @@ var queryText = sqlite.QueryText
 // the package issues goes through here, so the raised Antigravity output
 // ceiling — the shared default would silently halve what a hex(data) page can
 // be — is pinned in one place.
-func metadataQueryOptions(sqliteBin string, readSQLite ReadSQLite) sqlite.QueryOptions {
+func metadataQueryOptions(sqliteBin string, readSQLite ReadSQLite, lookupEnv func(string) (string, bool)) sqlite.QueryOptions {
 	return sqlite.QueryOptions{
 		SQLiteBin:      &sqliteBin,
 		RunQuery:       readSQLite,
 		Timeout:        SQLiteTimeout,
-		ForceExternal:  readSQLite != nil || envSQLiteBinSet(),
+		ForceExternal:  readSQLite != nil || envSQLiteBinSet(lookupEnv),
+		LookupEnv:      lookupEnv,
 		MaxOutputBytes: sqlite.AntigravityMaxOutputBytes,
 		Label:          "Antigravity",
 	}
 }
 
-func envSQLiteBinSet() bool {
-	_, ok := os.LookupEnv("TOKENBOARD_SQLITE_BIN")
+func lookupHistoryEnv(options Options) func(string) (string, bool) {
+	if options.LookupEnv != nil {
+		return options.LookupEnv
+	}
+	return os.LookupEnv
+}
+
+func envSQLiteBinSet(lookupEnv func(string) (string, bool)) bool {
+	_, ok := lookupEnv("TOKENBOARD_SQLITE_BIN")
 	return ok
 }
 
-func resolveSQLiteBin(explicit *string) string {
+func resolveSQLiteBin(explicit *string, lookupEnv func(string) (string, bool)) string {
 	if explicit != nil {
 		return *explicit
 	}
-	if value, ok := os.LookupEnv("TOKENBOARD_SQLITE_BIN"); ok {
+	if value, ok := lookupEnv("TOKENBOARD_SQLITE_BIN"); ok {
 		return value
 	}
 	return "sqlite3"

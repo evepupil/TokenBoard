@@ -12,6 +12,7 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravityscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sqlite"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/MisonL/TokenBoard/clients/go/internal/state"
 )
@@ -210,6 +211,7 @@ func readLocalDBUsage(
 		ConversationDir:               options.ConversationDir,
 		SQLiteBin:                     options.SQLiteBin,
 		ReadSQLite:                    options.ReadSQLite,
+		LookupEnv:                     sqlite.LookupFromString(options.Env),
 		LastSeenRowIndexByCascadeHash: lastSeen,
 		MaxDbFiles:                    budget.MaxDbFiles,
 		UnboundedDbFiles:              budget.Unbounded,
