@@ -2582,9 +2582,11 @@ test('resolveRuntimeClient picks up a migration the upgrade step just recorded',
     flags: {},
     invocation,
     configReader: () => config,
-    // A sealed environment: the binary path would otherwise pick up an
-    // ambient TOKENBOARD_CONFIG_DIR from a developer's shell.
-    env: {},
+    // A sealed, deliberately non-default environment: the binary path must
+    // follow TOKENBOARD_CONFIG_DIR from here (not the process env, and not
+    // homeDir), so a dropped env pass-through turns red on a clean CI host
+    // just as it would on a developer shell that exports the variable.
+    env: { TOKENBOARD_CONFIG_DIR: '/sealed/state' },
     homeDir: '/home/u',
     pathEnv: '/usr/bin',
     nodePath: '/usr/bin/node',
@@ -2595,7 +2597,7 @@ test('resolveRuntimeClient picks up a migration the upgrade step just recorded',
   assert.deepEqual(rebuilt.args, ['sync', '--source', 'all'])
   // The rebuilt invocation runs the binary from its own directory and carries
   // the same collector contract the original build would have produced.
-  assert.equal(rebuilt.cwd, '/home/u/.tokenboard/bin')
+  assert.equal(rebuilt.cwd, '/sealed/state/bin')
   assert.equal(rebuilt.env.TOKENBOARD_ENDPOINT, 'https://tokenboard.example/api/v1/ingest')
   assert.equal(rebuilt.env.TOKENBOARD_UPLOAD_TOKEN, 'token')
 })
