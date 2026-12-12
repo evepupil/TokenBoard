@@ -5,6 +5,7 @@ import { hostname, platform } from 'node:os'
 import {
   configDir,
   configPath,
+  hasActiveServerProfile,
   parseArgs,
   readConfig,
   readPackageManager,
@@ -27,15 +28,17 @@ import {
   buildInstallCollectorArgs,
   buildWarmHookCursorArgs,
   createPairingCodeFromDeviceLink,
+  pinnedSetupSource,
   readSetupBaseUrl,
   resolveSetupClientType,
   resolveSetupInstallOptions,
   shouldUseDeviceLink,
   shouldWarmHookCursorsBeforeInstall
 } from './setup-options.mjs'
+import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
 
 const usage =
-  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--package-manager pnpm|bun|npm] [--client git|binary] [--repo-url URL] [--repo-ref REF]'
+  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--package-manager pnpm|bun|npm] [--client binary] [--repo-url URL] [--repo-ref REF] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
 
 if (printHelpIfRequested(process.argv.slice(2), usage)) {
   process.exit(0)
@@ -61,7 +64,7 @@ if (!baseUrl) {
   console.error('Missing --base-url or TOKENBOARD_BASE_URL')
   process.exit(1)
 }
-const currentConfig = existsSync(configPath()) ? readConfig() : {}
+const currentConfig = configObject(existsSync(configPath()) ? readConfig() : {})
 const serverOrigin = serverOriginFromEndpoint(baseUrl)
 if (!serverOrigin) {
   console.error('Setup base URL did not include a valid endpoint.')
@@ -76,18 +79,23 @@ const useDeviceLink = shouldUseDeviceLink(flags)
 // servers configured, the active one can be a different client than the one being set
 // up. The raw profile is used, not the reusable one: an incomplete profile (endpoint but
 // no token, i.e. a device that needs re-pairing) still decides the client the paired
-// install will run with.
-const targetProfile = currentConfig?.servers?.[serverOrigin]
+// install will run with. The same preflight turns a git-mode resolution into the
+// retirement error (issue #59) — also before the code is spent.
 try {
-  assertReleaseInputs({
-    flags,
-    clientType: resolveSetupClientType({
-      flags,
-      env: process.env,
-      profile: targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
-    }),
-    env: process.env
-  })
+  const targetProfileObject = savedTargetProfile(currentConfig, serverOrigin)
+  const setupClientType = resolveSetupClientType({ flags, env: process.env, profile: targetProfileObject })
+  assertReleaseInputs({ flags, clientType: setupClientType, env: process.env })
+  if (setupClientType === 'git') {
+    throw tsCollectorRetiredError({
+      surface: 'setup',
+      detail: describeGitClientSource({
+        flags,
+        env: process.env,
+        config: targetProfileObject,
+        pinned: pinnedSetupSource({ flags, env: process.env, profile: targetProfileObject })
+      })
+    })
+  }
 } catch (error) {
   console.error(errorMessage(error))
   process.exit(1)
@@ -196,8 +204,21 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
     process.exit(1)
   }
   withSetupCredentialsLock(() => {
-    const latestConfig = existsSync(configPath()) ? readConfig() : {}
-    const existingProfile = latestConfig?.servers?.[pairedServerOrigin]
+    const latestConfig = configObject(existsSync(configPath()) ? readConfig() : {})
+    // The preflight judges the origin this request targets; the pairing
+    // response can name a different origin whose recorded profile is a
+    // retired checkout (a custom-domain redirect). Judge that origin with the
+    // same projection the profile write uses (savedTargetProfile), so a
+    // legacy root pointing at the paired origin cannot slip past either.
+    // The code is already spent, but the failure must carry the migration
+    // steps instead of surfacing later in install/sync.
+    const existingProfile = savedTargetProfile(latestConfig, pairedServerOrigin)
+    if (resolveSetupClientType({ flags, env: process.env, profile: existingProfile }) === 'git') {
+      throw tsCollectorRetiredError({
+        surface: 'setup',
+        detail: describeGitClientSource({ flags, env: process.env, config: existingProfile })
+      })
+    }
     const installOptions = resolveSetupInstallOptions({
       flags,
       profile: existingProfile,
@@ -260,6 +281,41 @@ const installFlags = {
   ...flags,
   ...(installOptions.repoUrl ? { 'repo-url': installOptions.repoUrl } : {}),
   ...(installOptions.repoRef ? { 'repo-ref': installOptions.repoRef } : {})
+}
+
+// configObject treats a config (or one profile) that is not a plain object —
+// a literal null document, a hand-edited scalar — as absent, so the setup
+// paths fail with one-line errors instead of TypeErrors after pairing.
+function configObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+}
+
+// savedTargetProfile resolves the profile this run will install for. A
+// server-shaped config answers from its servers map. A legacy root-only config
+// (endpoint and credentials at the root, no servers map) is projected onto its
+// own origin by the profile write (serverProfilesWithLegacyRoot in config.mjs),
+// so the preflight must judge that same projection — otherwise a root-level
+// clientType: "git" or a pinned source stays invisible here and setup pairs
+// before the retirement gate can fire.
+function savedTargetProfile(config, serverOrigin) {
+  const saved = config?.servers?.[serverOrigin]
+  const savedObject = saved && typeof saved === 'object' ? saved : {}
+  if (hasActiveServerProfile(config) || !config?.endpoint) return savedObject
+  let legacyOrigin
+  try {
+    legacyOrigin = serverOriginFromEndpoint(config.endpoint)
+  } catch {
+    // The profile write parses this same endpoint, so a malformed value would
+    // throw after the pairing code is spent. Refuse before pairing instead;
+    // the value is not echoed (an endpoint can carry userinfo).
+    throw new Error('TokenBoard config endpoint is not a valid URL; fix or remove the config, then retry.')
+  }
+  if (legacyOrigin !== serverOrigin) return savedObject
+  // serverProfilesWithLegacyRoot composes {...root, ...servers[origin]}, and
+  // the profile write builds on that composition; the preflight judges the
+  // same object, so a root-level clientType or pin is never shadowed by a
+  // saved profile that merely lacks the field.
+  return { ...config, ...savedObject }
 }
 
 function reusableServerProfile(config, serverOrigin) {

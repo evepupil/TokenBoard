@@ -54,6 +54,25 @@ describe('InstallCommand', () => {
     expect(html).toContain('仅在这台机器仍保留 ~/.tokenboard/device-link.json')
   })
 
+  test('the default install prompt carries no git-client parameters', () => {
+    const prompt = createInstallPrompt({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      pairingCode: 'pair_123'
+    })
+    // The git client is retired (issue #59): the default prompt must install
+    // through the binary release feed, so none of the checkout-selecting flags
+    // may appear on a setup command line. The intro paragraph may still mention
+    // --repo-ref as text to preserve when a deployment supplies one.
+    const setupLines = prompt.split('\n').filter((line) => line.includes('setup.mjs'))
+    expect(setupLines.length).toBeGreaterThan(0)
+    for (const line of setupLines) {
+      expect(line).not.toMatch(/--client\b/)
+      expect(line).not.toMatch(/--repo-url\b/)
+      expect(line).not.toMatch(/--repo-ref\b/)
+    }
+  })
+
   test('generates a direct shell-oriented prompt that discourages browser detours', () => {
     const prompt = createInstallPrompt({
       baseUrl: 'https://tokenboard.example',

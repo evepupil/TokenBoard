@@ -11,10 +11,7 @@ import { hasPinnedSource } from './upgrade-utils.mjs'
 // pairing code: this replaced readClientType, whose validation used to be the
 // pre-pairing gate.
 export function resolveSetupClientType({ flags = {}, env = process.env, profile = {} } = {}) {
-  const pinnedSource =
-    hasPinnedSource({ repoUrl: flags['repo-url'], repoRef: flags['repo-ref'] }, defaultRepoUrl) ||
-    hasPinnedSource({ repoUrl: env.TOKENBOARD_REPO_URL, repoRef: env.TOKENBOARD_REPO_REF }, defaultRepoUrl) ||
-    hasPinnedSource(profile, defaultRepoUrl)
+  const pinnedSource = pinnedSetupSource({ flags, env, profile })
   const resolved =
     flags.client ||
     env.TOKENBOARD_CLIENT ||
@@ -25,6 +22,19 @@ export function resolveSetupClientType({ flags = {}, env = process.env, profile 
     throw new Error(`Unsupported client type: ${resolved}. Expected git or binary.`)
   }
   return resolved
+}
+
+// pinnedSetupSource reports whether this run's source choices name a checkout
+// install (a non-default repoUrl or a pinned ref), the same fact
+// resolveSetupClientType weighs after the explicit client overrides. The
+// retirement message uses it to tell a pinned fork/mirror apart from the other
+// shapes that resolve to git.
+export function pinnedSetupSource({ flags = {}, env = process.env, profile = {} } = {}) {
+  return (
+    hasPinnedSource({ repoUrl: flags['repo-url'], repoRef: flags['repo-ref'] }, defaultRepoUrl) ||
+    hasPinnedSource({ repoUrl: env.TOKENBOARD_REPO_URL, repoRef: env.TOKENBOARD_REPO_REF }, defaultRepoUrl) ||
+    hasPinnedSource(profile, defaultRepoUrl)
+  )
 }
 
 export function buildInitialSyncArgs({ flags = {}, packageManager } = {}) {

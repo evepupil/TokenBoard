@@ -12,6 +12,12 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+### Changed
+
+- **BREAKING：TypeScript collector 退役进入 fail-closed 阶段（issue #59）。** `setup.mjs`（在消耗配对码之前）、`sync.mjs` 与 `install-collector.mjs` 现在拒绝一切解析到 git 客户端的安装——`--client git`、记录的 `clientType: "git"`、无记录 clientType 的旧 checkout，以及整体解析到 checkout 的 `perSource` 映射（混合映射放行安装、由 sync 按来源拒绝）——并以同一条消息给出迁移三步（`upgrade.mjs --to-binary`、按 profile 作用域清理 `perSource`、fork/镜像改用 `--release-repo`/`--release-base-url`），文案由 `ts-retirement.mjs` 统一维护。默认 feed、无 `perSource` 的旧 checkout 安装仍会在下一次计划同步的升级步骤里自动迁移，且该轮同步直接在刚装好的二进制上采集（`sync` 在升级后重解析客户端）；仅 hook、从不升级的旧安装会看到拒绝消息并需按提示手动迁移。`status.mjs` 的 `tsCollectorDeprecated` 改为完成时口径（v0.6.0 已停用）。冻结回滚参考仍为上游分支 `ts-collector-final`（v0.5.0）；`packages/collector` 本身按计划到 v0.7.0 删除。
+
 ## [0.5.1] - 2026-12-12
 
 ### Added

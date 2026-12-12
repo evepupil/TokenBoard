@@ -163,7 +163,8 @@ export async function migrateToBinaryClient({
   })
   log(
     `TokenBoard will run the released Go client (${installed.version}) from now on. ` +
-      'Set clientType back to "git" in the config to return to the checkout install.'
+      'The checkout stays on disk, but a clientType rollback to "git" is refused since v0.6.0: ' +
+      'the frozen ts-collector-final branch (v0.5.0) is the git-mode rollback reference.'
   )
   return { installed, clientType: next.clientType }
 }
