@@ -7,7 +7,7 @@
  * ccusage leaves the repository they can never be regenerated, so this recipe
  * is deliberately explicit and fails closed at every step.
  *
- * Recipe (mirrors clients/go/scripts/check-deps.sh:92-104, the proven one):
+ * Recipe (mirrors run_ccusage in clients/go/scripts/check-deps.sh, the proven one):
  *
  *   CLAUDE_CONFIG_DIR=<fixture-tree> ccusage claude daily --json --breakdown \
  *     --offline --config clients/go/internal/pricing/ccusage.json -z UTC -s <day> -u <day>
