@@ -12,7 +12,7 @@
 [![Sources](https://img.shields.io/badge/AI%20Tools-21%20Sources-E2492C?style=flat-square&labelColor=121116)](#21-个工具源适配矩阵)
 [![Stack](https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-C04BD9?style=flat-square&labelColor=121116)](#架构与原理)
 [![Server](https://img.shields.io/badge/Server-v0.2.11-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
-[![Client](https://img.shields.io/badge/Client-v0.5.0-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
+[![Client](https://img.shields.io/badge/Client-v0.5.1-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Prompt%20Upload-121116?style=flat-square&labelColor=E8E6EF)](#隐私与安全护栏)
 
 统一采集 **Claude Code、Codex、Antigravity、OpenCode、Pi、Grok Build、DeepSeek Harness** 等 **21 个本地 AI 编程工具**的 Token 吞吐、Prompt Cache 命中率与计费开销；边缘托管于 Cloudflare Workers + D1，提供研究型私有看板、公开排行榜、每日 Webhook 报告与可嵌入的 GitHub README SVG 卡片。
