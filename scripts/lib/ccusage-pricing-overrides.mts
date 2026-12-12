@@ -532,10 +532,6 @@ function isFiniteNonNegative(value: unknown): value is number {
   return finiteNonNegative(value) !== null
 }
 
-function isAbortError(error: unknown) {
-  return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
-}
-
 // ---- from packages/collector/src/providers/codex-context-pricing.ts ----
 
 export function selectUnambiguousDynamicPricingModels<T extends CollectorPricingModelLike>(models: readonly T[]) {
