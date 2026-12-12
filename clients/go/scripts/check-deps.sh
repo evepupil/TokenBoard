@@ -22,7 +22,8 @@
 # overridden model would otherwise mismatch) while this script passes the
 # shipped config — the Go-side copy clients/go/internal/pricing/ccusage.json,
 # authoritative since 2026-12-12; the collector's runtime copy stays
-# byte-identical to it under the CI diff gate until the package is deleted. Re-mint those goldens when the
+# byte-identical to it under the CI diff gate until the package is
+# deleted. Re-mint those goldens when the
 # adapter's parsing or pricing semantics change, and these when ccusage's own
 # JSON output changes; a change to one set does not imply the other. Both are
 # meant to be minted from ccusage 20.0.33 by the same version, but not

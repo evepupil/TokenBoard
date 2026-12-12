@@ -128,7 +128,8 @@ func cloneInt64(value *int64) *int64 {
 // client and the TS collector write different files:
 //
 //   - the generated ccusage config, {"defaults":{"pricingOverrides":{…}}}
-//     (packages/collector/ccusage.json, pricing/config.go's merged output);
+//     (clients/go/internal/pricing/ccusage.json, the shipped copy;
+//     pricing/config.go's merged output);
 //   - a bare envelope, {"pricingOverrides":{…}, …};
 //   - the override map itself, {"<model>":{…}}.
 //

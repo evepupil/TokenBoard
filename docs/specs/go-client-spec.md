@@ -77,7 +77,7 @@ clients/go/
 ## 5. 依赖升级门禁（D3 的兜底机制）
 
 `clients/go/scripts/check-deps.sh`（CI 跑；已实现，金样本在 `clients/go/testdata/ccusage-golden/`）。S5 之后这层门禁的作用只剩「金样本仍能从冻结的 20.0.33 二进制复现」——客户端本身不再依赖 ccusage，CI 通过 TS collector 的 npm 依赖提供该二进制：
-1. 对 ccusage：取固定 fixture 会话树，用二进制跑 `claude daily --json --breakdown` / `claude session --json`（含 `--config packages/collector/ccusage.json`，与原采集调用同形），键序规范化后与金样本 diff；shape 变化 → 退出码 1，人工审后 `--update` 重铸。版本闸门：二进制版本必须等于 TS 侧 `packages/collector/package.json` 的 pin，否则直接拒绝。旧/新双版本对照留给 CI 传入 `CCUSAGE_BIN` 两次调用。
+1. 对 ccusage：取固定 fixture 会话树，用二进制跑 `claude daily --json --breakdown` / `claude session --json`（含 `--config clients/go/internal/pricing/ccusage.json`——2026-12-12 起 Go 侧拷贝为权威，两份字节一致由 CI diff gate 保证；与原采集调用同形），键序规范化后与金样本 diff；shape 变化 → 退出码 1，人工审后 `--update` 重铸。版本闸门：二进制版本必须等于 TS 侧 `packages/collector/package.json` 的 pin，否则直接拒绝。旧/新双版本对照留给 CI 传入 `CCUSAGE_BIN` 两次调用。
 2. 对 Go 依赖：常规 `go build`+ 全量测试即为门禁；`go.mod` 无 pin 压力，常规 dependabot/手动升级。
 - JSON 输出上游无 schemaVersion、无 CHANGELOG —— 此门禁是唯一防线，不可省。
 

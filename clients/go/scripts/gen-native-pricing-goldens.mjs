@@ -19,7 +19,7 @@
  *      taken without it drift daily. `--offline` is what pins ccusage's own
  *      embedded snapshot — the exact thing the native engine ports.
  *   2. `--config clients/go/internal/pricing/ccusage.json` is REQUIRED. The shipped
- *      config carries `defaults.pricingOverrides` (48 camelCase entries) and
+ *      config carries `defaults.pricingOverrides` (49 camelCase entries) and
  *      ccusage applies them on top of the snapshot. The Go test applies the
  *      same block via Corpus.WithServerOverrides.
  *   3. Fixture JSONL must be COMPACT (no space after a colon). ccusage 20.0.33
