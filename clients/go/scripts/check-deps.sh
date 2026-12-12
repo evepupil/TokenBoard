@@ -63,10 +63,13 @@ elif [[ $# -gt 0 ]]; then
   exit 1
 fi
 
-# The expected version is the TS collector's pin: the two implementations must
-# agree on it, and bumping it is a deliberate act that runs this gate.
-expected_version=$(node -e \
-  "process.stdout.write(require('$collector_dir/package.json').dependencies.ccusage)")
+# The expected version is the version the goldens (and the frozen pricing
+# corpus) were minted from, pinned here as a literal. It used to be read from
+# the TypeScript collector's dependency pin; issue #59 stage 2 narrowed the
+# gate to what it still needs — the corpus version — so a change to the
+# retiring package's dependency no longer moves this gate. Bumping it is a
+# deliberate act: re-mint the goldens, then update this literal.
+expected_version=20.0.33
 
 ccusage_bin="${CCUSAGE_BIN:-}"
 if [[ -z "$ccusage_bin" ]]; then
@@ -82,7 +85,7 @@ fi
 
 actual_version=$("$ccusage_bin" --version | awk '{print $2}')
 if [[ "$actual_version" != "$expected_version" ]]; then
-  echo "check-deps: ccusage version drift — packages/collector pins $expected_version, $ccusage_bin is $actual_version." >&2
+  echo "check-deps: ccusage version drift — the goldens were minted from $expected_version, $ccusage_bin is $actual_version." >&2
   echo "            Upgrade deliberately, then re-run with --update after reviewing the diff." >&2
   exit 1
 fi
