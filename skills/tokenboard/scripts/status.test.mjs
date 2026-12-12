@@ -59,7 +59,8 @@ test('status reports health without exposing local configuration identities or p
     source: 'all',
     clientType: 'git',
     tsCollectorDeprecated: {
-      message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
+      message:
+        'the TypeScript collector (git-mode client) was retired in v0.6.0; setup, sync and install now refuse to run it — migrate to the Go client',
       migrate:
         'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
     },
@@ -99,7 +100,8 @@ test('status flags the deprecated TypeScript collector with the right migration 
     deviceLink: {}
   })
   assert.deepEqual(git.tsCollectorDeprecated, {
-    message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
+    message:
+      'the TypeScript collector (git-mode client) was retired in v0.6.0; setup, sync and install now refuse to run it — migrate to the Go client',
     migrate:
       'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
   })
@@ -111,7 +113,8 @@ test('status flags the deprecated TypeScript collector with the right migration 
     deviceLink: {}
   })
   assert.deepEqual(mixed.tsCollectorDeprecated, {
-    message: 'the TypeScript collector is deprecated (perSource entries still on ts/git); migrate before v0.6.0',
+    message:
+      'the TypeScript collector was retired in v0.6.0 (perSource entries still on ts/git); sync refuses those sources',
     migrate:
       'rewrite perSource as the map minus the ts/git entries via mergeConfig (it replaces the map wholesale; profile-scoped — a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites it)'
   })
@@ -124,7 +127,7 @@ test('status flags the deprecated TypeScript collector with the right migration 
   })
   assert.deepEqual(gitMixed.tsCollectorDeprecated, {
     message:
-      'the TypeScript collector is deprecated (git-mode client and perSource ts/git entries); migrate before v0.6.0',
+      'the TypeScript collector was retired in v0.6.0 (git-mode client and perSource ts/git entries); setup, sync and install refuse the git client',
     migrate:
       'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory); then rewrite perSource as the map minus the ts/git entries (mergeConfig replaces the map wholesale)'
   })
@@ -165,7 +168,7 @@ test('buildStatus flags a legacy checkout without a recorded clientType', () => 
     // git-mode one and the migrate step must be the upgrade command.
     assert.equal(
       status.tsCollectorDeprecated.message,
-      'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0'
+      'the TypeScript collector (git-mode client) was retired in v0.6.0; setup, sync and install now refuse to run it — migrate to the Go client'
     )
     assert.equal(status.tsCollectorDeprecated.migrate.includes('--to-binary'), true)
   } finally {

@@ -643,3 +643,32 @@ test('an explicit empty base URL clears a recorded base URL', () => {
     { clientType: 'binary', updatedAt: 'now', releaseRepo: 'other/TokenBoard', releaseBaseUrl: null }
   )
 })
+
+// The git client is retired (issue #59): the installer refuses it before any
+// clone, with the migration steps. The refusal covers both the explicit flag
+// and a recorded clientType, since a recorded 'git' is the shape a v0.5.x
+// rollback leaves behind.
+test('the installer refuses the retired git client', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-install-git-retired-'))
+  try {
+    const result = runCollector(['--client', 'git'], directory)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /retired in v0\.6\.0/)
+    assert.match(result.stderr, /--to-binary/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('the installer refuses a recorded git clientType and names it', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-install-git-recorded-'))
+  try {
+    writeFileSync(join(directory, 'config.json'), JSON.stringify({ clientType: 'git' }))
+    const result = runCollector([], directory)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /recorded clientType/)
+    assert.match(result.stderr, /--to-binary/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

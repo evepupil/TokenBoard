@@ -31,6 +31,7 @@ import {
   runStep,
   samePath
 } from './upgrade-utils.mjs'
+import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
 
 const defaultRepoUrl = 'https://github.com/evepupil/TokenBoard.git'
 
@@ -217,7 +218,7 @@ function runCli() {
   if (
     printHelpIfRequested(
       process.argv.slice(2),
-      'Usage: install-collector.mjs [--repo-url URL] [--repo-ref REF] [--package-manager pnpm|bun|npm] [--client git|binary] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
+      'Usage: install-collector.mjs [--repo-url URL] [--repo-ref REF] [--package-manager pnpm|bun|npm] [--client binary] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
     )
   ) {
     return
@@ -238,6 +239,23 @@ function runCli() {
       saved = readConfig()
     }
     clientType = resolveInstallClientType({ flags, env: process.env, saved })
+    if (clientType !== 'binary') {
+      // The git client is retired (issue #59): refuse before cloning anything,
+      // with the migration steps, rather than installing a client that sync
+      // will then refuse to run. A fork mirror or pinned ref is a pinned
+      // source choice to this resolver, so it is named as such.
+      const pinnedSource =
+        hasPinnedSource({ repoUrl: flags['repo-url'], repoRef: flags['repo-ref'] }, defaultRepoUrl) ||
+        hasPinnedSource(
+          { repoUrl: process.env.TOKENBOARD_REPO_URL, repoRef: process.env.TOKENBOARD_REPO_REF },
+          defaultRepoUrl
+        ) ||
+        hasPinnedSource(saved, defaultRepoUrl)
+      throw tsCollectorRetiredError({
+        surface: 'install-collector',
+        detail: describeGitClientSource({ flags, env: process.env, config: saved, pinned: pinnedSource })
+      })
+    }
   } catch (error) {
     console.error(errorMessage(error))
     process.exit(1)

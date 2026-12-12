@@ -130,8 +130,12 @@ test('setup applies explicit install flags without dropping saved profile defaul
           'https://prod.example.com': {
             endpoint: 'https://prod.example.com/api/v1/ingest',
             uploadToken: 'prod-token',
-            repoUrl: 'https://github.com/example/private.git',
-            repoRef: 'release-branch',
+            // A custom mirror or pinned ref is the retired checkout shape
+            // (see the retirement tests at the end of this file); the
+            // preservation semantics this case covers are the same for a
+            // default-branch ref.
+            repoUrl: 'https://github.com/evepupil/TokenBoard.git',
+            repoRef: 'master',
             packageManager: 'bun',
             scheduleTimes: ['07:15', '19:45']
           }
@@ -146,7 +150,7 @@ test('setup applies explicit install flags without dropping saved profile defaul
         '--base-url',
         'https://prod.example.com',
         '--repo-ref',
-        'override-branch',
+        'main',
         '--schedule-times',
         '08:30,20:30',
         '--skip-collector',
@@ -162,11 +166,11 @@ test('setup applies explicit install flags without dropping saved profile defaul
 
     assert.equal(result.status, 0, result.stderr)
     const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
-    assert.equal(config.repoUrl, 'https://github.com/example/private.git')
-    assert.equal(config.repoRef, 'override-branch')
+    assert.equal(config.repoUrl, 'https://github.com/evepupil/TokenBoard.git')
+    assert.equal(config.repoRef, 'main')
     assert.equal(config.packageManager, 'bun')
     assert.deepEqual(config.scheduleTimes, ['08:30', '20:30'])
-    assert.equal(config.servers['https://prod.example.com'].repoRef, 'override-branch')
+    assert.equal(config.servers['https://prod.example.com'].repoRef, 'main')
     assert.deepEqual(config.servers['https://prod.example.com'].scheduleTimes, ['08:30', '20:30'])
   } finally {
     rmSync(directory, { recursive: true, force: true })
@@ -597,5 +601,109 @@ test('every setup CLI case skips the install phases', () => {
         assert.ok(literal.includes(`'${flag}'`), `setup CLI case is missing ${flag}: ${name}`)
       }
     }
+  }
+})
+
+// The git client is retired (issue #59): setup refuses it before the pairing
+// code is spent, whichever shape named it. The request counter proves the
+// refusal happens before the pairing call.
+test('setup refuses the retired git client before pairing', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-git-retired-'))
+  let requests = 0
+  const server = createServer((request, response) => {
+    requests += 1
+    response.setHeader('content-type', 'application/json')
+    response.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--pairing-code',
+        'tb_pair_retired_git',
+        '--client',
+        'git',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /retired in v0\.6\.0/)
+    assert.match(result.stderr, /--client git/)
+    assert.match(result.stderr, /--to-binary/)
+    assert.equal(requests, 0)
+  } finally {
+    server.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('setup refuses a recorded git profile before activating it', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-git-profile-'))
+  try {
+    writeFileSync(
+      join(directory, 'config.json'),
+      JSON.stringify({
+        activeServer: 'https://git.example.com',
+        servers: {
+          'https://git.example.com': {
+            endpoint: 'https://git.example.com/api/v1/ingest',
+            uploadToken: 'git-token',
+            clientType: 'git'
+          }
+        }
+      })
+    )
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        'https://git.example.com',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /recorded clientType/)
+    assert.match(result.stderr, /--to-binary/)
+    // The refusal precedes every write: the profile is exactly as it was.
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.deepEqual(Object.keys(config.servers), ['https://git.example.com'])
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('setup refuses a pinned checkout source with the release-feed recovery', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-pinned-retired-'))
+  try {
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        'https://tokenboard.example.com',
+        '--pairing-code',
+        'tb_pair_pinned',
+        '--repo-url',
+        'https://github.com/example/TokenBoard.git',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /pinned checkout source/)
+    assert.match(result.stderr, /--release-repo/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
   }
 })

@@ -31,6 +31,7 @@ import {
   runPreCollectUpgrade,
   recordScheduledFailure,
   runSyncInvocation,
+  resolveRuntimeClient,
   skillDirInsideCheckout,
   writeRedactedOutput
 } from './sync.mjs'
@@ -1455,9 +1456,13 @@ test('scheduled sync runs the real top-level entry without a temporal dead zone'
     const combined = `${result.stdout}${result.stderr}${errLog}`
     assert.doesNotMatch(combined, /before initialization/)
     assert.doesNotMatch(combined, /ReferenceError/)
-    // The collector cannot actually run here (the checkout is a stub), so a non-zero exit is
-    // expected; what matters is that the entry got far enough to reach it at all.
-    assert.match(errLog, /collector/i)
+    // Since v0.6.0 this run stops at the retirement gate (issue #59) instead of the
+    // stub checkout: reaching that gate at all is the TDZ evidence, and the refusal
+    // must also be on record for the scheduled surface.
+    assert.match(combined, /retired in v0\.6\.0/)
+    const state = JSON.parse(readFileSync(join(root, 'scheduled-sync-state.claude-code.json'), 'utf8'))
+    assert.equal(state.status, 'failed')
+    assert.match(state.error, /retired in v0\.6\.0/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -2552,4 +2557,107 @@ test('a failing version write warns instead of failing silently', () => {
   assert.equal(result, null)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /not recorded/)
+})
+
+// resolveRuntimeClient is the collection-time guard for the retired git client
+// (issue #59). The upgrade step just above it may have migrated a legacy
+// install to the binary, so a git invocation re-resolves once against the
+// config on disk: a fresh binary is collected with in the same run, and
+// anything still on git gets the retirement error instead of a spawn.
+test('resolveRuntimeClient passes a binary invocation through untouched', () => {
+  const invocation = { clientType: 'binary', command: '/home/u/.tokenboard/bin/tokenboard' }
+  assert.equal(resolveRuntimeClient({ invocation }), invocation)
+})
+
+test('resolveRuntimeClient picks up a migration the upgrade step just recorded', () => {
+  const invocation = { clientType: 'git', command: 'node', source: 'all', repoDir: '/home/u/.tokenboard/TokenBoard' }
+  const config = {
+    clientType: 'binary',
+    endpoint: 'https://tokenboard.example/api/v1/ingest',
+    uploadToken: 'token',
+    timezone: 'UTC',
+    source: 'all'
+  }
+  const rebuilt = resolveRuntimeClient({
+    flags: {},
+    invocation,
+    configReader: () => config,
+    homeDir: '/home/u',
+    pathEnv: '/usr/bin',
+    nodePath: '/usr/bin/node',
+    platform: 'linux'
+  })
+  assert.equal(rebuilt.clientType, 'binary')
+  assert.match(rebuilt.command, /bin[\\/]tokenboard$/)
+  assert.deepEqual(rebuilt.args, ['sync', '--source', 'all'])
+})
+
+test('resolveRuntimeClient refuses an install the upgrade left on git', () => {
+  const invocation = { clientType: 'git', command: 'node', source: 'all' }
+  const config = {
+    clientType: 'git',
+    endpoint: 'https://tokenboard.example/api/v1/ingest',
+    uploadToken: 'token',
+    timezone: 'UTC',
+    source: 'all'
+  }
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: {},
+        invocation,
+        configReader: () => config,
+        homeDir: '/home/u',
+        pathEnv: '/usr/bin',
+        nodePath: '/usr/bin/node',
+        platform: 'linux'
+      }),
+    /retired in v0\.6\.0.*recorded clientType: "git"/
+  )
+})
+
+test('resolveRuntimeClient names the legacy checkout and perSource shapes', () => {
+  const base = {
+    clientType: 'git',
+    command: 'node',
+    source: 'all',
+    repoDir: '/home/u/.tokenboard/TokenBoard'
+  }
+  // No recorded clientType but a checkout on disk: the legacy shape.
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: {},
+        invocation: base,
+        configReader: () => ({}),
+        fileExists: (path) => path.endsWith('.git'),
+        homeDir: '/home/u',
+        pathEnv: '/usr/bin',
+        nodePath: '/usr/bin/node',
+        platform: 'linux'
+      }),
+    /legacy checkout install with no recorded clientType/
+  )
+  // A binary machine whose perSource pins this run's source to the checkout.
+  // The invocation is source-scoped, like a per-source shard of a scheduled run.
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: { source: 'codex' },
+        invocation: { ...base, source: 'codex' },
+        configReader: () => ({
+          clientType: 'binary',
+          perSource: { codex: 'ts' },
+          endpoint: 'https://tokenboard.example/api/v1/ingest',
+          uploadToken: 'token',
+          timezone: 'UTC',
+          source: 'all'
+        }),
+        homeDir: '/home/u',
+        pathEnv: '/usr/bin',
+        nodePath: '/usr/bin/node',
+        platform: 'linux'
+      }),
+    /perSource entries still on ts\/git \(codex\)/
+  )
 })
