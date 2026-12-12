@@ -11,7 +11,8 @@ import {
   readClientStatus,
   readClientVersionNotice,
   readUploadBackoff,
-  redactPath
+  redactPath,
+  tsCollectorDeprecation
 } from './status.mjs'
 import { clientVersionStatePath } from './client-version-state.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
@@ -57,6 +58,11 @@ test('status reports health without exposing local configuration identities or p
     timezone: 'Asia/Shanghai',
     source: 'all',
     clientType: 'git',
+    tsCollectorDeprecated: {
+      message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
+      migrate:
+        'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
+    },
     packageManager: 'bun',
     scheduleTimes: ['06:00', '09:00'],
     hooks: {
@@ -77,6 +83,93 @@ test('status reports health without exposing local configuration identities or p
     'secret'
   ]) {
     assert.equal(serialized.includes(privateValue), false)
+  }
+})
+
+// The TypeScript collector is deprecated (issue #59): a machine-wide git
+// client and any perSource entry still on ts/git carry the migration hint,
+// while a pure-binary install must not. The migration text differs by shape —
+// `--to-binary` cannot rewrite the perSource map, so a map-only install gets
+// the hand-edit instruction instead of a command that would not clear it.
+test('status flags the deprecated TypeScript collector with the right migration for its shape', () => {
+  const git = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'git', timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.deepEqual(git.tsCollectorDeprecated, {
+    message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
+    migrate:
+      'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
+  })
+
+  const mixed = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'binary', perSource: { pi: 'go', codex: 'ts' }, timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.deepEqual(mixed.tsCollectorDeprecated, {
+    message: 'the TypeScript collector is deprecated (perSource entries still on ts/git); migrate before v0.6.0',
+    migrate:
+      'rewrite perSource as the map minus the ts/git entries via mergeConfig (it replaces the map wholesale; profile-scoped — a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites it)'
+  })
+
+  const gitMixed = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'git', perSource: { codex: 'git' }, timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.deepEqual(gitMixed.tsCollectorDeprecated, {
+    message:
+      'the TypeScript collector is deprecated (git-mode client and perSource ts/git entries); migrate before v0.6.0',
+    migrate:
+      'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory); then rewrite perSource as the map minus the ts/git entries (mergeConfig replaces the map wholesale)'
+  })
+
+  const binary = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'binary', perSource: { pi: 'go' }, timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal('tsCollectorDeprecated' in binary, false)
+
+  // The single-argument form is the exported API shape: it derives the
+  // effective client type itself.
+  assert.equal(tsCollectorDeprecation({ clientType: 'git' }).migrate.includes('--to-binary'), true)
+  assert.equal(tsCollectorDeprecation({}, 'binary'), undefined)
+  // Guards: an array is not a perSource map, and a missing config must not throw.
+  assert.equal(tsCollectorDeprecation({ perSource: ['ts'] }, 'binary'), undefined)
+  assert.equal(tsCollectorDeprecation(undefined, 'binary'), undefined)
+})
+
+// A legacy install records no clientType at all: sync decides from the
+// checkout's .git, and status must flag the deprecation off the same probe —
+// not just off a recorded field. The temp checkout exists for real so the
+// wiring (effectiveClientType -> hint) is what carries the assertion.
+test('buildStatus flags a legacy checkout without a recorded clientType', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-status-'))
+  try {
+    mkdirSync(join(dir, '.git'), { recursive: true })
+    const status = buildStatus({
+      configPath: join(dir, 'config.json'),
+      config: { collectorDir: dir, timezone: 'UTC', source: 'all' },
+      hooks: {},
+      deviceLink: {}
+    })
+    assert.equal(status.clientType, 'git')
+    // The checkout never recorded a clientType, so the wording must be the
+    // git-mode one and the migrate step must be the upgrade command.
+    assert.equal(
+      status.tsCollectorDeprecated.message,
+      'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0'
+    )
+    assert.equal(status.tsCollectorDeprecated.migrate.includes('--to-binary'), true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

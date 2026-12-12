@@ -12,7 +12,7 @@
 [![Sources](https://img.shields.io/badge/AI%20Tools-21%20Sources-E2492C?style=flat-square&labelColor=121116)](#21-个工具源适配矩阵)
 [![Stack](https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-C04BD9?style=flat-square&labelColor=121116)](#架构与原理)
 [![Server](https://img.shields.io/badge/Server-v0.2.11-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
-[![Client](https://img.shields.io/badge/Client-v0.5.0-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
+[![Client](https://img.shields.io/badge/Client-v0.5.1-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Prompt%20Upload-121116?style=flat-square&labelColor=E8E6EF)](#隐私与安全护栏)
 
 统一采集 **Claude Code、Codex、Antigravity、OpenCode、Pi、Grok Build、DeepSeek Harness** 等 **21 个本地 AI 编程工具**的 Token 吞吐、Prompt Cache 命中率与计费开销；边缘托管于 Cloudflare Workers + D1，提供研究型私有看板、公开排行榜、每日 Webhook 报告与可嵌入的 GitHub README SVG 卡片。
@@ -39,7 +39,7 @@
 
 - **21 个本地 AI 工具源统一计量（支持 Go 进程内原生采集）**
   - 原生覆盖 **9 个核心工具源**（Claude Code、Codex、Antigravity CLI / GUI / IDE、OpenCode、Pi、Grok Build、DeepSeek Harness）与 **12 个工具族来源**（`amp`、`droid`、`codebuff`、`hermes`、`goose`、`kilo`、`copilot`、`gemini-cli`、`kimi`、`qwen`、`openclaw`、`zcode`）。
-  - Go 客户端（`clientType: binary`，缺省安装）在进程内直接读取全部 21 个来源，**不下载、不执行、不分发 `ccusage`**；Node.js 采集器（`clientType: git`）保留为回退通道，`--client git` 可切回。
+  - Go 客户端（`clientType: binary`，缺省安装）在进程内直接读取全部 21 个来源，**不下载、不执行、不分发 `ccusage`**；Node.js 采集器（`clientType: git`）保留为回退通道，`--client git` 可切回。该回退通道（含 `perSource` 中残留的 `ts`/`git` 条目）已弃用：计划 v0.6.0 停用、v0.7.0 移除，见 [issue #59](https://github.com/evepupil/TokenBoard/issues/59)；迁移用 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`（`perSource` 映射需清理，升级命令不重写它；多服务器配置下 `perSource` 是 profile 级字段，脚本用 `mergeConfig` 清理，手改根级会被 active profile 覆盖）；冻结回滚参考点为上游分支 `ts-collector-final`（指向 v0.5.0，保持不动）。
 
 - **全口径算力审计与透明计费原则**
   - 全站看板、明细、排行榜、公开 JSON、日报与 SVG 卡片统一呈现 **总 Tokens、不含缓存读、Prompt Cache 命中率与复用倍率**。
@@ -147,7 +147,7 @@ flowchart LR
 https://tokenboard.chaosyn.com/settings/install
 ```
 
-1. 填写设备名称（缺省安装 Go 单二进制 `binary`；如需 Node.js `git` 检出，安装时传 `--client git`）。
+1. 填写设备名称（缺省安装 Go 单二进制 `binary`；如需 Node.js `git` 检出——已弃用，计划 v0.6.0 停用、v0.7.0 移除——安装时传 `--client git`）。
 2. 复制页面生成的安装提示词，粘贴到 **Codex** 或 **Claude Code** 中由 Agent 自动执行。
 3. 安装脚本会自动完成设备配对、写入 `~/.tokenboard/config.json` 与本机恢复凭证 `~/.tokenboard/device-link.json`、注册定时任务与通知 Hook，并执行首次同步（可加 `--skip-initial-sync` 跳过首次同步）。
 

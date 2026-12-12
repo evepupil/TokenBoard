@@ -38,6 +38,45 @@ export function effectiveClientType(config, exists = existsSync, resolveDir = co
   return 'binary'
 }
 
+// The deprecation covers the two switches that can still route collection
+// through the checkout: the machine-wide git client (recorded, or detected
+// from the checkout) and any perSource entry left on ts/git. Issue #59
+// retires the mode in v0.6.0, so status surfaces the migration instead of
+// letting an install drift into that failure silently.
+//
+// The migration differs by shape: `--to-binary` flips only the machine-wide
+// clientType, while the perSource map is the operator's own staging
+// instrument that no script rewrites (upgrade.mjs deliberately skips installs
+// with a map). A map left on ts/git therefore needs a config edit, and saying
+// otherwise would hand out a command that cannot clear this warning. Two
+// command spellings are given because status is documented from both the
+// checkout root and the skill directory; an absolute path would breach the
+// no-local-paths promise of this output.
+export function tsCollectorDeprecation(config, clientType = effectiveClientType(config)) {
+  const perSource = config?.perSource
+  const mixed =
+    perSource && typeof perSource === 'object' && !Array.isArray(perSource)
+      ? Object.values(perSource).some((value) => value === 'ts' || value === 'git')
+      : false
+  const viaGit = clientType === 'git'
+  if (!viaGit && !mixed) return undefined
+  if (!mixed) {
+    return {
+      message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
+      migrate:
+        'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
+    }
+  }
+  return {
+    message: viaGit
+      ? 'the TypeScript collector is deprecated (git-mode client and perSource ts/git entries); migrate before v0.6.0'
+      : 'the TypeScript collector is deprecated (perSource entries still on ts/git); migrate before v0.6.0',
+    migrate: viaGit
+      ? 'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory); then rewrite perSource as the map minus the ts/git entries (mergeConfig replaces the map wholesale)'
+      : 'rewrite perSource as the map minus the ts/git entries via mergeConfig (it replaces the map wholesale; profile-scoped — a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites it)'
+  }
+}
+
 export function buildStatus({
   configPath,
   config,
@@ -53,6 +92,8 @@ export function buildStatus({
   shadowDualRun,
   notifyWorkerErrors
 }) {
+  const clientType = effectiveClientType(config)
+  const tsDeprecation = tsCollectorDeprecation(config, clientType)
   return {
     configured: true,
     activeServerConfigured: hasValue(config.activeServer),
@@ -61,7 +102,10 @@ export function buildStatus({
     deviceLinkPresent: deviceLink.present === true,
     timezone: config.timezone,
     source: config.source,
-    clientType: effectiveClientType(config),
+    clientType,
+    // A deprecated install still collects, and nothing else in status would
+    // say it is on a mode that stops working: report it with the migration.
+    ...(tsDeprecation ? { tsCollectorDeprecated: tsDeprecation } : {}),
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.
     ...(config.perSource && typeof config.perSource === 'object' && !Array.isArray(config.perSource)
