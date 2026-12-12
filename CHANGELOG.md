@@ -21,7 +21,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Deprecated
 
-- TypeScript collector（`packages/collector`；`clientType: git` 与 `perSource` 的 `ts`/`git` 条目）自本版本起弃用：采集仍可用，计划 v0.6.0 起 git 模式在 setup/sync 等入口 fail-closed、v0.7.0 删除该包（issue #59）。迁移用 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`；冻结回滚参考点为上游分支 `ts-collector-final`（指向 v0.5.0，保持不动）。AGENTS.md、README、SKILL.md 与 Go 客户端 spec 同步公告。
+- TypeScript collector（`packages/collector`；`clientType: git` 与 `perSource` 的 `ts`/`git` 条目）自本版本起弃用：采集仍可用，计划 v0.6.0 起 git 模式在 setup/sync 等入口 fail-closed、v0.7.0 删除该包（issue #59）。迁移用 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`（skill 目录内为 `node scripts/upgrade.mjs --to-binary`）；`perSource` 映射需按 profile 作用域用 `mergeConfig` 整体覆写为去掉 ts/git 条目后的映射（升级命令不重写它，多服务器配置下手改根级会被 active profile 覆盖）；冻结回滚参考点为上游分支 `ts-collector-final`（指向 v0.5.0，保持不动）。AGENTS.md、README、SKILL.md 与 Go 客户端 spec 同步公告。
 
 ## [0.5.0] - 2026-12-11
 

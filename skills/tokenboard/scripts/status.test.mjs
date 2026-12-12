@@ -113,7 +113,7 @@ test('status flags the deprecated TypeScript collector with the right migration 
   assert.deepEqual(mixed.tsCollectorDeprecated, {
     message: 'the TypeScript collector is deprecated (perSource entries still on ts/git); migrate before v0.6.0',
     migrate:
-      'clear the ts/git entries from perSource via mergeConfig (profile-scoped: a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites the map)'
+      'rewrite perSource as the map minus the ts/git entries via mergeConfig (it replaces the map wholesale; profile-scoped — a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites it)'
   })
 
   const gitMixed = buildStatus({
@@ -126,7 +126,7 @@ test('status flags the deprecated TypeScript collector with the right migration 
     message:
       'the TypeScript collector is deprecated (git-mode client and perSource ts/git entries); migrate before v0.6.0',
     migrate:
-      'node skills/tokenboard/scripts/upgrade.mjs --to-binary (or node scripts/upgrade.mjs --to-binary from the skill directory), then clear the ts/git entries from perSource via mergeConfig'
+      'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory); then rewrite perSource as the map minus the ts/git entries (mergeConfig replaces the map wholesale)'
   })
 
   const binary = buildStatus({
