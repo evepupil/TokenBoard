@@ -38,7 +38,7 @@ pnpm format:check
 
 - `apps/web/`：HonoX + Cloudflare Workers Web/API 应用。
 - `apps/web/app/features/`：按业务 feature 组织的服务、查询、schema、组件和测试。
-- `packages/collector/`：本地 Node.js collector，负责调用 `ccusage`、读取各工具本地 usage 记录并上传 snapshot。
+- `packages/collector/`：本地 Node.js collector，负责调用 `ccusage`、读取各工具本地 usage 记录并上传 snapshot。**已弃用（2026-12-12，issue #59）：`clientType: git` 与 `perSource` 的 `ts` 条目计划在 v0.6.0 三入口 fail-closed、v0.7.0 删除本包；此后只接受退役相关修复，不再接受新功能。**
 - `packages/usage-core/`：跨端共享的 usage schema、normalize、hash 和工具函数。
 - `clients/go/`：Go 客户端（M0–M7 已落地：`internal/contract` 契约与金样本、`internal/upload` 上传与 backoff、`internal/state` 运行锁、`internal/cli` 子命令、`internal/collect` 全部 21 个来源 provider（九个核心来源 + 12 个 ccusage 工具来源，后者由 `providers/ccusagetool` 参数化实现）与共享扫描/cursor 层、`internal/pricing` 动态定价目录、`internal/nativepricing`（纯浮点计价助手，含 arm64 FMA融合守卫）、`internal/ccusage`（仅报告契约：decode/normalize/有序 JSON/凭据剥离/report 接缝）、`internal/release` + `internal/selfupdate` 发布通道）。Go 客户端自 2026-11-10（S5）起全部来源在进程内采集，**不获取、不执行、不分发 ccusage**；`internal/ccusage/{acquire,exec,runner}` 已删除，`cmd/tokenboard` 的 `main_test.go` 以 `go list -deps` 守住这条边界。与 TS collector 共用 `collector-run.lock`、cursor 文件名和 `upload-backoff.json`，改动这些协议必须两侧同时验证（`docs/specs/go-client-spec.md`）。发布侧另有仓库根 `.goreleaser.yaml`（构建矩阵 3 OS × 2 arch）与 skill 的 `clientType`（`git`|`binary`，缺省 `binary`）。
 - `skills/tokenboard/`：Codex / Claude Code 安装、同步、hook、schedule 脚本。

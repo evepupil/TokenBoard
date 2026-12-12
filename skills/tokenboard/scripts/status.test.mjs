@@ -11,7 +11,8 @@ import {
   readClientStatus,
   readClientVersionNotice,
   readUploadBackoff,
-  redactPath
+  redactPath,
+  tsCollectorDeprecated
 } from './status.mjs'
 import { clientVersionStatePath } from './client-version-state.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
@@ -57,6 +58,10 @@ test('status reports health without exposing local configuration identities or p
     timezone: 'Asia/Shanghai',
     source: 'all',
     clientType: 'git',
+    tsCollectorDeprecated: {
+      message: 'the TypeScript collector (clientType git / perSource ts) is deprecated; migrate before v0.6.0',
+      migrate: 'node scripts/upgrade.mjs --to-binary'
+    },
     packageManager: 'bun',
     scheduleTimes: ['06:00', '09:00'],
     hooks: {
@@ -78,6 +83,44 @@ test('status reports health without exposing local configuration identities or p
   ]) {
     assert.equal(serialized.includes(privateValue), false)
   }
+})
+
+// The TypeScript collector is deprecated (issue #59): a machine-wide git
+// client and any perSource entry still on ts/git carry the migration hint,
+// while a pure-binary install must not.
+test('status flags the deprecated TypeScript collector with the migration command', () => {
+  const git = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'git', timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.deepEqual(git.tsCollectorDeprecated, {
+    message: 'the TypeScript collector (clientType git / perSource ts) is deprecated; migrate before v0.6.0',
+    migrate: 'node scripts/upgrade.mjs --to-binary'
+  })
+
+  const mixed = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'binary', perSource: { pi: 'go', codex: 'ts' }, timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal('tsCollectorDeprecated' in mixed, true)
+
+  const binary = buildStatus({
+    configPath: '/home/u/.tokenboard/config.json',
+    config: { clientType: 'binary', perSource: { pi: 'go' }, timezone: 'UTC', source: 'all' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal('tsCollectorDeprecated' in binary, false)
+
+  // The helper decides from the effective client type, so a legacy checkout
+  // (no recorded clientType, decided by sync's .git probe) is covered too.
+  assert.equal(tsCollectorDeprecated({}, 'git'), true)
+  assert.equal(tsCollectorDeprecated({}, 'binary'), false)
+  assert.equal(tsCollectorDeprecated({ perSource: { codex: 'git' } }, 'binary'), true)
 })
 
 test('status exposes scheduled retry progress without the private error detail', () => {

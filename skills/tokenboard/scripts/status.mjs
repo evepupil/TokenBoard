@@ -38,6 +38,17 @@ export function effectiveClientType(config, exists = existsSync, resolveDir = co
   return 'binary'
 }
 
+// The deprecation covers both switches that can still route collection through
+// the checkout: the machine-wide clientType and any perSource entry left on
+// ts/git. Issue #59 retires the mode in v0.6.0, so status surfaces the
+// migration instead of letting an install drift into that failure silently.
+export function tsCollectorDeprecated(config, clientType = effectiveClientType(config)) {
+  if (clientType === 'git') return true
+  const perSource = config?.perSource
+  if (!perSource || typeof perSource !== 'object' || Array.isArray(perSource)) return false
+  return Object.values(perSource).some((value) => value === 'ts' || value === 'git')
+}
+
 export function buildStatus({
   configPath,
   config,
@@ -53,6 +64,7 @@ export function buildStatus({
   shadowDualRun,
   notifyWorkerErrors
 }) {
+  const clientType = effectiveClientType(config)
   return {
     configured: true,
     activeServerConfigured: hasValue(config.activeServer),
@@ -61,7 +73,17 @@ export function buildStatus({
     deviceLinkPresent: deviceLink.present === true,
     timezone: config.timezone,
     source: config.source,
-    clientType: effectiveClientType(config),
+    clientType,
+    // A deprecated install still collects, and nothing else in status would
+    // say it is on a mode that stops working: report it with the migration.
+    ...(tsCollectorDeprecated(config, clientType)
+      ? {
+          tsCollectorDeprecated: {
+            message: 'the TypeScript collector (clientType git / perSource ts) is deprecated; migrate before v0.6.0',
+            migrate: 'node scripts/upgrade.mjs --to-binary'
+          }
+        }
+      : {}),
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.
     ...(config.perSource && typeof config.perSource === 'object' && !Array.isArray(config.perSource)
