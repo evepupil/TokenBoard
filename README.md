@@ -39,7 +39,7 @@
 
 - **21 个本地 AI 工具源统一计量（支持 Go 进程内原生采集）**
   - 原生覆盖 **9 个核心工具源**（Claude Code、Codex、Antigravity CLI / GUI / IDE、OpenCode、Pi、Grok Build、DeepSeek Harness）与 **12 个工具族来源**（`amp`、`droid`、`codebuff`、`hermes`、`goose`、`kilo`、`copilot`、`gemini-cli`、`kimi`、`qwen`、`openclaw`、`zcode`）。
-  - Go 客户端（`clientType: binary`，缺省安装）在进程内直接读取全部 21 个来源，**不下载、不执行、不分发 `ccusage`**；Node.js 采集器（`clientType: git`）保留为回退通道，`--client git` 可切回。该回退通道（含 `perSource` 中残留的 `ts`/`git` 条目）已弃用：计划 v0.6.0 停用、v0.7.0 移除，见 [issue #59](https://github.com/evepupil/TokenBoard/issues/59)；迁移用 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`（`perSource` 映射需手工清理，升级命令不重写它）；冻结回滚参考点为上游分支 `ts-collector-final`（指向 v0.5.0，保持不动）。
+  - Go 客户端（`clientType: binary`，缺省安装）在进程内直接读取全部 21 个来源，**不下载、不执行、不分发 `ccusage`**；Node.js 采集器（`clientType: git`）保留为回退通道，`--client git` 可切回。该回退通道（含 `perSource` 中残留的 `ts`/`git` 条目）已弃用：计划 v0.6.0 停用、v0.7.0 移除，见 [issue #59](https://github.com/evepupil/TokenBoard/issues/59)；迁移用 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`（`perSource` 映射需清理，升级命令不重写它；多服务器配置下 `perSource` 是 profile 级字段，脚本用 `mergeConfig` 清理，手改根级会被 active profile 覆盖）；冻结回滚参考点为上游分支 `ts-collector-final`（指向 v0.5.0，保持不动）。
 
 - **全口径算力审计与透明计费原则**
   - 全站看板、明细、排行榜、公开 JSON、日报与 SVG 卡片统一呈现 **总 Tokens、不含缓存读、Prompt Cache 命中率与复用倍率**。

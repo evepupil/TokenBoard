@@ -47,8 +47,11 @@ export function effectiveClientType(config, exists = existsSync, resolveDir = co
 // The migration differs by shape: `--to-binary` flips only the machine-wide
 // clientType, while the perSource map is the operator's own staging
 // instrument that no script rewrites (upgrade.mjs deliberately skips installs
-// with a map). A map left on ts/git therefore needs a hand edit, and saying
-// otherwise would hand out a command that cannot clear this warning.
+// with a map). A map left on ts/git therefore needs a config edit, and saying
+// otherwise would hand out a command that cannot clear this warning. Two
+// command spellings are given because status is documented from both the
+// checkout root and the skill directory; an absolute path would breach the
+// no-local-paths promise of this output.
 export function tsCollectorDeprecation(config, clientType = effectiveClientType(config)) {
   const perSource = config?.perSource
   const mixed =
@@ -60,7 +63,8 @@ export function tsCollectorDeprecation(config, clientType = effectiveClientType(
   if (!mixed) {
     return {
       message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
-      migrate: 'node skills/tokenboard/scripts/upgrade.mjs --to-binary'
+      migrate:
+        'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
     }
   }
   return {
@@ -68,8 +72,8 @@ export function tsCollectorDeprecation(config, clientType = effectiveClientType(
       ? 'the TypeScript collector is deprecated (git-mode client and perSource ts/git entries); migrate before v0.6.0'
       : 'the TypeScript collector is deprecated (perSource entries still on ts/git); migrate before v0.6.0',
     migrate: viaGit
-      ? 'node skills/tokenboard/scripts/upgrade.mjs --to-binary, then remove the ts/git entries from the perSource map'
-      : 'remove the ts/git entries from the perSource map (no script rewrites the map)'
+      ? 'node skills/tokenboard/scripts/upgrade.mjs --to-binary (or node scripts/upgrade.mjs --to-binary from the skill directory), then clear the ts/git entries from perSource via mergeConfig'
+      : 'clear the ts/git entries from perSource via mergeConfig (profile-scoped: a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites the map)'
   }
 }
 

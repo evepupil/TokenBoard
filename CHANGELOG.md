@@ -16,7 +16,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Added
 
-- `status.mjs` 对仍在 git 模式的安装（git 客户端，或任何 `perSource` 的 `ts`/`git` 条目）新增 `tsCollectorDeprecated` 输出字段，含弃用说明与按形态而定的迁移指引（git 客户端为 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`；仅残留 perSource 条目时提示手工清理，升级命令不重写该映射）；纯 binary 安装不输出该字段。
+- `status.mjs` 对仍在 git 模式的安装（git 客户端，或任何 `perSource` 的 `ts`/`git` 条目）新增 `tsCollectorDeprecated` 输出字段，含弃用说明与按形态而定的迁移指引（git 客户端给出两种相对拼法的 `upgrade.mjs --to-binary`；仅残留 perSource 条目时指向按 profile 作用域用 `mergeConfig` 清理，升级命令不重写该映射）；纯 binary 安装不输出该字段。
 - CI：release 产物附带 GitHub build provenance。`go-client.yml` 的 `release` job 在 goreleaser 发布后用 `actions/attest-build-provenance`（SHA 固定）为 `dist/checksums.txt` 列出的 7 个资产签发来源证明；`release-dry-run` 上传同一清单，新增的 `attest-precheck` job 在每次触发本 workflow 的 master push（及手动 workflow_dispatch 演练）以该清单预检 OIDC/权限链路，避免配置问题首次暴露在 tag 发布中途。客户端不消费 attestation：`self-update` 仍只校验 `checksums.txt`，来源证明属带外核验（验证命令见 README「校验 release 产物（可选）」）。
 
 ### Deprecated
