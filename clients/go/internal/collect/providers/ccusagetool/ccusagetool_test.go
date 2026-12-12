@@ -272,6 +272,33 @@ func TestSkipsTheSessionReportWhenTheDailyReportIsEmpty(t *testing.T) {
 	}
 }
 
+// The empty-daily short circuit is what every machine pays for every
+// uninstalled tool on every run, so it is pinned across the whole family —
+// one spawn (daily) and never the session report — rather than on a single
+// representative source (issue #59 stage 2 moves this coverage fully onto the
+// Go side, where it outlives the TypeScript collector).
+func TestEveryToolSourceSkipsTheSessionReportOnAnEmptyDaily(t *testing.T) {
+	for _, source := range contract.CcusageToolSources() {
+		command, ok := contract.CcusageToolCommand(source)
+		if !ok {
+			t.Fatalf("%s has no ccusage command", source)
+		}
+		t.Run(string(source), func(t *testing.T) {
+			runner := &testRunner{t: t, responses: map[string]any{
+				command + " daily --json --timezone Asia/Shanghai": ordered(t, `{"daily": []}`),
+			}}
+			snapshots := collectTool(t, source, runner, Options{})
+			if len(snapshots) != 0 {
+				t.Fatalf("snapshots = %+v, want none", snapshots)
+			}
+			want := []string{command + " daily --json --timezone Asia/Shanghai"}
+			if strings.Join(runner.calls, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("calls = %v, want exactly the daily call (%v)", runner.calls, want)
+			}
+		})
+	}
+}
+
 func TestRejectsASourceOutsideTheCcusageToolFamily(t *testing.T) {
 	runner := &testRunner{t: t, responses: map[string]any{}}
 	_, err := Collect(context.Background(), contract.SourceDeepSeekHarness, Options{Runner: runner.run})

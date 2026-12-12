@@ -1,0 +1,15 @@
+[
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0,
+    "inputTokens": 1660,
+    "model": "deepseek-v4-pro",
+    "outputTokens": 76,
+    "sessionCount": 3,
+    "source": "deepseek-harness",
+    "timezone": "UTC",
+    "totalTokens": 1736,
+    "usageDate": "2026-07-31"
+  }
+]

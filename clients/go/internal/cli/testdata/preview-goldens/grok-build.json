@@ -1,0 +1,15 @@
+[
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 400,
+    "costUsd": 0,
+    "inputTokens": 1500,
+    "model": "grok-4.5",
+    "outputTokens": 15,
+    "sessionCount": 1,
+    "source": "grok-build",
+    "timezone": "UTC",
+    "totalTokens": 1915,
+    "usageDate": "2026-07-31"
+  }
+]

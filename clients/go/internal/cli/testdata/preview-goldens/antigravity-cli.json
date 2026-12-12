@@ -1,0 +1,41 @@
+[
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0,
+    "inputTokens": 10,
+    "model": "MODEL_PLACEHOLDER_abc123",
+    "outputTokens": 2,
+    "sessionCount": 1,
+    "source": "antigravity-cli",
+    "timezone": "UTC",
+    "totalTokens": 12,
+    "usageDate": "2026-06-23"
+  },
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 2000000,
+    "costUsd": 0,
+    "inputTokens": 1000007,
+    "model": "gemini-3-pro",
+    "outputTokens": 500000,
+    "sessionCount": 1,
+    "source": "antigravity-cli",
+    "timezone": "UTC",
+    "totalTokens": 3500007,
+    "usageDate": "2026-06-23"
+  },
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 24454,
+    "costUsd": 0,
+    "inputTokens": 25908,
+    "model": "gemini-3-flash-a",
+    "outputTokens": 551,
+    "sessionCount": 1,
+    "source": "antigravity-cli",
+    "timezone": "UTC",
+    "totalTokens": 50913,
+    "usageDate": "2026-06-23"
+  }
+]

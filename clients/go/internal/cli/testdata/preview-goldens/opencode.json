@@ -1,0 +1,15 @@
+[
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0.01,
+    "inputTokens": 1000,
+    "model": "gpt-4o",
+    "outputTokens": 10,
+    "sessionCount": 1,
+    "source": "opencode",
+    "timezone": "UTC",
+    "totalTokens": 1010,
+    "usageDate": "2026-07-31"
+  }
+]
