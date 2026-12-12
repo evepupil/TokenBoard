@@ -3,8 +3,9 @@ package pricing
 // Port of packages/collector/src/ccusage-config.test.ts.
 //
 // The TS suite reads packages/collector/ccusage.json from the repo. The Go suite
-// reads the embedded copy (clients/go/internal/pricing/ccusage.json), which
-// catalogue.go requires to stay byte-identical to the TS file.
+// reads the embedded copy (clients/go/internal/pricing/ccusage.json) — the
+// authoritative copy since 2026-12-12; the TS file must stay byte-identical to
+// it under the CI diff gate until the collector package is deleted.
 
 import (
 	"bytes"

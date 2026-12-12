@@ -20,7 +20,7 @@
  * Four details are load-bearing and each was learned by measurement:
  *
  *   1. NO `--config`. The S1 pricing generator passes the shipped
- *      packages/collector/ccusage.json because it is minting pricing parity
+ *      clients/go/internal/pricing/ccusage.json because it is minting pricing parity
  *      goldens; this corpus is minting ADAPTER parity goldens and the Go test
  *      calls Collect with Overrides == nil. Passing a config here would apply
  *      `defaults.pricingOverrides` on the ccusage side only and every

@@ -20,7 +20,10 @@
 # internal/collect/adapters/claude/goldens_test.go. That is a separate gate over
 # a separate invocation: it runs WITHOUT --config (adapter parity, so every
 # overridden model would otherwise mismatch) while this script passes the
-# shipped packages/collector/ccusage.json. Re-mint those goldens when the
+# shipped config — the Go-side copy clients/go/internal/pricing/ccusage.json,
+# authoritative since 2026-12-12; the collector's runtime copy stays
+# byte-identical to it under the CI diff gate until the package is
+# deleted. Re-mint those goldens when the
 # adapter's parsing or pricing semantics change, and these when ccusage's own
 # JSON output changes; a change to one set does not imply the other. Both are
 # meant to be minted from ccusage 20.0.33 by the same version, but not
@@ -50,7 +53,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 golden_dir="$repo_root/clients/go/testdata/ccusage-golden"
 collector_dir="$repo_root/packages/collector"
-config_path="$collector_dir/ccusage.json"
+config_path="$repo_root/clients/go/internal/pricing/ccusage.json"
 
 update=0
 if [[ "${1:-}" == "--update" ]]; then
@@ -172,7 +175,7 @@ CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-claude-golden
 CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-codex-goldens.mjs" --check || status=1
 
 # The native pricing engine's cost goldens are re-derived from the same pinned
-# ccusage and the shipped config (packages/collector/ccusage.json). --check
+# ccusage and the shipped config (clients/go/internal/pricing/ccusage.json). --check
 # re-mints them in memory and compares the committed bytes; a changed config or
 # a drift in ccusage's own answer fails here instead of leaving the pricing
 # parity anchor stale.

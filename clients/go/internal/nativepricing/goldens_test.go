@@ -412,7 +412,7 @@ func wantAuto(testCase costGoldenCase) float64 {
 // TestGoldens_applyTheShippedOverrides is the explicit check that the override
 // wiring in goldensCorpus is load-bearing rather than decorative.
 //
-// The goldens were minted under `--config packages/collector/ccusage.json`, so a
+// The goldens were minted under `--config clients/go/internal/pricing/ccusage.json`, so a
 // run without the override block would test a different pricing universe. Two
 // cases prove the block is applied: both are ids that exist only in models.dev,
 // whose overrides start from an empty primary base (pricing.rs:1822-1826), so
@@ -465,7 +465,7 @@ func TestGoldens_applyTheShippedOverrides(t *testing.T) {
 }
 
 // TestGoldens_overridesMatchTheShippedConfig catches the one drift the parity
-// gate cannot see on its own: editing packages/collector/ccusage.json without
+// gate cannot see on its own: editing the shipped config without
 // re-minting the goldens. The goldens carry a copy of the override block on
 // purpose, so a silent change there would make the gate compare against rates
 // the shipped configuration no longer produces.
@@ -493,7 +493,7 @@ func findShippedConfig(t *testing.T) string {
 	t.Helper()
 	directory := packageDir(t)
 	for depth := 0; depth < 8; depth++ {
-		candidate := filepath.Join(directory, "packages", "collector", "ccusage.json")
+		candidate := filepath.Join(directory, "clients", "go", "internal", "pricing", "ccusage.json")
 		if _, err := os.Stat(candidate); err == nil {
 			return candidate
 		}
@@ -503,7 +503,7 @@ func findShippedConfig(t *testing.T) string {
 		}
 		directory = parent
 	}
-	t.Fatalf("could not find packages/collector/ccusage.json above %s", packageDir(t))
+	t.Fatalf("could not find clients/go/internal/pricing/ccusage.json above %s", packageDir(t))
 	return ""
 }
 

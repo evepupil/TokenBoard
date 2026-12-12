@@ -61,9 +61,11 @@ const RefreshFailureBackoff = 10 * time.Minute
 // directory.
 const DynamicConfigFileName = "ccusage.dynamic.json"
 
-// bundledConfig is the ccusage config shipped with the collector. The copy
-// here must stay byte-identical to packages/collector/ccusage.json;
-// bundled_test.go fails the build when they drift.
+// bundledConfig is the ccusage config shipped with the client. This copy is
+// authoritative (2026-12-12): until the TypeScript collector is deleted it
+// must stay byte-identical to packages/collector/ccusage.json (that package
+// still reads it at runtime), and the CI step "bundled ccusage config copies
+// match" in go-client.yml fails on drift. There is no bundled_test.go.
 //
 //go:embed ccusage.json
 var bundledConfig []byte

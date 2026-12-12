@@ -159,7 +159,7 @@ the `ccusage@20.0.33` rate tables (`internal/nativepricing`); it no longer downl
 Either way, before a normal preview or sync the collector derives the origin from
 `TOKENBOARD_ENDPOINT`, reads the paginated `/api/v1/model-pricing` compatibility alias, and writes a
 merged temporary `ccusage`-shaped config under `TOKENBOARD_STATE_DIR`. Dynamic catalogue prices
-override the bundled `packages/collector/ccusage.json`; a user-supplied `TOKENBOARD_CCUSAGE_CONFIG`
+override the bundled `packages/collector/ccusage.json` (the Go client embeds an authoritative, byte-identical copy at `clients/go/internal/pricing/ccusage.json`; the CI diff gate holds the two together until the collector is deleted); a user-supplied `TOKENBOARD_CCUSAGE_CONFIG`
 remains the highest priority layer. The generated config is passed through
 `TOKENBOARD_DYNAMIC_CCUSAGE_CONFIG`. The file keeps ccusage's shape because the TypeScript collector
 still passes it to the binary as `--config` and the Go adapters parse the same `pricingOverrides`

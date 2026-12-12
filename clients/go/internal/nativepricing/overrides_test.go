@@ -93,7 +93,7 @@ func corpusWithEntry(t *testing.T, model string, mutate func(CorpusModel) Corpus
 }
 
 // TestWithOverrides_parsesCamelCaseKeys feeds the exact shape
-// packages/collector/ccusage.json carries, then proves the snake_case spelling
+// clients/go/internal/pricing/ccusage.json carries, then proves the snake_case spelling
 // serde's rename_all produces internally is NOT the wire format: those keys have
 // to be ignored, not half-applied.
 func TestWithOverrides_parsesCamelCaseKeys(t *testing.T) {

@@ -3,6 +3,11 @@
 # here would make every later `check-deps.sh` run report drift.
 clients/go/testdata/ccusage-golden/
 
+# The native-pricing cost goldens are minted by gen-native-pricing-goldens.mjs
+# with a fixed JSON layout and byte-compared by its --check gate; prettier
+# reformatting must not run between the two gates.
+clients/go/internal/nativepricing/goldens/
+
 # The frozen pricing corpus embedded by clients/go/internal/nativepricing.
 # `fetch-native-pricing.mjs` pins the sha256 of every file here and
 # `fetch-native-pricing.test.mjs` re-checks it, so reflowing these files would
