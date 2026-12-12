@@ -94,7 +94,7 @@ clients/go/
 - **已知限制**：`--source all` 一次只跑一个客户端（TS collector 无"只采集这些 source"的参数，Go 侧也未扩展子集契约）。映射与 `clientType` 不一致时 `all` 运行 fail-closed 报错，提示逐 source 同步或统一映射；不会静默用单一客户端采集全部。
 - 回滚 = 字段改回 `ts`（具名 source 的运行即时生效；`all` 运行要求映射与 `clientType` 一致）。**未通过 §3.2 双向兼容测试的 source 不许切**。
 - 全部 source 走 Go 且稳定 2 周 → 默认值翻转为 `go`，TS collector 标记 deprecated。**已发生（v0.5.0，2026-12-11）**：缺省客户端翻转完成。
-- TS collector 退役（2026-12-12 起，issue #59）：`clientType: git` 与 `perSource` 的 `ts`/`git` 条目自 v0.5.1 起弃用（对仍在 git 模式的安装，`status.mjs` 输出 `tsCollectorDeprecated` 提示与按形态而定的迁移指引；纯 binary 安装不输出；README/SKILL 公告；上游冻结回滚点分支 `ts-collector-final` 指向 v0.5.0，不移动不删除）；计划 v0.6.0 起在 setup/sync/安装入口 fail-closed（恢复步骤见发布说明）、v0.7.0 删除 `packages/collector`（保留墓碑 cli 打印迁移指引）。删除之前本包仍是 `shadow` 发布门禁与 Go 定价金样本生成器（`clients-go-gen-pricing-goldens.mts` 直接 import `packages/collector/src/model-pricing.ts`）的依赖：阶段 2 先把两者脱钩（金样本生成器搬迁、Go-only fixture 金样本上线），再在 v0.7.0 删包。
+- TS collector 退役（2026-12-12 起，issue #59）：`clientType: git` 与 `perSource` 的 `ts`/`git` 条目自 v0.5.1 起弃用（对仍在 git 模式的安装，`status.mjs` 输出 `tsCollectorDeprecated` 提示与按形态而定的迁移指引；纯 binary 安装不输出；README/SKILL 公告；上游冻结回滚点分支 `ts-collector-final` 指向 v0.5.0，不移动不删除）；计划 v0.6.0 起在 setup/sync/安装入口 fail-closed（恢复步骤见发布说明）、v0.7.0 删除 `packages/collector`（保留墓碑 cli 打印迁移指引）。删除之前本包仍是 `shadow` 发布门禁与 Go 定价金样本生成器的依赖。阶段 2 进展（2026-12-12）：定价金样本生成器已脱钩——改由 `scripts/lib/ccusage-pricing-overrides.mts`（自 v0.5.1 树的独立副本，机械切片）生成，按接受项仅由金样本 diff 守护、跨语言活参照消失；`ccusage.json` 权威化到 Go 侧拷贝（CI diff gate 保留到删包）。`shadow` 门禁的 Go-only 替代（fixture 金样本）上线后再于 v0.7.0 删包。
 
 ## 8. 升级通道
 

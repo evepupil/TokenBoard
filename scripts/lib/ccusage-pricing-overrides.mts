@@ -1,27 +1,37 @@
 // Standalone copy of the dynamic ccusage pricing-override chain. Only
 // scripts/clients-go-gen-pricing-goldens.mts imports this module.
 //
-// Copied 2026-12-12 (issue #59, stage 2) from:
-//   packages/collector/src/model-pricing.ts            (sections A1-A4)
-//   packages/collector/src/providers/codex-context-pricing.ts (section B)
+// Copied 2026-12-12 (issue #59, stage 2) from the v0.5.1 tree of
+// evepupil/TokenBoard (merge 5036bbbe):
+//   packages/collector/src/model-pricing.ts — the override builder, its
+//     helpers, and the response/catalogue validators;
+//   packages/collector/src/providers/codex-context-pricing.ts — the
+//     ambiguous-id collapse (selectUnambiguousDynamicPricingModels and its
+//     grouping helpers) and officialVendorProviderIds.
 //
 // This module deliberately imports nothing from packages/collector: that
 // package is deprecated and is deleted with v0.7.0, while the golden must
 // outlive it long enough to be frozen. The accepted trade-off (declared in
 // issue #59): the generator no longer tracks the collector's live
-// implementation. Everything here is on the golden generator's call path and
-// is therefore guarded by the golden diff — CI regenerates
-// clients/go/internal/pricing/goldens/ccusage-overrides.json from it and
-// compares bytes. Changing parsing semantics here is a deliberate act that
-// re-mints that golden. Do not import from packages/collector.
+// implementation. Everything reachable from the generator entry is guarded
+// by the golden diff — CI regenerates
+// clients/go/internal/pricing/goldens/ccusage-overrides.json from this module
+// and compares bytes — with one honest limit: the fixture executes every
+// helper, but not every validation error branch inside them. Changing parsing
+// semantics here is a deliberate act that re-mints the golden. Do not import
+// from packages/collector.
 //
-// Deviations from a verbatim copy, all on the safe side:
+// Deviations from the copy, all declared:
 //   - the codex Context-pricing rule builder and every helper only it used
 //     (buildCodexContextPricingRules, the built-in rule table, the dynamic
-//     rate/tier readers) were pruned: the override path never executes them,
-//     so keeping them would sit outside the golden-diff guard;
-//   - fs/session helpers (defaultStateDir, isAbortError, errorMessage) were
-//     pruned for the same reason.
+//     rate/tier readers) were pruned: the override path never executes them;
+//   - unused helpers were pruned (assertUniqueModels, requiredTimestamp, the
+//     fs/session pair defaultStateDir/isAbortError, errorMessage);
+//   - priceRowIsPositive existed in both source modules; the wider-typed
+//     codex copy is kept and the narrow model-pricing copy dropped, and every
+//     call site satisfies the wider signature. hasChangingLaterContextTier
+//     exists once (model-pricing spelling; the codex copy went with the rule
+//     builder).
 // No copied line was rewritten.
 
 // ---- from packages/collector/src/model-pricing.ts ----
@@ -338,15 +348,6 @@ function normalizeCatalogueModel(value: unknown, path: string): CollectorPricing
   }
 }
 
-function assertUniqueModels(models: readonly CollectorPricingModel[]) {
-  const seen = new Set<string>()
-  for (const model of models) {
-    const key = `${model.provider}\u0000${model.modelId}`
-    if (seen.has(key)) throw new Error(`Duplicate model pricing row: ${key}`)
-    seen.add(key)
-  }
-}
-
 type ContextPricingTier = {
   threshold: number
   input: number
@@ -482,12 +483,6 @@ function isRecord(value: unknown): value is JsonRecord {
 function requiredString(value: unknown, path: string) {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`Model pricing ${path} must be a string`)
   return value
-}
-
-function requiredTimestamp(value: unknown, path: string) {
-  const result = requiredString(value, path)
-  if (!Number.isFinite(Date.parse(result))) throw new Error(`Model pricing ${path} must be an ISO timestamp`)
-  return result
 }
 
 function requiredNonNegativeNumber(value: unknown, path: string) {
