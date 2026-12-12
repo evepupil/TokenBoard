@@ -3,22 +3,26 @@
 //
 // Copied 2026-12-12 (issue #59, stage 2) from:
 //   packages/collector/src/model-pricing.ts            (sections A1-A4)
-//   packages/collector/src/providers/codex-context-pricing.ts (sections B1-B5)
+//   packages/collector/src/providers/codex-context-pricing.ts (section B)
 //
 // This module deliberately imports nothing from packages/collector: that
 // package is deprecated and is deleted with v0.7.0, while the golden must
 // outlive it long enough to be frozen. The accepted trade-off (declared in
 // issue #59): the generator no longer tracks the collector's live
-// implementation. This copy is guarded only by the golden diff — CI
-// regenerates clients/go/internal/pricing/goldens/ccusage-overrides.json from
-// it and compares bytes. Changing parsing semantics here is a deliberate act
-// that re-mints that golden. Do not import from packages/collector.
+// implementation. Everything here is on the golden generator's call path and
+// is therefore guarded by the golden diff — CI regenerates
+// clients/go/internal/pricing/goldens/ccusage-overrides.json from it and
+// compares bytes. Changing parsing semantics here is a deliberate act that
+// re-mints that golden. Do not import from packages/collector.
 //
-// One mechanical deviation from a verbatim copy: priceRowIsPositive and
-// hasChangingLaterContextTier existed in both source modules with identical
-// bodies (the model-pricing versions take the narrower type). The copies here
-// keep the wider-typed codex-context-pricing versions and omit the narrower
-// duplicates; dead fs/session helpers were dropped.
+// Deviations from a verbatim copy, all on the safe side:
+//   - the codex Context-pricing rule builder and every helper only it used
+//     (buildCodexContextPricingRules, the built-in rule table, the dynamic
+//     rate/tier readers) were pruned: the override path never executes them,
+//     so keeping them would sit outside the golden-diff guard;
+//   - fs/session helpers (defaultStateDir, isAbortError, errorMessage) were
+//     pruned for the same reason.
+// No copied line was rewritten.
 
 // ---- from packages/collector/src/model-pricing.ts ----
 
@@ -381,6 +385,20 @@ function readContextTiers(pricing: Record<string, unknown>): ContextPricingTier[
   return fallback ? [fallback] : []
 }
 
+function hasChangingLaterContextTier(tiers: readonly ContextPricingTier[]) {
+  const first = tiers[0]
+  if (!first) return false
+  return tiers
+    .slice(1)
+    .some(
+      (tier) =>
+        tier.input !== first.input ||
+        tier.output !== first.output ||
+        tier.cacheRead !== first.cacheRead ||
+        tier.cacheWrite !== first.cacheWrite
+    )
+}
+
 function parseContextTier(value: Record<string, unknown>) {
   const tier = isRecord(value.tier) ? value.tier : null
   const type = tier?.type
@@ -525,323 +543,6 @@ function isAbortError(error: unknown) {
 
 // ---- from packages/collector/src/providers/codex-context-pricing.ts ----
 
-const defaultLongContextThreshold = 200_000
-
-type PricingRates = {
-  input: number
-  output: number
-  cacheRead: number
-  cacheCreation: number
-}
-
-export type CodexContextPricingRule = {
-  modelIds: readonly string[]
-  threshold: number
-  standard: PricingRates
-  longContext: PricingRates
-  fastMultiplier?: number
-  priorityMultiplier?: number
-}
-
-export const codexContextPricingRules: readonly CodexContextPricingRule[] = [
-  {
-    modelIds: ['gpt-5.6-sol', 'gpt-5.6'],
-    threshold: 272_000,
-    standard: {
-      input: 4 / 1_000_000,
-      output: 20 / 1_000_000,
-      cacheRead: 0.4 / 1_000_000,
-      cacheCreation: 5 / 1_000_000
-    },
-    longContext: {
-      input: 8 / 1_000_000,
-      output: 30 / 1_000_000,
-      cacheRead: 0.8 / 1_000_000,
-      cacheCreation: 10 / 1_000_000
-    },
-    fastMultiplier: 2
-  },
-  {
-    modelIds: ['gpt-5.6-terra'],
-    threshold: 272_000,
-    standard: {
-      input: 2 / 1_000_000,
-      output: 12 / 1_000_000,
-      cacheRead: 0.2 / 1_000_000,
-      cacheCreation: 2.5 / 1_000_000
-    },
-    longContext: {
-      input: 4 / 1_000_000,
-      output: 18 / 1_000_000,
-      cacheRead: 0.4 / 1_000_000,
-      cacheCreation: 5 / 1_000_000
-    },
-    fastMultiplier: 2
-  },
-  {
-    modelIds: ['gpt-5.6-luna'],
-    threshold: 272_000,
-    standard: {
-      input: 0.2 / 1_000_000,
-      output: 1.2 / 1_000_000,
-      cacheRead: 0.02 / 1_000_000,
-      cacheCreation: 0.25 / 1_000_000
-    },
-    longContext: {
-      input: 0.4 / 1_000_000,
-      output: 1.8 / 1_000_000,
-      cacheRead: 0.04 / 1_000_000,
-      cacheCreation: 0.5 / 1_000_000
-    },
-    fastMultiplier: 2
-  },
-  {
-    modelIds: ['gpt-5.5'],
-    threshold: 272_000,
-    standard: {
-      input: 5 / 1_000_000,
-      output: 30 / 1_000_000,
-      cacheRead: 0.5 / 1_000_000,
-      cacheCreation: 0
-    },
-    longContext: {
-      input: 10 / 1_000_000,
-      output: 45 / 1_000_000,
-      cacheRead: 1 / 1_000_000,
-      cacheCreation: 0
-    },
-    fastMultiplier: 2.5
-  },
-  {
-    modelIds: ['gpt-5.5-pro'],
-    threshold: 272_000,
-    standard: {
-      input: 30 / 1_000_000,
-      output: 180 / 1_000_000,
-      cacheRead: 0,
-      cacheCreation: 0
-    },
-    longContext: {
-      input: 60 / 1_000_000,
-      output: 270 / 1_000_000,
-      cacheRead: 0,
-      cacheCreation: 0
-    }
-  },
-  {
-    modelIds: ['gpt-5.4'],
-    threshold: 272_000,
-    standard: {
-      input: 2.5 / 1_000_000,
-      output: 15 / 1_000_000,
-      cacheRead: 0.25 / 1_000_000,
-      cacheCreation: 0
-    },
-    longContext: {
-      input: 5 / 1_000_000,
-      output: 22.5 / 1_000_000,
-      cacheRead: 0.5 / 1_000_000,
-      cacheCreation: 0
-    },
-    fastMultiplier: 2
-  },
-  {
-    modelIds: ['gpt-5.4-pro'],
-    threshold: 272_000,
-    standard: {
-      input: 30 / 1_000_000,
-      output: 180 / 1_000_000,
-      cacheRead: 0,
-      cacheCreation: 0
-    },
-    longContext: {
-      input: 60 / 1_000_000,
-      output: 270 / 1_000_000,
-      cacheRead: 0,
-      cacheCreation: 0
-    }
-  },
-  {
-    modelIds: ['grok-4.5'],
-    threshold: defaultLongContextThreshold,
-    standard: {
-      input: 2 / 1_000_000,
-      output: 6 / 1_000_000,
-      cacheRead: 0.3 / 1_000_000,
-      cacheCreation: 0
-    },
-    longContext: {
-      input: 4 / 1_000_000,
-      output: 12 / 1_000_000,
-      cacheRead: 0.6 / 1_000_000,
-      cacheCreation: 0
-    }
-  }
-]
-
-export type DynamicCodexPricingModel = {
-  provider?: string
-  modelId: string
-  inputCostPerMillion: number
-  outputCostPerMillion: number
-  cacheReadCostPerMillion: number | null
-  cacheWriteCostPerMillion: number | null
-  pricing: Readonly<Record<string, unknown>>
-}
-
-export function buildCodexContextPricingRules(
-  models: readonly DynamicCodexPricingModel[],
-  baseRules: readonly CodexContextPricingRule[] = codexContextPricingRules,
-  stderr?: (line: string) => void,
-  excludedModelIds: ReadonlySet<string> = new Set()
-) {
-  const knownBaseIds = new Set(
-    baseRules.flatMap((rule) => rule.modelIds.map((modelId) => modelId.trim().toLowerCase()))
-  )
-  const excluded = new Set<string>()
-  for (const modelId of excludedModelIds) {
-    const normalized = modelId.trim().toLowerCase()
-    excluded.add(normalized)
-    excluded.add(normalizeModelIdWithBases(normalized, knownBaseIds))
-  }
-  const rules: CodexContextPricingRule[] = baseRules
-    .map((rule) => ({
-      ...rule,
-      modelIds: rule.modelIds.filter((modelId) => {
-        const normalized = modelId.trim().toLowerCase()
-        return !excluded.has(normalized) && !excluded.has(normalizeModelIdWithBases(normalized, knownBaseIds))
-      }),
-      standard: { ...rule.standard },
-      longContext: { ...rule.longContext }
-    }))
-    .filter((rule) => rule.modelIds.length > 0)
-  const ruleById = new Map<string, CodexContextPricingRule>()
-  const baseModelBases = new Set(rules.flatMap((rule) => rule.modelIds.map((model) => model.trim().toLowerCase())))
-  for (const rule of rules) {
-    for (const modelId of rule.modelIds) {
-      ruleById.set(normalizeModelIdWithBases(modelId, baseModelBases), rule)
-    }
-  }
-
-  // Skips are collected and reported once per reason class below: the
-  // catalogue gains and loses these models daily, and a line per model ran to
-  // hundreds per scan and buried real warnings in the sync log.
-  const multiTierSkipped: string[] = []
-  const cacheSkipped: { modelId: string; missing: string[] }[] = []
-  for (const model of selectUnambiguousDynamicPricingModels(models)) {
-    const normalizedModelId = normalizeModelIdWithBases(model.modelId, baseModelBases)
-    if (excluded.has(model.modelId.trim().toLowerCase()) || excluded.has(normalizedModelId)) continue
-    const tier = readDynamicContextTier(model.pricing)
-    const existing = ruleById.get(normalizedModelId)
-    if (!tier) {
-      // A single threshold rule cannot safely represent changing prices across
-      // multiple published context tiers. Remove only this model from a shared
-      // static rule instead of silently repricing it with stale rates.
-      if (hasChangingDynamicContextTiers(model.pricing)) {
-        removeContextPricingRuleForModel(rules, ruleById, normalizedModelId, baseModelBases)
-        multiTierSkipped.push(model.modelId)
-      }
-      continue
-    }
-    const standard = dynamicRates(model, existing?.standard)
-    const longContext = dynamicLongContextRates(model, tier, existing?.longContext)
-    if (!standard || !longContext) {
-      const missingCachePrices = [
-        standard?.cacheRead === undefined || longContext?.cacheRead === undefined ? 'cache-read' : null,
-        standard?.cacheCreation === undefined || longContext?.cacheCreation === undefined ? 'cache-write' : null
-      ].filter((value): value is string => value !== null)
-      cacheSkipped.push({ modelId: model.modelId, missing: missingCachePrices })
-      continue
-    }
-    if (existing) removeContextPricingRuleForModel(rules, ruleById, normalizedModelId, baseModelBases)
-    const dynamicRule: CodexContextPricingRule = {
-      modelIds: [...new Set([model.modelId, normalizedModelId])],
-      threshold: tier.threshold,
-      standard,
-      longContext,
-      fastMultiplier: readDynamicMultiplier(model.pricing) ?? existing?.fastMultiplier,
-      priorityMultiplier: readDynamicPriorityMultiplier(model.pricing) ?? existing?.priorityMultiplier
-    }
-    rules.push(dynamicRule)
-    ruleById.set(normalizedModelId, dynamicRule)
-  }
-  if (multiTierSkipped.length > 0) {
-    stderr?.(
-      skipSummaryLine(
-        'with multiple changing context tiers (cannot be represented by the request-level rule)',
-        multiTierSkipped
-      )
-    )
-  }
-  // One line per distinct missing-price set, so `cache-read` alone stays
-  // distinguishable from `cache-read, cache-write`.
-  const byMissing = new Map<string, string[]>()
-  for (const skip of cacheSkipped) {
-    const key = skip.missing.join(', ')
-    const ids = byMissing.get(key)
-    if (ids) ids.push(skip.modelId)
-    else byMissing.set(key, [skip.modelId])
-  }
-  for (const [key, modelIds] of byMissing) {
-    stderr?.(skipSummaryLine(`with incomplete cache pricing (${key})`, modelIds))
-  }
-  return rules
-}
-
-// skipSummaryLine is the one-line form of a dynamic-context-rule skip:
-// "TokenBoard model pricing: skipping dynamic Codex context rule for N models
-// <reason>: <model ids>". A model id is catalogue data, but the line lands in
-// the sync log, so oneLineForLog keeps a crafted id from injecting line breaks.
-function skipSummaryLine(reason: string, modelIds: readonly string[]): string {
-  const plural = modelIds.length === 1 ? 'model' : 'models'
-  return `TokenBoard model pricing: skipping dynamic Codex context rule for ${modelIds.length} ${plural} ${reason}: ${modelIds.map(oneLineForLog).join(', ')}`
-}
-
-function oneLineForLog(value: string): string {
-  return value.replace(/[\r\n]/g, ' ')
-}
-
-function removeContextPricingRuleForModel(
-  rules: CodexContextPricingRule[],
-  ruleById: Map<string, CodexContextPricingRule>,
-  normalizedModelId: string,
-  knownModelBases: ReadonlySet<string>
-) {
-  const existing = ruleById.get(normalizedModelId)
-  if (!existing) return
-
-  for (const [key, value] of ruleById) {
-    if (value === existing) ruleById.delete(key)
-  }
-
-  const remainingModelIds = existing.modelIds.filter(
-    (modelId) => normalizeModelIdWithBases(modelId, knownModelBases) !== normalizedModelId
-  )
-  const index = rules.indexOf(existing)
-  if (remainingModelIds.length === 0) {
-    if (index >= 0) rules.splice(index, 1)
-    return
-  }
-
-  const replacement = { ...existing, modelIds: remainingModelIds }
-  if (index >= 0) rules[index] = replacement
-  for (const modelId of remainingModelIds) {
-    ruleById.set(normalizeModelIdWithBases(modelId, knownModelBases), replacement)
-  }
-}
-
-/**
- * The catalogue is provider-scoped while Codex records only carry a model id.
- * Rows for the same id whose prices disagree cannot be told apart, so the id
- * stays with the static fallback (or unresolved). When every priced row
- * agrees exactly, though, no information is lost by collapsing the group to
- * one representative: prefer the official vendor row (a known provider id)
- * and fall back to input order. All-zero rows only collapse with other
- * all-zero rows — a free-tier promo must not leak into a priced group, and
- * a priced row must not be dragged to zero by a promo row. The representative
- * is picked from the same group the agreement check compares, so an official
- * vendor's $0 placeholder row can never represent a group that has real prices.
- */
 export function selectUnambiguousDynamicPricingModels<T extends CollectorPricingModelLike>(models: readonly T[]) {
   const byModelId = new Map<string, T[]>()
   for (const model of models) {
@@ -950,157 +651,4 @@ function pickCollapsedRepresentative<T extends CollectorPricingModelLike>(entrie
     if (leftProvider !== rightProvider) return leftProvider < rightProvider ? -1 : 1
     return left.modelId < right.modelId ? -1 : left.modelId > right.modelId ? 1 : 0
   })[0]!
-}
-
-function normalizeModelIdWithBases(value: string, knownModelBases: ReadonlySet<string>) {
-  const normalized = value.trim().toLowerCase()
-  const datedModel = /^(.+)-(\d{4})(\d{2})(\d{2})$/.exec(normalized)
-  if (!datedModel) return normalized
-  const year = Number(datedModel[2])
-  const month = Number(datedModel[3])
-  const day = Number(datedModel[4])
-  const date = new Date(Date.UTC(year, month - 1, day))
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
-    return normalized
-  }
-  const base = datedModel[1] ?? normalized
-  return knownModelBases.has(base) ? base : normalized
-}
-
-function dynamicRates(model: DynamicCodexPricingModel, fallback?: PricingRates): PricingRates | null {
-  const cacheRead =
-    model.cacheReadCostPerMillion === null ? fallback?.cacheRead : model.cacheReadCostPerMillion / 1_000_000
-  const cacheCreation =
-    model.cacheWriteCostPerMillion === null ? fallback?.cacheCreation : model.cacheWriteCostPerMillion / 1_000_000
-  if (cacheRead === undefined || cacheCreation === undefined) return null
-  return {
-    input: model.inputCostPerMillion / 1_000_000,
-    output: model.outputCostPerMillion / 1_000_000,
-    cacheRead,
-    cacheCreation
-  }
-}
-
-function dynamicLongContextRates(
-  model: DynamicCodexPricingModel,
-  tier: {
-    input: number
-    output: number
-    cacheRead: number | null
-    cacheWrite: number | null
-  },
-  fallback?: PricingRates
-): PricingRates | null {
-  const cacheRead =
-    tier.cacheRead === null
-      ? model.cacheReadCostPerMillion === null
-        ? fallback?.cacheRead
-        : model.cacheReadCostPerMillion / 1_000_000
-      : tier.cacheRead / 1_000_000
-  const cacheCreation =
-    tier.cacheWrite === null
-      ? model.cacheWriteCostPerMillion === null
-        ? fallback?.cacheCreation
-        : model.cacheWriteCostPerMillion / 1_000_000
-      : tier.cacheWrite / 1_000_000
-  if (cacheRead === undefined || cacheCreation === undefined) return null
-  return {
-    input: tier.input / 1_000_000,
-    output: tier.output / 1_000_000,
-    cacheRead,
-    cacheCreation
-  }
-}
-
-function readDynamicContextTier(pricing: Readonly<Record<string, unknown>>) {
-  const parsedExplicit = readDynamicContextTiers(pricing)
-  if (parsedExplicit[0] && !hasChangingLaterContextTier(parsedExplicit)) return parsedExplicit[0]
-  if (parsedExplicit[0]) return null
-  if (!isRecord(pricing.context_over_200k)) return null
-  return parseDynamicContextTier({ ...pricing.context_over_200k, tier: { type: 'context', size: 200_000 } })
-}
-
-function hasChangingDynamicContextTiers(pricing: Readonly<Record<string, unknown>>) {
-  const tiers = readDynamicContextTiers(pricing)
-  return tiers.length > 0 && hasChangingLaterContextTier(tiers)
-}
-
-function readDynamicContextTiers(pricing: Readonly<Record<string, unknown>>) {
-  const values: Array<Record<string, unknown>> = []
-  if (Array.isArray(pricing.tiers)) {
-    for (const value of pricing.tiers) {
-      if (isRecord(value)) values.push(value)
-    }
-  }
-  return values
-    .map((value) => {
-      const tier = isRecord(value.tier) ? value.tier : null
-      const threshold = tier?.type === 'context' ? tier.size : null
-      if (!isSafePositiveInteger(threshold)) return null
-      const input = finiteNonNegative(value.input)
-      const output = finiteNonNegative(value.output)
-      if (input === null || output === null) return null
-      return {
-        threshold,
-        input,
-        output,
-        cacheRead: nullableFiniteNonNegative(value.cache_read),
-        cacheWrite: nullableFiniteNonNegative(value.cache_write)
-      }
-    })
-    .filter((value): value is NonNullable<typeof value> => value !== null)
-    .sort((left, right) => left.threshold - right.threshold)
-}
-
-function hasChangingLaterContextTier(
-  tiers: ReadonlyArray<{
-    input: number
-    output: number
-    cacheRead: number | null
-    cacheWrite: number | null
-  }>
-) {
-  const first = tiers[0]
-  if (!first) return false
-  return tiers
-    .slice(1)
-    .some(
-      (tier) =>
-        tier.input !== first.input ||
-        tier.output !== first.output ||
-        tier.cacheRead !== first.cacheRead ||
-        tier.cacheWrite !== first.cacheWrite
-    )
-}
-
-function parseDynamicContextTier(value: Record<string, unknown>) {
-  const tier = isRecord(value.tier) ? value.tier : null
-  const threshold = tier?.type === 'context' ? tier.size : null
-  if (!isSafePositiveInteger(threshold)) return null
-  const input = finiteNonNegative(value.input)
-  const output = finiteNonNegative(value.output)
-  if (input === null || output === null) return null
-  return {
-    threshold,
-    input,
-    output,
-    cacheRead: nullableFiniteNonNegative(value.cache_read),
-    cacheWrite: nullableFiniteNonNegative(value.cache_write)
-  }
-}
-
-function readDynamicMultiplier(pricing: Readonly<Record<string, unknown>>) {
-  for (const key of ['fastMultiplier', 'fast_multiplier']) {
-    const value = finitePositive(pricing[key])
-    if (value !== null) return value
-  }
-  return null
-}
-
-function readDynamicPriorityMultiplier(pricing: Readonly<Record<string, unknown>>) {
-  for (const key of ['priorityMultiplier', 'priority_multiplier']) {
-    const value = finitePositive(pricing[key])
-    if (value !== null) return value
-  }
-  return null
 }

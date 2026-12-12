@@ -2,11 +2,13 @@ package pricing
 
 // Cross-language parity for the dynamic ccusage pricing overrides.
 //
-// goldens/ccusage-overrides.json is produced by the TypeScript implementation
-// (scripts/clients-go-gen-pricing-goldens.mts) and must never be edited by
-// hand. It carries the raw catalogue response, the fallback (static) layer and
-// the overrides the TS builder yields for them, so this test fails the moment
-// the two implementations disagree on parsing, the ambiguous-id collapse, the
+// goldens/ccusage-overrides.json is produced by
+// scripts/clients-go-gen-pricing-goldens.mts, which runs the standalone builder
+// copy in scripts/lib/ccusage-pricing-overrides.mts (decoupled from the retiring
+// TypeScript collector, issue #59), and must never be edited by hand. It
+// carries the raw catalogue response, the fallback (static) layer and the
+// overrides that builder yields for them, so this test fails the moment the Go
+// port and the golden disagree on parsing, the ambiguous-id collapse, the
 // official anchor, the case-variant aliases, or the above-200k strip.
 
 import (
