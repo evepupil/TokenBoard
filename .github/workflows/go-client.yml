@@ -369,7 +369,9 @@ jobs:
       # whole package rather than a subset of the golden tests.
       - name: native pricing tests
         working-directory: clients/go
-        run: go test ./internal/nativepricing/... -race
+        # -count=1 mirrors the `test` job: findShippedConfig reads the
+        # shipped ccusage.json from outside the Go module at runtime.
+        run: go test ./internal/nativepricing/... -race -count=1
 
       # The Claude adapter is the in-process replacement for ccusage claude:
       # race-detect its parser, pricing pass, dedupe and report builders, and

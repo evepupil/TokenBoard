@@ -26,7 +26,7 @@ func TestErrorDetailCapMirrorsTheServer(t *testing.T) {
 	// this package with -count=1 for the same reason.
 	declared := regexp.MustCompile(`(?m)^export const maxIngestErrorDetails = (\d+)$`).FindStringSubmatch(source)
 	if declared == nil {
-		t.Fatal("server error-details.ts no longer declares `export const maxIngestErrorDetails = <n>` as a single literal line")
+		t.Fatal("server error-details.ts no longer declares maxIngestErrorDetails as a bare `= <n>` line (no expression, modifier or trailing comment)")
 	}
 	declaredCap, err := strconv.Atoi(declared[1])
 	if err != nil {
