@@ -127,7 +127,17 @@ const models: Row[] = [
   //     is what lets it.
   row('xiaomi', 'stacked-base', 0.4, 1.1),
   row('vendor-y', 'stacked-base', 0.9, 2.2),
-  row('vendor', 'vendor/stacked-base-abliterated-uncensored', 3, 7)
+  row('vendor', 'vendor/stacked-base-abliterated-uncensored', 3, 7),
+
+  // 14. The legacy `context_over_200k` shape: no tiers array, so the rate
+  //     reader has to parse the single fallback tier. The tier is at the
+  //     200k threshold and alone, so the override keeps its above-200k keys
+  //     (the strip applies only to unrepresentable models). Without a row
+  //     shaped this way the legacy reader never runs and a regression in it
+  //     could not move the golden.
+  row('legacy', 'legacy-tier-model', 0.2, 0.6, {
+    pricing: { context_over_200k: { input: 0.4, output: 1.2 } }
+  })
 ]
 
 const response = { models, nextCursor: null }

@@ -320,6 +320,22 @@
         "outputCostPerMillion": 7,
         "pricing": {},
         "provider": "vendor"
+      },
+      {
+        "cacheReadCostPerMillion": null,
+        "cacheWriteCostPerMillion": null,
+        "contextWindow": 200000,
+        "inputCostPerMillion": 0.2,
+        "maxInputTokens": null,
+        "modelId": "legacy-tier-model",
+        "outputCostPerMillion": 0.6,
+        "pricing": {
+          "context_over_200k": {
+            "input": 0.4,
+            "output": 1.2
+          }
+        },
+        "provider": "legacy"
       }
     ],
     "nextCursor": null
@@ -402,6 +418,13 @@
       "maxInputTokens": 500000,
       "outputCostPerToken": 0.000006,
       "outputCostPerTokenAbove200kTokens": 0.000006
+    },
+    "legacy-tier-model": {
+      "inputCostPerToken": 2.0000000000000002e-7,
+      "inputCostPerTokenAbove200kTokens": 4.0000000000000003e-7,
+      "maxInputTokens": 200000,
+      "outputCostPerToken": 6e-7,
+      "outputCostPerTokenAbove200kTokens": 0.0000012
     },
     "mimo-v2.6-flash": {
       "inputCostPerToken": 1.4e-7,

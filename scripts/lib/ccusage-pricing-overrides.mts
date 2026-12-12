@@ -16,9 +16,11 @@
 // implementation. Everything reachable from the generator entry is guarded
 // by the golden diff — CI regenerates
 // clients/go/internal/pricing/goldens/ccusage-overrides.json from this module
-// and compares bytes — with one honest limit: every helper is reachable
-// from the entry and runs during a regeneration, but the fixture does not
-// turn every validation error branch inside them. Changing parsing
+// and compares bytes — with two honest limits: the fixture does not turn
+// every validation error branch inside the helpers, and the call the
+// generator makes always carries the fallback config, so the no-fallback
+// arm of createCcusagePricingOverrides keeps its signature for verbatim
+// fidelity without a consumer in this module. Changing parsing
 // semantics here is a deliberate act that re-mints the golden. Do not import
 // from packages/collector.
 //
@@ -26,8 +28,8 @@
 //   - the codex Context-pricing rule builder and every helper only it used
 //     (buildCodexContextPricingRules, the built-in rule table, the dynamic
 //     rate/tier readers) were pruned: the override path never executes them;
-//   - unused helpers were pruned (assertUniqueModels, requiredTimestamp, the
-//     fs/session pair defaultStateDir/isAbortError, errorMessage);
+//   - unused helpers were pruned (assertUniqueModels, requiredTimestamp,
+//     isAbortError, errorMessage, defaultStateDir);
 //   - priceRowIsPositive existed in both source modules; the wider-typed
 //     codex copy is kept and the narrow model-pricing copy dropped, and every
 //     call site satisfies the wider signature. hasChangingLaterContextTier
