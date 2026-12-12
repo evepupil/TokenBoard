@@ -27,15 +27,17 @@ import {
   buildInstallCollectorArgs,
   buildWarmHookCursorArgs,
   createPairingCodeFromDeviceLink,
+  pinnedSetupSource,
   readSetupBaseUrl,
   resolveSetupClientType,
   resolveSetupInstallOptions,
   shouldUseDeviceLink,
   shouldWarmHookCursorsBeforeInstall
 } from './setup-options.mjs'
+import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
 
 const usage =
-  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--package-manager pnpm|bun|npm] [--client git|binary] [--repo-url URL] [--repo-ref REF]'
+  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--package-manager pnpm|bun|npm] [--client binary] [--repo-url URL] [--repo-ref REF] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
 
 if (printHelpIfRequested(process.argv.slice(2), usage)) {
   process.exit(0)
@@ -76,18 +78,24 @@ const useDeviceLink = shouldUseDeviceLink(flags)
 // servers configured, the active one can be a different client than the one being set
 // up. The raw profile is used, not the reusable one: an incomplete profile (endpoint but
 // no token, i.e. a device that needs re-pairing) still decides the client the paired
-// install will run with.
+// install will run with. The same preflight turns a git-mode resolution into the
+// retirement error (issue #59) — also before the code is spent.
 const targetProfile = currentConfig?.servers?.[serverOrigin]
+const targetProfileObject = targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
 try {
-  assertReleaseInputs({
-    flags,
-    clientType: resolveSetupClientType({
-      flags,
-      env: process.env,
-      profile: targetProfile && typeof targetProfile === 'object' ? targetProfile : {}
-    }),
-    env: process.env
-  })
+  const setupClientType = resolveSetupClientType({ flags, env: process.env, profile: targetProfileObject })
+  assertReleaseInputs({ flags, clientType: setupClientType, env: process.env })
+  if (setupClientType === 'git') {
+    throw tsCollectorRetiredError({
+      surface: 'setup',
+      detail: describeGitClientSource({
+        flags,
+        env: process.env,
+        config: targetProfileObject,
+        pinned: pinnedSetupSource({ flags, env: process.env, profile: targetProfileObject })
+      })
+    })
+  }
 } catch (error) {
   console.error(errorMessage(error))
   process.exit(1)

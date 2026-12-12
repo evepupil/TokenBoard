@@ -27,7 +27,8 @@ const shadowDualRunWindowDays = 7
 
 // effectiveClientType mirrors sync.mjs's rule: a recorded clientType is the
 // operator's choice, and an unrecorded install with a checkout is a legacy
-// git install that sync still runs on git (and migrates explicitly later).
+// git install — which v0.6.0 refuses to run (issue #59), so reporting it here
+// is how status points at the migration.
 export function effectiveClientType(config, exists = existsSync, resolveDir = collectorDir) {
   if (config?.clientType === 'git' || config?.clientType === 'binary') return config.clientType
   // Same fallback sync.mjs uses: a recorded collectorDir, then the default
@@ -38,11 +39,12 @@ export function effectiveClientType(config, exists = existsSync, resolveDir = co
   return 'binary'
 }
 
-// The deprecation covers the two switches that can still route collection
-// through the checkout: the machine-wide git client (recorded, or detected
-// from the checkout) and any perSource entry left on ts/git. Issue #59
-// retires the mode in v0.6.0, so status surfaces the migration instead of
-// letting an install drift into that failure silently.
+// The block covers the two switches that route collection through the
+// checkout: the machine-wide git client (recorded, or detected from the
+// checkout) and any perSource entry left on ts/git. Issue #59 retired the mode
+// in v0.6.0 — setup, sync and install now refuse it — so status reports the
+// block as the failure state it is instead of letting a migrated-to install
+// keep syncing nothing silently.
 //
 // The migration differs by shape: `--to-binary` flips only the machine-wide
 // clientType, while the perSource map is the operator's own staging
@@ -62,15 +64,16 @@ export function tsCollectorDeprecation(config, clientType = effectiveClientType(
   if (!viaGit && !mixed) return undefined
   if (!mixed) {
     return {
-      message: 'the TypeScript collector (git-mode client) is deprecated; migrate before v0.6.0',
+      message:
+        'the TypeScript collector (git-mode client) was retired in v0.6.0; setup, sync and install now refuse to run it — migrate to the Go client',
       migrate:
         'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
     }
   }
   return {
     message: viaGit
-      ? 'the TypeScript collector is deprecated (git-mode client and perSource ts/git entries); migrate before v0.6.0'
-      : 'the TypeScript collector is deprecated (perSource entries still on ts/git); migrate before v0.6.0',
+      ? 'the TypeScript collector was retired in v0.6.0 (git-mode client and perSource ts/git entries); setup, sync and install refuse the git client'
+      : 'the TypeScript collector was retired in v0.6.0 (perSource entries still on ts/git); sync refuses those sources',
     migrate: viaGit
       ? 'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory); then rewrite perSource as the map minus the ts/git entries (mergeConfig replaces the map wholesale)'
       : 'rewrite perSource as the map minus the ts/git entries via mergeConfig (it replaces the map wholesale; profile-scoped — a root-level hand edit is ignored on multi-server configs; no upgrade command rewrites it)'
@@ -103,8 +106,8 @@ export function buildStatus({
     timezone: config.timezone,
     source: config.source,
     clientType,
-    // A deprecated install still collects, and nothing else in status would
-    // say it is on a mode that stops working: report it with the migration.
+    // A git-mode install no longer collects at all, and nothing else in
+    // status would say why: report the retirement with the migration.
     ...(tsDeprecation ? { tsCollectorDeprecated: tsDeprecation } : {}),
     // The per-source rollout map from spec §7, reported as written so an
     // operator can see which sources have moved without reading the file.

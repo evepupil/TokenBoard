@@ -26,30 +26,38 @@ Optional flags:
 --skip-schedule
 --skip-hook
 --skip-initial-sync
---repo-url https://github.com/evepupil/TokenBoard.git
---repo-ref <branch-or-ref>
+--repo-ref <default-branch>
 --package-manager pnpm|bun|npm
---client git|binary
+--client binary
+--release-repo OWNER/REPO
+--release-tag TAG
+--release-base-url URL
 --use-device-link
 ```
 
-The released Go client is the default: a new install downloads one release
+The released Go client is the only client: a new install downloads one release
 tarball into `~/.tokenboard/bin/tokenboard` and needs no git checkout and no
-`pnpm install`. `--client git` installs the legacy TypeScript collector from a
-checkout instead; the choice is stored as `clientType` in the config and can be
-changed at any time (`mergeConfig({ clientType: 'git' })`; the git choice itself
-is deprecated — see the retirement note below). Existing installs
-keep their recorded choice. The TypeScript collector is deprecated as of v0.5.1
-(issue #59): git-mode collection and `perSource` `ts`/`git` entries keep working until
-v0.6.0 turns that mode into a hard error, and v0.7.0 removes the package. Migrate
-with `node scripts/upgrade.mjs --to-binary` before then; the frozen rollback point
-is the upstream branch `ts-collector-final` (v0.5.0), a complete pre-fail-closed
-tree kept but never moved. An install on the default release feed with a git
-checkout and no `perSource` map is moved to the Go client automatically after
-the next checkout upgrade; the checkout is left in place as the rollback. A
-custom release feed is never migrated automatically. The Go client's upgrade
-channel is the release feed rather than the repository branch, and it refreshes
-this skill tree from the same release after a successful self-update.
+`pnpm install`. The TypeScript collector (git-mode client) was retired in
+v0.6.0 (issue #59): setup, sync and install-collector refuse an install that
+resolves to it — `--client git`, a recorded `clientType: "git"`, a legacy
+checkout with no recorded clientType, or a `perSource` map that resolves
+entirely to the checkout — with one message carrying the migration steps; a
+mixed `perSource` map installs the binary and sync refuses only the sources
+still mapped to `ts`/`git`. Migrate with
+`node scripts/upgrade.mjs --to-binary`; the frozen rollback point is the
+upstream branch `ts-collector-final` (v0.5.0), a complete pre-fail-closed tree
+kept but never moved. A fork or mirror deployment names its own feed with
+`--release-repo`/`--release-base-url` (and `--release-tag` to pin); a
+non-default `--repo-url` or a pinned `--repo-ref` now resolves to the retired
+checkout client and is refused, while a default-branch `--repo-ref` is still
+accepted and keeps the skill checkout on that branch. An install on the default
+release feed with a git checkout and no `perSource` map is still moved to the
+Go client automatically after its next checkout upgrade (the checkout stays as
+the rollback), and a scheduled sync that migrates this way collects on the
+binary in the same run. A custom release feed is never migrated automatically.
+The Go client's upgrade channel is the release feed rather than the repository
+branch, and it refreshes this skill tree from the same release after a
+successful self-update.
 
 `--base-url` must be `https`; `http` is accepted only for a loopback host
 (`localhost`, `127.0.0.1`, `::1`). The pairing code and the returned upload token
@@ -58,7 +66,7 @@ is sent and exits with a one-line error.
 
 > **The default binary feed publishes releases.** `--to-binary` and `self-update` point at
 > `evepupil/TokenBoard` (`defaultReleaseRepo` in `client-binary.mjs`); its latest release is
-> v0.5.1 (2026-12-12). To use a custom mirror or pin one release, pass `--release-repo` /
+> v0.6.0 (2026-12-12). To use a custom mirror or pin one release, pass `--release-repo` /
 > `--release-tag` / `--release-base-url` (or the matching `TOKENBOARD_RELEASE_*` variables).
 > A feed passed explicitly is recorded for later self-updates; switching back to the default
 > is explicit too — `--release-repo evepupil/TokenBoard` clears a recorded repository and
@@ -73,11 +81,15 @@ is sent and exits with a one-line error.
 > `config.json` (mode 0600) so later self-updates can authenticate, and every
 > display — `status` output, errors, logs — redacts the credential.
 
-To roll an install back from `binary` to `git`, do not hand-edit the config
-file: with `activeServer`/`servers` present, `clientType` is profile-scoped and a
-root-level edit is silently overridden on read. Use the config helper instead
-(`mergeConfig({ clientType: 'git' })`), which updates the root and the active
-profile together.
+Rolling an install back from `binary` to `git` was retired with the collector
+in v0.6.0: every entry point refuses a git-mode resolution (see the retirement
+note under Install), so a `clientType: 'git'` written into the config no longer
+runs anything. The rollback reference is the frozen `ts-collector-final` tree
+(v0.5.0), installed and run explicitly rather than through this skill. When
+editing the config for other fields, do not hand-write `clientType` at the
+root: with `activeServer`/`servers` present it is profile-scoped and a
+root-level edit is silently overridden on read; `mergeConfig` updates the root
+and the active profile together.
 
 After setup, report whether config was written, schedule was installed, and initial sync succeeded. Do not show `uploadToken`.
 
@@ -93,7 +105,7 @@ Install prompts generated by the TokenBoard web app include `--timezone` from th
 detected IANA timezone unless the user edits the form. If the flag is omitted, `setup.mjs` falls
 back to the local Node.js `Intl.DateTimeFormat().resolvedOptions().timeZone` value.
 
-The setup script clones or updates `https://github.com/evepupil/TokenBoard.git` into `~/.tokenboard/TokenBoard`, bootstraps workspace dependencies with `corepack pnpm install --frozen-lockfile`, writes or updates the active server profile in local config, installs the daily schedule and notifier hooks unless skipped, and runs a full-history initial sync unless skipped. Do not change the initial sync to a 7-day window unless the user explicitly asks. Codex history is processed in batches during full scans; use `TOKENBOARD_CODEX_BATCH_SIZE=200` by default, lower it only when the user needs lower peak resource usage. Each temporary Codex scope accepts at most 4 GiB for one session file and 4 GiB total for one batch. A larger JSONL file is handled by a bounded streaming metadata projection that retains only session/model and token metadata; the projected output remains subject to the batch limit. Oversized rows without usage or subagent metadata may be skipped with a warning, while malformed input, unknown oversized record types, oversized usage rows, and projection output over the batch limit fail explicitly. `--package-manager` selects how the TypeScript checkout collector reaches its `ccusage` dependency (the Go binary installs and collects without a package manager); use `--repo-url`, `TOKENBOARD_REPO_URL`, `--repo-ref`, `TOKENBOARD_REPO_REF`, `--package-manager bun`, `--package-manager npm`, or `TOKENBOARD_PACKAGE_MANAGER=pnpm|bun|npm` only when the local environment requires a non-default collector source, branch, or package manager. If a web install prompt includes `--repo-ref` or `--branch`, preserve it so the collector stays on the server-selected ref.
+The web install prompt clones or updates `https://github.com/evepupil/TokenBoard.git` into `~/.tokenboard/TokenBoard` only so these scripts exist; setup itself installs the released Go binary from its release feed (no checkout, no `pnpm install`), writes or updates the active server profile in local config, installs the daily schedule and notifier hooks unless skipped, and runs a full-history initial sync unless skipped. Do not change the initial sync to a 7-day window unless the user explicitly asks. Codex history is processed in batches during full scans; use `TOKENBOARD_CODEX_BATCH_SIZE=200` by default, lower it only when the user needs lower peak resource usage. Each temporary Codex scope accepts at most 4 GiB for one session file and 4 GiB total for one batch. A larger JSONL file is handled by a bounded streaming metadata projection that retains only session/model and token metadata; the projected output remains subject to the batch limit. Oversized rows without usage or subagent metadata may be skipped with a warning, while malformed input, unknown oversized record types, oversized usage rows, and projection output over the batch limit fail explicitly. `--package-manager` now only selects the package manager used by checkout-side skill tooling (the Go binary installs and collects without one). `--repo-url`/`TOKENBOARD_REPO_URL` and pinned `--repo-ref`/`TOKENBOARD_REPO_REF` values select the retired checkout client and are refused; a fork or mirror publishes its own release feed and passes `--release-repo`/`--release-base-url` (with `--client binary` when a recorded pin would otherwise resolve to the checkout). A default-branch `--repo-ref` (master/main) is still accepted and keeps the skill checkout on that branch, so preserve it when a web install prompt includes one.
 
 For diagnosing Codex hook collection cost without exposing session paths, set `TOKENBOARD_COLLECTOR_DIAGNOSTICS=1`. The collector then reports canonical attribution cache hits/misses and the number of files in a narrowed canonical scan; unset the variable for the default quiet behavior.
 
@@ -143,9 +155,9 @@ do not delete the existing cursor or configuration to bypass that check.
 
 Sync runs a lightweight upgrade first by default. It updates the local collector checkout and this installed skill from the configured TokenBoard repo, then continues with collection. Hook syncs do not run this upgrade path; they only enqueue and reconcile usage. The GitHub ZIP archive fallback runs only when the collector directory is missing or not a git repository — a standard git checkout whose fetch fails reports the git error and stops, it never re-clones over the worktree. If upgrade still fails, treat it as a warning unless sync itself fails. For troubleshooting only, skip the upgrade with `--skip-upgrade`, `TOKENBOARD_SKIP_UPGRADE=1`, or `TOKENBOARD_AUTO_UPGRADE=0`.
 
-A `clientType: binary` install upgrades differently: the sync runs the Go client's own `tokenboard self-update`, which downloads the latest release, verifies it against the release's `checksums.txt`, and swaps it in only after the new binary has answered `version`. After the binary swap the client refreshes this skill tree from the same release (keeping a backup); a failure only warns. The client's integrity check stays `checksums.txt` alone: release assets from the first tag after v0.5.0 onward also carry GitHub build provenance attestations, but no client code reads them — verifying provenance is an out-of-band `gh attestation verify` check documented in the repository README on GitHub. If the skill tree lives inside a git checkout — every official install runs setup from a clone — nothing is overwritten: the checkout itself is fast-forwarded instead (only the standard `~/.tokenboard/TokenBoard` checkout, never some other repository the directory merely sits inside), and a checkout that cannot fast-forward only warns. A tree outside any checkout receives the release's `tokenboard_skills.tar.gz` directly (from the first release that ships that asset). v0.4.0 predates it and has no skill-refresh channel at all: a 0.4.0 binary neither downloads the asset nor runs the checkout upgrade, so a tree outside any checkout on a machine migrated to 0.4.0 stays frozen, while a tree inside a checkout still follows the repository through the sync's own checkout fast-forward (once the installed scripts include that step; a checkout migrated before it landed waits for a manual pull). Installing v0.5.0 does not lift the binary side by itself — the refresh happens inside the process that performs a binary swap, and the 0.4.0 binary has no such step — so a tree outside a checkout updates automatically only when a v0.5.0-or-later binary performs a swap (for a machine frozen at 0.4.0 that is the v0.6.0 release — its 0.4.0 process performs the 0.5.x swap without a refresh step; a machine already running v0.5.0 qualifies at v0.5.1 onward), or right after installing v0.5.0 by running `tokenboard self-update skill`, or by pulling the checkout or reinstalling the skill from a checkout manually. To move a git-clone install manually, run `node scripts/upgrade.mjs --to-binary` — it installs the current release and flips `clientType`, keeping the checkout as the rollback (set `clientType` back to `git`; that switch itself is retired in v0.6.0, after which the frozen `ts-collector-final` tree — pre-fail-closed, and receiving no further fixes — remains the git-mode rollback reference). The automatic migration applies only to default-feed installs without a `perSource` map and without a recorded fork repo or pinned ref; a custom feed or source is always an explicit choice.
+A `clientType: binary` install upgrades differently: the sync runs the Go client's own `tokenboard self-update`, which downloads the latest release, verifies it against the release's `checksums.txt`, and swaps it in only after the new binary has answered `version`. After the binary swap the client refreshes this skill tree from the same release (keeping a backup); a failure only warns. The client's integrity check stays `checksums.txt` alone: release assets from the first tag after v0.5.0 onward also carry GitHub build provenance attestations, but no client code reads them — verifying provenance is an out-of-band `gh attestation verify` check documented in the repository README on GitHub. If the skill tree lives inside a git checkout — every official install runs setup from a clone — nothing is overwritten: the checkout itself is fast-forwarded instead (only the standard `~/.tokenboard/TokenBoard` checkout, never some other repository the directory merely sits inside), and a checkout that cannot fast-forward only warns. A tree outside any checkout receives the release's `tokenboard_skills.tar.gz` directly (from the first release that ships that asset). v0.4.0 predates it and has no skill-refresh channel at all: a 0.4.0 binary neither downloads the asset nor runs the checkout upgrade, so a tree outside any checkout on a machine migrated to 0.4.0 stays frozen, while a tree inside a checkout still follows the repository through the sync's own checkout fast-forward (once the installed scripts include that step; a checkout migrated before it landed waits for a manual pull). Installing v0.5.0 does not lift the binary side by itself — the refresh happens inside the process that performs a binary swap, and the 0.4.0 binary has no such step — so a tree outside a checkout updates automatically only when a v0.5.0-or-later binary performs a swap (for a machine frozen at 0.4.0 that is the v0.6.0 release — its 0.4.0 process performs the 0.5.x swap without a refresh step; a machine already running v0.5.0 qualifies at v0.5.1 onward), or right after installing v0.5.0 by running `tokenboard self-update skill`, or by pulling the checkout or reinstalling the skill from a checkout manually. To move a git-clone install manually, run `node scripts/upgrade.mjs --to-binary` — it installs the current release and flips `clientType`, keeping the checkout as the rollback on disk (the `clientType: 'git'` switch itself was retired in v0.6.0, so the frozen `ts-collector-final` tree — pre-fail-closed, and receiving no further fixes — is the git-mode rollback reference). The automatic migration applies only to default-feed installs without a `perSource` map and without a recorded fork repo or pinned ref; a custom feed or source is always an explicit choice.
 
-To move one source at a time, add a `perSource` map to the config instead of flipping `clientType`: `{"perSource": {"pi": "go", "codex": "ts"}}` runs `pi` on the released binary and leaves `codex` on the checkout. Entries accept `go`/`binary` and `ts`/`git`; `ts`/`git` entries are deprecated with the collector itself (issue #59) and stop working in v0.6.0. A named `--source` follows its own entry; an unmapped source keeps the machine-wide `clientType`. An `all` run collects everything with a single client, so it refuses a map that disagrees with `clientType` rather than silently running one client for both — sync each source separately while the map is mixed, and clear it once everything has moved. `status.mjs` prints the map as written.
+To move one source at a time, add a `perSource` map to the config instead of flipping `clientType`: `{"perSource": {"pi": "go", "codex": "ts"}}` runs `pi` on the released binary and leaves `codex` on the checkout. Entries accept `go`/`binary` and `ts`/`git`; `ts`/`git` entries were retired with the collector itself (issue #59) and no longer run in v0.6.0 — sync refuses them until the map is cleaned. A named `--source` follows its own entry; an unmapped source keeps the machine-wide `clientType`. An `all` run collects everything with a single client, so it refuses a map that disagrees with `clientType` rather than silently running one client for both — sync each source separately while the map is mixed, and clear it once everything has moved. `status.mjs` prints the map as written.
 
 An existing Git collector checkout with tracked or untracked changes, or one whose status cannot be read, stops the upgrade before any fetch or checkout. This deliberate stop does not try the ZIP archive fallback; resolve or preserve the local worktree first.
 
@@ -265,7 +277,7 @@ node scripts/status.mjs
 
 If the binary is already current but the skill tree is missing or damaged, the automatic refresh has nothing to trigger: run `tokenboard self-update skill` explicitly (add `--tag` to pin a release). It refuses a skill tree inside a git checkout unless `--force` is passed, because the swap would leave that worktree dirty and block future upgrades.
 
-The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. A deprecated install (a git-mode client — recorded `clientType: git` or a detected checkout — or any `perSource` entry still on `ts`/`git`) also reports `tsCollectorDeprecated` with a `message` and shape-specific `migrate` guidance (the upgrade command for a git client; the profile-scoped perSource cleanup for map-only installs; issue #59: git mode stops working in v0.6.0). It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
+The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. A deprecated install (a git-mode client — recorded `clientType: git` or a detected checkout — or any `perSource` entry still on `ts`/`git`) also reports `tsCollectorDeprecated` with a `message` and shape-specific `migrate` guidance (the upgrade command for a git client; the profile-scoped perSource cleanup for map-only installs; issue #59: setup, sync and install refuse the git client since v0.6.0). It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
 
 When the dual-run log exists it also reports a `shadowDualRun` block: the last 50 records condensed into per-outcome counts (`match`, `empty`, `diff`, `notInstalled`, `busy`, `error`), the span they cover, and `lastDiffAt`/`lastErrorAt` when present. It is the same window `shadow-dual-run.mjs --summary` prints, read through the harness's own summarizer, and it carries counts and timestamps only — record messages can hold client error text with local paths, which status never prints. The block is omitted when no comparison has run.
 

@@ -33,6 +33,12 @@
   ],
   "vars": {
     "BETTER_AUTH_URL": "https://<your-tokenboard-domain>",
+    // v0.6.0 retired the git-mode client. The install page forwards a
+    // non-default repo URL or a pinned ref to setup as --repo-url/--repo-ref,
+    // and setup now refuses that. Fork deployments keep both values at the
+    // project defaults and install the binary from their own release feed
+    // (--release-repo/--release-base-url) instead; the page has no release-feed
+    // override channel yet.
     "TOKENBOARD_COLLECTOR_REPO_URL": "<tokenboard-collector-repo-url>",
     "TOKENBOARD_COLLECTOR_REF": "<tokenboard-collector-ref>",
     "TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "<tokenboard-daily-report-history-days>",

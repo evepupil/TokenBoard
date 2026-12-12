@@ -48,6 +48,7 @@ import { selfUpdateLockFileName, stateLockRuntime } from './state-lock-runtime.m
 import { writeScheduledSyncState } from './scheduled-sync-state.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { ensureLauncher } from './launcher.mjs'
+import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
 
 const defaultSyncLockTimeoutMs = 60_000
 
@@ -569,16 +570,16 @@ export async function upgradeThenRecordVersion({
 async function runSync({ flags, invocation, logs }) {
   await upgradeThenRecordVersion({ flags, invocation, logs })
 
-  const effectiveInvocation = refreshBundledCcusageConfig(invocation)
+  // Hold the run to the binary client. A legacy install migrated by the
+  // upgrade step above resolves to the fresh binary here; one that is still on
+  // git gets the retirement error instead of a collector spawn. (The bundled
+  // ccusage config used to be refreshed here for the git branch; binary
+  // invocations never needed it, and git is refused below.)
+  const effectiveInvocation = resolveRuntimeClient({ flags, invocation })
 
-  // A binary install has no checkout to read: it materializes the bundled
-  // pricing baseline itself, so the collector directory is not required.
-  if (!existsSync(effectiveInvocation.repoDir) && effectiveInvocation.clientType !== 'binary') {
-    console.error(`TokenBoard collector is not installed: ${effectiveInvocation.repoDir}`)
-    console.error('Run setup.mjs again or run install-collector.mjs.')
-    return 1
-  }
-  if (effectiveInvocation.clientType === 'binary' && !existsSync(effectiveInvocation.command)) {
+  // resolveRuntimeClient only returns binary invocations, so the only
+  // missing-client case left is a binary that was never installed.
+  if (!existsSync(effectiveInvocation.command)) {
     console.error(`TokenBoard client is not installed: ${effectiveInvocation.command}`)
     console.error('Run setup.mjs again or run upgrade.mjs --to-binary.')
     return 1
@@ -1031,6 +1032,43 @@ export function buildSyncInvocation({
       ...(ccusageConfig ? { TOKENBOARD_CCUSAGE_CONFIG: ccusageConfig } : {})
     }
   }
+}
+
+// resolveRuntimeClient is the collection-time guard against the retired git
+// client (issue #59). An invocation that resolved to git is re-resolved once
+// against the config on disk: the upgrade step immediately above may have
+// migrated a legacy install to the binary (maybeMigrateToBinaryAfterUpgrade
+// flips the recorded clientType), and this run should collect on the client it
+// just installed instead of failing and only self-healing on the next tick.
+// When nothing changed, the retirement error carries the migration steps.
+export function resolveRuntimeClient({
+  flags = {},
+  invocation,
+  configReader = readConfig,
+  buildInvocation = buildSyncInvocation,
+  env = process.env,
+  pathEnv = env.PATH || '/usr/local/bin:/usr/bin:/bin',
+  homeDir = homedir(),
+  nodePath = process.execPath,
+  platform = process.platform,
+  fileExists = existsSync
+} = {}) {
+  if (invocation?.clientType === 'binary') return invocation
+  let config = null
+  try {
+    config = configReader()
+  } catch {
+    // An unreadable config cannot show a migration; the retirement error below
+    // stays the most actionable thing to print.
+  }
+  if (config) {
+    const rebuilt = buildInvocation({ flags, config, env, pathEnv, homeDir, nodePath, platform, fileExists })
+    if (rebuilt.clientType === 'binary') return rebuilt
+  }
+  throw tsCollectorRetiredError({
+    surface: 'sync',
+    detail: describeGitClientSource({ flags, config: config || {}, source: invocation?.source })
+  })
 }
 
 function normalizeUntilFlag(value) {

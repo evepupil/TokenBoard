@@ -31,6 +31,7 @@ import {
   runPreCollectUpgrade,
   recordScheduledFailure,
   runSyncInvocation,
+  resolveRuntimeClient,
   skillDirInsideCheckout,
   writeRedactedOutput
 } from './sync.mjs'
@@ -1455,9 +1456,13 @@ test('scheduled sync runs the real top-level entry without a temporal dead zone'
     const combined = `${result.stdout}${result.stderr}${errLog}`
     assert.doesNotMatch(combined, /before initialization/)
     assert.doesNotMatch(combined, /ReferenceError/)
-    // The collector cannot actually run here (the checkout is a stub), so a non-zero exit is
-    // expected; what matters is that the entry got far enough to reach it at all.
-    assert.match(errLog, /collector/i)
+    // Since v0.6.0 this run stops at the retirement gate (issue #59) instead of the
+    // stub checkout: reaching that gate at all is the TDZ evidence, and the refusal
+    // must also be on record for the scheduled surface.
+    assert.match(combined, /retired in v0\.6\.0/)
+    const state = JSON.parse(readFileSync(join(root, 'scheduled-sync-state.claude-code.json'), 'utf8'))
+    assert.equal(state.status, 'failed')
+    assert.match(state.error, /retired in v0\.6\.0/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -2552,4 +2557,150 @@ test('a failing version write warns instead of failing silently', () => {
   assert.equal(result, null)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /not recorded/)
+})
+
+// resolveRuntimeClient is the collection-time guard for the retired git client
+// (issue #59). The upgrade step just above it may have migrated a legacy
+// install to the binary, so a git invocation re-resolves once against the
+// config on disk: a fresh binary is collected with in the same run, and
+// anything still on git gets the retirement error instead of a spawn.
+test('resolveRuntimeClient passes a binary invocation through untouched', () => {
+  const invocation = { clientType: 'binary', command: '/home/u/.tokenboard/bin/tokenboard' }
+  assert.equal(resolveRuntimeClient({ invocation }), invocation)
+})
+
+test('resolveRuntimeClient picks up a migration the upgrade step just recorded', () => {
+  const invocation = { clientType: 'git', command: 'node', source: 'all', repoDir: '/home/u/.tokenboard/TokenBoard' }
+  const config = {
+    clientType: 'binary',
+    endpoint: 'https://tokenboard.example/api/v1/ingest',
+    uploadToken: 'token',
+    timezone: 'UTC',
+    source: 'all'
+  }
+  const rebuilt = resolveRuntimeClient({
+    flags: {},
+    invocation,
+    configReader: () => config,
+    // A sealed, deliberately non-default environment: the binary path must
+    // follow TOKENBOARD_CONFIG_DIR from here (not the process env, and not
+    // homeDir), so a dropped env pass-through turns red on a clean CI host
+    // just as it would on a developer shell that exports the variable.
+    env: { TOKENBOARD_CONFIG_DIR: '/sealed/state' },
+    homeDir: '/home/u',
+    pathEnv: '/usr/bin',
+    nodePath: '/usr/bin/node',
+    platform: 'linux'
+  })
+  assert.equal(rebuilt.clientType, 'binary')
+  assert.match(rebuilt.command, /bin[\\/]tokenboard$/)
+  assert.deepEqual(rebuilt.args, ['sync', '--source', 'all'])
+  // The rebuilt invocation runs the binary from its own directory and carries
+  // the same collector contract the original build would have produced.
+  // dirname follows the host's separator rules even for a linux platform
+  // override, so the expectation is built the same way (Windows CI runs this).
+  assert.equal(rebuilt.cwd, join('/sealed/state', 'bin'))
+  assert.equal(rebuilt.env.TOKENBOARD_ENDPOINT, 'https://tokenboard.example/api/v1/ingest')
+  assert.equal(rebuilt.env.TOKENBOARD_UPLOAD_TOKEN, 'token')
+})
+
+test('resolveRuntimeClient still refuses when the config cannot be read', () => {
+  const invocation = { clientType: 'git', command: 'node', source: 'all' }
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: {},
+        invocation,
+        configReader: () => {
+          throw new Error('EACCES: permission denied')
+        }
+      }),
+    /retired in v0\.6\.0.*legacy checkout install/
+  )
+})
+
+// The same-run migration is only correct if runSync resolves the client after
+// the upgrade step (the migration writes clientType) and before the spawn.
+// runSync is not exported, so this pins the ordering in the source, the same
+// way the setup hook-order assertion does.
+test('runSync resolves the runtime client between the upgrade and the spawn', () => {
+  const source = readFileSync(new URL('./sync.mjs', import.meta.url), 'utf8')
+  const upgradeIndex = source.indexOf('await upgradeThenRecordVersion({ flags, invocation, logs })')
+  const resolveIndex = source.indexOf('resolveRuntimeClient({ flags, invocation })')
+  const spawnIndex = source.indexOf('runCollectorProcess(effectiveInvocation, logs')
+  assert.notEqual(upgradeIndex, -1)
+  assert.notEqual(resolveIndex, -1)
+  assert.notEqual(spawnIndex, -1)
+  assert.ok(upgradeIndex < resolveIndex)
+  assert.ok(resolveIndex < spawnIndex)
+})
+
+test('resolveRuntimeClient refuses an install the upgrade left on git', () => {
+  const invocation = { clientType: 'git', command: 'node', source: 'all' }
+  const config = {
+    clientType: 'git',
+    endpoint: 'https://tokenboard.example/api/v1/ingest',
+    uploadToken: 'token',
+    timezone: 'UTC',
+    source: 'all'
+  }
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: {},
+        invocation,
+        configReader: () => config,
+        homeDir: '/home/u',
+        pathEnv: '/usr/bin',
+        nodePath: '/usr/bin/node',
+        platform: 'linux'
+      }),
+    /retired in v0\.6\.0.*recorded clientType: "git"/
+  )
+})
+
+test('resolveRuntimeClient names the legacy checkout and perSource shapes', () => {
+  const base = {
+    clientType: 'git',
+    command: 'node',
+    source: 'all',
+    repoDir: '/home/u/.tokenboard/TokenBoard'
+  }
+  // No recorded clientType but a checkout on disk: the legacy shape.
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: {},
+        invocation: base,
+        configReader: () => ({}),
+        fileExists: (path) => path.endsWith('.git'),
+        homeDir: '/home/u',
+        pathEnv: '/usr/bin',
+        nodePath: '/usr/bin/node',
+        platform: 'linux'
+      }),
+    /legacy checkout install with no recorded clientType/
+  )
+  // A binary machine whose perSource pins this run's source to the checkout.
+  // The invocation is source-scoped, like a per-source shard of a scheduled run.
+  assert.throws(
+    () =>
+      resolveRuntimeClient({
+        flags: { source: 'codex' },
+        invocation: { ...base, source: 'codex' },
+        configReader: () => ({
+          clientType: 'binary',
+          perSource: { codex: 'ts' },
+          endpoint: 'https://tokenboard.example/api/v1/ingest',
+          uploadToken: 'token',
+          timezone: 'UTC',
+          source: 'all'
+        }),
+        homeDir: '/home/u',
+        pathEnv: '/usr/bin',
+        nodePath: '/usr/bin/node',
+        platform: 'linux'
+      }),
+    /perSource entries still on ts\/git \(codex\)/
+  )
 })
