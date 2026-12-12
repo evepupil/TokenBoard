@@ -1,9 +1,9 @@
 {
   "generatedBy": {
     "ccusageVersion": "20.0.33",
-    "command": "CLAUDE_CONFIG_DIR=<fixture-tree> ccusage claude daily --json --breakdown --offline --config packages/collector/ccusage.json -z UTC -s 20260101 -u 20260217 --mode {auto,calculate}",
+    "command": "CLAUDE_CONFIG_DIR=<fixture-tree> ccusage claude daily --json --breakdown --offline --config clients/go/internal/pricing/ccusage.json -z UTC -s 20260101 -u 20260217 --mode {auto,calculate}",
     "fixtureNote": "One compact-JSON assistant line per case, one distinct UTC day each, written under <fixture-tree>/projects/goldens/<index>.jsonl.",
-    "configPath": "packages/collector/ccusage.json",
+    "configPath": "clients/go/internal/pricing/ccusage.json",
     "configSha256": "3b4c1151ac422affea345a63d83cd44c236becc000e60f84cc65b2c028b43ab7",
     "pricingOverrides": {
       "LongCat-2.5-Preview": {

@@ -10,7 +10,7 @@
  * Recipe (mirrors clients/go/scripts/check-deps.sh:92-104, the proven one):
  *
  *   CLAUDE_CONFIG_DIR=<fixture-tree> ccusage claude daily --json --breakdown \
- *     --offline --config packages/collector/ccusage.json -z UTC -s <day> -u <day>
+ *     --offline --config clients/go/internal/pricing/ccusage.json -z UTC -s <day> -u <day>
  *
  * Three details are load-bearing and were each learned by measurement:
  *
@@ -18,7 +18,7 @@
  *      (claudecode.go:291) and would fetch the day's live prices, so goldens
  *      taken without it drift daily. `--offline` is what pins ccusage's own
  *      embedded snapshot — the exact thing the native engine ports.
- *   2. `--config packages/collector/ccusage.json` is REQUIRED. The shipped
+ *   2. `--config clients/go/internal/pricing/ccusage.json` is REQUIRED. The shipped
  *      config carries `defaults.pricingOverrides` (48 camelCase entries) and
  *      ccusage applies them on top of the snapshot. The Go test applies the
  *      same block via Corpus.WithServerOverrides.
@@ -51,7 +51,7 @@ import { scrubbedEnv } from './child-env.mjs'
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repoRoot = join(scriptDir, '..', '..', '..')
 const goldensPath = join(repoRoot, 'clients', 'go', 'internal', 'nativepricing', 'goldens', 'cost-cases.json')
-const configPath = join(repoRoot, 'packages', 'collector', 'ccusage.json')
+const configPath = join(repoRoot, 'clients', 'go', 'internal', 'pricing', 'ccusage.json')
 
 const ccusageBin = process.env.CCUSAGE_BIN || join(process.env.HOME ?? '', '.tokenboard', 'bin', 'ccusage')
 
@@ -597,13 +597,13 @@ const document = {
     ccusageVersion: actualVersion,
     command:
       'CLAUDE_CONFIG_DIR=<fixture-tree> ccusage claude daily --json --breakdown --offline ' +
-      '--config packages/collector/ccusage.json -z UTC -s 20260101 -u ' +
+      '--config clients/go/internal/pricing/ccusage.json -z UTC -s 20260101 -u ' +
       lastDay.replace(/-/g, '') +
       ' --mode {auto,calculate}',
     fixtureNote:
       'One compact-JSON assistant line per case, one distinct UTC day each, ' +
       'written under <fixture-tree>/projects/goldens/<index>.jsonl.',
-    configPath: 'packages/collector/ccusage.json',
+    configPath: 'clients/go/internal/pricing/ccusage.json',
     configSha256: createHash('sha256').update(readFileSync(configPath)).digest('hex'),
     pricingOverrides: overrides
   },
