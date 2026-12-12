@@ -16,8 +16,9 @@
 // implementation. Everything reachable from the generator entry is guarded
 // by the golden diff — CI regenerates
 // clients/go/internal/pricing/goldens/ccusage-overrides.json from this module
-// and compares bytes — with one honest limit: the fixture executes every
-// helper, but not every validation error branch inside them. Changing parsing
+// and compares bytes — with one honest limit: every helper is reachable
+// from the entry and runs during a regeneration, but the fixture does not
+// turn every validation error branch inside them. Changing parsing
 // semantics here is a deliberate act that re-mints the golden. Do not import
 // from packages/collector.
 //
