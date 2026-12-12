@@ -661,6 +661,63 @@ test('setup refuses a paired origin whose recorded profile is git', async () => 
   }
 })
 
+// A pairing response can redirect to the origin a legacy root already names;
+// the guard must judge that origin with the write-path projection (the root
+// under the saved profile), not just servers[origin] — which is absent for a
+// legacy-root config and would resolve as binary.
+test('setup refuses a paired origin projected from a legacy root', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-paired-legacy-'))
+  let requests = 0
+  const server = createServer((request, response) => {
+    requests += 1
+    response.setHeader('content-type', 'application/json')
+    response.end(
+      JSON.stringify({
+        endpoint: `${legacyOrigin}/api/v1/ingest`,
+        uploadToken: 'new-token',
+        deviceId: 'dev',
+        installationId: 'inst',
+        timezone: 'UTC'
+      })
+    )
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const requestOrigin = `http://127.0.0.1:${port}`
+  const legacyOrigin = 'https://legacy.example'
+  try {
+    const configPath = join(directory, 'config.json')
+    const fixture = JSON.stringify({
+      endpoint: `${legacyOrigin}/api/v1/ingest`,
+      uploadToken: 'legacy-token',
+      clientType: 'git',
+      timezone: 'UTC'
+    })
+    writeFileSync(configPath, fixture)
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        requestOrigin,
+        '--pairing-code',
+        'tb_pair_paired_legacy',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /retired in v0\.6\.0/)
+    assert.match(result.stderr, /recorded clientType/)
+    assert.equal(requests, 1)
+    assert.equal(readFileSync(configPath, 'utf8'), fixture)
+  } finally {
+    server.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 // A config document that is not a plain object (a literal null, a scalar) is
 // treated as absent: pairing a fresh profile over it works, with no TypeError.
 test('setup treats a null config document as an empty config', async () => {

@@ -205,12 +205,14 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
   }
   withSetupCredentialsLock(() => {
     const latestConfig = configObject(existsSync(configPath()) ? readConfig() : {})
-    const existingProfile = configObject(latestConfig?.servers?.[pairedServerOrigin])
     // The preflight judges the origin this request targets; the pairing
     // response can name a different origin whose recorded profile is a
-    // retired checkout (a custom-domain redirect). Refuse on that profile
-    // too: the code is already spent, but the failure must carry the
-    // migration steps instead of surfacing later in install/sync.
+    // retired checkout (a custom-domain redirect). Judge that origin with the
+    // same projection the profile write uses (savedTargetProfile), so a
+    // legacy root pointing at the paired origin cannot slip past either.
+    // The code is already spent, but the failure must carry the migration
+    // steps instead of surfacing later in install/sync.
+    const existingProfile = savedTargetProfile(latestConfig, pairedServerOrigin)
     if (resolveSetupClientType({ flags, env: process.env, profile: existingProfile }) === 'git') {
       throw tsCollectorRetiredError({
         surface: 'setup',
