@@ -55,6 +55,8 @@ func main() {
 	}
 	dir, outFile := os.Args[1], os.Args[2]
 	scanState := antigravityscan.NewFileScanState()
+	// A development helper: no injected environment, so the SQLite reader
+	// selector resolves from the process environment as it always has.
 	options := antigravityhistory.Options{ConversationDir: dir, ScanState: &scanState}
 	if raw := os.Getenv("TB_MAX_DB"); raw != "" {
 		value, err := strconv.Atoi(raw)

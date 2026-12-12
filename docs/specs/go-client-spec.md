@@ -432,7 +432,7 @@ clients/go/
 **M2 新增的共享层**（TS 侧分散在 `session-cursor.ts` 等文件中，Go 归入独立包）：
 
 - `internal/collect/collate`：镜像 JS 默认 `localeCompare`。ICU 主级比较忽略大小写、次级小写在前，且标点自带主级权重（`_` 在 `-` 之前），与字节序不同；`Aggregate.Snapshots()` 与 `MergeSnapshots` 的排序若与 TS 分叉，同一批 snapshot 会以不同顺序输出，而 cursor 契约是按字节比较的。可打印 ASCII 的排序表由 Node 实测导出（见包注释），非 ASCII 退化为码点序并在注释中声明该边界。
-- `internal/collect/sqlite`：移植 `sqlite-reader.ts`。嵌入式 modernc 驱动对应 `node:sqlite`，外部 `sqlite3` 二进制仍由 `TOKENBOARD_SQLITE_BIN` 强制（保持 TS 的环境契约：该变量选读法，不改变行为）。两条路径均只读，且有 `-json` 输出上限对齐的字节预算检查与「两读法结果一致」的实测测试。
+- `internal/collect/sqlite`：移植 `sqlite-reader.ts`。嵌入式 modernc 驱动对应 `node:sqlite`，外部 `sqlite3` 二进制仍由 `TOKENBOARD_SQLITE_BIN` 强制（保持 TS 的环境契约：该变量选读法，不改变行为；空值例外——Go 注入环境约定空即未设，TS 则强制外部并对空串报错，方向安全、仅限空值场景）。两条路径均只读，且有 `-json` 输出上限对齐的字节预算检查与「两读法结果一致」的实测测试。
 
 
 **与 §2 布局的已发生偏离（回写于此）**：
