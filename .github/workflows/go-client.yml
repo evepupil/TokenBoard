@@ -533,11 +533,12 @@ jobs:
       # the fixture home is swapped in through HOME. The GUI sources are not
       # covered here — they need a language server, which CI does not run.
       - name: write antigravity fixture
+        working-directory: clients/go
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ag-home/.gemini/antigravity-cli"
-          node_modules/.bin/tsx clients/go/scripts/antigravity-fixture.mts \
-            "$RUNNER_TEMP/ag-home/.gemini/antigravity-cli"
+          # Same writer as the Go-only golden test (internal/fixtures): one
+          # corpus, so the shadow diff and the goldens cannot drift apart.
+          go run ./cmd/shadow-fixtures -antigravity-root "$RUNNER_TEMP/ag-home/.gemini/antigravity-cli"
 
       - name: shadow diff (antigravity-cli)
         env:

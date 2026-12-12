@@ -27,7 +27,7 @@ pnpm format:check
 - `pnpm format`：按根目录 Prettier 配置格式化 JavaScript、TypeScript 和 JSON 源文件。
 - `pnpm format:check`：检查上述文件是否符合统一格式，不修改工作树。
 - `cd clients/go && go test ./... -race -count=1`：运行 Go 客户端（M0–M7）的测试；`go vet ./...` 与 `GOOS=windows go build ./...` 是跨平台改动的最小验证。`-count=1` 不能省：镜像测试在运行时读取模块外的 `apps/web/...` 服务端源文件，Go 测试缓存不追踪这类读取，省略后只改服务端文件的复跑会拿到 cached PASS。
-- `cd clients/go && go run ./cmd/tokenboard shadow --source <s>`：同 env 下跑 TS `preview` 与 Go 采集并做规范化 diff（需 `TOKENBOARD_COLLECTOR_DIR` 指向本仓库；正被写入的源用 `--until <昨天>` 避开活写竞态）；CI 的 `shadow` job 用 `cmd/shadow-fixtures` 生成的 fixture 跑六个文件型源（claude-code、codex、opencode、pi、grok-build、deepseek-harness）与 12 个 ccusage 工具来源（后者在干净 HOME 下两侧都应报空，用来钉住子命令名映射）。**该命令与 shadow 链已计划退役，随 v0.7.0 删除（issue #59）；替代门禁为 Go-only fixture 金样本。**
+- `cd clients/go && go run ./cmd/tokenboard shadow --source <s>`：同 env 下跑 TS `preview` 与 Go 采集并做规范化 diff（需 `TOKENBOARD_COLLECTOR_DIR` 指向本仓库；正被写入的源用 `--until <昨天>` 避开活写竞态）；CI 的 `shadow` job 用 `cmd/shadow-fixtures` 生成的 fixture 跑六个文件型源（claude-code、codex、opencode、pi、grok-build、deepseek-harness）与 12 个 ccusage 工具来源（后者在干净 HOME 下两侧都应报空，用来钉住子命令名映射）。**该命令与 shadow 链已计划退役，随 v0.7.0 删除（issue #59）。**替代门禁已上线：`clients/go/internal/cli/preview_goldens_test.go` 的 `TestPreviewGoldensMatchFixtures` 用同一夹具语料（`internal/fixtures`，`cmd/shadow-fixtures` 的写入器已提为可导入包）钉住 6 个文件源全量 preview、claude/codex hook 与 antigravity-cli 的快照（hook 用例另断言 cursor 落盘与 codex 确认作用域，避免与全量路径同输出时失去判别力），金样本在 `internal/cli/testdata/preview-goldens/`，改语料后用 `UPDATE_PREVIEW_GOLDENS=1 go test ./internal/cli -run TestPreviewGoldensMatchFixtures` 重铸并 diff 审查。
 - `node scripts/clients-go-gen-goldens.mjs`：从 `packages/usage-core` 重新生成 Go 契约层的金样本（`clients/go/internal/contract/goldens/snapshot-hash.json`）；仅在 TS 侧 schema 变更时运行，输出需 diff 审查后提交。
 - `node_modules/.bin/tsx scripts/clients-go-gen-pricing-goldens.mts`：从 `scripts/lib/ccusage-pricing-overrides.mts`（2026-12-12 起的独立副本；仅由金样本 diff 守护、不再跟踪 collector 活实现，属 issue #59 的接受项）重新生成 Go 侧的 ccusage override 金样本（`clients/go/internal/pricing/goldens/ccusage-overrides.json`）；改动 catalogue 解析、歧义折叠、官方锚点、大小写别名或 above-200k 剥离后运行，输出需 diff 审查后提交。CI 会重跑两个生成脚本并对提交版做 diff，漂移即失败。
 - `node skills/tokenboard/scripts/status.mjs`：检查本机 collector、设备身份、hook、计划任务和最近同步状态；输出应脱敏。
@@ -180,7 +180,7 @@ OpenCode / Pi / Grok Build / DeepSeek Harness 约束：
 - 本地读取位置：OpenCode 读 `~/.local/share/opencode/opencode.db`；Pi 读 `~/.pi/agent/sessions`；Grok Build 读 `~/.grok/{sessions,archived_sessions}`；DSH 读 `~/.dsh/sessions`。各自支持官方环境变量覆盖。
 - 只投影 token、model、timestamp 和会话标识；禁止读取或保存 prompt、completion、回复正文、`replayState`、本地路径。
 - OpenCode 的 `message.data` 同时含 prompt、回复和本地 `path`，必须在 SQL 内用 `json_extract` 投影 token 字段，禁止把整个 blob 读进 collector；查询必须以只读方式打开。
-- SQLite 读取优先使用 Node 内置 `node:sqlite`（无需额外安装），运行时缺失时回退外部 `sqlite3`；显式设置 `TOKENBOARD_SQLITE_BIN` 表示强制走外部二进制。两条路径必须产出一致结果并有测试覆盖。
+- SQLite 读取优先使用 Node 内置 `node:sqlite`（无需额外安装），运行时缺失时回退外部 `sqlite3`；显式设置 `TOKENBOARD_SQLITE_BIN` 表示强制走外部二进制（Go 端按注入环境的通用约定把**空值视为未设**，与 TS 侧「设了即强制、空串会报错」的差异仅限空值场景）。两条路径必须产出一致结果并有测试覆盖。
 - 费用可用性：OpenCode 和 Pi 自报费用，可以直接使用；Grok Build 和 DSH 不提供费用，`costUsd` 只能置 `0`，禁止用定价表推算。
 - 费用不可用来源统一由 `usage-core` 的 `costUnavailableSources` 声明；Web、SVG、日报、排行榜等**消费方**（标签、展示、费用列）必须由该常量派生，禁止硬编码来源列表。各 provider 在采集侧直接置 `costUsd: 0` / `costAvailable: false` 即可，`usageSnapshotSchema` 的校验会对这些来源的 `costUsd > 0` fail-closed 报错。
 - Grok Build 的 `turn_completed` 是逐轮独立总量而非累计快照，必须按面值入账；禁止对相邻事件做差分。其 `inputTokens` 含 `cachedReadTokens`，必须减出 fresh input；`reasoningTokens` 已包含在 `outputTokens` 内，不得重复累加。

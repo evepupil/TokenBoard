@@ -1,0 +1,15 @@
+[
+  {
+    "cacheCreationTokens": 200,
+    "cacheReadTokens": 3500,
+    "costUsd": 0.00392,
+    "inputTokens": 1010,
+    "model": "claude-sonnet-5",
+    "outputTokens": 70,
+    "sessionCount": 1,
+    "source": "claude-code",
+    "timezone": "UTC",
+    "totalTokens": 4780,
+    "usageDate": "2026-07-31"
+  }
+]

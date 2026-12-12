@@ -1165,6 +1165,45 @@ func TestPassesTheRaisedCeilingOnEveryQueryItIssues(t *testing.T) {
 	}
 }
 
+// The reader selector must come from the injected environment, not the
+// process's: dropping LookupEnv here while the providers still pass it would
+// fall back to os.LookupEnv, and the preview goldens' hostile-ambient guard
+// would only catch that on machines without sqlite3 installed. Capturing the
+// actual options makes the dropped field fail unconditionally.
+func TestPassesTheInjectedEnvironmentOnEveryQueryItIssues(t *testing.T) {
+	original := queryText
+	t.Cleanup(func() { queryText = original })
+	var recorded []sqlite.QueryOptions
+	queryText = func(_ string, _ string, options sqlite.QueryOptions) (string, error) {
+		recorded = append(recorded, options)
+		return "", nil
+	}
+
+	dir := conversationsDir(t)
+	writeFile(t, filepath.Join(dir, "00000000-0000-0000-0000-000000000011.db"), "")
+
+	probe := func(key string) (string, bool) {
+		if key == "TOKENBOARD_SQLITE_BIN" {
+			return "set-by-seam", true
+		}
+		return "", false
+	}
+	if _, err := ReadUsageEvents(Options{ConversationDir: dir, LookupEnv: probe}); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) == 0 {
+		t.Fatal("no query was issued")
+	}
+	for _, options := range recorded {
+		if options.LookupEnv == nil {
+			t.Fatal("query options lost the injected environment")
+		}
+		if value, ok := options.LookupEnv("TOKENBOARD_SQLITE_BIN"); !ok || value != "set-by-seam" {
+			t.Fatalf("the injected probe was not the one consulted: (%q, %v)", value, ok)
+		}
+	}
+}
+
 func strPtr(value string) *string { return &value }
 
 func scanKey(cascadeID string) string {

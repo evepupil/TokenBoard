@@ -91,3 +91,26 @@ func TestExternalReaderScrubsTheCredentialEnvironment(t *testing.T) {
 		t.Fatalf("the sqlite binary inherited the upload token: %q", seen)
 	}
 }
+
+// The adapter between the providers' value-only env shape and this package's
+// presence-aware lookup: an empty value must read as unset (the convention
+// every injected environment shares), and a nil probe must fall back to the
+// process environment rather than to an empty map.
+func TestLookupFromStringTreatsEmptyAsUnset(t *testing.T) {
+	values := map[string]string{"SET": "value", "EMPTY": ""}
+	lookup := LookupFromString(func(key string) string { return values[key] })
+	if value, ok := lookup("SET"); !ok || value != "value" {
+		t.Fatalf("SET = (%q, %v), want (\"value\", true)", value, ok)
+	}
+	if _, ok := lookup("EMPTY"); ok {
+		t.Fatal("an empty value must read as unset")
+	}
+	if _, ok := lookup("ABSENT"); ok {
+		t.Fatal("an absent key must read as unset")
+	}
+
+	t.Setenv("TOKENBOARD_LOOKUP_FROM_STRING_PROBE", "ambient")
+	if value, ok := LookupFromString(nil)("TOKENBOARD_LOOKUP_FROM_STRING_PROBE"); !ok || value != "ambient" {
+		t.Fatalf("nil probe: (%q, %v), want the process environment", value, ok)
+	}
+}

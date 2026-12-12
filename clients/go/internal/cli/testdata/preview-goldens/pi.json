@@ -1,0 +1,28 @@
+[
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 52480,
+    "costUsd": 0.0026,
+    "inputTokens": 3372,
+    "model": "deepseek-v4-pro",
+    "outputTokens": 403,
+    "sessionCount": 1,
+    "source": "pi",
+    "timezone": "UTC",
+    "totalTokens": 56255,
+    "usageDate": "2026-07-31"
+  },
+  {
+    "cacheCreationTokens": 15,
+    "cacheReadTokens": 0,
+    "costUsd": 0.001,
+    "inputTokens": 500,
+    "model": "unknown",
+    "outputTokens": 100,
+    "sessionCount": 2,
+    "source": "pi",
+    "timezone": "UTC",
+    "totalTokens": 615,
+    "usageDate": "2026-07-31"
+  }
+]

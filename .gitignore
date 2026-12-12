@@ -22,3 +22,7 @@ HANDOFF-*.md
 # untracked it dirties the checkout every upgrade path refuses to touch, so a
 # local `goreleaser --snapshot` run would silently disable automatic upgrades.
 /skills-archive.tar.gz
+
+# `go build ./cmd/shadow-fixtures` from clients/go drops the binary here; the
+# command is a dev helper, never a release artifact.
+clients/go/shadow-fixtures

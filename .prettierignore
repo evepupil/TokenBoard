@@ -3,6 +3,10 @@
 # here would make every later `check-deps.sh` run report drift.
 clients/go/testdata/ccusage-golden/
 
+# The preview goldens are minted by the Go test with UPDATE_PREVIEW_GOLDENS=1
+# and compared byte-for-byte; prettier must not sit between the two gates.
+clients/go/internal/cli/testdata/preview-goldens/
+
 # The native-pricing cost goldens are minted by gen-native-pricing-goldens.mjs
 # with a fixed JSON layout and byte-compared by its --check gate; prettier
 # reformatting must not run between the two gates.
