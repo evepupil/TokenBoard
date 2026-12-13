@@ -222,12 +222,12 @@ the next network attempt for ten minutes (`internal/pricing/RefreshFailureBackof
 only records successes, so without the marker one failing endpoint is re-fetched by the second
 provider prepare in the same run (Claude Code and Codex are the only network-capable sources) and
 again by every later run that day. A successful refresh clears the marker; a malformed marker, one
-for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The file
-is Go-only state — the TypeScript collector keeps its behaviour, and both clients still share the
-cache file. The two clients therefore print a different number of "refresh failed" lines during an
-outage; the resolved catalogue is identical while the failure persists. The one visible
-divergence is a recovery inside the ten-minute backoff: the Go side keeps serving the cached
-catalogue for up to one more window where the TypeScript collector would already fetch. A model
+for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The
+marker is Go-only state. While the TypeScript collector existed, both clients shared the cache
+file but only Go honoured the marker; the two therefore printed a different number of "refresh
+failed" lines during an outage, and a recovery inside the ten-minute backoff kept Go on the
+cached catalogue for up to one more window than the TypeScript side. The TypeScript collector
+was deleted in v0.7.0, so only the Go behaviour remains. A model
 with no TokenBoard override is not by itself a problem —
 `ccusage` prices it from its own builtin catalogue — so the warning is emitted only for a model
 that came back with real usage and zero cost, which is what an unpriced model actually looks like.
