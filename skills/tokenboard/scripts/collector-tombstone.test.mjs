@@ -15,7 +15,10 @@ test('the retired collector is a self-contained tombstone with migration guidanc
   const cli = readFileSync(join(collectorRoot, 'src', 'cli.ts'), 'utf8')
   assert.doesNotMatch(cli, /\bfrom\s+['"]\.\//, 'the tombstone must not import deleted sources')
 
-  const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'sync'], {
+  // Plain node runs the tombstone: the file carries no TypeScript syntax, and
+  // the Windows skill job runs this suite on a checkout with no node_modules,
+  // so `--import tsx` is not available there.
+  const result = spawnSync(process.execPath, ['src/cli.ts', 'sync'], {
     cwd: collectorRoot,
     encoding: 'utf8'
   })
