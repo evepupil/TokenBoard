@@ -1,5 +1,6 @@
+import { mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve, win32 as windowsPath } from 'node:path'
-import { cpSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+
 import { scrubbedChildEnv } from './child-env.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
@@ -158,137 +159,6 @@ export function runStep(step, runtime) {
 // client-binary.mjs so both install paths behave the same.
 const busyRenameRetryDelaysMs = [50, 150, 400]
 
-function renameWithBusyRetry(rename, source, destination) {
-  let attempt = 0
-  for (;;) {
-    try {
-      rename(source, destination)
-      return
-    } catch (error) {
-      const retryable = error && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'EBUSY')
-      if (!retryable || attempt >= busyRenameRetryDelaysMs.length) throw error
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, busyRenameRetryDelaysMs[attempt])
-      attempt += 1
-    }
-  }
-}
-
-export function movePath(source, destination, { rename = renameSync, copy = cpSync, remove = rmSync } = {}) {
-  try {
-    renameWithBusyRetry(rename, source, destination)
-    return
-  } catch (error) {
-    if (!error || error.code !== 'EXDEV') throw error
-  }
-
-  let destinationCreated = false
-  try {
-    destinationCreated = true
-    copy(source, destination, { recursive: true, force: true, verbatimSymlinks: true })
-    remove(source, { recursive: true, force: true })
-  } catch (error) {
-    if (destinationCreated) {
-      try {
-        remove(destination, { recursive: true, force: true })
-      } catch (cleanupError) {
-        throw new Error(`${errorMessage(error)}; copied destination cleanup failed: ${errorMessage(cleanupError)}`, {
-          cause: error
-        })
-      }
-    }
-    throw error
-  }
-}
-
-export function replaceDirectory({
-  replacementDir,
-  collectorDir,
-  backupDir,
-  rename = renameSync,
-  copy = cpSync,
-  remove = rmSync,
-  log = () => {},
-  // Windows callers keep the old tree until a post-swap install has relinked
-  // the new one (pnpm junctions carry absolute targets); the caller then
-  // removes the backup itself after that step succeeds.
-  keepBackup = false
-}) {
-  let backupCreated = false
-  let replacementInstalled = false
-
-  try {
-    try {
-      movePath(collectorDir, backupDir, { rename, copy, remove })
-      backupCreated = true
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error
-    }
-
-    movePath(replacementDir, collectorDir, { rename, copy, remove })
-    replacementInstalled = true
-  } catch (error) {
-    const rollbackErrors = []
-    if (replacementInstalled || backupCreated) {
-      try {
-        remove(collectorDir, { recursive: true, force: true })
-      } catch (cleanupError) {
-        rollbackErrors.push(`failed to remove incomplete collector: ${errorMessage(cleanupError)}`)
-      }
-    }
-    if (backupCreated) {
-      try {
-        movePath(backupDir, collectorDir, { rename, copy, remove })
-      } catch (restoreError) {
-        rollbackErrors.push(`existing collector restore failed: ${errorMessage(restoreError)}`)
-      }
-    }
-    if (rollbackErrors.length > 0) {
-      throw new Error(`${errorMessage(error)}; ${rollbackErrors.join('; ')}`, { cause: error })
-    }
-    throw error
-  }
-
-  if (backupCreated && !keepBackup) {
-    try {
-      remove(backupDir, { recursive: true, force: true })
-    } catch (cleanupError) {
-      log(`TokenBoard collector upgraded, but old checkout cleanup failed: ${errorMessage(cleanupError)}`)
-    }
-  }
-}
-
-// A TokenBoard skill tree always carries SKILL.md at its root. The skill swap
-// replaces its target wholesale and deletes the backup once it succeeds, so a
-// target that cannot be a skill tree must be refused before anything moves: a
-// misconfigured TOKENBOARD_SKILL_DIR / --skill-dir (an export pointing at
-// ~/.codex, say) would otherwise have that directory replaced and its previous
-// contents deleted.
-export function assertReplaceableSkillDir(skillDir, { readDir = readdirSync } = {}) {
-  let entries
-  try {
-    entries = readDir(skillDir)
-  } catch (error) {
-    if (error?.code === 'ENOENT') return // first install: nothing to replace
-    if (error?.code === 'ENOTDIR') {
-      throw new Error(
-        `Refusing to replace ${skillDir} as a TokenBoard skill tree: not a directory. ` +
-          'Remove the file or point --skill-dir / TOKENBOARD_SKILL_DIR at the real skill tree.'
-      )
-    }
-    throw error
-  }
-  if (entries.length === 0 || entries.includes('SKILL.md')) return
-  throw new Error(
-    `Refusing to replace ${skillDir} as a TokenBoard skill tree: the directory is not empty and has no SKILL.md. ` +
-      'If this is a damaged TokenBoard skill tree, remove it (or run `tokenboard self-update skill`) so the upgrade can install a fresh copy; ' +
-      'if it is an unrelated directory, point --skill-dir / TOKENBOARD_SKILL_DIR at the real skill tree instead.'
-  )
-}
-
-export function escapePowerShellSingleQuoted(value) {
-  return String(value).replaceAll("'", "''")
-}
-
 export function samePath(leftPath, rightPath, platform = process.platform) {
   const pathApi = platform === 'win32' ? windowsPath : { resolve }
   const left = pathApi.resolve(String(leftPath))
@@ -331,10 +201,6 @@ export function isDefaultBranchRef(repoRef) {
 export function hasPinnedSource({ repoUrl, repoRef } = {}, defaultRepoUrl) {
   const pinnedRef = Boolean(repoRef) && !isDefaultBranchRef(repoRef)
   return (typeof repoUrl === 'string' && repoUrl !== '' && repoUrl !== defaultRepoUrl) || pinnedRef
-}
-
-export function corepackCommand(platform) {
-  return platform === 'win32' ? 'corepack.cmd' : 'corepack'
 }
 
 export function buildCloneSteps({ repoUrl, repoRef, dir }) {
@@ -569,11 +435,4 @@ function normalizeRepoRef(repoRef) {
   if (ref.startsWith('refs/heads/')) return { kind: 'branch', name: ref.slice('refs/heads/'.length) }
   if (ref.startsWith('refs/')) return { kind: 'ref', name: ref }
   return { kind: 'branch-or-ref', name: ref }
-}
-
-export function joinForPlatform(base, first, second) {
-  const separator = String(base).includes('\\') ? '\\' : '/'
-  return [String(base).replace(/[\\/]$/, ''), first, second]
-    .filter((part) => typeof part === 'string' && part.length > 0)
-    .join(separator)
 }

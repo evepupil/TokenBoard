@@ -13,7 +13,7 @@ import {
   writeFileSync,
   writeSync
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { isMainModule } from './is-main.mjs'
@@ -22,7 +22,6 @@ import {
   readConfig,
   parseArgs,
   collectorDir,
-  readPackageManager,
   resolveClientForSource,
   resolveStateDir
 } from './config.mjs'
@@ -38,8 +37,6 @@ import { normalizePathEnv } from './schedule.mjs'
 import { recordClientVersion } from './client-version-state.mjs'
 import { readSince } from './sync-options.mjs'
 import { closeScheduledLogRuntime, createScheduledLogRuntime } from './logs.mjs'
-import { runUpgrade } from './upgrade.mjs'
-import { samePath } from './upgrade-utils.mjs'
 import { errorMessage } from './error-message.mjs'
 import { unsupportedNodeVersionWarning, warnUnsupportedNodeVersion } from './node-version.mjs'
 import { acquireLock, lockHasToken, releaseLock, waitForLock } from './coordinator-lock.mjs'
@@ -173,7 +170,18 @@ async function runCli() {
       stateDir: configDirFromInvocation(invocation)
     })
   } catch (error) {
-    console.error(`TokenBoard sync failed: ${redactUrlCredentials(errorMessage(error))}`)
+    const message = `TokenBoard sync failed: ${redactUrlCredentials(errorMessage(error))}`
+    console.error(message)
+    // A scheduled run on Windows discards stderr, and the run-time log does
+    // not exist yet when the failure happens before it opens (a refused git
+    // config, an unreadable config). Mirror the reason into the file an
+    // operator actually reads; recordScheduledFailure is a no-op outside a
+    // scheduled entry. macOS is excluded because launchd already redirects
+    // the job's stderr into that same file — the same split the version
+    // warning uses.
+    if (process.platform !== 'darwin') {
+      recordScheduledFailure(message, process.env)
+    }
     return 1
   } finally {
     closeScheduledLogRuntime(logs)
@@ -347,20 +355,15 @@ export async function runSyncInvocation({
 
 // runPreCollectUpgrade is the upgrade step that runs before collection.
 //
-// A binary client owns its own upgrade: it calls its `self-update`, which
+// The binary client owns its own upgrade: it calls its `self-update`, which
 // verifies the download against the release's checksums and swaps the binary
 // only after the new one has answered `version`. That is what decouples the
 // upgrade from the git worktree — the checkout no longer has to be clean, or
-// even present, for the client to move forward.
-//
-// A git client keeps the checkout upgrade, unchanged. A binary install that
-// kept its checkout still updates that checkout: the skill scripts live inside
-// it (every official install clones the repository and runs setup from it),
-// and the binary's skill sync fast-forwards a checkout-resident tree
-// (`git pull --ff-only` in the Go client) instead of replacing it, so the
-// worktree is never dirtied — the checkout is the only channel that keeps
-// those scripts current, the model `migrateToBinaryClient` documents when it
-// says the skill keeps updating itself from the checkout until it is gone. Hook syncs never upgrade at all:
+// even present, for the client to move forward. The same self-update refreshes
+// the skill tree from the release (fast-forwarding a checkout-resident tree in
+// place, the Go side's `git pull --ff-only`), so it is the only upgrade channel
+// left: the v0.7.0 retirement removed the checkout upgrade path that used to
+// run here for the git client (issue #59). Hook syncs never upgrade at all:
 // they only enqueue and reconcile usage, and a hook must not make a network
 // request it cannot afford.
 //
@@ -376,110 +379,59 @@ export async function runSyncInvocation({
 // A failure on either path is a warning, never a sync failure: an offline
 // machine is a normal state, and the collector keeps working on the version it
 // has.
-// skillDirInsideCheckout answers whether the skill directory this run's
-// upgrade would rewrite is the checkout's own tree. runUpgrade resolves that
-// directory the same way: an explicit flag, then the environment, then the
-// skill tree whose scripts folder holds the running module — the parent of
-// this module's own folder, not the folder itself.
-export function skillDirInsideCheckout({
-  flags = {},
-  env = process.env,
-  repoDir,
-  moduleUrl = import.meta.url,
-  platform = process.platform
-} = {}) {
-  if (!repoDir) return false
-  const skillDir = flags['skill-dir'] || env.TOKENBOARD_SKILL_DIR || resolve(dirname(fileURLToPath(moduleUrl)), '..')
-  return samePath(skillDir, join(repoDir, 'skills', 'tokenboard'), platform)
-}
 
 export async function runPreCollectUpgrade({
   flags = {},
   invocation,
   logs,
   env = process.env,
-  upgrade = runUpgrade,
   selfUpdate = runSelfUpdate,
   recover = recoverOrphanedBinary,
   binaryPresent = existsSync,
-  checkoutPresent = (dir) => Boolean(dir) && existsSync(join(dir, '.git')),
   log = createUpgradeLogger(logs),
   warn = (message) => console.error(message)
 } = {}) {
-  if (invocation?.clientType === 'binary') {
-    // Only when the target is genuinely missing: recovery renames a backup into
-    // place, so it must never run over a working install. `runSelfUpdate` keeps
-    // its own call as a second line of defence — it becomes the only caller when
-    // this one is skipped, and it re-checks existence before deciding.
-    //
-    // A hook run can reach here without sync.lock (the coordinator-lock
-    // shortcut above), and a self-update elsewhere sits in the window between
-    // its two renames, where the target is absent by design. Recovery takes the
-    // same self-update.lock the swap holds, so it cannot pull a backup out from
-    // under a live update; if the lock is held, the target is missing for a
-    // reason another process is handling, and the next run recovers instead.
-    if (!binaryPresent(invocation.command)) {
-      recoverUnderUpdateLock({
-        binaryPath: invocation.command,
-        env: invocation.env || env,
-        stateDir: configDirFromInvocation(invocation),
-        recover,
-        log,
-        warn,
-        redact: redactUrlCredentials
-      })
-    }
-    // The switches that hold the git client on its current version must hold
-    // the binary too: an automatic self-update rewrites the executable itself,
-    // which is harder to undo than a checkout `git checkout` can revert.
-    // `shouldRunUpgrade` also covers `--hook`, so a hook still never upgrades.
-    if (!shouldRunUpgrade({ flags, env })) {
-      return
-    }
-    try {
-      // The invocation's env carries the release feed this client was
-      // installed from; spawning with the ambient process env instead would
-      // let a scheduled update reach a different feed than the install used.
-      selfUpdate({
-        binaryPath: invocation.command,
-        scheduled: flags.scheduled === true,
-        env: invocation.env || env,
-        log
-      })
-    } catch (error) {
-      warn(`TokenBoard self-update skipped: ${redactUrlCredentials(errorMessage(error))}`)
-    }
-    // The two channels are independent: an offline self-update must not stop
-    // the checkout from refreshing the scripts, and a broken checkout must not
-    // stop the binary from updating. Warnings inside the upgrade (a skipped
-    // migration, say) must go through the same sink as the catch below: on
-    // Windows a scheduled run has no console, and runUpgrade's default
-    // console.warn would vanish with it.
-    //
-    // The upgrade rewrites whichever skill directory it resolves — the
-    // checkout's own tree by default, but a different one when the shell
-    // injected TOKENBOARD_SKILL_DIR or --skill-dir. A custom directory belongs
-    // to the binary's release channel (its tree is pinned to the running
-    // release); copying the checkout's default-branch tree over it would leave
-    // the scripts ahead of the binary. So the binary path upgrades the
-    // checkout only when it serves the skill tree this run executes from.
-    if (checkoutPresent(invocation.repoDir) && skillDirInsideCheckout({ flags, env, repoDir: invocation.repoDir })) {
-      try {
-        await upgrade({ flags, automatic: true, log, warn })
-      } catch (error) {
-        warn(`TokenBoard checkout upgrade skipped: ${redactUrlCredentials(errorMessage(error))}`)
-      }
-    }
-    return
+  if (invocation?.clientType !== 'binary') return
+  // Only when the target is genuinely missing: recovery renames a backup into
+  // place, so it must never run over a working install. `runSelfUpdate` keeps
+  // its own call as a second line of defence — it becomes the only caller when
+  // this one is skipped, and it re-checks existence before deciding.
+  //
+  // A hook run can reach here without sync.lock (the coordinator-lock
+  // shortcut above), and a self-update elsewhere sits in the window between
+  // its two renames, where the target is absent by design. Recovery takes the
+  // same self-update.lock the swap holds, so it cannot pull a backup out from
+  // under a live update; if the lock is held, the target is missing for a
+  // reason another process is handling, and the next run recovers instead.
+  if (!binaryPresent(invocation.command)) {
+    recoverUnderUpdateLock({
+      binaryPath: invocation.command,
+      env: invocation.env || env,
+      stateDir: configDirFromInvocation(invocation),
+      recover,
+      log,
+      warn,
+      redact: redactUrlCredentials
+    })
   }
-
+  // The switches that hold the client on its current version must hold the
+  // binary too: an automatic self-update rewrites the executable itself.
+  // `shouldRunUpgrade` also covers `--hook`, so a hook still never upgrades.
   if (!shouldRunUpgrade({ flags, env })) {
     return
   }
   try {
-    await upgrade({ flags, automatic: true, log, warn })
+    // The invocation's env carries the release feed this client was
+    // installed from; spawning with the ambient process env instead would
+    // let a scheduled update reach a different feed than the install used.
+    selfUpdate({
+      binaryPath: invocation.command,
+      scheduled: flags.scheduled === true,
+      env: invocation.env || env,
+      log
+    })
   } catch (error) {
-    warn(`TokenBoard upgrade skipped: ${redactUrlCredentials(errorMessage(error))}`)
+    warn(`TokenBoard self-update skipped: ${redactUrlCredentials(errorMessage(error))}`)
   }
 }
 
@@ -570,29 +522,22 @@ export async function upgradeThenRecordVersion({
 async function runSync({ flags, invocation, logs }) {
   await upgradeThenRecordVersion({ flags, invocation, logs })
 
-  // Hold the run to the binary client. A legacy install migrated by the
-  // upgrade step above resolves to the fresh binary here; one that is still on
-  // git gets the retirement error instead of a collector spawn. (The bundled
-  // ccusage config used to be refreshed here for the git branch; binary
-  // invocations never needed it, and git is refused below.)
-  const effectiveInvocation = resolveRuntimeClient({ flags, invocation })
-
-  // resolveRuntimeClient only returns binary invocations, so the only
-  // missing-client case left is a binary that was never installed.
-  if (!existsSync(effectiveInvocation.command)) {
-    console.error(`TokenBoard client is not installed: ${effectiveInvocation.command}`)
+  // buildSyncInvocation refuses the retired git client, so the only
+  // missing-client case left here is a binary that was never installed.
+  if (!existsSync(invocation.command)) {
+    console.error(`TokenBoard client is not installed: ${invocation.command}`)
     console.error('Run setup.mjs again or run upgrade.mjs --to-binary.')
     return 1
   }
 
   const hookTimeoutMs = flags.hook === true ? readHookSyncTimeoutMs() : undefined
-  const result = await runCollectorProcess(effectiveInvocation, logs, { hookTimeoutMs })
+  const result = await runCollectorProcess(invocation, logs, { hookTimeoutMs })
 
   if (result.error) {
     if (result.error.code === 'ETIMEDOUT') {
       console.error(`TokenBoard hook sync timed out after ${hookTimeoutMs} ms; the collector process was killed`)
     } else {
-      console.error(`Failed to run ${effectiveInvocation.command}: ${errorMessage(result.error)}`)
+      console.error(`Failed to run ${invocation.command}: ${errorMessage(result.error)}`)
     }
     return 1
   }
@@ -835,28 +780,6 @@ export function createUpgradeWarn(logs, { write = writeSync, warn = (message) =>
 // it used to print to. Redaction lives in its own module (`redact-credentials.mjs`) so this log
 // path and the upgrade helpers that spawn the git steps scrub the same credentials the same way.
 
-export function refreshBundledCcusageConfig(invocation, fileExists = existsSync) {
-  if (invocation.env?.TOKENBOARD_CCUSAGE_CONFIG?.trim()) return invocation
-  // A binary install materializes its own pricing baseline from the copy
-  // compiled into it. A checkout may still be on disk — `upgrade.mjs
-  // --to-binary` deliberately keeps it as the rollback — and its
-  // `ccusage.json` is frozen at whatever revision it was last pulled to. The
-  // Go side ranks an explicit config above its bundled one, so pointing it at
-  // that stale file would price new usage with the old table and never say so.
-  if (invocation.clientType === 'binary') return invocation
-
-  const bundledCcusageConfig = join(invocation.repoDir, 'packages', 'collector', 'ccusage.json')
-  if (!fileExists(bundledCcusageConfig)) return invocation
-
-  return {
-    ...invocation,
-    env: {
-      ...invocation.env,
-      TOKENBOARD_CCUSAGE_CONFIG: bundledCcusageConfig
-    }
-  }
-}
-
 export function shouldRunUpgrade({ flags = {}, env = process.env } = {}) {
   if (flags.hook === true) {
     return false
@@ -903,7 +826,16 @@ export function buildSyncInvocation({
     source,
     ...(legacyCheckout ? { machineDefault: 'git' } : {})
   })
-  const packageManager = readPackageManager(flags, config)
+  // The git client is retired (v0.6.0, issue #59): a config that still
+  // resolves to it is refused here with the migration steps. The legacy
+  // checkout branch below exists only so such an install gets that error
+  // instead of a spawn failure against a binary it never installed.
+  if (clientType !== 'binary') {
+    throw tsCollectorRetiredError({
+      surface: 'sync',
+      detail: describeGitClientSource({ flags, env, config, source })
+    })
+  }
   const { since, auto: sinceAuto } = readSince({ flags, config, env })
   const delimiter = platform === 'win32' ? ';' : ':'
   // The coordinator-lock flag and token are this process's state, not the
@@ -927,8 +859,8 @@ export function buildSyncInvocation({
       ? onlyWhenUnset('TOKENBOARD_CODEX_SYMLINK_ROOTS_JSON', JSON.stringify(config.codexSymlinkRoots))
       : {}
   const untilArgs = until === undefined ? [] : ['--until', until]
-  // Shared by both clients: the endpoint contract is identical, so a switch
-  // between them cannot change what gets collected or where it is uploaded.
+  // The endpoint contract every run shares; it does not depend on which
+  // client produced the snapshots.
   const sharedEnv = {
     ...collectorEnv,
     PATH: normalizePathEnv({
@@ -983,96 +915,27 @@ export function buildSyncInvocation({
     ...(collectorLockHeld ? { TOKENBOARD_COLLECTOR_LOCK_HELD: collectorLockHeld } : {})
   }
 
-  // A binary install runs the Go client directly: the same subcommand
+  // The binary client is the only collector: the same subcommand
   // (`preview`/`sync`/`warm-hooks`), the same TOKENBOARD_* contract and the
-  // same state directory, but no node, no tsx and no git checkout. The
-  // ccusage config is the one thing it does not need: the Go client
-  // materializes the bundled baseline itself.
-  if (clientType === 'binary') {
-    const binary = clientBinaryPath({
-      configDir: env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard'),
-      platform
-    })
-    return {
-      command: binary,
-      args: [mode, '--source', source, ...untilArgs],
-      source,
-      // A binary install has no checkout: the working directory is the
-      // binary's own directory, which exists as soon as it is installed.
-      // Pointing it at the (absent) collector directory makes spawn fail with
-      // ENOENT on the command itself, which reads as "client not installed".
-      cwd: dirname(binary),
-      repoDir,
-      clientType,
-      shell: false,
-      env: sharedEnv
-    }
-  }
-
-  const bundledCcusageConfig = join(repoDir, 'packages', 'collector', 'ccusage.json')
-  const ccusageConfig = collectorEnv.TOKENBOARD_CCUSAGE_CONFIG?.trim()
-    ? undefined
-    : fileExists(bundledCcusageConfig)
-      ? bundledCcusageConfig
-      : undefined
+  // same state directory, but no node, no tsx and no git checkout.
+  const binary = clientBinaryPath({
+    configDir: env.TOKENBOARD_CONFIG_DIR || join(homeDir, '.tokenboard'),
+    platform
+  })
   return {
-    command: nodePath,
-    args: ['--import', 'tsx', 'src/cli.ts', mode, '--source', source, ...untilArgs],
+    command: binary,
+    args: [mode, '--source', source, ...untilArgs],
     source,
-    cwd: join(repoDir, 'packages', 'collector'),
+    // A binary install has no checkout: the working directory is the
+    // binary's own directory, which exists as soon as it is installed.
+    // Pointing it at the (absent) collector directory makes spawn fail with
+    // ENOENT on the command itself, which reads as "client not installed".
+    cwd: dirname(binary),
     repoDir,
     clientType,
     shell: false,
-    env: {
-      ...sharedEnv,
-      // The checkout client is the TypeScript collector, which still reaches
-      // ccusage through a package manager (spec D6). The Go binary does not,
-      // so only this branch carries the selection.
-      TOKENBOARD_PACKAGE_MANAGER: packageManager,
-      ...(ccusageConfig ? { TOKENBOARD_CCUSAGE_CONFIG: ccusageConfig } : {})
-    }
+    env: sharedEnv
   }
-}
-
-// resolveRuntimeClient is the collection-time guard against the retired git
-// client (issue #59). An invocation that resolved to git is re-resolved once
-// against the config on disk: the upgrade step immediately above may have
-// migrated a legacy install to the binary (maybeMigrateToBinaryAfterUpgrade
-// flips the recorded clientType), and this run should collect on the client it
-// just installed instead of failing and only self-healing on the next tick.
-// When nothing changed, the retirement error carries the migration steps.
-//
-// The rebuild uses the environment the caller built the invocation with; the
-// CLI builds with the process environment, so the default below matches it.
-// Injected callers (tests) pass their own env and get that env back.
-export function resolveRuntimeClient({
-  flags = {},
-  invocation,
-  configReader = readConfig,
-  buildInvocation = buildSyncInvocation,
-  env = process.env,
-  pathEnv = env.PATH || '/usr/local/bin:/usr/bin:/bin',
-  homeDir = homedir(),
-  nodePath = process.execPath,
-  platform = process.platform,
-  fileExists = existsSync
-} = {}) {
-  if (invocation?.clientType === 'binary') return invocation
-  let config = null
-  try {
-    config = configReader()
-  } catch {
-    // An unreadable config cannot show a migration; the retirement error below
-    // stays the most actionable thing to print.
-  }
-  if (config) {
-    const rebuilt = buildInvocation({ flags, config, env, pathEnv, homeDir, nodePath, platform, fileExists })
-    if (rebuilt.clientType === 'binary') return rebuilt
-  }
-  throw tsCollectorRetiredError({
-    surface: 'sync',
-    detail: describeGitClientSource({ flags, config: config || {}, source: invocation?.source })
-  })
 }
 
 function normalizeUntilFlag(value) {

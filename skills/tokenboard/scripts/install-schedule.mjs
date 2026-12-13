@@ -89,7 +89,6 @@ function installWindows(runtime, scheduleTimes) {
       nodePath: runtime.nodePath,
       scriptPath: runtime.scriptPath,
       entryScript: runtime.entryScript,
-      packageManager: config.packageManager || runtime.env.TOKENBOARD_PACKAGE_MANAGER || 'pnpm',
       pathEnv: runtime.env.PATH || 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
       homeDir: runtime.homeDir,
       configDir: runtime.configDir
@@ -98,7 +97,6 @@ function installWindows(runtime, scheduleTimes) {
   for (const task of buildWindowsTaskDefinitions({
     nodePath: runtime.nodePath,
     scriptPath: runtime.scriptPath,
-    packageManager: config.packageManager || runtime.env.TOKENBOARD_PACKAGE_MANAGER || 'pnpm',
     pathEnv: runtime.env.PATH || 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
     homeDir: runtime.homeDir,
     configDir: runtime.configDir,
@@ -140,7 +138,6 @@ function installMac(runtime, scheduleTimes) {
       nodePath: runtime.nodePath,
       scriptPath: runtime.scriptPath,
       entryScript: runtime.entryScript,
-      packageManager: config.packageManager || runtime.env.TOKENBOARD_PACKAGE_MANAGER || 'pnpm',
       pathEnv: runtime.env.PATH || '/usr/local/bin:/usr/bin:/bin',
       homeDir: runtime.homeDir,
       configDir: runtime.configDir,
@@ -167,7 +164,6 @@ function installLinux(runtime, scheduleTimes) {
     nodePath: runtime.nodePath,
     scriptPath: runtime.scriptPath,
     entryScript: runtime.entryScript,
-    packageManager: config.packageManager || runtime.env.TOKENBOARD_PACKAGE_MANAGER || 'pnpm',
     pathEnv: runtime.env.PATH || '/usr/local/bin:/usr/bin:/bin',
     homeDir: runtime.homeDir,
     configDir: runtime.configDir,

@@ -11,36 +11,18 @@
 # The tool-source goldens are the contract the Go client's in-process adapters
 # are written against. Since S5 (2026-11-10) the client no longer runs ccusage:
 # this gate now protects the frozen 20.0.33 the goldens (and the adapters'
-# own fixtures) were minted from; the TypeScript collector still runs ccusage
-# until v0.7.0, but its dependency no longer moves the version gate. The binary comes
-# from the workspace install because packages/collector still depends on it
-# (spec D6); the day that dependency goes, so does this gate's binary.
+# own fixtures) were minted from. The binary comes from the workspace install
+# because packages/collector's tombstone still declares the dependency; the
+# day that dependency goes, so does this gate's binary.
 #
-# Native side: claude-code also has an in-process adapter whose goldens are
-# minted by scripts/gen-claude-goldens.mjs and compared by
-# internal/collect/adapters/claude/goldens_test.go. That is a separate gate over
-# a separate invocation: it runs WITHOUT --config (adapter parity, so every
-# overridden model would otherwise mismatch) while this script passes the
-# shipped config — the Go-side copy clients/go/internal/pricing/ccusage.json,
-# authoritative since 2026-12-12; the collector's runtime copy stays
-# byte-identical to it under the CI diff gate until the package is
-# deleted. Re-mint those goldens when the
-# adapter's parsing or pricing semantics change, and these when ccusage's own
-# JSON output changes; a change to one set does not imply the other. Both are
-# meant to be minted from ccusage 20.0.33 by the same version, but not
-# necessarily the same executable file (this script prefers
-# node_modules/.bin/ccusage, the generator ~/.tokenboard/bin/ccusage).
-# The Go client itself runs none of this: S5 removed the ccusage acquisition
-# layer and the in-process adapter is now the only path
-# (docs/specs/go-client-spec.md §4).
-#
-# The codex adapter's row-level goldens get the same gate through their own
-# generator: gen-codex-goldens.mjs --check re-mints in memory from the committed
-# fixture tree and fails on any drift from goldens/codex-reports.json, in both
-# verify and --update mode (this gate never writes those files). That keeps the
-# frozen rows honest in CI without writing files (CI runs this script against
-# the pnpm-installed ccusage; the fixture-hash half of the gate lives in the Go
-# test).
+# The adapter goldens minted by the per-adapter generators (gen-claude-goldens,
+# gen-codex-goldens, gen-native-pricing-goldens, gen-tool-goldens,
+# gen-copilot-goldens) are frozen: since v0.7.0 the Go tests self-validate
+# against the committed bytes, and CI no longer re-mints them through this
+# script (issue #59 — the TypeScript collector that used to be their
+# reference implementation is gone). Re-mint one by hand only after a
+# deliberate, reviewed change to the adapter or its fixtures, using the recipe
+# in its script header.
 #
 # Usage:
 #   scripts/check-deps.sh                      # verify against the goldens
@@ -168,44 +150,6 @@ if [[ $status -ne 0 ]]; then
   exit 1
 fi
 
-# The claude adapter's goldens come from the same version of ccusage over the
-# committed claude-fixture tree. --check re-mints both reports in memory and
-# compares the committed bytes, so a fixture edit or a ccusage output change on
-# the claude path fails here like it does for every other native adapter.
-CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-claude-goldens.mjs" --check || status=1
-
-# The codex adapter's frozen reports come from the same version of ccusage over
-# a committed fixture tree. --check re-mints them in memory and compares the
-# committed bytes, so this gate never writes: after a deliberate ccusage bump,
-# re-mint with gen-codex-goldens.mjs (no flag) and review the diff.
-CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-codex-goldens.mjs" --check || status=1
-
-# The native pricing engine's cost goldens are re-derived from the same pinned
-# ccusage and the shipped config (clients/go/internal/pricing/ccusage.json). --check
-# re-mints them in memory and compares the committed bytes; a changed config or
-# a drift in ccusage's own answer fails here instead of leaving the pricing
-# parity anchor stale.
-CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-native-pricing-goldens.mjs" --check || status=1
-
-# The twelve ccusage tool adapters carry the same kind of frozen reports, minted
-# by gen-tool-goldens.mjs over the committed fixture trees under
-# clients/go/testdata/tool-goldens-fixtures. --check verifies the committed
-# fixture trees against the generator's definitions and re-mints every report in
-# memory: a drifted fixture and a drifted report both fail here, and this gate
-# never writes.
-CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-tool-goldens.mjs" --check || status=1
-
-# The copilot adapter's goldens (the twelfth tool adapter) come from
-# gen-copilot-goldens.mjs over the fixture tree upstream's own CLI snapshots use.
-# --check re-hashes that tree, re-mints both reports under --mode auto and
-# calculate, and re-derives the committed copilot_cli__* upstream snapshots from
-# the same binary, so a drift between the two sources of truth fails here too.
-CCUSAGE_BIN="$ccusage_bin" node "$repo_root/clients/go/scripts/gen-copilot-goldens.mjs" --check || status=1
-
-if [[ $status -ne 0 ]]; then
-  echo "check-deps: a native adapter golden drifted — review the diff, then re-mint it after review." >&2
-  exit 1
-fi
 if [[ $update -eq 0 ]]; then
   echo "check-deps: ccusage $actual_version output matches the goldens."
 fi
