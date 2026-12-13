@@ -1,12 +1,10 @@
 // The skill exports credentials into its own environment and then runs code it
 // downloaded: `pnpm install` executes dependency lifecycle scripts, and `git`
 // runs credential helpers and hooks. Neither needs this device's upload token
-// or a pairing code, so neither is handed one. This mirrors
-// `packages/collector/src/child-env.ts`, which guards the same boundary for
-// the collector's `npx ccusage` child; the skill cannot import that package
-// (it runs from a git checkout before any build), so the list is a hand-kept
-// mirror and `child-env.test.mjs` parses the TypeScript declaration to catch
-// drift.
+// or a pairing code, so neither is handed one. The Go client scrubs the same
+// names for its child processes and keeps its own list; the TypeScript
+// collector's mirror was retired with the package (issue #59), so this list is
+// now the only JavaScript-side copy.
 export const credentialEnvKeys = [
   'TOKENBOARD_UPLOAD_TOKEN',
   'TOKENBOARD_PAIRING_CODE',
