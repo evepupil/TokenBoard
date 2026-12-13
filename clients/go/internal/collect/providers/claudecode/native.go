@@ -418,8 +418,8 @@ type nativeHookInput struct {
 //     and walks both $XDG_CONFIG_HOME/claude and $HOME/.claude in the default
 //     branch, where ccusage silently collected nothing. The direction is
 //     "reports real usage that used to be dropped", which matches the non-hook
-//     native path - but `shadow-dual-run --hook` will report the difference as
-//     a diff on a multi-root or XDG-configured machine.
+//     native path - the retired dual-run harness reported the difference as a
+//     diff on a multi-root or XDG-configured machine.
 //   - A file whose mtime predates the window while its content is inside it
 //     (restored by `cp -p` or `rsync -t`) makes claude.Collect prune the whole
 //     session group, so the reconciliation assertion fails on every hook run

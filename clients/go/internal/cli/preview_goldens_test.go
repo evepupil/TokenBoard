@@ -19,11 +19,11 @@ import (
 // job's fixture coverage (issue #59 stage 2): each file-backed source, the two
 // hook paths, and antigravity-cli collect from the shared fixture corpus and
 // must reproduce the committed snapshot exactly. The goldens live under
-// testdata/ and are minted with UPDATE_PREVIEW_GOLDENS=1; the shadow job still
-// runs until v0.7.0, and this gate keeps the coverage after it goes.
+// testdata/ and are minted with UPDATE_PREVIEW_GOLDENS=1; the shadow job was
+// removed in v0.7.0, and this gate is now the only fixture coverage.
 //
 // The GUI sources are not covered: they need a language server, which CI does
-// not run (the shadow job skips them for the same reason).
+// not run (the retired shadow job skipped them for the same reason).
 func TestPreviewGoldensMatchFixtures(t *testing.T) {
 	cases := []struct {
 		name        string

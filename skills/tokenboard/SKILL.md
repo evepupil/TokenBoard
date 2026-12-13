@@ -161,14 +161,6 @@ A `clientType: binary` install upgrades differently: the sync runs the Go client
 
 An existing Git collector checkout with tracked or untracked changes, or one whose status cannot be read, stops the upgrade before any fetch or checkout. This deliberate stop does not try the ZIP archive fallback; resolve or preserve the local worktree first.
 
-Before moving any source onto the binary client, compare the two implementations on this machine's own data:
-
-```bash
-node scripts/shadow-dual-run.mjs --until <yesterday>
-```
-
-It runs `tokenboard shadow` for every source the machine has, appends one JSON line per source to `~/.tokenboard/logs/shadow-dual-run.jsonl`, and exits nonzero only on a real difference or failure. It uploads nothing, installs no schedule, and never touches the real cursors. A source reported as `not-installed` simply is not on this machine; `busy` means a concurrent sync held the collector lock and the comparison was skipped. `empty` means both sides agreed on zero snapshots — a source whose data falls entirely outside the window logs it every day, and it is not coverage; rerun that source with `--since all` to actually compare it. Pass `--until <yesterday>` so the day still being written is out of scope — two sequential scans of a live session legitimately differ on the current day. `--summary` prints how the last records actually went (pass `--limit N` to widen) without paying for a fresh comparison; `status.mjs` reports the same window as its `shadowDualRun` block, so the daily health check already carries the trend; when the newest record in that file is more than a week old the block is omitted rather than shown stale (the scheduled observation writes its own `observation-dual-run.jsonl`).
-
 For legacy multi-profile Codex configuration, `CODEX_HOME` remains a comma-separated list. If a single home path itself contains a comma, use the unambiguous `TOKENBOARD_CODEX_HOMES_JSON` environment variable with a non-empty JSON array of paths instead; do not put that path in `CODEX_HOME`.
 
 Do not run `upgrade.mjs` from notifier hooks. Hook-triggered syncs pass `--hook` to `sync.mjs`; this is the supported boundary that disables auto-upgrade during Codex or Claude Code session-end events. Antigravity CLI status line capture does not trigger hook sync; scheduled or manual sync reads local Antigravity history metadata.
@@ -278,8 +270,6 @@ node scripts/status.mjs
 If the binary is already current but the skill tree is missing or damaged, the automatic refresh has nothing to trigger: run `tokenboard self-update skill` explicitly (add `--tag` to pin a release). It refuses a skill tree inside a git checkout unless `--force` is passed, because the swap would leave that worktree dirty and block future upgrades.
 
 The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `packageManager`, `scheduleTimes`, device-link presence, and hook status, including `antigravityCli`. A deprecated install (a git-mode client — recorded `clientType: git` or a detected checkout — or any `perSource` entry still on `ts`/`git`) also reports `tsCollectorDeprecated` with a `message` and shape-specific `migrate` guidance (the upgrade command for a git client; the profile-scoped perSource cleanup for map-only installs; issue #59: setup, sync and install refuse the git client since v0.6.0). It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
-
-When the dual-run log exists it also reports a `shadowDualRun` block: the last 50 records condensed into per-outcome counts (`match`, `empty`, `diff`, `notInstalled`, `busy`, `error`), the span they cover, and `lastDiffAt`/`lastErrorAt` when present. It is the same window `shadow-dual-run.mjs --summary` prints, read through the harness's own summarizer, and it carries counts and timestamps only — record messages can hold client error text with local paths, which status never prints. The block is omitted when no comparison has run.
 
 For a `clientType: binary` install it also reports a `client` block: whether the client is present on disk and its version, plus `ccusagePresent`/`ccusageVersion` for a `ccusage` copy an earlier release left beside it (the client no longer installs or uses one). A missing client or a version that does not match what the config claims is the signal that the install is not what the config claims; `status.mjs` reports the versions but does not print the paths they live at.
 

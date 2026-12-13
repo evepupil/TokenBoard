@@ -207,7 +207,7 @@ func TestCompareReportsNativeProviderMissing(t *testing.T) {
 // TestCompareDistinguishesEmptyFromMatch pins the coverage taxonomy: both
 // sides agreeing on zero rows is statusEmpty, not a clean match. A source whose
 // data sits outside the window would otherwise read as verified every day
-// (shadow-dual-run learned the same lesson).
+// (the retired shadow-dual-run learned the same lesson).
 func TestCompareDistinguishesEmptyFromMatch(t *testing.T) {
 	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
 

@@ -17,7 +17,10 @@ test('the skill credential list is pinned and its retired mirror is gone', () =>
     'TOKENBOARD_REPO_URL',
     'TOKENBOARD_ARCHIVE_URL'
   ])
-  assert.equal(existsSync(fileURLToPath(new URL('../../../packages/collector/src/child-env.ts', import.meta.url))), false)
+  assert.equal(
+    existsSync(fileURLToPath(new URL('../../../packages/collector/src/child-env.ts', import.meta.url))),
+    false
+  )
 })
 
 test('scrubbedChildEnv drops credentials and leaves everything else alone', () => {
