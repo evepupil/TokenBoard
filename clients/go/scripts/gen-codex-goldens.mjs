@@ -42,8 +42,9 @@
  *
  * The script is byte-stable: two consecutive runs produce identical files.
  * `--check` re-mints in memory, compares against the committed file and exits
- * non-zero on drift; scripts/check-deps.sh runs it so a ccusage output change
- * cannot leave the adapter goldens stale in CI.
+ * non-zero on drift; the goldens are frozen since v0.7.0 (issue #59) and CI no
+ * longer re-mints them, so run --check by hand after any change to the fixture
+ * tree before committing.
  */
 
 import { execFileSync } from 'node:child_process'

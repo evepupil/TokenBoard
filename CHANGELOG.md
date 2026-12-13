@@ -25,7 +25,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 ### Changed
 
 - 升级与 skill 刷新通道只剩二进制自更新：checkout 内的 skill 树由 Go 客户端的 self-update 以 `git pull --ff-only` 快进，checkout 外的 skill 树从 release 的 `tokenboard_skills.tar.gz` 刷新。二进制回滚用 `tokenboard self-update --tag <v0.6.0>`（tag 只对本次运行生效，不写入配置）。
-- 计划同步在启动阶段失败（读配置失败、git 客户端被拒）时，非 macOS 平台会把原因镜像进 `logs/daily-sync.err.log`（launchd 已捕获 stderr，macOS 不重复写），Windows 上不再只剩一个退出码。
+- 计划同步在启动阶段失败（读配置失败、git 客户端被拒）时，非 macOS 平台会把原因镜像进 `logs/daily-sync.err.log`（launchd 已捕获 stderr，macOS 不重复写），Windows 上不再只剩一个退出码。这类失败发生在运行记录建立之前，因此不再写 `scheduled-sync-state*.json`：`status.mjs` 的 `scheduledSync` 块会停留在上一次运行的状态，判断当前是否被拒请看错误日志。
 
 ## [0.6.0] - 2026-12-12
 

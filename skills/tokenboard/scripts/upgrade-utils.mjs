@@ -1,4 +1,4 @@
-import { mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve, win32 as windowsPath } from 'node:path'
 
 import { scrubbedChildEnv } from './child-env.mjs'
@@ -158,6 +158,109 @@ export function runStep(step, runtime) {
 // process obviously uses. Retrying is the documented remedy; the delays match
 // client-binary.mjs so both install paths behave the same.
 const busyRenameRetryDelaysMs = [50, 150, 400]
+
+// The swap helpers below stay even though the only surviving producer of a
+// 'replace' step is install-collector's retired git plan: runStep's exported
+// contract includes the step, the skill archive ships it, and a missing
+// definition used to surface as a bare ReferenceError mid-plan.
+function renameWithBusyRetry(rename, source, destination) {
+  let attempt = 0
+  for (;;) {
+    try {
+      rename(source, destination)
+      return
+    } catch (error) {
+      const retryable = error && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'EBUSY')
+      if (!retryable || attempt >= busyRenameRetryDelaysMs.length) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, busyRenameRetryDelaysMs[attempt])
+      attempt += 1
+    }
+  }
+}
+
+export function movePath(source, destination, { rename = renameSync, copy = cpSync, remove = rmSync } = {}) {
+  try {
+    renameWithBusyRetry(rename, source, destination)
+    return
+  } catch (error) {
+    if (!error || error.code !== 'EXDEV') throw error
+  }
+
+  let destinationCreated = false
+  try {
+    destinationCreated = true
+    copy(source, destination, { recursive: true, force: true, verbatimSymlinks: true })
+    remove(source, { recursive: true, force: true })
+  } catch (error) {
+    if (destinationCreated) {
+      try {
+        remove(destination, { recursive: true, force: true })
+      } catch (cleanupError) {
+        throw new Error(`${errorMessage(error)}; copied destination cleanup failed: ${errorMessage(cleanupError)}`, {
+          cause: error
+        })
+      }
+    }
+    throw error
+  }
+}
+
+export function replaceDirectory({
+  replacementDir,
+  collectorDir,
+  backupDir,
+  rename = renameSync,
+  copy = cpSync,
+  remove = rmSync,
+  log = () => {},
+  // Windows callers keep the old tree until a post-swap install has relinked
+  // the new one (pnpm junctions carry absolute targets); the caller then
+  // removes the backup itself after that step succeeds.
+  keepBackup = false
+}) {
+  let backupCreated = false
+  let replacementInstalled = false
+
+  try {
+    try {
+      movePath(collectorDir, backupDir, { rename, copy, remove })
+      backupCreated = true
+    } catch (error) {
+      if (!error || error.code !== 'ENOENT') throw error
+    }
+
+    movePath(replacementDir, collectorDir, { rename, copy, remove })
+    replacementInstalled = true
+  } catch (error) {
+    const rollbackErrors = []
+    if (replacementInstalled || backupCreated) {
+      try {
+        remove(collectorDir, { recursive: true, force: true })
+      } catch (cleanupError) {
+        rollbackErrors.push(`failed to remove incomplete collector: ${errorMessage(cleanupError)}`)
+      }
+    }
+    if (backupCreated) {
+      try {
+        movePath(backupDir, collectorDir, { rename, copy, remove })
+      } catch (restoreError) {
+        rollbackErrors.push(`existing collector restore failed: ${errorMessage(restoreError)}`)
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      throw new Error(`${errorMessage(error)}; ${rollbackErrors.join('; ')}`, { cause: error })
+    }
+    throw error
+  }
+
+  if (backupCreated && !keepBackup) {
+    try {
+      remove(backupDir, { recursive: true, force: true })
+    } catch (cleanupError) {
+      log(`TokenBoard collector upgraded, but old checkout cleanup failed: ${errorMessage(cleanupError)}`)
+    }
+  }
+}
 
 export function samePath(leftPath, rightPath, platform = process.platform) {
   const pathApi = platform === 'win32' ? windowsPath : { resolve }

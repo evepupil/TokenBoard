@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { defaultRepoUrl, migrateToBinaryClient } from './upgrade.mjs'
 import { errorMessage, runStep, samePath } from './upgrade-utils.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
@@ -75,6 +77,33 @@ test('upgrade child output is captured and scrubbed of credentials', () => {
 
   assert.deepEqual(out, ['Cloning into …\n'])
   assert.deepEqual(err, ["fatal: unable to access 'https://example.invalid/repo/'\n"])
+})
+
+// runStep's 'replace' step is the wholesale swap (old -> backup, new -> old,
+// backup removed). Pruning replaceDirectory/movePath in the v0.7.0 retirement
+// while runStep kept calling them made every replace step crash with a
+// ReferenceError; no supported entry builds one any more (install-collector's
+// git plan is refused before it is produced), but the step remains part of
+// runStep's exported contract and ships in the skill archive.
+test('runStep replace swaps through the injected filesystem', () => {
+  const renames = []
+  const removed = []
+  runStep(
+    { command: 'replace', args: ['/stage/new', '/live/tree', '/live/backup'], options: {} },
+    {
+      spawn: () => ({ status: 0 }),
+      rename: (from, to) => renames.push([from, to]),
+      remove: (path) => removed.push(path),
+      copy: () => {},
+      log: () => {},
+      platform: 'linux'
+    }
+  )
+  assert.deepEqual(renames, [
+    ['/live/tree', '/live/backup'],
+    ['/stage/new', '/live/tree']
+  ])
+  assert.deepEqual(removed, ['/live/backup'])
 })
 
 // A capture-only git step reads the child's stdout as data, so its stdin must be closed: a
@@ -242,8 +271,6 @@ test('redaction covers a webhook secret carried as a URL path segment', () => {
   )
 })
 
-// The archive fallback error carries the repo URL and reaches `console.error` on both the manual
-// and scheduled paths, which never go through `log()`. It must redact the userinfo itself.
 // Cleanup after a completed swap must not fail the operation: with bestEffort
 // a held file logs and continues, without it the error still fails the step.
 test('a best-effort remove step logs instead of failing', () => {
@@ -326,7 +353,14 @@ test('migrateToBinaryClient moves the installed schedule and notify handler off 
 
   const kinds = calls.map(([kind]) => kind)
   assert.deepEqual(kinds, ['launcher', 'notify', 'schedule'])
-  const schedule = calls[2][1]
+  const [launcherOptions, notifyOptions, schedule] = calls.map(([, options]) => options)
+  // The launcher vendors its copies from the scripts directory of this skill
+  // tree; pointing it at the skill root instead would install nothing usable.
+  assert.equal(launcherOptions.configDir, '/config')
+  assert.ok(launcherOptions.sourceDir.endsWith(join('skills', 'tokenboard', 'scripts')))
+  assert.equal(launcherOptions.platform, 'linux')
+  assert.equal(notifyOptions.configDirectory, '/config')
+  assert.equal(notifyOptions.platform, 'linux')
   assert.equal(schedule.configDir, '/config')
   assert.equal(schedule.launcherPath, join('/config', 'bin', 'tokenboard-launcher.mjs'))
   assert.equal(schedule.platform, 'linux')
@@ -593,4 +627,66 @@ test('migrateToBinaryClient surfaces a malformed saved config instead of using d
       }),
     /Unreadable TokenBoard config/
   )
+})
+
+// upgrade.mjs without --to-binary used to run the checkout upgrade; since
+// v0.7.0 it must print the replacement guidance and exit nonzero instead of
+// silently doing nothing (or anything).
+test('the upgrade CLI without --to-binary refuses with the retirement guidance', () => {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('./upgrade.mjs', import.meta.url))], {
+    encoding: 'utf8',
+    timeout: 30_000
+  })
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stderr, /retired in v0\.7\.0/)
+  assert.match(result.stderr, /upgrade\.mjs --to-binary/)
+})
+
+// The stored-feed reader is what decides an unflagged --to-binary: a missing
+// config means "defaults", a malformed one surfaces instead of silently
+// installing from the default feed. Both halves are exercised here through the
+// real reader (the other migrateToBinaryClient tests inject readSavedConfig,
+// which covers the consumer, not the mapping).
+test('the stored-feed reader treats a missing config as empty and surfaces a malformed one', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-feed-'))
+  const previous = process.env.TOKENBOARD_CONFIG_DIR
+  process.env.TOKENBOARD_CONFIG_DIR = dir
+  try {
+    const installs = []
+    const result = await migrateToBinaryClient({
+      ...inertPlumbing,
+      configDirectory: dir,
+      env: {},
+      install: async (options) => {
+        installs.push(options)
+        return { version: '0.7.0' }
+      },
+      mergeConfigFile: (patch) => ({ ...patch }),
+      log: () => {}
+    })
+    assert.equal(result.clientType, 'binary')
+    assert.equal(installs.length, 1)
+    assert.equal(installs[0].repo, defaultReleaseRepo)
+    assert.equal(installs[0].tag, undefined)
+    assert.equal(installs[0].baseUrl, undefined)
+    assert.equal(installs[0].configDir, dir)
+
+    writeFileSync(join(dir, 'config.json'), '{bad')
+    await assert.rejects(
+      migrateToBinaryClient({
+        ...inertPlumbing,
+        configDirectory: dir,
+        env: {},
+        install: async () => ({ version: '0.7.0' }),
+        mergeConfigFile: (patch) => ({ ...patch }),
+        log: () => {}
+      }),
+      /config is not valid JSON/
+    )
+    assert.equal(installs.length, 1, 'the malformed config must fail before any install')
+  } finally {
+    if (previous === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previous
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

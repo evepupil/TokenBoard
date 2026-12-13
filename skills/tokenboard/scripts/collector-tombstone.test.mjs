@@ -20,7 +20,8 @@ test('the retired collector is a self-contained tombstone with migration guidanc
   // so `--import tsx` is not available there.
   const result = spawnSync(process.execPath, ['src/cli.ts', 'sync'], {
     cwd: collectorRoot,
-    encoding: 'utf8'
+    encoding: 'utf8',
+    timeout: 30_000
   })
   assert.equal(result.status, 1, result.stderr)
   assert.match(result.stdout + result.stderr, /upgrade\.mjs --to-binary/)

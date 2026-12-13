@@ -160,7 +160,7 @@ https://tokenboard.chaosyn.com/settings/install
 node skills/tokenboard/scripts/status.mjs
 
 # 手动触发全来源同步（默认回看本地 7 天；--since 支持 YYYYMMDD / YYYY-MM-DD / all）
-node skills/tokenboard/scripts/sync.mjs --mode sync --source all --package-manager pnpm
+node skills/tokenboard/scripts/sync.mjs --mode sync --source all
 
 # 卸载计划任务与 Hook（按需保留或清理配置与状态）
 node skills/tokenboard/scripts/uninstall.mjs
@@ -168,7 +168,7 @@ node skills/tokenboard/scripts/uninstall.mjs --remove-config
 node skills/tokenboard/scripts/uninstall.mjs --all
 ```
 
-TypeScript 检出采集器可通过 `TOKENBOARD_PACKAGE_MANAGER` 覆盖包管理器（可选 `pnpm`、`bun`、`npm`）；Go 单二进制客户端安装与采集均不依赖任何包管理器。
+Go 单二进制客户端安装与采集均不依赖任何包管理器（`TOKENBOARD_PACKAGE_MANAGER` 只服务于已删除的 TypeScript 检出采集器，v0.7.0 起无人读取）。
 
 ### 3. 校验 release 产物（可选）
 

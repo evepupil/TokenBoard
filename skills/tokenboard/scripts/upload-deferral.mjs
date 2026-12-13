@@ -3,9 +3,8 @@ import { join } from 'node:path'
 
 // The collector-recorded server floor between upload attempts (`Retry-After`), kept across
 // runs so the scheduled retry chain does not re-collect on its own fixed cadence while the
-// server asked it to wait longer. Shared by both clients: `packages/collector/src/
-// upload-deferral.ts` and the Go `internal/upload/deferral.go` write it, this module and
-// status.mjs read it.
+// server asked it to wait longer. The Go client (`internal/upload/deferral.go`) writes it;
+// this module and status.mjs read it (the TypeScript writer was deleted in v0.7.0).
 //
 //	{ "version": 1, "sources": { "all": { "resumeNotBefore": "...", "reason": "..." } } }
 //

@@ -424,12 +424,12 @@ func pullTokenBoardCheckout(input Input, skillDir string) error {
 	if !sameFileOrPath(top, expected) {
 		return fmt.Errorf("the skill directory is inside the repository at %s, not the TokenBoard checkout %s", top, checkout)
 	}
-	// Mirror the Node automatic-upgrade guards (skills/tokenboard/scripts/
-	// upgrade.mjs): a dirty worktree is the operator's — on the documented
-	// installs this checkout is also the development repository, and dirtiness
-	// is exactly what keeps the TS path from auto-upgrading — and pulling a
-	// non-default branch would pair unreleased skill code with a release
-	// binary. Fast-forwarding a clean default-branch checkout stays allowed.
+	// Mirror the guards the retired Node checkout upgrade used (skills/
+	// tokenboard/scripts/upgrade.mjs, deleted in v0.7.0): a dirty worktree is
+	// the operator's — on the documented installs this checkout is also the
+	// development repository — and pulling a non-default branch would pair
+	// unreleased skill code with a release binary. Fast-forwarding a clean
+	// default-branch checkout stays allowed.
 	status, err := gitOutput(checkout, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		return err
@@ -459,7 +459,8 @@ func pullTokenBoardCheckout(input Input, skillDir string) error {
 }
 
 // automaticUpgradeBranch is the branch the automatic pull may fast-forward to,
-// mirroring upgrade.mjs's resolveAutomaticUpgradeBranch: the recorded repoRef
+// mirroring the branch resolution the retired Node checkout upgrade used (its
+// resolveAutomaticUpgradeBranch, deleted in v0.7.0): the recorded repoRef
 // when it names a branch, the origin default branch otherwise. A repoRef that
 // is not a branch (a tag or raw commit) disables the automatic path entirely.
 func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
@@ -495,8 +496,8 @@ func automaticUpgradeBranch(checkout, repoRef string) (string, error) {
 	return strings.TrimPrefix(ref, "refs/remotes/origin/"), nil
 }
 
-// gitCommandTimeout bounds each git invocation, matching the per-step budget
-// the Node upgrade path gives its git commands. A black-holed network or a
+// gitCommandTimeout bounds each git invocation, matching the per-step git
+// budget the retired Node upgrade path used. A black-holed network or a
 // credential helper waiting on a prompt must fail the pull, not stall the
 // scheduled sync that holds sync.lock.
 var gitCommandTimeout = 10 * time.Minute

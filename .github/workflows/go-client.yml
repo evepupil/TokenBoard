@@ -286,10 +286,11 @@ jobs:
         shell: bash
         run: node --test skills/tokenboard/scripts/*.test.mjs
 
-  # The Go goldens were minted from ccusage 20.0.33 and this gate re-mints them
-  # in memory against a real binary, which the frozen recipes in the generator
-  # headers document. The client no longer acquires or spawns ccusage (S5), but
-  # the TS collector still depends on it (spec D6), so the workspace install
+  # The inline claude daily/session goldens were minted from ccusage 20.0.33
+  # and this gate re-mints them in memory against a real binary; the
+  # per-adapter generator goldens are frozen since v0.7.0 and validated by the
+  # Go tests. The client no longer acquires or spawns ccusage (S5); the
+  # tombstone package still declares the dependency, so the workspace install
   # provides the same binary the goldens were minted with.
   deps:
     name: ccusage contract
@@ -387,8 +388,10 @@ jobs:
       # clients/go/testdata/tool-goldens-fixtures, and copilot under
       # copilot-goldens/copilot-reports.json, minted by gen-copilot-goldens.mjs.
       # Copilot's goldens use the tree upstream's copilot_cli__* snapshots use.
-      # The `deps` job re-mints all of them with --check; this step is the other
-      # half, comparing the Go ports against those frozen documents row by row.
+      # The generator goldens are frozen since v0.7.0 (the deps job no longer
+      # re-mints them; re-run a generator by hand after a reviewed change).
+      # This step compares the Go ports against those frozen documents row by
+      # row.
       - name: native tool adapter tests
         working-directory: clients/go
         run: go test ./internal/collect/adapters/tools/... ./internal/collect/adapters/copilot/... ./internal/collect/providers/ccusagetool/... -race -count=1

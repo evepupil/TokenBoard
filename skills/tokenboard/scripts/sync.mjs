@@ -810,13 +810,12 @@ export function buildSyncInvocation({
   const source = flags.source || config.source || 'all'
   const repoDir = config.collectorDir || collectorDir()
   // Installs predating the recorded clientType have a checkout but no
-  // `clientType` key. The GA default (binary) must not strand them on a
-  // binary that was never installed: they stay on the checkout they have,
-  // and the checkout upgrade path migrates them explicitly. Fresh installs
-  // (no checkout) take the binary default. A `perSource` map does not change
-  // this: it stages the SOURCE choice, not the machine's client, and treating
-  // it as a reason to drop the checkout stranded staged installs on a binary
-  // default their `all` runs then rejected as a mapping conflict.
+  // `clientType` key. Resolving them to git is what turns them into the
+  // retirement error below instead of a spawn failure against a binary they
+  // never installed (the v0.6.0 auto-migration that used to flip them was
+  // removed in v0.7.0; only an explicit --to-binary migrates now). Fresh
+  // installs (no checkout) take the binary default. A `perSource` map does not
+  // change this: it stages the SOURCE choice, not the machine's client.
   const legacyCheckout =
     !flags.client && !env.TOKENBOARD_CLIENT && !config.clientType && fileExists(join(repoDir, '.git'))
   const clientType = resolveClientForSource({
@@ -827,9 +826,8 @@ export function buildSyncInvocation({
     ...(legacyCheckout ? { machineDefault: 'git' } : {})
   })
   // The git client is retired (v0.6.0, issue #59): a config that still
-  // resolves to it is refused here with the migration steps. The legacy
-  // checkout branch below exists only so such an install gets that error
-  // instead of a spawn failure against a binary it never installed.
+  // resolves to it is refused here, with the migration steps, before anything
+  // spawns or self-updates.
   if (clientType !== 'binary') {
     throw tsCollectorRetiredError({
       surface: 'sync',
