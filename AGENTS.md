@@ -196,8 +196,8 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 - 子命令名固定为来源同名，唯一例外是 `gemini-cli` → `gemini`（ccusage 没有 `gemini-cli` 子命令，传错名会 exit 2 使整源失败）。命令名映射表两侧必须同时改。
 - 工具未安装时 ccusage 以 exit 0 返回空 daily 报告（`{"daily":[],...}`），provider 据此直接返回空结果、**不发起 session 调用**；这条短路只认 `daily` 数组，比 normalize 的行提取更严格。
 - 这 12 个来源不做动态定价 prepare，自报费用直接使用；它们不安装 hook，也不参与 hook cursor warm。
-- `--until` 只对 `claude-code` 和 `codex` 生效，工具类来源传 `--until` 是用法错误（两侧 CLI 一致 fail-fast）。
-- Go 侧 `contract.CcusageToolCommand`/`CcusageToolSources` 与 TS 的 `ccusageToolCommandNames`/`ccusageToolSources` 是同一契约；`TestUsageSourcesMatchUsageCore` 与 `ccusagetool` 包的命令名映射测试（如 `TestNativeToolRunnerAnswersGeminiUnderTheCLICommandName`）钉住漂移。CI 的 shadow 12 源循环已随 v0.7.0 删除（issue #59）。
+- `--until` 只对 `claude-code` 和 `codex` 生效，工具类来源传 `--until` 是用法错误（Go CLI fail-fast；退役前的 TS CLI 同口径）。
+- `contract.CcusageToolCommand`/`CcusageToolSources` 曾是 Go 与 TS 两侧共用的契约（TS 的 `ccusageToolCommandNames`/`ccusageToolSources` 已随 v0.7.0 删除）；现在由 `TestUsageSourcesMatchUsageCore` 与 `ccusagetool` 包的命令名映射测试（如 `TestNativeToolRunnerAnswersGeminiUnderTheCLICommandName`）钉住。CI 的 shadow 12 源循环也已随 v0.7.0 删除（issue #59）。
 
 ### 跨端协议不变量（2026-10-28 审查后新增）
 

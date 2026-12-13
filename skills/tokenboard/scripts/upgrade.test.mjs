@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { defaultRepoUrl, migrateToBinaryClient } from './upgrade.mjs'
-import { errorMessage, runStep, samePath } from './upgrade-utils.mjs'
+import { errorMessage, movePath, runStep, samePath } from './upgrade-utils.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { defaultReleaseRepo } from './client-binary.mjs'
 
@@ -688,5 +698,77 @@ test('the stored-feed reader treats a missing config as empty and surfaces a mal
     if (previous === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
     else process.env.TOKENBOARD_CONFIG_DIR = previous
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// movePath backs the 'replace' step restored above: a cross-device rename
+// falls back to copy+remove, and a failure during the remove must leave
+// neither a half-moved destination nor a deleted source.
+test('cleans a cross-device destination when removing the source fails', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-move-rollback-'))
+  const source = join(root, 'source')
+  const destination = join(root, 'destination')
+  let sourceRemoveAttempts = 0
+
+  try {
+    mkdirSync(source, { recursive: true })
+    writeFileSync(join(source, 'sentinel.txt'), 'source')
+
+    assert.throws(
+      () =>
+        movePath(source, destination, {
+          rename: () => {
+            const error = new Error('cross-device rename')
+            error.code = 'EXDEV'
+            throw error
+          },
+          copy: cpSync,
+          remove: (path, options) => {
+            if (path === source && sourceRemoveAttempts++ === 0) {
+              throw new Error('source removal denied')
+            }
+            rmSync(path, options)
+          }
+        }),
+      /source removal denied/
+    )
+
+    assert.equal(existsSync(source), true)
+    assert.equal(existsSync(destination), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('preserves relative dependency symlinks when moving across filesystems', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-relative-symlink-'))
+  const source = join(root, 'source')
+  const destination = join(root, 'destination')
+  const symlinkPath = join(source, 'node_modules', '.bin', 'tsx')
+  const target = '../tsx/dist/cli.mjs'
+
+  try {
+    mkdirSync(join(source, 'node_modules', '.bin'), { recursive: true })
+    mkdirSync(join(source, 'node_modules', 'tsx', 'dist'), { recursive: true })
+    writeFileSync(join(source, 'node_modules', 'tsx', 'dist', 'cli.mjs'), 'export {}\n')
+    symlinkSync(target, symlinkPath)
+
+    movePath(source, destination, {
+      rename: () => {
+        const error = new Error('cross-device rename')
+        error.code = 'EXDEV'
+        throw error
+      }
+    })
+
+    const copiedSymlinkPath = join(destination, 'node_modules', '.bin', 'tsx')
+    assert.equal(existsSync(source), false)
+    assert.equal(lstatSync(copiedSymlinkPath).isSymbolicLink(), true)
+    // What matters is that the link stayed relative and still resolves; the separator
+    // style is the host's (Windows stores a relative link with backslashes).
+    assert.equal(readlinkSync(copiedSymlinkPath).replaceAll('\\', '/'), target)
+    assert.equal(existsSync(copiedSymlinkPath), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

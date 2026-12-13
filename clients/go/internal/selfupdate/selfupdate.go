@@ -424,8 +424,9 @@ func pullTokenBoardCheckout(input Input, skillDir string) error {
 	if !sameFileOrPath(top, expected) {
 		return fmt.Errorf("the skill directory is inside the repository at %s, not the TokenBoard checkout %s", top, checkout)
 	}
-	// Mirror the guards the retired Node checkout upgrade used (skills/
-	// tokenboard/scripts/upgrade.mjs, deleted in v0.7.0): a dirty worktree is
+	// Mirror the guards of the checkout upgrade that upgrade.mjs ran until
+	// v0.7.0 (the implementation was deleted; the file itself is now
+	// --to-binary only): a dirty worktree is
 	// the operator's — on the documented installs this checkout is also the
 	// development repository — and pulling a non-default branch would pair
 	// unreleased skill code with a release binary. Fast-forwarding a clean

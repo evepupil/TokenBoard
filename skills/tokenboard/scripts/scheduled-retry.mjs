@@ -30,8 +30,9 @@ export const defaultScheduledRetryDelayMs = 60_000
 // 0 ok, 1 failure, 2 usage, 75 transient retry): the collector reports a
 // transient upload failure with 75 instead of a plain failure, because its
 // snapshots stay pending in the cursor and a later run can send them. This is
-// the single definition the skill scripts share; the Go side pins the number
-// in its own tests, so the two must be changed together.
+// the single definition the skill scripts share; the Go side pins the same
+// literal in TestTransientExitCodeMatchesTheSkillContract, so a change on one
+// side without the other fails there.
 export const transientSyncExitCode = 75
 // An all-source retry has to hold every per-source retry lock, or a concurrent
 // single-source retry could collect at the same time as the all-source pass and
