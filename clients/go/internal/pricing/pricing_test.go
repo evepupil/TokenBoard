@@ -10,9 +10,9 @@ package pricing
 //   - url.Values.Encode sorts query keys, so the URL assertions compare parsed
 //     parameters instead of the raw query strings.
 //
-// The TS result carries contextPricingRules built by buildCodexContextPricingRules
-// (packages/collector/src/providers/codex-context-pricing.ts), which lives in the
-// codex provider package here. PreparedConfig therefore carries the models those
+// The TS result carried contextPricingRules built by buildCodexContextPricingRules
+// (packages/collector/src/providers/codex-context-pricing.ts, deleted with the
+// collector in v0.7.0), which lives in the codex provider package here. PreparedConfig therefore carries the models those
 // rules may widen the static table with (ContextPricingModels), and the assertions
 // below check that list — the codex provider turns it into the same rule set.
 
@@ -560,9 +560,10 @@ func TestFallsBackFromNetworkToStaleCacheThenBundledStaticAndKeepsHookModeOfflin
 			return nil, errors.New("offline")
 		},
 	})
-	// TS points ccusage at packages/collector/ccusage.json here. The Go port has
-	// no repo checkout, so it materializes the embedded bundled config into the
-	// state directory (config.go:100-124) and returns that path instead.
+	// ccusage used to be pointed at packages/collector/ccusage.json on the TS
+	// side (deleted with the collector in v0.7.0). The Go client has no repo
+	// checkout, so it materializes the embedded bundled config into the state
+	// directory (config.go:100-124) and returns that path instead.
 	bundledPath := filepath.Join(preparedDir, "ccusage.bundled.json")
 	if preparedStatic.ConfigPath != bundledPath {
 		t.Fatalf("configPath = %q, want %q", preparedStatic.ConfigPath, bundledPath)

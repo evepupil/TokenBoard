@@ -19,7 +19,7 @@ pnpm format:check
 ```
 
 - `pnpm dev`：启动 Web 开发服务，等价于 `pnpm --filter @tokenboard/web dev`。
-- `pnpm test`：运行 workspace 测试，包含 Web、collector、usage-core。
+- `pnpm test`：运行 workspace 测试，包含 Web、usage-core（collector 已是墓碑，无可跑测试）。
 - `pnpm typecheck`：运行所有包的 TypeScript 类型检查。
 - `pnpm build`：构建 Web Worker 客户端与服务端产物。
 - `pnpm preview`：通过 Wrangler 本地预览 Worker。
@@ -37,9 +37,9 @@ pnpm format:check
 
 - `apps/web/`：HonoX + Cloudflare Workers Web/API 应用。
 - `apps/web/app/features/`：按业务 feature 组织的服务、查询、schema、组件和测试。
-- `packages/collector/`：本地 Node.js collector，负责调用 `ccusage`、读取各工具本地 usage 记录并上传 snapshot。**已退役（2026-12-12，issue #59）：`clientType: git` 与 `perSource` 的 `ts`/`git` 条目自 v0.6.0 起在 setup/sync/install 三入口 fail-closed（`ts-retirement.mjs` 统一拒绝文案；sync 在升级后重解析，自动迁移同轮生效），计划 v0.7.0 删除本包；此后只接受退役相关修复，不再接受新功能。迁移入口 `node skills/tokenboard/scripts/upgrade.mjs --to-binary`；冻结回滚点：上游分支 `ts-collector-final`（指向 v0.5.0，不移动不删除）；删包前的 shadow 门禁与定价金样本脱钩计划见 `docs/specs/go-client-spec.md` §7 退役条目。**
+- `packages/collector/`：**已删除主体（v0.7.0，issue #59）。剩余墓碑：`package.json`（仍声明 `ccusage` 20.0.33，供 `deps` job 取冻结二进制）、`tsconfig.json` 与自包含的 `src/cli.ts`（打印迁移指引并非零退出）。git 模式（`clientType: git` 与 `perSource` 的 `ts`/`git` 条目）自 v0.6.0 起三入口 fail-closed，v0.7.0 起旧 checkout 也不再自动迁移——只认显式 `upgrade.mjs --to-binary`；冻结回滚点为上游分支 `ts-collector-final`（v0.5.0，不移动不删除）。历史约束与退役记录见 `docs/specs/go-client-spec.md` §7。**
 - `packages/usage-core/`：跨端共享的 usage schema、normalize、hash 和工具函数。
-- `clients/go/`：Go 客户端（M0–M7 已落地：`internal/contract` 契约与金样本、`internal/upload` 上传与 backoff、`internal/state` 运行锁、`internal/cli` 子命令、`internal/collect` 全部 21 个来源 provider（九个核心来源 + 12 个 ccusage 工具来源，后者由 `providers/ccusagetool` 参数化实现）与共享扫描/cursor 层、`internal/pricing` 动态定价目录、`internal/nativepricing`（纯浮点计价助手，含 arm64 FMA融合守卫）、`internal/ccusage`（仅报告契约：decode/normalize/有序 JSON/凭据剥离/report 接缝）、`internal/release` + `internal/selfupdate` 发布通道）。Go 客户端自 2026-11-10（S5）起全部来源在进程内采集，**不获取、不执行、不分发 ccusage**；`internal/ccusage/{acquire,exec,runner}` 已删除，`cmd/tokenboard` 的 `main_test.go` 以 `go list -deps` 守住这条边界。与 TS collector 共用 `collector-run.lock`、cursor 文件名和 `upload-backoff.json`，改动这些协议必须两侧同时验证（`docs/specs/go-client-spec.md`）。发布侧另有仓库根 `.goreleaser.yaml`（构建矩阵 3 OS × 2 arch）与 skill 的 `clientType`（`git`|`binary`，缺省 `binary`）。
+- `clients/go/`：Go 客户端（M0–M7 已落地：`internal/contract` 契约与金样本、`internal/upload` 上传与 backoff、`internal/state` 运行锁、`internal/cli` 子命令、`internal/collect` 全部 21 个来源 provider（九个核心来源 + 12 个 ccusage 工具来源，后者由 `providers/ccusagetool` 参数化实现）与共享扫描/cursor 层、`internal/pricing` 动态定价目录、`internal/nativepricing`（纯浮点计价助手，含 arm64 FMA融合守卫）、`internal/ccusage`（仅报告契约：decode/normalize/有序 JSON/凭据剥离/report 接缝）、`internal/release` + `internal/selfupdate` 发布通道）。Go 客户端自 2026-11-10（S5）起全部来源在进程内采集，**不获取、不执行、不分发 ccusage**；`internal/ccusage/{acquire,exec,runner}` 已删除，`cmd/tokenboard` 的 `main_test.go` 以 `go list -deps` 守住这条边界。与冻结的 v0.5.0 树（`ts-collector-final`）保持文件形状兼容：`collector-run.lock`、cursor 文件名与 `upload-backoff.json` 的布局是该回滚点可直接并跑的前提，改协议只需 Go 侧自洽，但要记录到 `docs/specs/go-client-spec.md` 并接受回滚树失去并跑能力。发布侧另有仓库根 `.goreleaser.yaml`（构建矩阵 3 OS × 2 arch）与 skill 的 `clientType`（`git`|`binary`，缺省 `binary`）。
 - `skills/tokenboard/`：Codex / Claude Code 安装、同步、hook、schedule 脚本。
 - `apps/web/app/components/ui/`：通用 UI 原语；业务组件不要放这里。
 - `apps/web/db/migrations/`：按序执行的 D1 migration；部署前必须核对 migration、Drizzle schema 和 `db/verify-*.sql`。
@@ -52,7 +52,7 @@ pnpm format:check
 - 提交信息优先使用历史风格：`fix(...)`、`test(...)`、`docs:`、`feat(...)`。
 - 每个 PR 必须说明改动范围、验证命令和风险边界。
 - UI/Webhook 改动需要附截图或真实 webhook 发送验证结果。
-- client/collector 改动需要覆盖 `pnpm -r test`、`pnpm -r typecheck`，并说明可复现的验证口径。
+- client 改动需要覆盖 `pnpm -r test`、`pnpm -r typecheck` 与 `cd clients/go && go test ./... -race -count=1`，并说明可复现的验证口径。
 
 ### Agent 工作基线
 
@@ -70,7 +70,7 @@ TokenBoard 是一个面向多用户的 AI token 使用统计平台，而不是�
 
 - 支持用户注册或创建个人上传 token。
 - 支持 Claude Code、Codex、Antigravity CLI、Antigravity、Antigravity IDE、OpenCode、Pi、Grok Build、DeepSeek Harness，以及 amp、droid、codebuff、hermes、goose、kilo、copilot、gemini-cli、kimi、qwen、openclaw、zcode 十二个 ccusage 工具类 usage 来源（`packages/usage-core` 共 21 个来源枚举）。
-- 通过 TokenBoard skill + collector CLI 采集各来源（Go 客户端在原进程内读取 Claude Code / Codex 会话记录与各工具本地存储；TypeScript collector 在其退役前仍调用 `ccusage`），并从 Antigravity 三类本地历史中提取 token 元数据。
+- 通过 TokenBoard skill + Go 客户端采集各来源（在原进程内读取 Claude Code / Codex 会话记录与各工具本地存储；TypeScript collector 已于 v0.7.0 删除），并从 Antigravity 三类本地历史中提取 token 元数据。
 - Antigravity CLI 可额外通过官方 `statusLine.command` 写入脱敏本地诊断事件；该路径不参与 collector snapshot 或上传计量。
 - 后端接收标准化后的 usage snapshot，并按用户、日期、来源、模型聚合。
 - 提供统计 dashboard、公开 JSON API、GitHub README SVG 卡片。
@@ -105,8 +105,8 @@ TokenBoard 是一个面向多用户的 AI token 使用统计平台，而不是�
 - TokenBoard skill: Codex / Claude Code 通知 hook 安装入口，以及 Antigravity CLI status line 采集安装入口
 - CLI runtime: Node.js
 - Usage source:
-  - Claude Code: `~/.claude/projects/**/*.jsonl` 会话记录（Go 原生；TS collector 调用 `ccusage`）
-  - Codex: `~/.codex/{sessions,archived_sessions}/**/*.jsonl`（Go 原生；TS collector 调用 `ccusage codex`）
+  - Claude Code: `~/.claude/projects/**/*.jsonl` 会话记录（Go 原生）
+  - Codex: `~/.codex/{sessions,archived_sessions}/**/*.jsonl`（Go 原生）
   - Antigravity CLI: `~/.gemini/antigravity-cli/conversations/*.db` 的 `gen_metadata.data` token 元数据；`~/.gemini/antigravity-cli/settings.json` 的 `statusLine.command` 仅写入本地脱敏诊断日志
   - Antigravity: `~/.gemini/antigravity/conversations` 的 SQLite token 元数据和 bounded language-server metadata projection
   - Antigravity IDE: `~/.gemini/antigravity-ide/conversations` 的 SQLite token 元数据和 bounded language-server metadata projection
@@ -151,7 +151,7 @@ Worker 不负责：
 
 本地 skill/collector 负责：
 
-- 在原进程内读取各来源记录（Go 客户端；TS collector 过渡期仍调用 `ccusage`）。
+- 在原进程内读取各来源记录（Go 客户端；TS collector 已删除，`ccusage` 仅作冻结金样本的语料与 dev 对照）。
 - 从 Antigravity 三类本地历史中只提取 token、model、timestamp 和去重所需 hash。
 - 通过 Antigravity CLI status line handler 读取 stdin，严格限长解析后只保存脱敏 JSONL。
 - 将不同来源的数据 normalize 成 TokenBoard 的标准格式。
@@ -179,7 +179,7 @@ OpenCode / Pi / Grok Build / DeepSeek Harness 约束：
 - 本地读取位置：OpenCode 读 `~/.local/share/opencode/opencode.db`；Pi 读 `~/.pi/agent/sessions`；Grok Build 读 `~/.grok/{sessions,archived_sessions}`；DSH 读 `~/.dsh/sessions`。各自支持官方环境变量覆盖。
 - 只投影 token、model、timestamp 和会话标识；禁止读取或保存 prompt、completion、回复正文、`replayState`、本地路径。
 - OpenCode 的 `message.data` 同时含 prompt、回复和本地 `path`，必须在 SQL 内用 `json_extract` 投影 token 字段，禁止把整个 blob 读进 collector；查询必须以只读方式打开。
-- SQLite 读取优先使用 Node 内置 `node:sqlite`（无需额外安装），运行时缺失时回退外部 `sqlite3`；显式设置 `TOKENBOARD_SQLITE_BIN` 表示强制走外部二进制（Go 端按注入环境的通用约定把**空值视为未设**，与 TS 侧「设了即强制、空串会报错」的差异仅限空值场景）。两条路径必须产出一致结果并有测试覆盖。
+- SQLite 读取优先使用 Node 内置 `node:sqlite`（无需额外安装），运行时缺失时回退外部 `sqlite3`；显式设置 `TOKENBOARD_SQLITE_BIN` 表示强制走外部二进制（空值按注入环境的通用约定视为未设）。两条路径必须产出一致结果并有测试覆盖。
 - 费用可用性：OpenCode 和 Pi 自报费用，可以直接使用；Grok Build 和 DSH 不提供费用，`costUsd` 只能置 `0`，禁止用定价表推算。
 - 费用不可用来源统一由 `usage-core` 的 `costUnavailableSources` 声明；Web、SVG、日报、排行榜等**消费方**（标签、展示、费用列）必须由该常量派生，禁止硬编码来源列表。各 provider 在采集侧直接置 `costUsd: 0` / `costAvailable: false` 即可，`usageSnapshotSchema` 的校验会对这些来源的 `costUsd > 0` fail-closed 报错。
 - Grok Build 的 `turn_completed` 是逐轮独立总量而非累计快照，必须按面值入账；禁止对相邻事件做差分。其 `inputTokens` 含 `cachedReadTokens`，必须减出 fresh input；`reasoningTokens` 已包含在 `outputTokens` 内，不得重复累加。
@@ -192,26 +192,26 @@ OpenCode / Pi / Grok Build / DeepSeek Harness 约束：
 
 ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo、copilot、gemini-cli、kimi、qwen、openclaw、zcode）：
 
-- 这 12 个来源由参数化 provider 统一采集：`<tool> daily --json` 取总量、`<tool> session --json` 取 session 数，两侧实现都只有一份代码（TS `providers/ccusage-tools.ts`，Go `providers/ccusagetool`）。Go 侧自 S5 起由 `providers/ccusagetool/native.go` 的进程内 runner 应答同一组参数，`adapters/tools` 逐工具实现读取与定价；参数表仍是契约，改名必须两侧同时改。
+- 这 12 个来源由参数化 provider 统一采集：`<tool> daily --json` 取总量、`<tool> session --json` 取 session 数。Go `providers/ccusagetool` 是唯一实现（S5 起由 `native.go` 的进程内 runner 应答同一组参数，`adapters/tools` 逐工具实现读取与定价）；TS 侧 `providers/ccusage-tools.ts` 随 v0.7.0 删除，参数表作为冻结契约保留在本文与 spec 里，改名只需 Go 侧改并同步改这一处描述。
 - 子命令名固定为来源同名，唯一例外是 `gemini-cli` → `gemini`（ccusage 没有 `gemini-cli` 子命令，传错名会 exit 2 使整源失败）。命令名映射表两侧必须同时改。
 - 工具未安装时 ccusage 以 exit 0 返回空 daily 报告（`{"daily":[],...}`），provider 据此直接返回空结果、**不发起 session 调用**；这条短路只认 `daily` 数组，比 normalize 的行提取更严格。
-- 这 12 个来源不做动态定价 prepare（TS 侧同样不做），自报费用直接使用；它们不安装 hook，也不参与 hook cursor warm。
+- 这 12 个来源不做动态定价 prepare，自报费用直接使用；它们不安装 hook，也不参与 hook cursor warm。
 - `--until` 只对 `claude-code` 和 `codex` 生效，工具类来源传 `--until` 是用法错误（两侧 CLI 一致 fail-fast）。
 - Go 侧 `contract.CcusageToolCommand`/`CcusageToolSources` 与 TS 的 `ccusageToolCommandNames`/`ccusageToolSources` 是同一契约；`TestUsageSourcesMatchUsageCore` 与 `ccusagetool` 包的命令名映射测试（如 `TestNativeToolRunnerAnswersGeminiUnderTheCLICommandName`）钉住漂移。CI 的 shadow 12 源循环已随 v0.7.0 删除（issue #59）。
 
 ### 跨端协议不变量（2026-10-28 审查后新增）
 
-这些不变量一旦破坏就是静默计费分叉，两侧改动必须同步验证：
+这些不变量诞生于 TS/Go 双实现的对照期；TS 侧删除后，它们退化为「Go 实现与冻结 v0.5.0 树的文件形状/哈希兼容性」与 Go 自身的计费正确性约束，破坏其中任何一条都会让回滚树无法直接并跑或让 `snapshotHash` 与历史金样本分叉：
 
 - **凭据不得进入第三方子进程环境**（TS `command.ts` 经 `childProcessEnv`，Go `ccusage.ScrubCredentialEnv`；Go 客户端已不再 spawn ccusage，该函数现在只被 `selfupdate` 的探测与 dev-only 的 `cmd/parity` 使用，名单本身仍是三处对照的契约）。`npx`/`pnpm dlx` 会下载执行第三方包，`TOKENBOARD_UPLOAD_TOKEN`/`TOKENBOARD_PAIRING_CODE`/`TOKENBOARD_RELEASE_BASE_URL`/`TOKENBOARD_REPO_URL`/`TOKENBOARD_ARCHIVE_URL` 不得出现在其 env 里；新增 provider 时不要绕过这个过滤。skill 侧的同一名单在 `skills/tokenboard/scripts/child-env.mjs`（`upgrade-utils.mjs` 的 `spawnRedacted` 用它保护 `git clone`/`pnpm install` 子进程，后者会执行依赖的 lifecycle 脚本），三处名单由 `skills/tokenboard/scripts/child-env.test.mjs` 与 Go/TS 各自测试对照，改动需同步。
 - **Codex 静态费率用运行时除法**：`internal/collect/providers/codex/context_pricing.go` 的 `codexDivisor` 是 `var` 而非 `const`——Go 对无类型常量表达式精确求值后舍入一次，JS 是 double 除法再舍入一次，`0.2/1e6` 一类字面量两边差 1 ULP，会让 `snapshotHash` 与 JS 侧分叉（退役前的 shadow 双跑即以此报 diff）。`TestStaticRatesMatchTheJavaScriptDoubles` 钉住位模式。
 - **公开端点 `/api/public/model-pricing` 有 IP 限流**（`publicModelPricingRead` 120/60s），**Worker Cache 命中不计费**（命中零 D1 读，限流在缓存查询之后、读 D1 之前执行；公开卡片同此放置）。Worker Cache 只存 200，所以带随机 `cursor` 的请求每次都直达 D1，不能撤掉这道闸。匿名成本上限（五个公开读策略 + `ingestIp`/`ingestCheckIp` 两个 IP 盾）由 Workers Rate Limiting binding（`wrangler*.jsonc` 的 `ratelimits`，计数按 Cloudflare location 近似）承载；token/用户级上限（`ingest`/`ingestCheck`/`notificationsForm`/`devicesForm`/`profileForm`/`publicCardPreview`，后者为用户级）与 15 分钟窗口策略保留 `api_rate_limits` D1 精确计数。`app/lib/rate-limit.ts` 的 `enforceRequestRateLimit` 是所有路由的唯一入口，按策略 id 选择后端；binding 缺失时回落 D1。新增/调整策略时同步改 `apps/web/scripts/check-production-config.mjs` 的期望集合（部署前 fail-fast）。
 - **上传端点强制 https**，loopback（`localhost`/`127.0.0.1`/`::1`）例外（TS `endpoint.ts`，Go `cli/endpoint.go`）。上传请求一律 `redirect: 'manual'` / `CheckRedirect`（Go 同 host 异 port 会带 Authorization 转发）。
 - **上传前过滤 usageDate 越界行**（usage-core `uploadIsoDateIssue`，Go `contract.UploadIsoDateIssue`）。服务端对整批 fail-closed，一行坏日期会把同批最多 200 行全堵死并触发 24h 上传暂停。
-- **cursor 确认集 = 已送达行 ∪ 永久不可上传行**（TS `cli.ts` 的 `ackSnapshots`，Go `cli.go` 的 `acknowledgeUploadCursors`）。`invalid`/`before-history-window` 的日期永远不会变成可上传，确认掉以免每轮重扫并重复告警；`too-far-future` 必须保留 pending 以便时钟追上后重试。Codex 文件级确认无法辨识被丢行来自哪个文件，因此本轮出现 `too-far-future` 时跳过整文件确认、退回按组确认（组规则不会过度确认）。改 ack 逻辑必须两侧同步并跑 `clients/go` 与 `packages/collector` 的 ack 测试。
-- **上传延后文件是共享协议**：`upload-deferral.json` 由 TS collector（`upload-deferral.ts`）与 Go 客户端（`internal/upload/deferral.go`）写、由 skill 的 `upload-deferral.mjs` 读（调度器与 `status.mjs`）。服务端 `Retry-After`（含 429 的 60s 默认窗口）按"不截到进程内 5s"的口径记录在这里（上限 1 天），调度器据此避免按固定 60s 空转重采；上传成功即清除。改结构必须三处同时改。
+- **cursor 确认集 = 已送达行 ∪ 永久不可上传行**（TS `cli.ts` 的 `ackSnapshots`，Go `cli.go` 的 `acknowledgeUploadCursors`）。`invalid`/`before-history-window` 的日期永远不会变成可上传，确认掉以免每轮重扫并重复告警；`too-far-future` 必须保留 pending 以便时钟追上后重试。Codex 文件级确认无法辨识被丢行来自哪个文件，因此本轮出现 `too-far-future` 时跳过整文件确认、退回按组确认（组规则不会过度确认）。改 ack 逻辑只需 Go 侧自洽并跑 `clients/go` 的 ack 测试（TS 侧测试已随包删除，回滚树行为保持冻结）。
+- **上传延后文件是共享协议**：`upload-deferral.json` 由 Go 客户端（`internal/upload/deferral.go`；TS `upload-deferral.ts` 已随 v0.7.0 删除）写、由 skill 的 `upload-deferral.mjs` 读（调度器与 `status.mjs`）。服务端 `Retry-After`（含 429 的 60s 默认窗口）按"不截到进程内 5s"的口径记录在这里（上限 1 天），调度器据此避免按固定 60s 空转重采；上传成功即清除。改结构必须 Go 与 skill 两处同时改。
 - **cursor 条目在「所有根都解析成功且未见于本次扫描」时回收**（TS `preserveMissingCursorEntries` 的 `allRootsResolved`，Go 同名参数）。pending 条目永不回收；根解析失败时全部保留。
-- **状态目录两侧用同一 Clean 语义并拒绝链接**（TS `skills/tokenboard/scripts/config.mjs` 的 `cleanStateDirPath`，Go `state.EnsurePrivateDir` 的 `filepath.Clean`）。`link/` 与 `link/.` 都会解析到最终链接，检查必须基于清洗后的路径；Go 用 `os.Lstat` 返回的 `Win32FileAttributeData.FileAttributes` 拒绝 junction，TS 用 lstat 的 `isSymbolicLink`（libuv 把 junction 报成链接）。会在任何 sync 守卫之前写 `self-update.lock` 的入口（`upgrade.mjs`、`client-binary.mjs`）必须在 mkdir 前后各自检查。盘符相对路径（`TOKENBOARD_STATE_DIR=C:`）在合同外：两侧 Clean 与 join 的组合会命名不同目录。改任一侧的清洗逻辑必须同步另一侧，并跑 `skills/tokenboard/scripts/state-dir.test.mjs` 与 `clients/go/internal/state` 的测试。
+- **状态目录两侧用同一 Clean 语义并拒绝链接**（TS `skills/tokenboard/scripts/config.mjs` 的 `cleanStateDirPath`，Go `state.EnsurePrivateDir` 的 `filepath.Clean`）。`link/` 与 `link/.` 都会解析到最终链接，检查必须基于清洗后的路径；Go 用 `os.Lstat` 返回的 `Win32FileAttributeData.FileAttributes` 拒绝 junction，TS 用 lstat 的 `isSymbolicLink`（libuv 把 junction 报成链接）。会在任何 sync 守卫之前写 `self-update.lock` 的入口（`upgrade.mjs`、`client-binary.mjs`）必须在 mkdir 前后各自检查。盘符相对路径（`TOKENBOARD_STATE_DIR=C:`）在合同外：两侧 Clean 与 join 的组合会命名不同目录。skill 侧（`cleanStateDirPath`）是与 Go（`state.EnsurePrivateDir`）并存的唯一活实现；改任一侧必须对照另一侧并跑 `skills/tokenboard/scripts/state-dir.test.mjs` 与 `clients/go/internal/state` 的测试。
 - **ccusage 折叠语义是双向后缀剥离**，比 `foldToBaseModelId` 宽得多；两端实现必须保持同序同次数（见 `docs/model-pricing.md` 的「Known limitation」一节）。
 
 ### 版本兼容与迁移规则（2026-11-30 自 D1 优化方案 §四补录）
@@ -219,17 +219,16 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 三条升级期规则，违反后果都是「新旧代码并存时静默出错」：
 
 - **服务端先宽化、后收紧**：新语义先在服务端接受旧请求（可选字段的默认口径必须让旧端忽略该字段后仍能正确交付），再按已知客户端版本或显式能力启用收紧；禁止以「强制最低客户端版本」代替这条（方案 §三将它与 G1「非日期类 400 让整批失败并计入 24h 暂停」并列为会制造死循环的同类做法：旧客户端不升级就一直被拒。计划同步会在采集前独立执行升级，能自愈；但仅 hook 运行、没有计划同步的安装从不升级，会永久卡死）。新 usage 来源同样先部署服务端接受、再发布发送它的客户端。
-- **cursor 字段演进**：给 `*-cursor.json` 加字段不改 `version`，但**两侧都没有「扫描后原样保留未知字段」的保证**：TS `session-cursor.ts:77` 与 Go `scan.go:166` 的扫描路径都从空状态**重建** `next`（TS 只带 `version`/`source`/`codexHookProfileHash`/`files`，外加每次扫描无条件写回的 `lastScanHighWaterMs`；Go 只复制 profileHash 与 highWater），未知**顶层**字段在首次「有变化」的写回时即丢失（TS、Go 都以状态相等短路跳过写回，无变化时字段暂时留在盘上）。唯一的保留路径是 Read→Write 直通（Go `cursor.go` 的 `extra` 合并回写，如 antigravity 的 `cloneState`），不能依赖它。**entry 级**还有一层不对称：Go 解码进 `Entry`/`Snapshot` 结构体即丢未建模字段（`cursor.go:54-58` 自述边界）；TS 只丢被重写条目的字段，未触碰条目经 `{ ...prior }` / `prior` 原样携带。因此加字段必须两侧同时改携带逻辑（顶层加进重建语句，entry 级加进结构体/类型），若新字段要进比较短路还须同步扩两处 `cursorStatesEqual`/`CursorStatesEqual` 的比较集（否则它单独变化会被判「无变化」而不写回），覆盖扫描路径往返测试，并验证「旧写者扫描后字段仍可恢复」。升 `version` 时先两端交付「双读」，继续写 v1，待旧写者退出再切写版本。
+- **cursor 字段演进**：给 `*-cursor.json` 加字段不改 `version`，但**Go 侧没有「扫描后原样保留未知字段」的保证**（冻结的 TS 写者 `session-cursor.ts:77` 同样重建）：Go `scan.go:166` 的扫描路径从空状态**重建** `next`（TS 只带 `version`/`source`/`codexHookProfileHash`/`files`，外加每次扫描无条件写回的 `lastScanHighWaterMs`；Go 只复制 profileHash 与 highWater），未知**顶层**字段在首次「有变化」的写回时即丢失（TS、Go 都以状态相等短路跳过写回，无变化时字段暂时留在盘上）。唯一的保留路径是 Read→Write 直通（Go `cursor.go` 的 `extra` 合并回写，如 antigravity 的 `cloneState`），不能依赖它。**entry 级**还有一层不对称：Go 解码进 `Entry`/`Snapshot` 结构体即丢未建模字段（`cursor.go:54-58` 自述边界）；TS 只丢被重写条目的字段，未触碰条目经 `{ ...prior }` / `prior` 原样携带。因此加字段必须两侧同时改携带逻辑（顶层加进重建语句，entry 级加进结构体/类型），若新字段要进比较短路还须同步扩两处 `cursorStatesEqual`/`CursorStatesEqual` 的比较集（否则它单独变化会被判「无变化」而不写回），覆盖扫描路径往返测试，并验证「旧写者扫描后字段仍可恢复」。升 `version` 时先两端交付「双读」，继续写 v1，待旧写者退出再切写版本。
 - **迁移 expand-contract**：`wrangler d1 migrations apply` 与 Worker publish 之间存在「旧 Worker 跑新 schema」的窗口（部署脚本顺序见 `apps/web/scripts/deploy.mjs`），migration 必须向后兼容；验收方式为迁移后同时运行当前 Worker 与拟回滚版本的关键 SQL。部署脚本**没有自动数据库回滚**，回滚 Worker 不撤销 schema。
 
 ### 新增 usage 来源的检查单
 
-来源枚举有四处独立副本，任何一处漏改都是静默漂移（新来源能采集但漏比较、漏互斥或前端显示原始 slug）：
+来源枚举有三处独立副本，任何一处漏改都是静默漂移（新来源能采集但漏比较、漏互斥或前端显示原始 slug）：
 
 1. `packages/usage-core/src/schema.ts` 的 `usageSources`（唯一权威）与 `ccusageToolSources`（若属工具族）。
 2. `skills/tokenboard/scripts/usage-sources.mjs` 的镜像。skill 脚本从 git checkout 直接跑、没有构建步骤，无法 import `@tokenboard/usage-core`，所以这份镜像必须手工同步；`usage-sources.test.mjs` 会解析 usage-core 的声明并在漂移时报错。定时重试的互斥锁集合由它派生，漏一处的后果是并发重试重复采集。
-3. `clients/go/internal/contract/contract.go` 的 `Source` 常量、closed set 与 `allSources`，同时补 `contract_test.go` 里硬编码的 `usageCoreSources`。
-4. 采集侧：TS 在 `providers/` 加 provider 并在 `cli.ts` 的 `collectAllSnapshots` 注册；Go 在 `providers/` 加包并加进 `collect/providers/providers.go` 的 blank import（漏这一步 `--source all` 会静默跳过并 exit 0，`TestEveryContractSourceHasAProvider` 专门守这条）。
+3. `clients/go/internal/contract/contract.go` 的 `Source` 常量、closed set 与 `allSources`，同时补 `contract_test.go` 里硬编码的 `usageCoreSources`；采集侧在 `providers/` 加包并加进 `collect/providers/providers.go` 的 blank import（漏这一步 `--source all` 会静默跳过并 exit 0，`TestEveryContractSourceHasAProvider` 专门守这条）。TS 侧注册点随 `packages/collector` 于 v0.7.0 删除，不再是副本。
 
 另外别忘：`apps/web/app/features/usage/source-format.ts` 的展示名（漏了会显示原始 slug）；费用不可用来源必须由 `costUnavailableSources` 派生而不是硬编码。
 
@@ -503,32 +502,10 @@ packages/usage-core/
     index.ts
 
 packages/collector/
+  package.json        # tombstone: ccusage pin for the deps job, no scripts to run
+  tsconfig.json
   src/
-    providers/
-      claude-code.ts
-      codex.ts
-      opencode.ts
-      pi.ts
-      grok-build.ts
-      deepseek-harness.ts
-      ccusage-tools.ts
-      bounded-session-scan.ts
-      session-usage-aggregate.ts
-      session-jsonl-parser.ts
-      session-cursor-store.ts
-      hook-incremental.ts
-      sqlite-reader.ts
-      zstd-frames.ts
-      antigravity-cli.ts
-      antigravity-cli-cursor.ts
-      antigravity-cli-history-authority.ts
-      antigravity-gui.ts
-      antigravity-gui-cursor.ts
-      antigravity-gui-client.ts
-      antigravity-history-db.ts
-      antigravity-history-protobuf.ts
-    upload.ts
-    config.ts
+    cli.ts            # self-contained tombstone: prints the migration steps, exits 1
 
 skills/tokenboard/
   SKILL.md
@@ -607,7 +584,7 @@ skills/tokenboard/
 ## 开发流程
 
 - 先确定数据模型，再实现接口。
-- 先实现 `usage-core`，再实现 collector，最后接 Worker route。
+- 先实现 `usage-core`，再实现客户端 provider，最后接 Worker route。
 - 每个来源 provider 必须只负责采集和 normalize，不直接操作数据库。
 - 任何新增公开字段，都要同时检查 dashboard、public JSON、SVG 和排行榜的隐私影响。
 - 重要行为变更需要补测试。
@@ -661,7 +638,7 @@ git rev-list --left-right --count master...origin/master
 ### 验证闭环
 
 - Web/API 改动至少运行相关测试；跨 feature 改动运行 `pnpm test` 和 `pnpm typecheck`。
-- collector 或 skill 改动至少运行 `packages/collector`、`packages/usage-core` 和 `skills/tokenboard/scripts` 相关测试。
+- skill 改动至少运行 `skills/tokenboard/scripts` 相关测试；Go 客户端改动运行 `cd clients/go && go test ./... -race -count=1`。
 - Cloudflare/D1/Better Auth/Webhook 行为不要只靠类型检查；需要 HTTP、浏览器或真实 webhook 验证。
 - 生产验证必须区分本地测试、隔离 Worker、私人 Cloudflare 和真实生产渠道；HTTP 200、旧部署或空 reviewer 输出不能替代当前候选验收。
 - 修复网络或服务问题时，同时验证进程状态、路由/DNS、真实请求和 TokenBoard 业务命令。
@@ -684,4 +661,4 @@ git rev-list --left-right --count master...origin/master
 - collector 依赖外部 usage 工具；升级相关依赖时必须同步更新 provider 测试、package-runner 测试和 `pnpm-lock.yaml`。
 - 判断 client 健康状态时，区分 client 代码问题、主机网络问题和用户未配置问题。
 - TokenBoard 定时同步日志默认位于用户配置目录下的 `logs/daily-sync.out.log` 和 `logs/daily-sync.err.log`。
-- 项目要求 Node.js `^22.23.4 || ^24.22.1 || >=26.12.1`、pnpm `10.21.0`；低于该范围时 `setup.mjs`/`sync.mjs`/`install-collector.mjs`/`upgrade.mjs` 入口只打印警告、不阻塞执行（安全建议而非硬拒，见 `skills/tokenboard/scripts/node-version.mjs`；根 `.npmrc` 有意不设 `engine-strict`，安装同样只警告）。改这条线要同步四个 `package.json` 的 `engines`、`.npmrc`、README 和 SKILL.md 的排障文案，`node-floor-docs.test.mjs` 会守住一致性。TS collector 依赖外部 `ccusage`（Go 客户端已原生采集）；缺少本地来源应按 unavailable 处理，不能创建空目录伪造成功。
+- 项目要求 Node.js `^22.23.4 || ^24.22.1 || >=26.12.1`、pnpm `10.21.0`；低于该范围时 `setup.mjs`/`sync.mjs`/`install-collector.mjs`/`upgrade.mjs` 入口只打印警告、不阻塞执行（安全建议而非硬拒，见 `skills/tokenboard/scripts/node-version.mjs`；根 `.npmrc` 有意不设 `engine-strict`，安装同样只警告）。改这条线要同步四个 `package.json` 的 `engines`、`.npmrc`、README 和 SKILL.md 的排障文案，`node-floor-docs.test.mjs` 会守住一致性。缺少本地来源应按 unavailable 处理，不能创建空目录伪造成功。

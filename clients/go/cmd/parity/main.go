@@ -515,8 +515,9 @@ func compareParity(native, ccusageRows []contract.Snapshot, now time.Time) parit
 
 // isLiveWriteDifference reports whether a differing row is explained by the
 // source still being appended to while the comparison ran, rather than by the
-// two implementations disagreeing. It mirrors tokenboard shadow's rule, with
-// the native scan in the later-scan role (parity collects ccusage first).
+// two implementations disagreeing. It mirrors the retired tokenboard shadow
+// rule, with the native scan in the later-scan role (parity collects ccusage
+// first).
 //
 // Every condition below must hold; anything else stays a difference:
 //
