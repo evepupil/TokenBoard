@@ -1,6 +1,6 @@
-# `clients/go/scripts/check-deps.sh` mints and byte-compares these with its own
+# The Go golden generators mint and byte-compare these with their own
 # canonicalize step (stable key order, fixed indentation). Reformatting them
-# here would make every later `check-deps.sh` run report drift.
+# here would make every later manual `--check` run report drift.
 clients/go/testdata/ccusage-golden/
 
 # The preview goldens are minted by the Go test with UPDATE_PREVIEW_GOLDENS=1
@@ -30,7 +30,7 @@ clients/go/internal/collect/providers/ccusagetool/copilot-goldens/
 
 # The tool adapters' committed fixture trees. gen-tool-goldens.mjs rewrites and
 # byte-compares every file from its own definitions; reflowing them here would
-# report drift on every check-deps.sh run.
+# report drift on every manual `--check` run (CI no longer re-mints them since v0.7.0).
 clients/go/testdata/tool-goldens-fixtures/
 
 # The contract and pricing goldens are minted by scripts/clients-go-gen-goldens.mjs

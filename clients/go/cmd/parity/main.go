@@ -456,8 +456,8 @@ func parityEnv(key string) string {
 // A comparison over zero rows on both sides is statusEmpty, not statusMatch: an
 // empty window is not evidence that the two implementations agree, and reporting
 // it as a match would let a source whose data sits outside the window claim
-// coverage every day (shadow-dual-run's "empty" bucket exists for the same
-// reason).
+// coverage every day (the retired shadow-dual-run's "empty" bucket existed for
+// the same reason).
 //
 // now is the comparison clock, used to recognise the live-write race; it is a
 // parameter so the classification is testable without touching the clock.
@@ -515,8 +515,9 @@ func compareParity(native, ccusageRows []contract.Snapshot, now time.Time) parit
 
 // isLiveWriteDifference reports whether a differing row is explained by the
 // source still being appended to while the comparison ran, rather than by the
-// two implementations disagreeing. It mirrors tokenboard shadow's rule, with
-// the native scan in the later-scan role (parity collects ccusage first).
+// two implementations disagreeing. It mirrors the retired tokenboard shadow
+// rule, with the native scan in the later-scan role (parity collects ccusage
+// first).
 //
 // Every condition below must hold; anything else stays a difference:
 //

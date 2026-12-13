@@ -1,5 +1,6 @@
+import { cpSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve, win32 as windowsPath } from 'node:path'
-import { cpSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+
 import { scrubbedChildEnv } from './child-env.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
@@ -158,6 +159,10 @@ export function runStep(step, runtime) {
 // client-binary.mjs so both install paths behave the same.
 const busyRenameRetryDelaysMs = [50, 150, 400]
 
+// The swap helpers below stay even though the only surviving producer of a
+// 'replace' step is install-collector's retired git plan: runStep's exported
+// contract includes the step, the skill archive ships it, and a missing
+// definition used to surface as a bare ReferenceError mid-plan.
 function renameWithBusyRetry(rename, source, destination) {
   let attempt = 0
   for (;;) {
@@ -257,38 +262,6 @@ export function replaceDirectory({
   }
 }
 
-// A TokenBoard skill tree always carries SKILL.md at its root. The skill swap
-// replaces its target wholesale and deletes the backup once it succeeds, so a
-// target that cannot be a skill tree must be refused before anything moves: a
-// misconfigured TOKENBOARD_SKILL_DIR / --skill-dir (an export pointing at
-// ~/.codex, say) would otherwise have that directory replaced and its previous
-// contents deleted.
-export function assertReplaceableSkillDir(skillDir, { readDir = readdirSync } = {}) {
-  let entries
-  try {
-    entries = readDir(skillDir)
-  } catch (error) {
-    if (error?.code === 'ENOENT') return // first install: nothing to replace
-    if (error?.code === 'ENOTDIR') {
-      throw new Error(
-        `Refusing to replace ${skillDir} as a TokenBoard skill tree: not a directory. ` +
-          'Remove the file or point --skill-dir / TOKENBOARD_SKILL_DIR at the real skill tree.'
-      )
-    }
-    throw error
-  }
-  if (entries.length === 0 || entries.includes('SKILL.md')) return
-  throw new Error(
-    `Refusing to replace ${skillDir} as a TokenBoard skill tree: the directory is not empty and has no SKILL.md. ` +
-      'If this is a damaged TokenBoard skill tree, remove it (or run `tokenboard self-update skill`) so the upgrade can install a fresh copy; ' +
-      'if it is an unrelated directory, point --skill-dir / TOKENBOARD_SKILL_DIR at the real skill tree instead.'
-  )
-}
-
-export function escapePowerShellSingleQuoted(value) {
-  return String(value).replaceAll("'", "''")
-}
-
 export function samePath(leftPath, rightPath, platform = process.platform) {
   const pathApi = platform === 'win32' ? windowsPath : { resolve }
   const left = pathApi.resolve(String(leftPath))
@@ -331,10 +304,6 @@ export function isDefaultBranchRef(repoRef) {
 export function hasPinnedSource({ repoUrl, repoRef } = {}, defaultRepoUrl) {
   const pinnedRef = Boolean(repoRef) && !isDefaultBranchRef(repoRef)
   return (typeof repoUrl === 'string' && repoUrl !== '' && repoUrl !== defaultRepoUrl) || pinnedRef
-}
-
-export function corepackCommand(platform) {
-  return platform === 'win32' ? 'corepack.cmd' : 'corepack'
 }
 
 export function buildCloneSteps({ repoUrl, repoRef, dir }) {
@@ -569,11 +538,4 @@ function normalizeRepoRef(repoRef) {
   if (ref.startsWith('refs/heads/')) return { kind: 'branch', name: ref.slice('refs/heads/'.length) }
   if (ref.startsWith('refs/')) return { kind: 'ref', name: ref }
   return { kind: 'branch-or-ref', name: ref }
-}
-
-export function joinForPlatform(base, first, second) {
-  const separator = String(base).includes('\\') ? '\\' : '/'
-  return [String(base).replace(/[\\/]$/, ''), first, second]
-    .filter((part) => typeof part === 'string' && part.length > 0)
-    .join(separator)
 }

@@ -9,7 +9,6 @@ export const dailyScheduleTimes = ['09:00', '12:00', '18:00', '23:00']
 export function buildWindowsTaskArgs({
   nodePath,
   scriptPath,
-  packageManager = 'pnpm',
   pathEnv = 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
   homeDir = '',
   configDir,
@@ -26,7 +25,6 @@ export function buildWindowsTaskArgs({
 export function buildWindowsTaskDefinitions({
   nodePath,
   scriptPath,
-  packageManager = 'pnpm',
   pathEnv = 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
   homeDir = '',
   configDir,
@@ -40,7 +38,6 @@ export function buildWindowsTaskDefinitions({
       args: buildWindowsTaskArgs({
         nodePath,
         scriptPath,
-        packageManager,
         pathEnv,
         homeDir,
         configDir,
@@ -67,15 +64,7 @@ export function buildWindowsStartWhenAvailableArgs(taskName) {
   return ['-NoProfile', '-NonInteractive', '-Command', script]
 }
 
-export function buildWindowsTaskScript({
-  nodePath,
-  scriptPath,
-  packageManager,
-  pathEnv,
-  homeDir,
-  configDir,
-  entryScript
-}) {
+export function buildWindowsTaskScript({ nodePath, scriptPath, pathEnv, homeDir, configDir, entryScript }) {
   const normalizedPath = normalizePathEnv({ pathEnv, homeDir, nodePath, delimiter: ';' })
   const stateDir = configDir || tokenboardDirForDelimiter(homeDir, ';')
   const logDir = joinForDelimiter(stateDir, 'logs', '', ';').replace(/[\\/]$/, '')
@@ -95,7 +84,6 @@ export function buildWindowsTaskScript({
   return [
     '@echo off',
     `set "TOKENBOARD_CONFIG_DIR=${escapeWindowsCmdValue(stateDir)}"`,
-    `set "TOKENBOARD_PACKAGE_MANAGER=${escapeWindowsCmdValue(packageManager)}"`,
     'set "TOKENBOARD_SCHEDULED_SYNC=1"',
     `set "TOKENBOARD_LOG_DIR=${escapeWindowsCmdValue(logDir)}"`,
     `set "PATH=${escapeWindowsCmdValue(normalizedPath)}"`,
@@ -107,7 +95,6 @@ export function buildWindowsTaskScript({
 export function buildMacLaunchAgentPlist({
   nodePath,
   scriptPath,
-  packageManager,
   pathEnv,
   homeDir,
   configDir,
@@ -121,7 +108,7 @@ export function buildMacLaunchAgentPlist({
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-${buildMacEnvironment({ normalizedPath, stateDir, packageManager, logDir })}
+${buildMacEnvironment({ normalizedPath, stateDir, logDir })}
 \t<key>Label</key>
 \t<string>${launchAgentLabel}</string>
 ${buildMacProgramArguments({ nodePath, scriptPath, entryScript })}
@@ -142,15 +129,13 @@ ${buildMacCalendarIntervals(scheduleTimes)}
 `
 }
 
-function buildMacEnvironment({ normalizedPath, stateDir, packageManager, logDir }) {
+function buildMacEnvironment({ normalizedPath, stateDir, logDir }) {
   return `\t<key>EnvironmentVariables</key>
 \t<dict>
 \t\t<key>PATH</key>
 \t\t<string>${escapeXml(normalizedPath)}</string>
 \t\t<key>TOKENBOARD_CONFIG_DIR</key>
 \t\t<string>${escapeXml(stateDir)}</string>
-\t\t<key>TOKENBOARD_PACKAGE_MANAGER</key>
-\t\t<string>${escapeXml(packageManager)}</string>
 \t\t<key>TOKENBOARD_SCHEDULED_SYNC</key>
 \t\t<string>1</string>
 \t\t<key>TOKENBOARD_LOG_DIR</key>
@@ -187,7 +172,6 @@ function buildMacCalendarIntervals(scheduleTimes) {
 export function buildLinuxSystemdUnits({
   nodePath,
   scriptPath,
-  packageManager,
   pathEnv,
   homeDir,
   configDir,
@@ -206,7 +190,6 @@ Description=TokenBoard daily sync
 Type=oneshot
 UMask=0077
 Environment=${quoteSystemdValue(`TOKENBOARD_CONFIG_DIR=${stateDir}`)}
-Environment=${quoteSystemdValue(`TOKENBOARD_PACKAGE_MANAGER=${packageManager}`)}
 Environment=${quoteSystemdValue('TOKENBOARD_SCHEDULED_SYNC=1')}
 Environment=${quoteSystemdValue(`TOKENBOARD_LOG_DIR=${stateDir}/logs`)}
 Environment=${quoteSystemdValue(`PATH=${normalizedPath}`)}

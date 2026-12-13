@@ -107,19 +107,19 @@ release:
     Cloudflare Workers separately from this release (Workers Builds deploys
     the public deployment on merge; `pnpm run deploy` serves manual targets).
 
-    **Switch a local collector onto this client** (from the repository
-    checkout; keeps the checkout as the rollback):
+    **Switch a local collector onto this client** (the only command
+    `upgrade.mjs` runs since v0.7.0; the TypeScript collector package is
+    deleted and nothing migrates a git install automatically):
 
     ```bash
     node skills/tokenboard/scripts/upgrade.mjs --to-binary
     ```
 
     That installs the current release to `~/.tokenboard/bin/` and sets
-    `clientType: binary`. The skill's install paths take a `--release-repo`
-    / `TOKENBOARD_RELEASE_REPO` override; the upstream repository is their
-    default.
-    To roll a machine back, set `clientType` to `"git"` — a `perSource` map
-    cannot mix clients under `--source all`, which fails closed by design.
+    `clientType: binary`. The checkout stays on disk as a frozen reference,
+    but a `clientType: "git"` rollback is refused since v0.6.0. The skill's
+    install paths take a `--release-repo` / `TOKENBOARD_RELEASE_REPO`
+    override; the upstream repository is their default.
 
     **Roll a binary install back to a previous release** (no support required
     beyond the release assets):

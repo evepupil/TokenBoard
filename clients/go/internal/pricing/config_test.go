@@ -1,11 +1,11 @@
 package pricing
 
-// Port of packages/collector/src/ccusage-config.test.ts.
+// Port of the retired collector's ccusage-config.test.ts; the TypeScript
+// package was deleted in v0.7.0 (issue #59).
 //
-// The TS suite reads packages/collector/ccusage.json from the repo. The Go suite
-// reads the embedded copy (clients/go/internal/pricing/ccusage.json) — the
-// authoritative copy since 2026-12-12; the TS file must stay byte-identical to
-// it under the CI diff gate until the collector package is deleted.
+// The Go suite reads the embedded copy (clients/go/internal/pricing/ccusage.json)
+// — the only shipped copy since 2026-12-12; the collector-side file and the CI
+// diff gate that held the two together went away with the package.
 
 import (
 	"bytes"

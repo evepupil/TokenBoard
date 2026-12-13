@@ -378,6 +378,38 @@ func TestUnknownCommandIsUsageError(t *testing.T) {
 	}
 }
 
+// TestTransientExitCodeMatchesTheSkillContract pins the literal the skill
+// scripts mirror (scheduled-retry.mjs transientSyncExitCode): a change on one
+// side without the other turns every transient failure into a plain failure
+// (or retries something permanent).
+func TestTransientExitCodeMatchesTheSkillContract(t *testing.T) {
+	if ExitTransient != 75 {
+		t.Fatalf("ExitTransient = %d, want 75 (skills/tokenboard/scripts/scheduled-retry.mjs)", ExitTransient)
+	}
+}
+
+func TestShadowCommandIsGone(t *testing.T) {
+	// The dual-run comparison was retired with the TypeScript collector
+	// (issue #59, v0.7.0): `shadow` must be rejected like any other unknown
+	// word, and the usage line must stop advertising it.
+	code, stdout, stderr := run(t, nil, "shadow", "--source", "claude-code")
+	if code != ExitUsage {
+		t.Errorf("exit = %d, want %d", code, ExitUsage)
+	}
+	if stdout != "" {
+		t.Errorf("usage must not touch stdout: %q", stdout)
+	}
+	if !strings.Contains(stderr, "Usage:") {
+		t.Errorf("stderr %q lacks usage", stderr)
+	}
+	if strings.Contains(stderr, "shadow") {
+		t.Errorf("stderr %q still names the retired command", stderr)
+	}
+	if strings.Contains(usageLine(), "shadow") {
+		t.Errorf("usage line still advertises shadow: %q", usageLine())
+	}
+}
+
 func TestNoArgsShowsUsageOnStderr(t *testing.T) {
 	code, stdout, stderr := run(t, nil)
 	if code != ExitUsage {

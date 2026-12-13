@@ -59,14 +59,13 @@ test('builds macOS LaunchAgent plist for every daily sync time', () => {
   const plist = buildMacLaunchAgentPlist({
     nodePath: '/opt/homebrew/bin/node',
     scriptPath: '/Users/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/Users/tokenboard',
     logDir: '/Users/tokenboard/.tokenboard/logs'
   })
 
   assert.match(plist, /<string>com\.tokenboard\.daily-sync<\/string>/)
-  assert.match(plist, /<string>pnpm<\/string>/)
+  assert.doesNotMatch(plist, /TOKENBOARD_PACKAGE_MANAGER/)
   assert.match(plist, /<key>TOKENBOARD_SCHEDULED_SYNC<\/key>\s+<string>1<\/string>/)
   assert.match(plist, /<key>TOKENBOARD_LOG_DIR<\/key>\s+<string>\/Users\/tokenboard\/.tokenboard\/logs<\/string>/)
   assert.match(plist, /<string>\/Users\/tokenboard\/.tokenboard\/logs\/daily-sync\.out\.log<\/string>/)
@@ -90,16 +89,15 @@ test('parses validated schedule times and removes duplicates', () => {
   assert.throws(() => parseScheduleTimes(''), /cannot be empty/)
 })
 
-test('builds Linux user systemd units with pnpm available in PATH', () => {
+test('builds Linux user systemd units with the launcher PATH', () => {
   const units = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/home/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard'
   })
 
-  assert.match(units.service, /Environment="TOKENBOARD_PACKAGE_MANAGER=pnpm"/)
+  assert.doesNotMatch(units.service, /TOKENBOARD_PACKAGE_MANAGER/)
   assert.match(units.service, /Environment="TOKENBOARD_SCHEDULED_SYNC=1"/)
   assert.match(units.service, /UMask=0077/)
   assert.match(units.service, /Environment="TOKENBOARD_LOG_DIR=\/home\/tokenboard\/.tokenboard\/logs"/)
@@ -126,7 +124,6 @@ test('builds Linux user systemd calendar times with configured timezone', () => 
   const units = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/home/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard',
     timezone: 'Asia/Shanghai',
@@ -144,7 +141,6 @@ test('rejects a timezone that is not an IANA name', () => {
         buildLinuxSystemdUnits({
           nodePath: '/usr/bin/node',
           scriptPath: '/home/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-          packageManager: 'pnpm',
           pathEnv: '/usr/bin:/bin',
           homeDir: '/home/tokenboard',
           timezone
@@ -158,7 +154,6 @@ test('omits the timezone suffix when none is configured', () => {
   const units = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/home/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard'
   })
@@ -180,7 +175,6 @@ test('escapes newlines and quotes in systemd environment values', () => {
   const units = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/home/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/evil\nline',
     timezone: 'UTC'
@@ -200,7 +194,6 @@ test('builds schedules with custom daily sync times', () => {
   const macPlist = buildMacLaunchAgentPlist({
     nodePath: '/opt/homebrew/bin/node',
     scriptPath: '/Users/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/Users/tokenboard',
     logDir: '/Users/tokenboard/.tokenboard/logs',
@@ -209,7 +202,6 @@ test('builds schedules with custom daily sync times', () => {
   const linuxUnits = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/home/tokenboard/.tokenboard/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard',
     scheduleTimes
@@ -232,7 +224,6 @@ test('scheduled commands preserve a custom TokenBoard config directory', () => {
   const windowsScript = buildWindowsTaskScript({
     nodePath: 'C:\\Program Files\\nodejs\\node.exe',
     scriptPath: 'C:\\TokenBoard\\sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
     homeDir: 'C:\\Users\\tokenboard',
     configDir: 'D:\\TokenBoardState'
@@ -240,7 +231,6 @@ test('scheduled commands preserve a custom TokenBoard config directory', () => {
   const macPlist = buildMacLaunchAgentPlist({
     nodePath: '/opt/homebrew/bin/node',
     scriptPath: '/repo/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/Users/tokenboard',
     configDir: '/Volumes/Data/tokenboard',
@@ -249,7 +239,6 @@ test('scheduled commands preserve a custom TokenBoard config directory', () => {
   const linuxUnits = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/repo/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard',
     configDir: '/srv/tokenboard'
@@ -264,7 +253,6 @@ test('Linux systemd units quote paths that contain spaces', () => {
   const units = buildLinuxSystemdUnits({
     nodePath: '/opt/Node Runtime/bin/node',
     scriptPath: '/srv/TokenBoard State/TokenBoard/skills/tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard',
     configDir: '/srv/TokenBoard State'
@@ -282,7 +270,6 @@ test('Linux systemd environment values escape percent specifiers', () => {
   const units = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: '/repo/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir: '/home/tokenboard',
     configDir: '/srv/tokenboard%state'
@@ -303,7 +290,7 @@ test('Windows scheduled commands escape percent specifiers', () => {
   })
 
   assert.match(script, /TOKENBOARD_CONFIG_DIR=D:\\Token%%Board/)
-  assert.match(script, /TOKENBOARD_PACKAGE_MANAGER=pnpm%%test/)
+  assert.doesNotMatch(script, /TOKENBOARD_PACKAGE_MANAGER/)
   assert.match(script, /PATH=.*C:\\Tools%%Bin/)
 })
 
@@ -315,7 +302,6 @@ test('Windows scheduled command line escapes percent in the node and script path
   const script = buildWindowsTaskScript({
     nodePath: 'C:\\Tools\\100%node\\node.exe',
     scriptPath: 'C:\\Users\\a%b\\TokenBoard\\sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: 'C:\\Windows\\System32',
     homeDir: 'C:\\Users\\ab',
     configDir: 'C:\\Users\\ab\\.tokenboard'
@@ -337,7 +323,6 @@ test('Windows scheduled commands leave cmd metacharacters literal inside set "..
   const script = buildWindowsTaskScript({
     nodePath: 'C:\\Program Files\\nodejs\\node.exe',
     scriptPath: 'C:\\TokenBoard\\sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: 'C:\\Windows\\System32',
     homeDir: 'C:\\Users\\tokenboard',
     configDir: 'C:\\Users\\Tom & Jerry ^|<>\\state'
@@ -402,7 +387,7 @@ test('builds Windows scheduled sync wrapper script with explicit runtime environ
   })
 
   assert.match(script, /@echo off/)
-  assert.match(script, /set "TOKENBOARD_PACKAGE_MANAGER=bun"/)
+  assert.doesNotMatch(script, /TOKENBOARD_PACKAGE_MANAGER/)
   assert.match(script, /set "TOKENBOARD_SCHEDULED_SYNC=1"/)
   assert.match(script, /set "TOKENBOARD_LOG_DIR=C:\\Users\\tokenboard\\.tokenboard\\logs"/)
   assert.match(

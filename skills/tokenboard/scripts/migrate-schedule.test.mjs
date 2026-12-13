@@ -29,7 +29,6 @@ test('a launchd plist that still calls sync.mjs is rewritten onto the launcher',
   const plist = buildMacLaunchAgentPlist({
     nodePath: '/usr/bin/node',
     scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir,
     configDir,
@@ -63,7 +62,6 @@ test('a systemd unit that still calls sync.mjs is rewritten onto the launcher', 
   const { service } = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir,
     configDir,
@@ -93,7 +91,6 @@ test('a Windows wrapper that still calls sync.mjs is rewritten onto the launcher
   const wrapper = buildWindowsTaskScript({
     nodePath: 'C:\\node\\node.exe',
     scriptPath: windowsPath.join(skillDir, 'scripts', 'sync.mjs'),
-    packageManager: 'pnpm',
     pathEnv: 'C:\\Windows\\System32',
     homeDir: 'C:\\Users\\u',
     configDir
@@ -134,7 +131,6 @@ test('an entry that does not name this install is left byte-identical', (t) => {
   const plist = buildMacLaunchAgentPlist({
     nodePath: '/usr/bin/node',
     scriptPath: '/opt/other-tokenboard/scripts/sync.mjs',
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir,
     configDir,
@@ -161,7 +157,6 @@ test('running the migration twice is a no-op the second time', (t) => {
   const { service } = buildLinuxSystemdUnits({
     nodePath: '/usr/bin/node',
     scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir,
     configDir,
@@ -195,7 +190,6 @@ test('reload:false rewrites the entry without touching the scheduler', (t) => {
   const plist = buildMacLaunchAgentPlist({
     nodePath: '/usr/bin/node',
     scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir,
     configDir,
@@ -223,7 +217,6 @@ test('a scheduled run migrates without booting out the launchd job it runs insid
   const plist = buildMacLaunchAgentPlist({
     nodePath: '/usr/bin/node',
     scriptPath: join(skillDir, 'scripts', 'sync.mjs'),
-    packageManager: 'pnpm',
     pathEnv: '/usr/bin:/bin',
     homeDir,
     configDir,

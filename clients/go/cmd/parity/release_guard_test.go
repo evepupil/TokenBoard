@@ -76,10 +76,10 @@ func releaseMainValues(config string) []string {
 // a dev command that suddenly ships, not one that breaks the tag.
 //
 // The named-path check is backed by a second assertion that the build list has
-// exactly one entry, the client itself: cmd/shadow-fixtures and
-// cmd/tb-shadow-antigravity are dev-only too, and neither is named above. A
-// second shipped binary is a contract change (internal/release pins six
-// archives of one binary), so it has to be a deliberate edit to this test.
+// exactly one entry, the client itself: cmd/shadow-fixtures is dev-only too,
+// and it is not named above. A second shipped binary is a contract change
+// (internal/release pins six archives of one binary), so it has to be a
+// deliberate edit to this test.
 //
 // A missing or unreadable file fails the test rather than passing it: a guard
 // that silently skips when its input is gone is not a guard.

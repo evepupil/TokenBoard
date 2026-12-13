@@ -1,6 +1,7 @@
 // Command shadow-fixtures writes a self-contained home tree for each collector
-// source that reads local files, so `tokenboard shadow` can run in CI without
-// touching a real user's data.
+// source that reads local files, without touching a real user's data. It fed
+// the retired `tokenboard shadow` comparison; since v0.7.0 (issue #59) the
+// same corpus is what the Go-only preview golden test consumes.
 //
 // The writers live in internal/fixtures: the Go-only preview golden test uses
 // the same corpus directly (issue #59 stage 2), so this command is a thin CLI
@@ -10,7 +11,7 @@
 //
 //	go run ./cmd/shadow-fixtures -root /tmp/fixtures > env.sh
 //	. /tmp/fixtures/env.sh
-//	tokenboard shadow --source pi
+//	UPDATE_PREVIEW_GOLDENS=1 go test ./internal/cli -run TestPreviewGoldensMatchFixtures
 package main
 
 import (

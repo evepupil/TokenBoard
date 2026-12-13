@@ -24,15 +24,12 @@ import {
   createUpgradeLogger,
   createUpgradeWarn,
   readHookSyncTimeoutMs,
-  refreshBundledCcusageConfig,
   runCollectorProcess,
   recordClientVersionForInvocation,
   upgradeThenRecordVersion,
   runPreCollectUpgrade,
   recordScheduledFailure,
   runSyncInvocation,
-  resolveRuntimeClient,
-  skillDirInsideCheckout,
   writeRedactedOutput
 } from './sync.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
@@ -150,7 +147,9 @@ test('sync script forwards resolved since to all collectors', () => {
   // The AUTO flag is assembled in the same object: a coordinator child that
   // loses it silently falls back to the seven-day window.
   assert.match(source, /TOKENBOARD_SINCE_AUTO:\s*sinceAuto \? '1' : ''/)
-  assert.match(source, /bundledCcusageConfig/)
+  // The retired git branch's ccusage plumbing is gone with the collector.
+  assert.doesNotMatch(source, /bundledCcusageConfig/)
+  assert.doesNotMatch(source, /TOKENBOARD_PACKAGE_MANAGER/)
 })
 
 test('sync invocation forwards the until flag and gives it precedence over the environment', () => {
@@ -219,98 +218,6 @@ test('sync invocation preserves an environment until bound without a flag', () =
   assert.equal(invocation.env.TOKENBOARD_UNTIL, '20260811')
 })
 
-test('preserves an explicit ccusage configuration when building the collector environment', () => {
-  const invocation = buildSyncInvocation({
-    env: { TOKENBOARD_CCUSAGE_CONFIG: '/custom/pricing.json' },
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo'
-    },
-    fileExists: () => true
-  })
-
-  assert.equal(invocation.env.TOKENBOARD_CCUSAGE_CONFIG, '/custom/pricing.json')
-})
-
-test('does not inject a missing bundled ccusage configuration', () => {
-  const invocation = buildSyncInvocation({
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo'
-    },
-    fileExists: () => false
-  })
-
-  assert.equal(invocation.env.TOKENBOARD_CCUSAGE_CONFIG, undefined)
-})
-
-test('refreshes the bundled ccusage configuration after automatic upgrade', () => {
-  const bundledPath = join('/repo', 'packages', 'collector', 'ccusage.json')
-  const invocation = buildSyncInvocation({
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo',
-      clientType: 'git'
-    },
-    fileExists: () => false
-  })
-
-  const refreshed = refreshBundledCcusageConfig(invocation, (path) => path === bundledPath)
-
-  assert.equal(invocation.env.TOKENBOARD_CCUSAGE_CONFIG, undefined)
-  assert.equal(refreshed.env.TOKENBOARD_CCUSAGE_CONFIG, bundledPath)
-})
-
-test('refresh does not replace an explicit ccusage configuration', () => {
-  const invocation = buildSyncInvocation({
-    env: { TOKENBOARD_CCUSAGE_CONFIG: '/custom/pricing.json' },
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo'
-    },
-    fileExists: () => false
-  })
-
-  assert.equal(
-    refreshBundledCcusageConfig(invocation, () => true),
-    invocation
-  )
-  assert.equal(invocation.env.TOKENBOARD_CCUSAGE_CONFIG, '/custom/pricing.json')
-})
-
-test('a binary client never inherits the checkout ccusage configuration', () => {
-  // `upgrade.mjs --to-binary` keeps the checkout as the rollback, so it is
-  // still on disk with whatever `ccusage.json` its last pull left. The Go
-  // client ranks an explicit config above its own bundled baseline, so
-  // injecting that file would price new usage with a frozen table.
-  const invocation = buildSyncInvocation({
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo',
-      clientType: 'binary'
-    },
-    homeDir: '/home/user',
-    fileExists: () => true
-  })
-
-  assert.equal(invocation.clientType, 'binary')
-  assert.equal(invocation.env.TOKENBOARD_CCUSAGE_CONFIG, undefined)
-  assert.equal(refreshBundledCcusageConfig(invocation, () => true).env.TOKENBOARD_CCUSAGE_CONFIG, undefined)
-})
-
 test('sync invocation forwards the configured Codex symlink roots as JSON', () => {
   const invocation = buildSyncInvocation({
     env: {},
@@ -369,21 +276,31 @@ test('a binary client invocation runs the Go binary with the same env contract',
   assert.equal(invocation.env.TOKENBOARD_PACKAGE_MANAGER, undefined)
 })
 
-test('a checkout client invocation still hands the TypeScript collector its package manager', () => {
-  const invocation = buildSyncInvocation({
-    flags: { mode: 'sync' },
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo',
-      clientType: 'git',
-      packageManager: 'bun'
-    },
-    fileExists: () => true
-  })
-  assert.equal(invocation.env.TOKENBOARD_PACKAGE_MANAGER, 'bun')
+test('a git client invocation is refused with the retirement error', () => {
+  // Since v0.7.0 the checkout upgrade and the GA auto-migration are gone: a
+  // config that still resolves to the git client gets the retirement error
+  // with the manual migration steps, never a TypeScript spawn.
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          clientType: 'git'
+        },
+        fileExists: () => true
+      }),
+    (error) => {
+      assert.match(error.message, /retired in v0\.6\.0/)
+      assert.match(error.message, /sync refuses to continue: the recorded clientType: "git"/)
+      assert.match(error.message, /upgrade\.mjs --to-binary/)
+      assert.match(error.message, /ts-collector-final/)
+      return true
+    }
+  )
 })
 
 test('the release source recorded in the config reaches the binary', () => {
@@ -430,7 +347,7 @@ test('an install without a recorded release source exports nothing', () => {
   assert.equal('TOKENBOARD_RELEASE_BASE_URL' in invocation.env, false)
 })
 
-test('a binary client invocation keeps the git argument shape for until and source', () => {
+test('a binary client invocation keeps the until and source argument shape', () => {
   const invocation = buildSyncInvocation({
     flags: { mode: 'preview', source: 'codex', until: '20260810' },
     env: {},
@@ -449,7 +366,7 @@ test('a binary client invocation keeps the git argument shape for until and sour
   assert.equal(invocation.env.TOKENBOARD_UNTIL, '20260810')
 })
 
-test('the default client type is binary; a recorded git install stays on git', () => {
+test('the default client type is binary', () => {
   const invocation = buildSyncInvocation({
     flags: {},
     env: {},
@@ -467,58 +384,47 @@ test('the default client type is binary; a recorded git install stays on git', (
     invocation.command,
     clientBinaryPath({ configDir: join(homedir(), '.tokenboard'), platform: process.platform })
   )
-
-  const recorded = buildSyncInvocation({
-    flags: {},
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo',
-      clientType: 'git'
-    },
-    fileExists: () => false
-  })
-  assert.equal(recorded.clientType, 'git')
-  assert.equal(recorded.command, process.execPath)
 })
 
-test('a legacy checkout with no recorded clientType keeps running on git', () => {
-  const invocation = buildSyncInvocation({
-    flags: {},
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo'
-    },
-    fileExists: (path) => path === join('/repo', '.git')
-  })
-  assert.equal(invocation.clientType, 'git')
-  assert.equal(invocation.command, process.execPath)
+test('a legacy checkout with no recorded clientType is refused with the retirement error', () => {
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        flags: {},
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo'
+        },
+        fileExists: (path) => path === join('/repo', '.git')
+      }),
+    /retired in v0\.6\.0.*legacy checkout install with no recorded clientType.*upgrade\.mjs --to-binary/s
+  )
 })
 
-// A perSource map stages the source choice, not the machine's client. Treating
-// it as a reason to drop the legacy checkout stranded staged installs on the
-// GA binary default their all-source runs then rejected as a mapping conflict —
-// every sync failed, and the automatic migration deliberately skips perSource
-// installs, so nothing repaired it.
-test('a legacy checkout with a perSource map keeps the all-source run on git', () => {
-  const invocation = buildSyncInvocation({
-    flags: {},
-    env: {},
-    config: {
-      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
-      uploadToken: 'test-upload-token',
-      timezone: 'Asia/Shanghai',
-      collectorDir: '/repo',
-      perSource: { pi: 'ts' }
-    },
-    fileExists: (path) => path === join('/repo', '.git')
-  })
-  assert.equal(invocation.clientType, 'git')
+// A perSource map stages the source choice, not the machine's client. A legacy
+// checkout whose map still names ts/git entries is refused like the map-less
+// legacy shape; the error names the offending entries so the operator knows
+// exactly what to clean before --to-binary.
+test('a legacy checkout with a perSource map is refused and names the entries', () => {
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        flags: {},
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          perSource: { pi: 'ts' }
+        },
+        fileExists: (path) => path === join('/repo', '.git')
+      }),
+    /perSource entries still on ts\/git \(pi\)/
+  )
 })
 
 test('a named source still follows its perSource mapping on a legacy checkout', () => {
@@ -904,7 +810,6 @@ test('a binary client self-updates from the release source it was installed from
       }
     },
     selfUpdate: (options) => selfUpdates.push(options),
-    upgrade: (options) => upgrades.push(options),
     log: () => {},
     warn: (message) => warnings.push(message)
   })
@@ -912,19 +817,16 @@ test('a binary client self-updates from the release source it was installed from
   assert.equal(selfUpdates.length, 1)
   assert.equal(selfUpdates[0].env.TOKENBOARD_RELEASE_REPO, 'other/TokenBoard')
   assert.equal(selfUpdates[0].env.TOKENBOARD_RELEASE_BASE_URL, 'https://github.example')
-  assert.deepEqual(upgrades, [])
   assert.deepEqual(warnings, [])
 })
 
 test('a binary client upgrades through its own self-update, not the checkout', () => {
   const selfUpdates = []
-  const upgrades = []
   const warnings = []
   runPreCollectUpgrade({
     flags: { scheduled: true },
     invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
     selfUpdate: (options) => selfUpdates.push(options),
-    upgrade: (options) => upgrades.push(options),
     log: () => {},
     warn: (message) => warnings.push(message)
   })
@@ -933,7 +835,6 @@ test('a binary client upgrades through its own self-update, not the checkout', (
   assert.equal(selfUpdates.length, 1)
   assert.equal(selfUpdates[0].binaryPath, '/home/user/.tokenboard/bin/tokenboard')
   assert.equal(selfUpdates[0].scheduled, true)
-  assert.deepEqual(upgrades, [])
   assert.deepEqual(warnings, [])
 })
 
@@ -950,181 +851,6 @@ test('a binary hook sync never upgrades at all', () => {
   assert.deepEqual(selfUpdates, [])
 })
 
-// Every official install clones the repository and runs setup from it, so a
-// binary install almost always keeps a checkout — and that checkout is where
-// its skill scripts live. The binary's archive-based skill sync refuses
-// checkout-resident trees, so skipping the checkout upgrade too would freeze
-// the scripts at the migration commit forever.
-test('a binary client with a retained checkout also updates that checkout', () => {
-  const order = []
-  const upgrades = []
-  const warn = () => {}
-  runPreCollectUpgrade({
-    flags: { scheduled: true },
-    invocation: {
-      clientType: 'binary',
-      command: '/home/user/.tokenboard/bin/tokenboard',
-      repoDir: '/home/user/.tokenboard/TokenBoard'
-    },
-    checkoutPresent: () => true,
-    selfUpdate: () => order.push('self-update'),
-    env: { TOKENBOARD_SKILL_DIR: '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
-    upgrade: (options) => {
-      order.push('checkout')
-      upgrades.push(options)
-    },
-    log: () => {},
-    warn
-  })
-
-  // The binary is the collector; the checkout only carries the scripts. Both
-  // run automatically.
-  assert.deepEqual(order, ['self-update', 'checkout'])
-  assert.equal(upgrades.length, 1)
-  assert.equal(upgrades[0].automatic, true)
-  // runUpgrade's internal warnings (a skipped migration, say) must reach the
-  // caller's warn sink — on Windows a scheduled run has no console for the
-  // console.warn default.
-  assert.equal(upgrades[0].warn, warn)
-})
-
-test('a binary client without a checkout never touches the checkout upgrade path', () => {
-  const upgrades = []
-  runPreCollectUpgrade({
-    flags: { scheduled: true },
-    invocation: {
-      clientType: 'binary',
-      command: '/home/user/.tokenboard/bin/tokenboard',
-      repoDir: '/home/user/.tokenboard/TokenBoard'
-    },
-    checkoutPresent: () => false,
-    selfUpdate: () => {},
-    upgrade: (options) => upgrades.push(options),
-    log: () => {},
-    warn: () => {}
-  })
-
-  assert.deepEqual(upgrades, [])
-})
-
-test('a binary client whose skill tree lives outside the checkout leaves the checkout upgrade alone', () => {
-  // The checkout upgrade copies the checkout's default-branch tree over a
-  // custom skill directory, which is right for a git client (the checkout is
-  // the script channel) but would overwrite the release-pinned tree the
-  // binary's own channel just installed. With a skill directory outside the
-  // checkout the binary path must only self-update.
-  const order = []
-  runPreCollectUpgrade({
-    flags: { scheduled: true },
-    invocation: {
-      clientType: 'binary',
-      command: '/home/user/.tokenboard/bin/tokenboard',
-      repoDir: '/home/user/.tokenboard/TokenBoard'
-    },
-    env: { TOKENBOARD_SKILL_DIR: '/home/user/agent-skills/tokenboard' },
-    checkoutPresent: () => true,
-    selfUpdate: () => order.push('self-update'),
-    upgrade: () => order.push('checkout'),
-    log: () => {},
-    warn: () => {}
-  })
-
-  assert.deepEqual(order, ['self-update'])
-})
-
-// The gate's default branch must mirror runUpgrade's own resolution: with no
-// flag and no environment, the skill directory is the parent of the running
-// scripts folder. A gate that compared the scripts folder itself would skip
-// the checkout upgrade for every launcher-less entry point (a manual sync run,
-// setup's initial sync) and silently freeze the scripts again.
-test('the default skill directory resolution agrees with the upgrade path', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-gate-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const repoDir = join(dir, 'TokenBoard')
-  const scriptsDir = join(repoDir, 'skills', 'tokenboard', 'scripts')
-  mkdirSync(scriptsDir, { recursive: true })
-  const moduleUrl = pathToFileURL(join(scriptsDir, 'sync.mjs')).href
-
-  assert.equal(skillDirInsideCheckout({ env: {}, repoDir, moduleUrl }), true)
-  // The same scripts folder, but the checkout is a different tree.
-  assert.equal(skillDirInsideCheckout({ env: {}, repoDir: join(dir, 'Other'), moduleUrl }), false)
-  // An explicit directory outside the checkout wins over the module location.
-  assert.equal(skillDirInsideCheckout({ env: { TOKENBOARD_SKILL_DIR: dir }, repoDir, moduleUrl }), false)
-})
-
-test('an offline self-update does not stop the checkout from refreshing the scripts', () => {
-  const upgrades = []
-  const warnings = []
-  runPreCollectUpgrade({
-    flags: { scheduled: true },
-    invocation: {
-      clientType: 'binary',
-      command: '/home/user/.tokenboard/bin/tokenboard',
-      repoDir: '/home/user/.tokenboard/TokenBoard'
-    },
-    checkoutPresent: () => true,
-    selfUpdate: () => {
-      throw new Error('offline')
-    },
-    env: { TOKENBOARD_SKILL_DIR: '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
-    upgrade: (options) => upgrades.push(options),
-    log: () => {},
-    warn: (message) => warnings.push(message)
-  })
-
-  assert.equal(upgrades.length, 1)
-  assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /self-update skipped/i)
-})
-
-test('a failed checkout upgrade warns instead of failing the binary sync', () => {
-  const warnings = []
-  assert.doesNotThrow(() =>
-    runPreCollectUpgrade({
-      flags: { scheduled: true },
-      invocation: {
-        clientType: 'binary',
-        command: '/home/user/.tokenboard/bin/tokenboard',
-        repoDir: '/home/user/.tokenboard/TokenBoard'
-      },
-      checkoutPresent: () => true,
-      selfUpdate: () => {},
-      env: { TOKENBOARD_SKILL_DIR: '/home/user/.tokenboard/TokenBoard/skills/tokenboard' },
-      upgrade: () => {
-        throw new Error('dirty worktree')
-      },
-      log: () => {},
-      warn: (message) => warnings.push(message)
-    })
-  )
-
-  assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /checkout upgrade skipped/i)
-})
-
-test('a binary hook sync never updates the retained checkout either', () => {
-  const upgrades = []
-  runPreCollectUpgrade({
-    flags: { hook: true },
-    invocation: {
-      clientType: 'binary',
-      command: '/home/user/.tokenboard/bin/tokenboard',
-      repoDir: '/home/user/.tokenboard/TokenBoard'
-    },
-    checkoutPresent: () => true,
-    selfUpdate: () => {},
-    upgrade: (options) => upgrades.push(options),
-    log: () => {},
-    warn: () => {}
-  })
-
-  assert.deepEqual(upgrades, [])
-})
-
-// A missing target is the recovery case, not a skip case. Recovery now runs
-// before the upgrade gate (it is local, and every switch that holds a version
-// still needs it), so the gate-passing path reaches self-update with the binary
-// already restored.
 test('a binary client whose binary is missing still reaches self-update so the swap can be recovered', () => {
   const selfUpdates = []
   const recoveries = []
@@ -1160,40 +886,6 @@ test('a failed binary self-update warns instead of failing the sync', () => {
   assert.match(warnings[0], /self-update skipped/)
   // The URL may carry userinfo; the warning sink is a long-lived log.
   assert.doesNotMatch(warnings[0], /api-secret/)
-})
-
-test('a git client still upgrades the checkout before collection', () => {
-  const upgrades = []
-  const warn = () => {}
-  runPreCollectUpgrade({
-    flags: {},
-    invocation: { clientType: 'git', command: 'node' },
-    env: {},
-    upgrade: (options) => upgrades.push(options),
-    selfUpdate: () => {
-      throw new Error('a git client must not self-update')
-    },
-    log: () => {},
-    warn
-  })
-
-  assert.equal(upgrades.length, 1)
-  assert.equal(upgrades[0].automatic, true)
-  assert.equal(upgrades[0].warn, warn)
-})
-
-test('a git client honors the skip-upgrade switch', () => {
-  const upgrades = []
-  runPreCollectUpgrade({
-    flags: { 'skip-upgrade': true },
-    invocation: { clientType: 'git', command: 'node' },
-    env: {},
-    upgrade: (options) => upgrades.push(options),
-    log: () => {},
-    warn: () => {}
-  })
-
-  assert.deepEqual(upgrades, [])
 })
 
 test('scheduled sync records running and failed state without affecting manual sync', async () => {
@@ -1444,25 +1136,29 @@ test('scheduled sync runs the real top-level entry without a temporal dead zone'
           TOKENBOARD_CONFIG_DIR: root,
           TOKENBOARD_COLLECTOR_DIR: collectorDir,
           TOKENBOARD_LOG_DIR: join(root, 'logs'),
+          TOKENBOARD_SCHEDULED_SYNC: '1',
           TOKENBOARD_SKIP_UPGRADE: '1'
         }
       }
     )
 
-    // The scheduled path writes through the log runtime, not to the inherited stdio, so the
-    // evidence is in the log files. A TDZ failure would surface on the parent's stderr too
-    // (runCli catches and prints it), which is why both are checked.
-    const errLog = readFileSync(join(root, 'logs', 'daily-sync.err.log'), 'utf8')
-    const combined = `${result.stdout}${result.stderr}${errLog}`
+    // Since v0.7.0 the invocation is built before the run-time log opens, so a refused
+    // git config fails in runCli's catch; off macOS the catch mirrors the reason into
+    // the scheduled error log (launchd already captures stderr on macOS, so the mirror
+    // is skipped there). A TDZ failure would surface on the parent's stderr too, which
+    // is why both are checked.
+    const combined = `${result.stdout}${result.stderr}`
     assert.doesNotMatch(combined, /before initialization/)
     assert.doesNotMatch(combined, /ReferenceError/)
-    // Since v0.6.0 this run stops at the retirement gate (issue #59) instead of the
-    // stub checkout: reaching that gate at all is the TDZ evidence, and the refusal
-    // must also be on record for the scheduled surface.
+    // Reaching the retirement gate at all is the TDZ evidence, and the refusal must
+    // be on record for the scheduled surface: stderr, the mirror log (off macOS), and
+    // a failed exit.
     assert.match(combined, /retired in v0\.6\.0/)
-    const state = JSON.parse(readFileSync(join(root, 'scheduled-sync-state.claude-code.json'), 'utf8'))
-    assert.equal(state.status, 'failed')
-    assert.match(state.error, /retired in v0\.6\.0/)
+    if (process.platform !== 'darwin') {
+      const errLog = readFileSync(join(root, 'logs', 'daily-sync.err.log'), 'utf8')
+      assert.match(errLog, /TokenBoard sync failed: .*retired in v0\.6\.0/s)
+    }
+    assert.notEqual(result.status, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1482,9 +1178,8 @@ test('a scheduled sync continues without logs when the log directory cannot be c
         endpoint: 'http://127.0.0.1:1',
         uploadToken: 'log-fallback-token',
         timezone: 'Asia/Shanghai',
-        clientType: 'git',
+        clientType: 'binary',
         source: 'claude-code',
-        packageManager: 'pnpm',
         collectorDir
       })
     )
@@ -1516,10 +1211,11 @@ test('a scheduled sync continues without logs when the log directory cannot be c
     )
 
     assert.ok(result.stderr.includes('continuing without them'), 'expected the log fallback warning')
-    // The sync itself proceeded far enough to attempt the collector (which fails, since the
-    // checkout is a stub), proving the log failure did not cancel the run.
-    assert.ok(/collector/i.test(result.stderr))
-    assert.notEqual(result.status, 0) // the stub collector fails, but not because of logs
+    // The sync itself proceeded past the log failure to the missing binary — the
+    // binary client has no checkout to spawn instead — proving the fallback did not
+    // cancel the run.
+    assert.ok(/client is not installed/.test(result.stderr))
+    assert.notEqual(result.status, 0) // the run continues and fails on the missing binary
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1995,8 +1691,7 @@ test('an explicit release source in the environment wins over the config', () =>
 test('perSource runs a named source on the client it maps to', () => {
   for (const [mapped, expectedCommand] of [
     ['go', normalizeMemoryPath('/home/user/.tokenboard/bin/tokenboard')],
-    ['binary', normalizeMemoryPath('/home/user/.tokenboard/bin/tokenboard')],
-    ['ts', '/usr/local/bin/node']
+    ['binary', normalizeMemoryPath('/home/user/.tokenboard/bin/tokenboard')]
   ]) {
     const invocation = buildSyncInvocation({
       flags: { source: 'pi' },
@@ -2018,6 +1713,29 @@ test('perSource runs a named source on the client it maps to', () => {
     assert.equal(normalizeMemoryPath(invocation.command), expectedCommand, `perSource pi=${mapped}`)
     assert.deepEqual(invocation.args.slice(-2), ['--source', 'pi'])
   }
+
+  // A ts entry stages the retired client for that source: the run is refused
+  // with the entry named, not spawned against node.
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        flags: { source: 'pi' },
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          perSource: { pi: 'ts' }
+        },
+        homeDir: '/home/user',
+        nodePath: '/usr/local/bin/node',
+        pathEnv: '/usr/bin',
+        platform: 'linux',
+        fileExists: () => true
+      }),
+    /perSource entries still on ts\/git \(pi\)/
+  )
 })
 
 // An all-source run cannot split itself across two clients: the TS collector
@@ -2559,120 +2277,17 @@ test('a failing version write warns instead of failing silently', () => {
   assert.match(warnings[0], /not recorded/)
 })
 
-// resolveRuntimeClient is the collection-time guard for the retired git client
-// (issue #59). The upgrade step just above it may have migrated a legacy
-// install to the binary, so a git invocation re-resolves once against the
-// config on disk: a fresh binary is collected with in the same run, and
-// anything still on git gets the retirement error instead of a spawn.
-test('resolveRuntimeClient passes a binary invocation through untouched', () => {
-  const invocation = { clientType: 'binary', command: '/home/u/.tokenboard/bin/tokenboard' }
-  assert.equal(resolveRuntimeClient({ invocation }), invocation)
-})
-
-test('resolveRuntimeClient picks up a migration the upgrade step just recorded', () => {
-  const invocation = { clientType: 'git', command: 'node', source: 'all', repoDir: '/home/u/.tokenboard/TokenBoard' }
-  const config = {
-    clientType: 'binary',
-    endpoint: 'https://tokenboard.example/api/v1/ingest',
-    uploadToken: 'token',
-    timezone: 'UTC',
-    source: 'all'
-  }
-  const rebuilt = resolveRuntimeClient({
-    flags: {},
-    invocation,
-    configReader: () => config,
-    // A sealed, deliberately non-default environment: the binary path must
-    // follow TOKENBOARD_CONFIG_DIR from here (not the process env, and not
-    // homeDir), so a dropped env pass-through turns red on a clean CI host
-    // just as it would on a developer shell that exports the variable.
-    env: { TOKENBOARD_CONFIG_DIR: '/sealed/state' },
-    homeDir: '/home/u',
-    pathEnv: '/usr/bin',
-    nodePath: '/usr/bin/node',
-    platform: 'linux'
-  })
-  assert.equal(rebuilt.clientType, 'binary')
-  assert.match(rebuilt.command, /bin[\\/]tokenboard$/)
-  assert.deepEqual(rebuilt.args, ['sync', '--source', 'all'])
-  // The rebuilt invocation runs the binary from its own directory and carries
-  // the same collector contract the original build would have produced.
-  // dirname follows the host's separator rules even for a linux platform
-  // override, so the expectation is built the same way (Windows CI runs this).
-  assert.equal(rebuilt.cwd, join('/sealed/state', 'bin'))
-  assert.equal(rebuilt.env.TOKENBOARD_ENDPOINT, 'https://tokenboard.example/api/v1/ingest')
-  assert.equal(rebuilt.env.TOKENBOARD_UPLOAD_TOKEN, 'token')
-})
-
-test('resolveRuntimeClient still refuses when the config cannot be read', () => {
-  const invocation = { clientType: 'git', command: 'node', source: 'all' }
+// The retirement error names the shape that kept this install on the git
+// client, so the operator knows which of the migration steps applies. The
+// perSource case is what setup's resolver weighs too; sync resolves it the
+// same way, so the map that staged a source to ts/git is named there as well.
+test('buildSyncInvocation names the legacy checkout and perSource shapes', () => {
   assert.throws(
     () =>
-      resolveRuntimeClient({
+      buildSyncInvocation({
         flags: {},
-        invocation,
-        configReader: () => {
-          throw new Error('EACCES: permission denied')
-        }
-      }),
-    /retired in v0\.6\.0.*legacy checkout install/
-  )
-})
-
-// The same-run migration is only correct if runSync resolves the client after
-// the upgrade step (the migration writes clientType) and before the spawn.
-// runSync is not exported, so this pins the ordering in the source, the same
-// way the setup hook-order assertion does.
-test('runSync resolves the runtime client between the upgrade and the spawn', () => {
-  const source = readFileSync(new URL('./sync.mjs', import.meta.url), 'utf8')
-  const upgradeIndex = source.indexOf('await upgradeThenRecordVersion({ flags, invocation, logs })')
-  const resolveIndex = source.indexOf('resolveRuntimeClient({ flags, invocation })')
-  const spawnIndex = source.indexOf('runCollectorProcess(effectiveInvocation, logs')
-  assert.notEqual(upgradeIndex, -1)
-  assert.notEqual(resolveIndex, -1)
-  assert.notEqual(spawnIndex, -1)
-  assert.ok(upgradeIndex < resolveIndex)
-  assert.ok(resolveIndex < spawnIndex)
-})
-
-test('resolveRuntimeClient refuses an install the upgrade left on git', () => {
-  const invocation = { clientType: 'git', command: 'node', source: 'all' }
-  const config = {
-    clientType: 'git',
-    endpoint: 'https://tokenboard.example/api/v1/ingest',
-    uploadToken: 'token',
-    timezone: 'UTC',
-    source: 'all'
-  }
-  assert.throws(
-    () =>
-      resolveRuntimeClient({
-        flags: {},
-        invocation,
-        configReader: () => config,
-        homeDir: '/home/u',
-        pathEnv: '/usr/bin',
-        nodePath: '/usr/bin/node',
-        platform: 'linux'
-      }),
-    /retired in v0\.6\.0.*recorded clientType: "git"/
-  )
-})
-
-test('resolveRuntimeClient names the legacy checkout and perSource shapes', () => {
-  const base = {
-    clientType: 'git',
-    command: 'node',
-    source: 'all',
-    repoDir: '/home/u/.tokenboard/TokenBoard'
-  }
-  // No recorded clientType but a checkout on disk: the legacy shape.
-  assert.throws(
-    () =>
-      resolveRuntimeClient({
-        flags: {},
-        invocation: base,
-        configReader: () => ({}),
+        env: {},
+        config: {},
         fileExists: (path) => path.endsWith('.git'),
         homeDir: '/home/u',
         pathEnv: '/usr/bin',
@@ -2681,25 +2296,24 @@ test('resolveRuntimeClient names the legacy checkout and perSource shapes', () =
       }),
     /legacy checkout install with no recorded clientType/
   )
-  // A binary machine whose perSource pins this run's source to the checkout.
-  // The invocation is source-scoped, like a per-source shard of a scheduled run.
   assert.throws(
     () =>
-      resolveRuntimeClient({
+      buildSyncInvocation({
         flags: { source: 'codex' },
-        invocation: { ...base, source: 'codex' },
-        configReader: () => ({
+        env: {},
+        config: {
           clientType: 'binary',
           perSource: { codex: 'ts' },
           endpoint: 'https://tokenboard.example/api/v1/ingest',
           uploadToken: 'token',
           timezone: 'UTC',
           source: 'all'
-        }),
+        },
         homeDir: '/home/u',
         pathEnv: '/usr/bin',
         nodePath: '/usr/bin/node',
-        platform: 'linux'
+        platform: 'linux',
+        fileExists: () => false
       }),
     /perSource entries still on ts\/git \(codex\)/
   )

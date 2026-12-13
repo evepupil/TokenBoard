@@ -26,12 +26,13 @@ export const scheduledRetryStateFileName = 'scheduled-sync-retry.json'
 export const scheduledRetryLockFileName = 'scheduled-sync-retry.lock'
 export const defaultScheduledRetryMaxAttempts = 5
 export const defaultScheduledRetryDelayMs = 60_000
-// Mirrors `transientSyncExitCode` in packages/collector/src/cli.ts: the collector
-// reports a transient upload failure with this code instead of a plain failure,
-// because its snapshots stay pending in the cursor and a later run can send
-// them. This is the single definition the skill scripts share; a cross-language
-// constant cannot be imported from the TypeScript package, so the collector test
-// suite asserts both sides still agree.
+// Mirrors the Go collector's transient exit code (clients/go internal/cli:
+// 0 ok, 1 failure, 2 usage, 75 transient retry): the collector reports a
+// transient upload failure with 75 instead of a plain failure, because its
+// snapshots stay pending in the cursor and a later run can send them. This is
+// the single definition the skill scripts share; the Go side pins the same
+// literal in TestTransientExitCodeMatchesTheSkillContract, so a change on one
+// side without the other fails there.
 export const transientSyncExitCode = 75
 // An all-source retry has to hold every per-source retry lock, or a concurrent
 // single-source retry could collect at the same time as the all-source pass and

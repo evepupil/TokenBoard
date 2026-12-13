@@ -6,15 +6,7 @@
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
   },
-  "exports": {
-    ".": "./src/index.ts"
-  },
-  "bin": {
-    "tokenboard": "./bin/tokenboard.mjs"
-  },
   "scripts": {
-    "preview": "tsx src/cli.ts preview",
-    "sync": "tsx src/cli.ts sync",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests"
   },

@@ -23,7 +23,9 @@
  * built-in node:sqlite), so re-minting always starts from the canonical tree.
  * --check validates the committed tree byte for byte (file set, JSON content and
  * SQLite image) and re-mints every report in memory, comparing the committed
- * goldens without writing anything; scripts/check-deps.sh runs it in CI.
+ * goldens without writing anything; the goldens are frozen since v0.7.0
+ * (issue #59) and CI no longer runs it, so run --check by hand after any
+ * fixture change.
  *
  * Load-bearing details (each learned from measurement):
  *

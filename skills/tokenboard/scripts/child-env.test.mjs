@@ -1,23 +1,26 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { credentialEnvKeys, scrubbedChildEnv } from './child-env.mjs'
 import { runStep } from './upgrade-utils.mjs'
 
-const collectorEnvPath = fileURLToPath(new URL('../../../packages/collector/src/child-env.ts', import.meta.url))
-
-// The skill scripts cannot import @tokenboard/collector, so this list is a
-// hand-kept mirror of `credentialEnvKeys` there. Both lists guard the same
-// class of leak — a credential the skill exports reaching third-party code it
-// downloads and runs — so a key added on one side and not the other reopens
-// the hole silently.
-test('the skill credential list matches the collector child-env list', () => {
-  const source = readFileSync(collectorEnvPath, 'utf8')
-  const match = /export const credentialEnvKeys = \[([^\]]*)\]/.exec(source)
-  assert.ok(match, 'packages/collector/src/child-env.ts must still declare a flat credentialEnvKeys array')
-  const declared = [...match[1].matchAll(/'([^']+)'/g)].map((entry) => entry[1])
-  assert.deepEqual(credentialEnvKeys, declared)
+// The TypeScript collector's mirror is retired with the package (issue #59):
+// this list is now the only JavaScript-side copy, and the Go client keeps its
+// own synchronized list guarded by Go tests. Pin the exact names here so a
+// silent removal or addition still fails a test.
+test('the skill credential list is pinned and its retired mirror is gone', () => {
+  assert.deepEqual(credentialEnvKeys, [
+    'TOKENBOARD_UPLOAD_TOKEN',
+    'TOKENBOARD_PAIRING_CODE',
+    'TOKENBOARD_RELEASE_BASE_URL',
+    'TOKENBOARD_REPO_URL',
+    'TOKENBOARD_ARCHIVE_URL'
+  ])
+  assert.equal(
+    existsSync(fileURLToPath(new URL('../../../packages/collector/src/child-env.ts', import.meta.url))),
+    false
+  )
 })
 
 test('scrubbedChildEnv drops credentials and leaves everything else alone', () => {

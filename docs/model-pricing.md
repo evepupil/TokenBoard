@@ -155,14 +155,14 @@ successful generation and records the failure for the next scheduled retry.
 
 The Go client since 2026-11-10 (S5) prices every source in its own process from a frozen copy of
 the `ccusage@20.0.33` rate tables (`internal/nativepricing`); it no longer downloads or runs
-`ccusage`. The TypeScript collector still calls the `ccusage@20.0.33` runtime until it is retired.
-Either way, before a normal preview or sync the collector derives the origin from
+`ccusage` (the TypeScript collector, which did call it, was deleted in v0.7.0). Before a normal
+preview or sync the client derives the origin from
 `TOKENBOARD_ENDPOINT`, reads the paginated `/api/v1/model-pricing` compatibility alias, and writes a
 merged temporary `ccusage`-shaped config under `TOKENBOARD_STATE_DIR`. Dynamic catalogue prices
-override the bundled `packages/collector/ccusage.json` (the Go client embeds an authoritative, byte-identical copy at `clients/go/internal/pricing/ccusage.json`; the CI diff gate holds the two together until the collector is deleted); a user-supplied `TOKENBOARD_CCUSAGE_CONFIG`
+override the bundled pricing baseline (the Go client embeds `clients/go/internal/pricing/ccusage.json`, the only shipped copy since the collector's v0.7.0 deletion; the old byte-identity CI gate went with it); a user-supplied `TOKENBOARD_CCUSAGE_CONFIG`
 remains the highest priority layer. The generated config is passed through
-`TOKENBOARD_DYNAMIC_CCUSAGE_CONFIG`. The file keeps ccusage's shape because the TypeScript collector
-still passes it to the binary as `--config` and the Go adapters parse the same `pricingOverrides`
+`TOKENBOARD_DYNAMIC_CCUSAGE_CONFIG`. The file keeps ccusage's shape because the Go adapters parse the same `pricingOverrides`
+shape and the maintainer-side golden generators mint their fixtures with it as `--config`
 block.
 
 Cost scope note (2026-11-10): the frozen tables match `ccusage --offline` bit for bit, while an
@@ -222,12 +222,12 @@ the next network attempt for ten minutes (`internal/pricing/RefreshFailureBackof
 only records successes, so without the marker one failing endpoint is re-fetched by the second
 provider prepare in the same run (Claude Code and Codex are the only network-capable sources) and
 again by every later run that day. A successful refresh clears the marker; a malformed marker, one
-for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The file
-is Go-only state — the TypeScript collector keeps its behaviour, and both clients still share the
-cache file. The two clients therefore print a different number of "refresh failed" lines during an
-outage; the resolved catalogue is identical while the failure persists. The one visible
-divergence is a recovery inside the ten-minute backoff: the Go side keeps serving the cached
-catalogue for up to one more window where the TypeScript collector would already fetch. A model
+for another endpoint origin, or one outside the window is ignored and the attempt proceeds. The
+marker is Go-only state. While the TypeScript collector existed, both clients shared the cache
+file but only Go honoured the marker; the two therefore printed a different number of "refresh
+failed" lines during an outage, and a recovery inside the ten-minute backoff kept Go on the
+cached catalogue for up to one more window than the TypeScript side. The TypeScript collector
+was deleted in v0.7.0, so only the Go behaviour remains. A model
 with no TokenBoard override is not by itself a problem —
 `ccusage` prices it from its own builtin catalogue — so the warning is emitted only for a model
 that came back with real usage and zero cost, which is what an unpriced model actually looks like.

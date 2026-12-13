@@ -65,11 +65,6 @@ type Options struct {
 	Until           string
 	HookMode        bool
 	FailOnSourceErr bool
-	// ShadowHook makes `shadow` compare the incremental hook path instead of a
-	// full preview. It is a flag, never an environment variable: the ambient
-	// TOKENBOARD_HOOK_MODE belongs to a notifier and must not silently change
-	// which code path a comparison measures.
-	ShadowHook bool
 }
 
 // Run executes one CLI invocation and returns the process exit code.
@@ -198,16 +193,6 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 			}
 			return ExitOK
 		})
-	case "shadow":
-		// Shadow does not take the run lock. Both sides of the comparison
-		// collect into their own temporary state directories and shadow never
-		// touches a real cursor, so the lock would protect nothing — while a
-		// comparison can run for twenty minutes on a large history, and
-		// holding the machine's lock for that long makes scheduled syncs and
-		// hooks fail with the lock timeout (observed 2026-10-21: the 18:00
-		// sync timed out behind a shadow run). A concurrent sync is safe: both
-		// sides only read the session files.
-		return runShadow(ctx, options, env, stateDir, stdout, stderr)
 	case "sync":
 		return runSync(ctx, options, env, stateDir, startedAt, stdout, stderr, runLocked)
 	default:
@@ -921,60 +906,11 @@ func parseArgs(args []string, env Env) (Options, error) {
 func parseArgsWithLookup(args []string, env Env, lookup lookupFunc) (Options, error) {
 	command := args[0]
 	switch command {
-	case "preview", "sync", "warm-hooks", "shadow":
+	case "preview", "sync", "warm-hooks":
 	default:
 		return Options{}, errors.New(usageLine())
 	}
-	// --hook is a boolean for `shadow` only: readFlags requires a value, and
-	// `--hook` is written bare. Pull it out first, then parse the rest
-	// normally so an unknown or valueless flag is still a usage error.
-	//
-	// The value spelling is accepted as a convenience (--hook=false, and the
-	// space-separated `--hook false`) but an unrecognised one is a usage
-	// error: treating `--hook=flase` as false ran a full preview while the
-	// operator believed they had asked for the hook path, and the report
-	// cannot tell them apart. The space form matters for the same reason in
-	// reverse — consumed only as the bare flag, `--hook false` enabled the
-	// hook path and dropped the `false`, the opposite of what was typed.
-	shadowHook := false
 	rest := args[1:]
-	if command == "shadow" {
-		kept := make([]string, 0, len(rest))
-		for index := 0; index < len(rest); index++ {
-			arg := rest[index]
-			switch {
-			case arg == "--hook":
-				if index+1 < len(rest) && !strings.HasPrefix(rest[index+1], "--") {
-					switch rest[index+1] {
-					case "true", "1":
-						shadowHook = true
-						index++
-						continue
-					case "false", "0":
-						shadowHook = false
-						index++
-						continue
-					default:
-						return Options{}, fmt.Errorf("Invalid value for --hook: %s (want true, false, 1, or 0)", rest[index+1])
-					}
-				}
-				shadowHook = true
-			case strings.HasPrefix(arg, "--hook="):
-				value := strings.TrimPrefix(arg, "--hook=")
-				switch value {
-				case "true", "1":
-					shadowHook = true
-				case "false", "0":
-					shadowHook = false
-				default:
-					return Options{}, fmt.Errorf("Invalid value for --hook: %s (want true, false, 1, or 0)", value)
-				}
-			default:
-				kept = append(kept, arg)
-			}
-		}
-		rest = kept
-	}
 	flags, err := readFlags(rest)
 	if err != nil {
 		return Options{}, err
@@ -1014,15 +950,6 @@ func parseArgsWithLookup(args []string, env Env, lookup lookupFunc) (Options, er
 	// exported-but-empty variable is a value the required-config check then
 	// reports missing rather than silently using what the scheduler exported.
 	hookMode := env("TOKENBOARD_HOOK_MODE") == "1"
-	if command == "shadow" {
-		// Shadow computes its own hook flag from --hook and strips the ambient
-		// variable from both sides' environment (runShadow, shadowChildEnv).
-		// Reading the ambient value here let a notifier's TOKENBOARD_HOOK_MODE=1
-		// reject an explicit `shadow --until`, and hid an ambient
-		// TOKENBOARD_UNTIL, for a comparison that would have run as a full
-		// preview — the run's own semantics contradicted its validation.
-		hookMode = shadowHook
-	}
 	options := Options{
 		Command:     command,
 		Source:      source,
@@ -1035,7 +962,6 @@ func parseArgsWithLookup(args []string, env Env, lookup lookupFunc) (Options, er
 		Since:           flagOrEnvChain(flags, "since", env, "TOKENBOARD_SINCE", "TOKENBOARD_DEFAULT_SINCE"),
 		HookMode:        hookMode,
 		FailOnSourceErr: env("TOKENBOARD_FAIL_ON_SOURCE_ERROR") == "1",
-		ShadowHook:      shadowHook,
 	}
 	// TS: `untilFlag ?? (supportsUntil(...) ? env.TOKENBOARD_UNTIL ?? '' : '')`.
 	// readFlags rejects an empty --until, so the environment is consulted
@@ -1099,10 +1025,7 @@ func assertSupportedUntil(options Options) error {
 	if options.Command == "warm-hooks" {
 		return fmt.Errorf("--until is not supported for warm-hooks; the command does not collect usage")
 	}
-	// ShadowHook counts as hook mode here even though the run's own HookMode
-	// is still false at parse time: `shadow --hook --until` would otherwise
-	// pass validation and only fail later, inside the TypeScript child.
-	if options.HookMode || options.ShadowHook {
+	if options.HookMode {
 		return fmt.Errorf("--until is not supported in hook mode; hook sync computes its own incremental window")
 	}
 	if !supportsUntil(options) {
@@ -1111,11 +1034,9 @@ func assertSupportedUntil(options Options) error {
 	return nil
 }
 
-// supportsUntil mirrors the TS predicate. ShadowHook counts as hook mode: a
-// `shadow --hook` run computes its own window from the cursors, so an ambient
-// TOKENBOARD_UNTIL is ignored rather than collected and rejected.
+// supportsUntil mirrors the TS predicate.
 func supportsUntil(options Options) bool {
-	return options.Command != "warm-hooks" && !options.HookMode && !options.ShadowHook &&
+	return options.Command != "warm-hooks" && !options.HookMode &&
 		(options.Source == string(contract.SourceClaudeCode) || options.Source == string(contract.SourceCodex))
 }
 
@@ -1492,7 +1413,7 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 }
 
 func usageLine() string {
-	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|shadow|self-update|self-update skill> [--source %s]",
+	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|self-update|self-update skill> [--source %s]",
 		strings.Join(sourceChoices(), "|"))
 }
 

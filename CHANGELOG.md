@@ -12,6 +12,21 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
+### Removed
+
+- **TypeScript collector 按计划删除了主体（issue #59；v0.6.0 已公告并已 fail-closed，本次不是新的破坏性起点）。** `packages/collector` 缩减为墓碑：全部 provider、测试与 `bin/tokenboard.mjs` 删除，仅保留 `package.json`（仍声明 `ccusage` 20.0.33 依赖，`deps` job 用它取冻结的二进制）、`tsconfig.json` 与自包含的 `src/cli.ts`——旧调用方会得到迁移指引（`upgrade.mjs --to-binary`、按 profile 作用域清理 `perSource`、fork/镜像的 `--release-repo`/`--release-base-url`）并以非零退出。冻结回滚树仍为上游分支 `ts-collector-final`（v0.5.0，不移动不删除）。
+- **旧 checkout 不再自动迁移。** v0.6.0 中「默认 feed、无 `perSource` 的旧 checkout 在计划同步的升级步骤里自动迁移一次」随本版移除：`sync.mjs` 现在对任何解析到 git 客户端的配置直接给出退役错误（含迁移三步），迁移只发生在显式 `upgrade.mjs --to-binary`。仍在 git 模式且从未迁移的机器会在下次同步看到该错误。
+- **shadow 双跑链整体退役。** `tokenboard shadow` 子命令（Go 侧 `internal/cli/shadow.go`）、`skills/tokenboard/scripts/shadow-dual-run.mjs` 与 `status.mjs` 的 `shadowDualRun` 块、CI 的 `shadow` job 与 `release.needs` 条目、antigravity shadow 调试入口（`cmd/tb-shadow-antigravity`、`clients/go/scripts/antigravity-shadow-*.mts`），以及 `packages/collector/ccusage.json` 连同其「两份副本一致」CI diff 门禁一并删除。夹具覆盖不受影响：`TestPreviewGoldensMatchFixtures`（共享 `internal/fixtures` 语料）自 v0.6.0 起已是替代门禁。
+- **`check-deps.sh` 的五个生成器 `--check` 退役。** gen-claude / gen-codex / gen-native-pricing / gen-tool / gen-copilot 不再由 CI 重铸；各 adapter 的金样本冻结，由 Go 测试对提交字节自校验，生成器只在人工审查后按脚本头的配方重铸。版本门（冻结的 ccusage 20.0.33）与 claude daily/session 内联金样本 diff 保留。
+- **skill 的 git 客户端路径清理。** `sync.mjs` 删除 node+tsx 调用分支、bundled ccusage 注入与 `TOKENBOARD_PACKAGE_MANAGER` 注入；`upgrade.mjs` 缩减为 `--to-binary` 一条命令，checkout 升级（git pull、pnpm install、skill 换装、archive fallback）与 GA 自动迁移删除，无参数运行会打印退役说明；`upgrade-archive.mjs` 与 `upgrade-utils.mjs` 中失去调用方的辅助函数一并删除。原 checkout 升级收尾的 launcher 安装、notify handler 刷新与已装计划任务迁移改由 `--to-binary` 承担（best-effort）。`schedule.mjs` / `install-schedule.mjs` 不再把 `TOKENBOARD_PACKAGE_MANAGER` 写进 launchd/systemd/Windows 任务环境。
+
+### Changed
+
+- 升级与 skill 刷新通道只剩二进制自更新：checkout 内的 skill 树由 Go 客户端的 self-update 以 `git pull --ff-only` 快进，checkout 外的 skill 树从 release 的 `tokenboard_skills.tar.gz` 刷新。二进制回滚用 `tokenboard self-update --tag <v0.6.0>`（tag 只对本次运行生效，不写入配置）。
+- 计划同步在启动阶段失败（读配置失败、git 客户端被拒）时，非 macOS 平台会把原因镜像进 `logs/daily-sync.err.log`（launchd 已捕获 stderr，macOS 不重复写），Windows 上不再只剩一个退出码。这类失败发生在运行记录建立之前，因此不再写 `scheduled-sync-state*.json`：`status.mjs` 的 `scheduledSync` 块会停留在上一次运行的状态，判断当前是否被拒请看错误日志。
+
 ## [0.6.0] - 2026-12-12
 
 ### Changed
