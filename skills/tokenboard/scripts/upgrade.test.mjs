@@ -377,6 +377,64 @@ test('migrateToBinaryClient moves the installed schedule and notify handler off 
   assert.ok(schedule.skillDir.endsWith(join('skills', 'tokenboard')))
 })
 
+// codex review round 2 (P1): a schedule entry that still runs `node …/sync.mjs`
+// keeps working; pointing it at a launcher that failed to install breaks every
+// scheduled tick. The entry may only move once the launcher is verifiably
+// there — the retired checkout upgrade aborted before this step on a failed
+// refresh, and catching the error must not silently drop that ordering.
+test('a failed launcher install leaves the installed schedule untouched', async () => {
+  const calls = []
+  const logs = []
+  await migrateToBinaryClient({
+    ...inertPlumbing,
+    configDirectory: '/config',
+    env: {},
+    saved: {},
+    install: async () => ({ version: '0.7.0' }),
+    mergeConfigFile: () => ({ clientType: 'binary' }),
+    readSavedConfig: () => ({}),
+    log: (line) => logs.push(line),
+    launcherInstaller: () => {
+      throw new Error('launcher path occupied')
+    },
+    refreshNotifyHandler: () => {},
+    migrateSchedule: (options) => calls.push(options),
+    homeDir: '/home/u',
+    platform: 'linux',
+    exists: () => true,
+    spawn: () => ({ status: 0 })
+  })
+
+  assert.deepEqual(calls, [])
+  assert.equal(
+    logs.some((line) => line.includes('schedule') && line.includes('launcher')),
+    true
+  )
+})
+
+test('a launcher that reports success but is absent still blocks the schedule move', async () => {
+  const calls = []
+  await migrateToBinaryClient({
+    ...inertPlumbing,
+    configDirectory: '/config',
+    env: {},
+    saved: {},
+    install: async () => ({ version: '0.7.0' }),
+    mergeConfigFile: () => ({ clientType: 'binary' }),
+    readSavedConfig: () => ({}),
+    log: () => {},
+    launcherInstaller: () => {},
+    refreshNotifyHandler: () => {},
+    migrateSchedule: (options) => calls.push(options),
+    homeDir: '/home/u',
+    platform: 'linux',
+    exists: (path) => !path.endsWith('tokenboard-launcher.mjs'),
+    spawn: () => ({ status: 0 })
+  })
+
+  assert.deepEqual(calls, [])
+})
+
 test('migrateToBinaryClient survives a failing schedule migration with a log line', async () => {
   const logs = []
   const result = await migrateToBinaryClient({

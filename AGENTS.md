@@ -240,42 +240,42 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 
 ```ts
 type UsageSource =
-  | "claude-code"
-  | "codex"
-  | "antigravity-cli"
-  | "antigravity"
-  | "antigravity-ide"
-  | "opencode"
-  | "pi"
-  | "grok-build"
-  | "deepseek-harness"
-  | "amp"
-  | "droid"
-  | "codebuff"
-  | "hermes"
-  | "goose"
-  | "kilo"
-  | "copilot"
-  | "gemini-cli"
-  | "kimi"
-  | "qwen"
-  | "openclaw"
-  | "zcode";
+  | 'claude-code'
+  | 'codex'
+  | 'antigravity-cli'
+  | 'antigravity'
+  | 'antigravity-ide'
+  | 'opencode'
+  | 'pi'
+  | 'grok-build'
+  | 'deepseek-harness'
+  | 'amp'
+  | 'droid'
+  | 'codebuff'
+  | 'hermes'
+  | 'goose'
+  | 'kilo'
+  | 'copilot'
+  | 'gemini-cli'
+  | 'kimi'
+  | 'qwen'
+  | 'openclaw'
+  | 'zcode'
 
 type UsageSnapshot = {
-  source: UsageSource;
-  usageDate: string;
-  timezone: string;
-  model: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheCreationTokens: number;
-  cacheReadTokens: number;
-  totalTokens: number;
-  costUsd: number;
-  sessionCount: number;
-  collectedAt: string;
-};
+  source: UsageSource
+  usageDate: string
+  timezone: string
+  model: string
+  inputTokens: number
+  outputTokens: number
+  cacheCreationTokens: number
+  cacheReadTokens: number
+  totalTokens: number
+  costUsd: number
+  sessionCount: number
+  collectedAt: string
+}
 ```
 
 D1 聚合表 `daily_usage` 以 `(user_id, device_id, source, usage_date, model)` 五元键作为幂等 upsert key（`device_id` 自 0004 起，缺省 `legacy`），避免重复上传造成重复累计；跨设备的读侧聚合表 `daily_usage_summary` 才是 `(user_id, usage_date, source, model)` 四元键。
@@ -323,9 +323,9 @@ HonoX 页面路由和 `/leaderboards/fragment` 直接渲染，不经这些 JSON 
 ```ts
 {
   error: {
-    code: string;
-    message: string;
-  };
+    code: string
+    message: string
+  }
 }
 ```
 
@@ -658,7 +658,7 @@ git rev-list --left-right --count master...origin/master
 
 ### Client 与兼容性注意事项
 
-- collector 依赖外部 usage 工具；升级相关依赖时必须同步更新 provider 测试、package-runner 测试和 `pnpm-lock.yaml`。
+- Go 客户端不依赖外部 usage 工具；改动依赖（例如金样本语料的 ccusage 版本）时必须同步更新 provider 测试、金样本和 `pnpm-lock.yaml`。
 - 判断 client 健康状态时，区分 client 代码问题、主机网络问题和用户未配置问题。
 - TokenBoard 定时同步日志默认位于用户配置目录下的 `logs/daily-sync.out.log` 和 `logs/daily-sync.err.log`。
 - 项目要求 Node.js `^22.23.4 || ^24.22.1 || >=26.12.1`、pnpm `10.21.0`；低于该范围时 `setup.mjs`/`sync.mjs`/`install-collector.mjs`/`upgrade.mjs` 入口只打印警告、不阻塞执行（安全建议而非硬拒，见 `skills/tokenboard/scripts/node-version.mjs`；根 `.npmrc` 有意不设 `engine-strict`，安装同样只警告）。改这条线要同步四个 `package.json` 的 `engines`、`.npmrc`、README 和 SKILL.md 的排障文案，`node-floor-docs.test.mjs` 会守住一致性。缺少本地来源应按 unavailable 处理，不能创建空目录伪造成功。

@@ -125,8 +125,10 @@ export function migrateInstalledPlumbing({
   log
 }) {
   const launcherPath = join(configDirectory, 'bin', 'tokenboard-launcher.mjs')
+  let launcherReady = false
   try {
     launcherInstaller({ configDir: configDirectory, sourceDir: join(skillDir, 'scripts'), platform })
+    launcherReady = true
   } catch (error) {
     log(`TokenBoard launcher refresh skipped: ${errorMessage(error)}`)
   }
@@ -134,6 +136,16 @@ export function migrateInstalledPlumbing({
     refreshNotifyHandler({ configDirectory, platform })
   } catch (error) {
     log(`TokenBoard notify handler refresh skipped: ${errorMessage(error)}`)
+  }
+  // A schedule entry that still runs `node …/sync.mjs` keeps working, and the
+  // retired checkout upgrade aborted before this step whenever the launcher
+  // refresh failed. Pointing the entry at a launcher that is not there would
+  // break every scheduled tick instead, so the entry only moves once the
+  // launcher is verifiably on disk (ensureLauncher can report success yet
+  // leave it absent if the tree changed underneath).
+  if (!launcherReady || !exists(launcherPath)) {
+    log(`TokenBoard schedule left on its current entry: the launcher at ${launcherPath} is not installed`)
+    return
   }
   try {
     migrateSchedule({

@@ -155,14 +155,14 @@ successful generation and records the failure for the next scheduled retry.
 
 The Go client since 2026-11-10 (S5) prices every source in its own process from a frozen copy of
 the `ccusage@20.0.33` rate tables (`internal/nativepricing`); it no longer downloads or runs
-`ccusage`. The TypeScript collector still calls the `ccusage@20.0.33` runtime until it is retired.
-Either way, before a normal preview or sync the collector derives the origin from
+`ccusage` (the TypeScript collector, which did call it, was deleted in v0.7.0). Before a normal
+preview or sync the client derives the origin from
 `TOKENBOARD_ENDPOINT`, reads the paginated `/api/v1/model-pricing` compatibility alias, and writes a
 merged temporary `ccusage`-shaped config under `TOKENBOARD_STATE_DIR`. Dynamic catalogue prices
 override the bundled pricing baseline (the Go client embeds `clients/go/internal/pricing/ccusage.json`, the only shipped copy since the collector's v0.7.0 deletion; the old byte-identity CI gate went with it); a user-supplied `TOKENBOARD_CCUSAGE_CONFIG`
 remains the highest priority layer. The generated config is passed through
-`TOKENBOARD_DYNAMIC_CCUSAGE_CONFIG`. The file keeps ccusage's shape because the TypeScript collector
-still passes it to the binary as `--config` and the Go adapters parse the same `pricingOverrides`
+`TOKENBOARD_DYNAMIC_CCUSAGE_CONFIG`. The file keeps ccusage's shape because the Go adapters parse the same `pricingOverrides`
+shape and the maintainer-side golden generators mint their fixtures with it as `--config`
 block.
 
 Cost scope note (2026-11-10): the frozen tables match `ccusage --offline` bit for bit, while an
