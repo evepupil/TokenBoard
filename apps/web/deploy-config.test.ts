@@ -100,7 +100,11 @@ describe('Wrangler deploy config', () => {
     )
     // The deploy scripts accept exactly the default branch names the install
     // page suppresses; neither side may learn a third spelling alone.
-    for (const file of ['scripts/check-production-config.mjs', 'scripts/write-production-config.mjs']) {
+    for (const file of [
+      'scripts/check-production-config.mjs',
+      'scripts/write-production-config.mjs',
+      '../../skills/tokenboard/scripts/setup-options.mjs'
+    ]) {
       expect(readPackageFile(file), file).toContain("new Set(['master', 'main'])")
     }
     expect(readPackageFile('app/features/device/components/install-command-commands.ts')).toContain(

@@ -237,6 +237,27 @@ test('sync invocation points the skill refresh at the recorded collector checkou
   assert.equal(invocation.env.TOKENBOARD_SKILL_DIR, join('/srv/tokenboard-checkout', 'skills', 'tokenboard'))
 })
 
+test('sync invocation keeps the default skill layout when nothing overrides it', () => {
+  // A binary-only install records neither skillDir nor collectorDir; the
+  // refresh target must stay <state>/TokenBoard/skills/tokenboard, the layout
+  // setup.mjs installs and the launcher executes.
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai'
+    },
+    homeDir: '/home/tokenboard-test',
+    fileExists: () => false
+  })
+
+  assert.equal(
+    invocation.env.TOKENBOARD_SKILL_DIR,
+    join('/home/tokenboard-test', '.tokenboard', 'TokenBoard', 'skills', 'tokenboard')
+  )
+})
+
 test('sync invocation keeps the recorded skillDir override', () => {
   const invocation = buildSyncInvocation({
     env: {},

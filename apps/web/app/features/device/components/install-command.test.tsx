@@ -340,10 +340,18 @@ describe('InstallCommand', () => {
       timezone: 'Asia/Shanghai',
       collectorRepoUrl: 'https://github.com/evepupil/TokenBoard/'
     })
+    const gitSlash = createInstallPrompt({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      pairingCode: 'pair_123',
+      collectorRepoUrl: 'https://github.com/evepupil/TokenBoard.git/'
+    })
 
     expect(prompt).not.toContain('--repo-url')
     expect(reconnect.bash).not.toContain('--repo-url')
     expect(reconnect.powerShell).not.toContain('--repo-url')
+    expect(gitSlash).not.toContain('--repo-url')
+    expect(gitSlash).toContain('git clone \'https://github.com/evepupil/TokenBoard.git/\' "$repo"')
   })
 
   test('trims whitespace around the configured collector source', () => {

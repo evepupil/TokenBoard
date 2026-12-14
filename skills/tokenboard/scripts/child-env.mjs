@@ -1,10 +1,12 @@
-// The skill spawns system tools that unpack a release archive (`tar`, `unzip`),
-// the installed TokenBoard binary itself (version probes and self-update), and
-// platform utilities (`launchctl`/`schtasks`/`systemctl`, `osascript`/PowerShell,
-// and the launcher's node child). None needs this device's upload token or a
-// pairing code, so none is handed one. The Go client scrubs the same names for
-// its own child processes; the TypeScript collector's mirror was retired with
-// the package (issue #59), so this list is the only JavaScript-side copy.
+// The spawns client-binary builds — archive tools (`tar`, `unzip`) and the
+// installed TokenBoard binary itself (version probes and self-update) — never
+// need this device's upload token or a pairing code, so scrubbedChildEnv
+// removes them. Other modules spawn platform utilities (launchctl, schtasks,
+// systemctl, osascript, PowerShell) and the launcher's node child with the
+// environment they inherit; the skill itself never puts a credential into that
+// environment. The Go client scrubs the same names for its own child processes;
+// the TypeScript collector's mirror was retired with the package (issue #59),
+// so this list is the only JavaScript-side copy.
 export const credentialEnvKeys = [
   'TOKENBOARD_UPLOAD_TOKEN',
   'TOKENBOARD_PAIRING_CODE',

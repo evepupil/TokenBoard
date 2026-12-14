@@ -80,14 +80,15 @@ export function launcherConfigDir(env) {
 function recordedCollectorDir(configDir) {
   try {
     const parsed = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'))
-    const root = stringDir(parsed?.collectorDir)
-    if (root) return root
-    // sync reads the normalized config, where collectorDir comes from the
-    // active server profile when the root copy is absent. Hand-edited configs
-    // can omit the root copy, so resolve the same key here.
+    // sync reads the normalized config. With an active server profile that
+    // projection drops profile-scoped root keys and overlays the profile's
+    // values, so collectorDir is the profile's when it exists — even if the
+    // root carries one, and undefined when the profile omits it.
     const active = parsed?.activeServer
-    const profile = active && parsed?.servers && typeof parsed.servers === 'object' ? parsed.servers[active] : null
-    return stringDir(profile?.collectorDir)
+    const servers = parsed?.servers
+    const profile = active && servers && typeof servers === 'object' ? servers[active] : null
+    if (profile && typeof profile === 'object') return stringDir(profile.collectorDir)
+    return stringDir(parsed?.collectorDir)
   } catch {
     return null
   }
