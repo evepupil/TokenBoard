@@ -108,3 +108,19 @@
 - **`assertReleaseBaseUrl` 不再输出任何 host**：错误只报期望形状。为保留诊断而输出 `parsed.hostname` 会把 `id:secret@host` 的 userinfo 暴露为 host，输出 `parsed.protocol` 又可能带出 `glpat-...:` 这样的凭据；调用方上下文（flag 名）已足够定位。成本：错误行少了目标主机提示。
 - **字面量漂移守卫继续读源码**：`check/write-production-config.mjs` 是执行即校验的入口脚本，导入会触发副作用；在脚本内拆出可导入常量属于结构调整，不在审计范围。守卫的脆弱性在收敛常量时以一次测试更新为代价。
 - **裸 `master`/`main` 一律视为默认分支**：安装页不再表达「恰好叫 main 的自建分支」；`refs/heads/main` 仍是显式 pin。受支持的部署里默认仓库只有 master，fork 源已被部署校验拒绝。成本：自定义 fork 的裸 main 语义不可表达。
+
+## 九、最终放行复评（2026-12-14，提交 3cee20d1）
+
+一位全新独立评审者按放行口径复查 `7ab8287e..dcc6746e` 并实际运行定向套件与安装命令/部署校验矩阵：0 P0/P1/P2，3 项 P3。处理：
+
+| # | 位置 | 处理 |
+|---|---|---|
+| 1 | `status.mjs` 的 releaseFeed 注释仍说走通用脱敏（实现已改为 origin/(invalid)） | `3cee20d1`：注释改为 origin/(invalid) 口径 |
+| 2 | split 安装（`TOKENBOARD_STATE_DIR` 与 `TOKENBOARD_CONFIG_DIR` 分离）launcher 从 state 目录读 config.json，漏掉记录的 collectorDir（既有边界，非回归） | `3cee20d1`：config.json 改从 `TOKENBOARD_CONFIG_DIR` 读；新增 split 用例（红先绿后） |
+| 3 | 畸形 `servers` 形状（数组/非对象）下 Go 与 Node 的 profile 覆盖方向不同 | Ruling：任何写者都不产出这些形状，最坏后果是 pull guard 选默认 checkout 并只告警跳过快进，不拉错仓库、不删数据 |
+
+同轮验证：skill 全量 1171/1171、Windows 真机 1160 通过 / 11 跳过 / 0 失败；评审方另跑 `deploy-config` 定向、status/sync/launcher/antigravity 197 项与 Go `internal/selfupdate`，均通过。
+
+### Rulings（最终放行）
+
+- **畸形 `servers` 形状不修**：`servers` 为数组或 `servers[active]` 为非对象时，Go 的 unmarshal 失败会退回根值/默认，而 Node 归一化可能丢弃根键；合法写者不产出这些形状，且 Go 的最坏行为是跳过 pull 并告警。成本：手写畸形配置下 Go 与界面可能指向不同 checkout。
