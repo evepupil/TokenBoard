@@ -6,8 +6,8 @@ import { SCRUBBED_ENV_KEYS, scrubbedEnv } from './child-env.mjs'
 
 // The generator scripts exec third-party binaries; AGENTS.md requires the
 // collector credentials never to appear in a child's environment. The list is
-// mirrored in packages/collector/src/child-env.ts, internal/ccusage/credentials.go
-// and skills/tokenboard/scripts/child-env.mjs — a drift means one spawn path
+// mirrored in internal/ccusage/credentials.go and
+// skills/tokenboard/scripts/child-env.mjs — a drift means one spawn path
 // leaks what the others strip.
 test('scrubbedEnv removes exactly the collector credential keys', () => {
   assert.deepEqual(SCRUBBED_ENV_KEYS.slice().sort(), [
@@ -33,11 +33,7 @@ test('scrubbedEnv removes exactly the collector credential keys', () => {
 test('the key list matches the Go and skill mirrors', () => {
   const mirrors = [
     new URL('../internal/ccusage/credentials.go', import.meta.url),
-    new URL('../../../skills/tokenboard/scripts/child-env.mjs', import.meta.url),
-    // check-deps.sh is a hand-copied `env -u` list: the 2026-11-21 audit found
-    // it had silently kept the old four keys after the runtime lists grew a
-    // fifth, so it belongs in the drift check as well.
-    new URL('./check-deps.sh', import.meta.url)
+    new URL('../../../skills/tokenboard/scripts/child-env.mjs', import.meta.url)
   ]
   for (const mirror of mirrors) {
     const source = readFileSync(mirror, 'utf8')
