@@ -19,11 +19,11 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "drizzle-orm": "^0.45.1",
-    "hono": "^4.13.13",
+    "hono": "^4.13.16",
     "honox": "0.1.55",
     "lucide": "^1.11.0",
     "tailwind-merge": "^3.5.0",
-    "zod": "^4.2.1"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261007.1",
