@@ -254,6 +254,29 @@ test('the launcher ignores a root collectorDir when the active profile omits it'
   assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
 })
 
+test('the launcher reads config.json from the config dir in a split install', (t) => {
+  // A split install keeps state in TOKENBOARD_STATE_DIR and config.json in
+  // TOKENBOARD_CONFIG_DIR. The recorded checkout lives in the config file, so
+  // the launcher must read it from there even though its layout root is the
+  // state directory.
+  const { configDir: stateDir } = newSetup(t)
+  const configDir = mkdtempSync(join(tmpdir(), 'launcher-config-'))
+  t.after(() => rmSync(configDir, { recursive: true, force: true }))
+  const collector = join(stateDir, 'split-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ collectorDir: collector }))
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: stateDir, TOKENBOARD_CONFIG_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+})
+
 test('the launcher uses the default layout without any override', (t) => {
   const { configDir, skillDir } = newSetup(t)
   writeCompleteSkill(skillDir)

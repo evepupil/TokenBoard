@@ -100,8 +100,11 @@ function stringDir(value) {
 
 export function launcherSkillDir(env, configDir) {
   if (env.TOKENBOARD_SKILL_DIR) return env.TOKENBOARD_SKILL_DIR
+  // config.json lives in the config directory, which a split install can move
+  // away from the state directory this launcher uses for its default layout.
+  const configFileDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() || configDir
   const collector =
-    recordedCollectorDir(configDir) ||
+    recordedCollectorDir(configFileDir) ||
     String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() ||
     join(configDir, 'TokenBoard')
   return join(collector, 'skills', 'tokenboard')

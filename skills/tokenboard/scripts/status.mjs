@@ -131,8 +131,8 @@ export function buildStatus({
     ...(clientVersion ? { clientVersion } : {}),
     // A recorded non-default feed can leave a binary install pinned to a
     // retired "latest", and nothing else in status explains why it does not
-    // move. Reported for binary installs only; a private mirror's base URL may
-    // carry userinfo, so it goes through the same redaction as every log line.
+    // move. Reported for binary installs only; the base URL is reduced to its
+    // http(s) origin (or `(invalid)`), so userinfo never reaches the report.
     ...(config.clientType === 'binary' && (hasValue(config.releaseRepo) || hasValue(config.releaseBaseUrl))
       ? {
           releaseFeed: {
