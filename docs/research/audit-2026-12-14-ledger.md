@@ -53,3 +53,34 @@
 - `pnpm typecheck`、`pnpm format:check`：通过。
 - Go 定向：`go test ./internal/upload ./internal/cli ./internal/ccusage` 通过；`gofmt -l` 空。
 - `check-production-config.mjs` 对私有生产配置 exit 0（默认值部署不受新规则影响）。
+
+## 六、第二轮复评新增项（2026-12-14，提交 1130f3b9 / 60e45535）
+
+首轮修复交回三位原评审者与一名整枝对抗评审者复评。新增 2 项 P2（部署校验与实际安装页之间的不一致）与一组 P3，全部在本轮修复；复评时也确认首轮各项修复成立。
+
+| # | 位置 | 处理 |
+|---|---|---|
+| 1 | 部署脚本先跑形状正则再归一化，拒绝尾斜杠与 `.git/` 拼写（P2，实测 generator/checker exit 1） | `60e45535`：形状检查前剥离尾斜杠；新增三种合法拼写的正向用例 |
+| 2 | checker 先 trim 再校验，而安装页不 trim，带空白的手写配置全绿但提示词必然失败（P2，实测） | `60e45535`：页面统一 trim URL/ref；新增带空白用例（红先绿后） |
+| 3 | 校验放行 `main`，但 git 引导仍拉 `refs/heads/main`（上游只有 `master`）（P2，实测） | `60e45535`：默认分支 ref 归一为 null，走 `ls-remote --symref HEAD` 路径；新增 master/main 断言（红先绿后） |
+| 4 | 真正上线的 `wrangler.jsonc` 只校验键存在，无人钉值（P2/P3） | `60e45535`：readiness 用例直接钉默认 URL 与默认分支 |
+| 5 | 默认仓库常量在页面、生成器、检查器、skill 两处及导航/本地适配器各有一份（P3） | `60e45535`：跨文件字面量守卫，任一处漂移即红 |
+| 6 | `assertReleaseBaseUrl` 的协议分支仍回显 `id:secret@host`（P3，实测泄露） | `1130f3b9`：错误统一只报期望形状；测试补 `glpat-…` 形态（红先绿后） |
+| 7 | `sync` 的 `TOKENBOARD_SKILL_DIR` 回退不跟 `config.collectorDir`，手动同步刷新错目录（P3） | `1130f3b9`：回退改用记录的 checkout；新增两条用例（红先绿后） |
+| 8 | launcher 的 `TOKENBOARD_COLLECTOR_DIR` 回退无测试，`recordedCollectorDir` 不读 active server profile（P3） | `1130f3b9`：profile 回退 + 两条用例（红先绿后） |
+| 9 | 生成器 env 透传用例改用 `master` 后失去判别力（P3） | `60e45535`：改用 `main` 并断言生成值 |
+| 10 | README 部署变量说明未跟上「必须项目默认」的新规则（P3） | `60e45535`：表格与校验段同步，写明 fork 保留默认值、用 release feed |
+| 11 | `sync.mjs` 两处注释把 status-line 命令写成客户端孙进程（实属 Antigravity CLI）；`child-env.mjs` 称只有两类子进程；`setup.test.mjs` 称 activation 分支写 `updatedAt`（P3） | `1130f3b9`：分别改为真实孙进程（sqlite3 / Antigravity language server）、列全 spawn 面、去掉 `updatedAt` |
+| 12 | `serverVersion` 未随安装页行为变化 bump（P3） | `60e45535`：`0.2.12`，README 徽章同步 |
+
+### Rulings（第二轮）
+
+- **旧 vendored launcher 收不到本修复**：`<configDir>/bin/tokenboard-launcher.mjs` 由 `sync --scheduled` 刷新，而卡死的旧 launcher 恰好挡住了这次刷新；受影响机器（手写 `config.collectorDir` + 旧 launcher）需手动重跑一次 setup/upgrade 或 refresh-notify-handler。没有已发布脚本会写 `config.collectorDir`，受影响面仅限手写/遗留配置。成本：这类机器在手动介入前仍每次 exit 75。
+- **`.git/` 只在部署脚本侧放宽，`isDefaultCollectorRepoUrl` 的归一化顺序保持不变**：页面与 setup-options 的归一化本就先剥尾斜杠再剥 `.git`，与脚本一致；不为大小写变体放宽（`GitHub.com`/owner 大小写仍按 pin 拒绝）。
+
+## 七、第二轮验证
+
+- `node --test skills/tokenboard/scripts/*.test.mjs`：1164/1164。
+- `apps/web` 定向 vitest：`deploy-config` 65/65、`install-command` 22/22、`version` 6/6。
+- `pnpm typecheck`、`pnpm format:check`：通过。
+- 新增用例均先红后绿：尾斜杠部署、空白 URL、默认分支引导、release URL 泄露、sync skill 目录、launcher env/profile。
