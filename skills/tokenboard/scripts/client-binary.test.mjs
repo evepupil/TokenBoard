@@ -324,6 +324,39 @@ test('extractBinary never hands tar an absolute path', () => {
   assert.doesNotMatch(args[1], /^[A-Za-z]:|^\//, 'no tar argument may be an absolute path')
 })
 
+test('extractBinary redacts credentials in the tar output it logs', () => {
+  // tar's stderr echoes whatever the caller put on its command line — a
+  // release base URL carrying userinfo is exactly the shape an operator
+  // configures. runExternal redacts before logging; this pins that wiring
+  // for extraction, whose only other consumer is the extract plan above.
+  const root = join(tmpdir(), 'tokenboard-extract-redact')
+  const extractDir = join(root, 'out')
+  const logs = []
+  try {
+    extractBinary({
+      archivePath: join(root, 'tokenboard_darwin_arm64.tar.gz'),
+      extractDir,
+      name: 'tokenboard',
+      spawn: () => {
+        writeFileSync(join(extractDir, 'tokenboard'), 'stub')
+        return {
+          status: 0,
+          stdout: 'extracting https://user:sekrit-token@releases.example/tokenboard.tar.gz',
+          stderr: 'warning: redirect to https://user:sekrit-token@releases.example/'
+        }
+      },
+      log: (line) => logs.push(line)
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+  assert.equal(logs.length, 2, 'both streams flow to the log')
+  for (const line of logs) {
+    assert.doesNotMatch(line, /sekrit-token/, 'the URL userinfo must not reach the log')
+    assert.match(line, /https:\/\/releases\.example\//, 'the redacted URL keeps host and path')
+  }
+})
+
 test('installClientBinary installs a verified binary and leaves no staged file', async (t) => {
   const { baseUrl } = await withServer(t, { platform: 'darwin_amd64', version: '1.2.3' })
   const configDir = mkdtempSync(join(tmpdir(), 'tokenboard-config-'))

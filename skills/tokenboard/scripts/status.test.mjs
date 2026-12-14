@@ -64,7 +64,6 @@ test('status reports health without exposing local configuration identities or p
       migrate:
         'node skills/tokenboard/scripts/upgrade.mjs --to-binary (from the checkout root), or node scripts/upgrade.mjs --to-binary (from the skill directory)'
     },
-    packageManager: 'bun',
     scheduleTimes: ['06:00', '09:00'],
     hooks: {
       notifyHandler: 'installed',

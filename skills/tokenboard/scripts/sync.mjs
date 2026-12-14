@@ -549,8 +549,8 @@ async function runSync({ flags, invocation, logs }) {
 // redaction the parent's log lines go through. Inheriting the log fds (`stdio: [...fd]`) writes
 // the child's output straight into a file that outlives the terminal — a provider or `ccusage`
 // error echoing `tb_upload_…` or `https://user:token@host/…` would land there intact. Capture
-// instead and forward each line through `redactUrlCredentials`, the way `upgrade-utils` already
-// does for the git steps. The child still inherits the real terminal when there is no log file,
+// instead and forward each line through `redactUrlCredentials`. The child still inherits the real
+// terminal when there is no log file,
 // so interactive runs keep their live output.
 //
 // Output streams line by line instead of accumulating in a 64 MiB buffer: a run killed

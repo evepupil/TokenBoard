@@ -12,16 +12,9 @@ test('passes setup repo-url override to install collector', () => {
   assert.deepEqual(
     buildInstallCollectorArgs({
       flags: { 'repo-url': 'https://github.com/example/TokenBoard.git' },
-      packageManager: 'pnpm',
       installCollectorScript: '/repo/scripts/install-collector.mjs'
     }),
-    [
-      '/repo/scripts/install-collector.mjs',
-      '--repo-url',
-      'https://github.com/example/TokenBoard.git',
-      '--package-manager',
-      'pnpm'
-    ]
+    ['/repo/scripts/install-collector.mjs', '--repo-url', 'https://github.com/example/TokenBoard.git']
   )
 })
 
@@ -168,6 +161,8 @@ test('setup applies explicit install flags without dropping saved profile defaul
     const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
     assert.equal(config.repoUrl, 'https://github.com/evepupil/TokenBoard.git')
     assert.equal(config.repoRef, 'main')
+    // packageManager is a frozen legacy key: setup no longer writes it, but a
+    // recorded value round-trips untouched.
     assert.equal(config.packageManager, 'bun')
     assert.deepEqual(config.scheduleTimes, ['08:30', '20:30'])
     assert.equal(config.servers['https://prod.example.com'].repoRef, 'main')

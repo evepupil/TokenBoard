@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { credentialEnvKeys, scrubbedChildEnv } from './child-env.mjs'
-import { runStep } from './upgrade-utils.mjs'
 
 // The TypeScript collector's mirror is retired with the package (issue #59):
 // this list is now the only JavaScript-side copy, and the Go client keeps its
@@ -58,32 +57,37 @@ test('scrubbedChildEnv matches credential names case-insensitively', () => {
   assert.equal(env.Tokenboard_Upload_Token, 'tb_upload_secret')
 })
 
-// The install chain runs `git clone` and `pnpm install --frozen-lockfile`, and
-// the latter executes dependency lifecycle scripts — third-party code. A
-// pairing code exported as an environment variable (a documented usage) must
-// not be readable from that child.
-test('install steps spawn children without the credential environment', () => {
-  let seen
-  const runtime = {
-    platform: 'linux',
-    log: () => {},
-    spawn: (command, args, options) => {
-      seen = { command, args, env: options.env }
-      return { status: 0, stdout: '', stderr: '' }
-    }
+// The update chain still spawns children: client-binary runs the archive
+// tool, version probes and the installed client itself. Every spawn-containing
+// function must build its child env through scrubbedChildEnv; the one
+// allowlisted exception is runSelfUpdate, which runs the installed client and
+// has to carry the release-feed env it was installed with. The check is
+// function-granular so a refactor inside a function keeps its meaning, and a
+// new spawner function fails the name list.
+test('every client-binary spawner scrubs the credential environment', () => {
+  const source = readFileSync(fileURLToPath(new URL('./client-binary.mjs', import.meta.url)), 'utf8')
+  const starts = []
+  const pattern = /^(?:export )?(?:async )?function (\w+)/gm
+  let match
+  while ((match = pattern.exec(source)) !== null) starts.push({ name: match[1], at: match.index })
+  const spawners = []
+  for (let index = 0; index < starts.length; index += 1) {
+    const body = source.slice(starts[index].at, index + 1 < starts.length ? starts[index + 1].at : source.length)
+    if (/\bspawn(Sync)?\(/.test(body)) spawners.push({ name: starts[index].name, body })
   }
-  const previous = { ...process.env }
-  process.env.TOKENBOARD_PAIRING_CODE = 'tb_pair_secret'
-  try {
-    runStep({ command: 'pnpm', args: ['install', '--frozen-lockfile'], options: { cwd: '/repo' } }, runtime)
-  } finally {
-    delete process.env.TOKENBOARD_PAIRING_CODE
-    for (const key of Object.keys(process.env)) {
-      if (!(key in previous)) delete process.env[key]
-    }
+  assert.deepEqual(spawners.map((entry) => entry.name).sort(), [
+    'readVersion',
+    'runExternal',
+    'runSelfUpdate',
+    'runsVersion',
+    'verifyExecutable'
+  ])
+  for (const entry of spawners) {
+    if (entry.name === 'runSelfUpdate') continue
+    assert.match(
+      entry.body,
+      /env:\s*scrubbedChildEnv\(\)/,
+      `${entry.name} must build its child env through scrubbedChildEnv`
+    )
   }
-  assert.equal(seen.command, 'pnpm')
-  assert.ok(seen.env, 'the child must be given an explicit environment')
-  assert.equal(seen.env.TOKENBOARD_PAIRING_CODE, undefined)
-  assert.ok(seen.env.PATH, 'PATH and the rest of the environment must survive')
 })

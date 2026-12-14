@@ -1,6 +1,25 @@
 import { perSourceConsensusClient } from './config.mjs'
 import { defaultRepoUrl } from './upgrade.mjs'
-import { hasPinnedSource } from './upgrade-utils.mjs'
+
+// A ref that names a default branch is not a source pin. The deployed install
+// page ships TOKENBOARD_COLLECTOR_REF=master, so every official install prompt
+// carries `--repo-ref master`; treating that as an explicit choice would force
+// those installs onto the git client and keep the binary migration off for
+// good.
+const defaultBranchRefs = new Set(['master', 'main'])
+
+export function isDefaultBranchRef(repoRef) {
+  return typeof repoRef === 'string' && defaultBranchRefs.has(repoRef)
+}
+
+// A repo mirror that differs from the project default, or a pinned ref, is an
+// explicit source choice wherever it comes from (recorded config, this run's
+// flags, or the environment). The GA binary default would silently drop it, so
+// the client-type resolvers keep the checkout path for it.
+export function hasPinnedSource({ repoUrl, repoRef } = {}, defaultRepoUrl) {
+  const pinnedRef = Boolean(repoRef) && !isDefaultBranchRef(repoRef)
+  return (typeof repoUrl === 'string' && repoUrl !== '' && repoUrl !== defaultRepoUrl) || pinnedRef
+}
 
 // resolveSetupClientType resolves the client setup asks install-collector to
 // install. A fork mirror (repoUrl) or pinned ref (repoRef) is an explicit
@@ -37,17 +56,13 @@ export function pinnedSetupSource({ flags = {}, env = process.env, profile = {} 
   )
 }
 
-export function buildInitialSyncArgs({ flags = {}, packageManager } = {}) {
+export function buildInitialSyncArgs({ flags = {} } = {}) {
   const requestedSince = typeof flags.since === 'string' && flags.since.trim() === 'all' ? 'all' : flags.since
   // The install that just ran is this machine's upgrade: re-running it here
   // would immediately re-fetch the release (binary) or re-pull the checkout
   // (git), and a --repo-ref install would log a spurious "Refusing automatic
   // upgrade". Hook cursor warming already skips for the same reason.
-  const args = ['--mode', 'sync', '--source', 'all', '--since', requestedSince || 'all', '--skip-upgrade']
-  if (typeof packageManager === 'string' && packageManager.trim()) {
-    args.push('--package-manager', packageManager)
-  }
-  return args
+  return ['--mode', 'sync', '--source', 'all', '--since', requestedSince || 'all', '--skip-upgrade']
 }
 
 export function shouldWarmHookCursorsBeforeInstall(flags = {}) {
@@ -56,12 +71,8 @@ export function shouldWarmHookCursorsBeforeInstall(flags = {}) {
   return flags.since !== undefined && !(typeof flags.since === 'string' && flags.since.trim() === 'all')
 }
 
-export function buildWarmHookCursorArgs({ packageManager } = {}) {
-  const args = ['--mode', 'warm-hooks', '--source', 'all', '--skip-upgrade']
-  if (typeof packageManager === 'string' && packageManager.trim()) {
-    args.push('--package-manager', packageManager)
-  }
-  return args
+export function buildWarmHookCursorArgs() {
+  return ['--mode', 'warm-hooks', '--source', 'all', '--skip-upgrade']
 }
 
 export function readSetupBaseUrl({ flags = {}, env = process.env } = {}) {
@@ -107,7 +118,6 @@ export function resolveSetupInstallOptions({
   return {
     repoUrl: flags['repo-url'] || env.TOKENBOARD_REPO_URL || profile.repoUrl,
     repoRef: flags['repo-ref'] || env.TOKENBOARD_REPO_REF || profile.repoRef,
-    packageManager: flags['package-manager'] || env.TOKENBOARD_PACKAGE_MANAGER || profile.packageManager || 'pnpm',
     // A bare re-run forwards this client to install-collector explicitly, so it
     // outranks the installer's guard; the default therefore has to respect a
     // uniform perSource map and pinned sources itself, or the documented
@@ -160,7 +170,6 @@ function readCodexSymlinkRoots({ flags, env, profile }) {
 
 export function buildInstallCollectorArgs({
   flags = {},
-  packageManager,
   clientType,
   installCollectorScript = './install-collector.mjs'
 } = {}) {
@@ -173,9 +182,6 @@ export function buildInstallCollectorArgs({
   }
   if (typeof clientType === 'string' && clientType.trim()) {
     args.push('--client', clientType)
-  }
-  if (typeof packageManager === 'string' && packageManager.trim()) {
-    args.push('--package-manager', packageManager)
   }
   // Without these a `setup --release-repo` install silently used the default
   // feed: the flag never reached the installer, so neither the download nor

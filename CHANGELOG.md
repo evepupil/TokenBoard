@@ -12,6 +12,14 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-14
+
+### Removed
+
+- **collector 墓碑删除（issue #59 收官）。** `packages/collector` 仅剩的三个文件（`package.json`、`tsconfig.json`、`src/cli.ts`）整体删除，工作区不再声明 `ccusage`，`pnpm-lock.yaml` 随之收缩。`clients/go/scripts/check-deps.sh`、CI 的 `deps` job 与 `clients/go/testdata/ccusage-golden/` 语料一并退役：金样本自 v0.7.0 起冻结、由 Go 测试对提交字节自校验，人工重铸按各生成器脚本头配方的 `CCUSAGE_BIN` 执行。**长期陈旧的 checkout 拉取本版后，首轮若仍由旧脚本直接调用墓碑 CLI 会一次性 ENOENT；下一轮升级后的 skill 会给出迁移指引（`upgrade.mjs --to-binary`），但采集不会自行恢复——执行该迁移后计划同步才会继续。**
+- **install-collector 的 git 安装残留删除。** v0.6.0 起已不可达的 `buildInstallCollectorPlan`、`resolveGitInstallOptions`、step runner 与 `upgrade-utils.mjs` 删除；仅存的 `hasPinnedSource`/`isDefaultBranchRef` 迁入 `setup-options.mjs`。installer 的 CLI 只剩二进制安装，`--repo-url`/`--repo-ref` 仅用于在退役判定里点名 pinned 来源。
+- **`packageManager` 配置面删除。** `--package-manager` 不再校验或记录，setup 不再写入 profile，`status.mjs` 不再输出该字段；存量 config 里的该键原样保留（已无任何执行路径读取）。
+
 ## [0.7.0] - 2026-12-13
 
 ### Removed

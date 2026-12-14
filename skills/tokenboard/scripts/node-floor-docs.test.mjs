@@ -9,14 +9,9 @@ import { minimumNodeRange } from './node-version.mjs'
 
 const scriptPath = (name) => fileURLToPath(new URL(`./${name}`, import.meta.url))
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url))
-const declaredPackages = [
-  'package.json',
-  'apps/web/package.json',
-  'packages/collector/package.json',
-  'packages/usage-core/package.json'
-]
+const declaredPackages = ['package.json', 'apps/web/package.json', 'packages/usage-core/package.json']
 
-// The engine range lives in four manifests, a .npmrc, a runtime warning and two
+// The engine range lives in three manifests, a .npmrc, a runtime warning and two
 // docs. Drift between them is silent: a manifest that still says 22.18 would
 // describe a floor the docs no longer state, and the warning text would quote a
 // different range than the one users are told to install.

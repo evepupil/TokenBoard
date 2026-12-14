@@ -9,7 +9,6 @@ import {
   cleanStateDirPath,
   mergeConfig,
   normalizeActiveServerConfig,
-  packageManagerCommand,
   parseArgs,
   readClientType,
   readPerSource,
@@ -178,15 +177,6 @@ test('rejects config replacement after credentials lock ownership is lost', () =
     else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
     rmSync(directory, { recursive: true, force: true })
   }
-})
-
-test('uses bun.exe on Windows package manager commands', () => {
-  assert.equal(packageManagerCommand('bun', 'win32'), 'bun.exe')
-})
-
-test('uses executable package manager commands on Windows when available', () => {
-  assert.equal(packageManagerCommand('pnpm', 'win32'), 'pnpm.exe')
-  assert.equal(packageManagerCommand('npm', 'win32'), 'npm.cmd')
 })
 
 test('extracts server origin from ingest endpoint', () => {

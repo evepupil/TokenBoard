@@ -105,7 +105,6 @@ export function buildStatus({
     ...(config.perSource && typeof config.perSource === 'object' && !Array.isArray(config.perSource)
       ? { perSource: config.perSource }
       : {}),
-    packageManager: config.packageManager || 'pnpm',
     scheduleTimes: Array.isArray(config.scheduleTimes) ? config.scheduleTimes : [],
     hooks: publicHookStatus(hooks),
     ...(config.upgradedCommit ? { lastUpgradedCommit: config.upgradedCommit } : {}),

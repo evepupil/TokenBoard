@@ -29,7 +29,6 @@ test('setup install options inherit saved server profile values', () => {
     {
       repoUrl: 'https://github.com/example/private.git',
       repoRef: 'release-branch',
-      packageManager: 'bun',
       clientType: 'git',
       scheduleTimesInput: '07:15,19:45',
       codexSymlinkRoots: ['/Volumes/Work/CodexArchive/archived_sessions']
@@ -43,7 +42,6 @@ test('explicit setup flags override saved server profile values', () => {
       flags: {
         'repo-url': 'https://github.com/example/override.git',
         'repo-ref': 'override-branch',
-        'package-manager': 'npm',
         'schedule-times': '08:30,20:30',
         'codex-symlink-roots-json': '["/srv/codex-archive"]'
       },
@@ -60,7 +58,6 @@ test('explicit setup flags override saved server profile values', () => {
     {
       repoUrl: 'https://github.com/example/override.git',
       repoRef: 'override-branch',
-      packageManager: 'npm',
       clientType: 'git',
       scheduleTimesInput: '08:30,20:30',
       codexSymlinkRoots: ['/srv/codex-archive']
@@ -273,15 +270,7 @@ test('setup does not warm hook cursors after a full initial sync', () => {
 })
 
 test('setup hook cursor warm command uses all sources', () => {
-  assert.deepEqual(buildWarmHookCursorArgs({ packageManager: 'pnpm' }), [
-    '--mode',
-    'warm-hooks',
-    '--source',
-    'all',
-    '--skip-upgrade',
-    '--package-manager',
-    'pnpm'
-  ])
+  assert.deepEqual(buildWarmHookCursorArgs(), ['--mode', 'warm-hooks', '--source', 'all', '--skip-upgrade'])
 })
 
 test('setup base url must come from flags or environment', () => {
