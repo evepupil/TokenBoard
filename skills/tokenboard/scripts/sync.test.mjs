@@ -218,6 +218,41 @@ test('sync invocation preserves an environment until bound without a flag', () =
   assert.equal(invocation.env.TOKENBOARD_UNTIL, '20260811')
 })
 
+test('sync invocation points the skill refresh at the recorded collector checkout', () => {
+  // The Go client refreshes TOKENBOARD_SKILL_DIR after a successful
+  // self-update. A custom collectorDir puts the skill tree under that
+  // checkout, so the fallback must follow config.collectorDir like the
+  // launcher does; the default layout is covered by the binary-only installs.
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/srv/tokenboard-checkout'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_SKILL_DIR, join('/srv/tokenboard-checkout', 'skills', 'tokenboard'))
+})
+
+test('sync invocation keeps the recorded skillDir override', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/srv/tokenboard-checkout',
+      skillDir: '/opt/tokenboard-skill'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_SKILL_DIR, '/opt/tokenboard-skill')
+})
+
 test('sync invocation forwards the configured Codex symlink roots as JSON', () => {
   const invocation = buildSyncInvocation({
     env: {},

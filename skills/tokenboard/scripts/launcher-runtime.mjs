@@ -80,10 +80,21 @@ export function launcherConfigDir(env) {
 function recordedCollectorDir(configDir) {
   try {
     const parsed = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'))
-    return typeof parsed?.collectorDir === 'string' && parsed.collectorDir.trim() ? parsed.collectorDir : null
+    const root = stringDir(parsed?.collectorDir)
+    if (root) return root
+    // sync reads the normalized config, where collectorDir comes from the
+    // active server profile when the root copy is absent. Hand-edited configs
+    // can omit the root copy, so resolve the same key here.
+    const active = parsed?.activeServer
+    const profile = active && parsed?.servers && typeof parsed.servers === 'object' ? parsed.servers[active] : null
+    return stringDir(profile?.collectorDir)
   } catch {
     return null
   }
+}
+
+function stringDir(value) {
+  return typeof value === 'string' && value.trim() ? value : null
 }
 
 export function launcherSkillDir(env, configDir) {

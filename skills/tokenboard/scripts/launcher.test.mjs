@@ -152,6 +152,53 @@ test('the launcher honors the recorded collectorDir', (t) => {
   assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
 })
 
+test('the launcher falls back to TOKENBOARD_COLLECTOR_DIR', (t) => {
+  // The environment override is the other supported way to move the checkout.
+  // The launcher runs without TOKENBOARD_SKILL_DIR, so this branch is what
+  // keeps that install's scheduled tick on the right tree.
+  const { configDir } = newSetup(t)
+  const collector = join(configDir, 'env-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_COLLECTOR_DIR: collector },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
+test('the launcher reads collectorDir through the active server profile', (t) => {
+  // sync reads the normalized config, where collectorDir may live in the
+  // active server profile. A hand-edited config that omits the root copy must
+  // resolve the same way or the scheduled tick looks in the default layout.
+  const { configDir } = newSetup(t)
+  const collector = join(configDir, 'profile-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(
+    join(configDir, 'config.json'),
+    JSON.stringify({
+      activeServer: 'https://tokenboard.example.com',
+      servers: { 'https://tokenboard.example.com': { collectorDir: collector } }
+    })
+  )
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
 test('a healthy skill directory spawns the requested script and inherits its exit code', (t) => {
   const { configDir, skillDir } = newSetup(t)
   writeCompleteSkill(skillDir)
