@@ -12,6 +12,18 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-14
+
+### Security
+
+- **release URL 与 release feed 不再回显凭据。** `assertReleaseBaseUrl` 的解析失败与非 https 协议分支只报期望形状（`Invalid release base URL; expected https://host`），错误行不再带出 `user:token@` 或 `id:secret@host` 形态的值；`status.mjs` 的 `releaseFeed` 只显示 http(s) origin 与 `owner/name` slug，其他值显示 `(invalid)`。
+
+### Fixed
+
+- **自定义 collectorDir 与拆分安装在计划任务里可用。** launcher 从 `config.json`（`TOKENBOARD_CONFIG_DIR` 或 `~/.tokenboard`）读取记录的 `collectorDir`，有 active server profile 时按 profile 值优先，环境变量次之；`sync` 的 `TOKENBOARD_SKILL_DIR` 跟随同一 checkout 并统一 trim；Go 的 checkout pull guard 以相同顺序解析 `collectorDir`/`repoRef`，并兼容 UTF-8 BOM 与畸形 profile 容器。
+- **默认仓库的非规范拼写不再被当作固定源。** `setup` / `install-collector` 对省略 `.git` 或带尾斜杠的项目默认 URL 按默认源处理，不再被误导到已退役的 git 客户端。
+- **计划任务与噪音清理。** `install-schedule` 删除无人读取的配置读取；notify 的去噪规则不再匹配无人产生的 `upgrade skipped` 前缀；release feed 预检的返回值收敛为实际使用的两个字段。
+
 ## [0.7.1] - 2026-12-14
 
 ### Removed
