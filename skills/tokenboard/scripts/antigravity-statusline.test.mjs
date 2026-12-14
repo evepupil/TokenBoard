@@ -278,8 +278,11 @@ test('statusline command termination uses taskkill for the full Windows process 
     }
   }
 
-  terminateOriginalCommandTree(child, 'SIGTERM', { platform: 'win32', spawnTreeKiller })
-  terminateOriginalCommandTree(child, 'SIGKILL', { platform: 'win32', spawnTreeKiller })
+  // Pin SystemRoot: hosts differ in the casing they report, and the resolver
+  // uses the environment value verbatim when it is a drive-rooted path.
+  const env = { SystemRoot: 'C:\\Windows' }
+  terminateOriginalCommandTree(child, 'SIGTERM', { platform: 'win32', spawnTreeKiller, env })
+  terminateOriginalCommandTree(child, 'SIGKILL', { platform: 'win32', spawnTreeKiller, env })
 
   assert.deepEqual(calls, [
     {
