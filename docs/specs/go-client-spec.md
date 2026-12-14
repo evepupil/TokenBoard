@@ -1,6 +1,6 @@
 # TokenBoard Go 客户端（clients/go）实施规格
 
-状态：**已实现，已上游合并并发布**（2026-12-01 核对：上游 `evepupil/TokenBoard` 已合并 PR #28；首个 release **v0.3.0** 于 2026-11-24 发布，客户端默认 feed 即上游仓库；M0–M7 全部落地，S1–S5 原生采集取代 ccusage。发版暂停已于 2026-11-24 解除，历史决策见 §11）。上游依据：`docs/research/client-binary-zig-gui-research.md`（调研终稿）。**2026-12-13：v0.7.0 完成退役收尾——TS collector 包主体删除（留墓碑）、shadow 双跑链（§6.2/§6 第 2、3 条）与 `check-deps.sh` 的生成器重铸门禁（§5）一并退役，本 spec 中「TS 侧仍如何」的描述自此为历史记录。**
+状态：**已实现，已上游合并并发布**（2026-12-01 核对：上游 `evepupil/TokenBoard` 已合并 PR #28；首个 release **v0.3.0** 于 2026-11-24 发布，客户端默认 feed 即上游仓库；M0–M7 全部落地，S1–S5 原生采集取代 ccusage。发版暂停已于 2026-11-24 解除，历史决策见 §11）。上游依据：`docs/research/client-binary-zig-gui-research.md`（调研终稿）。**2026-12-13：v0.7.0 完成退役收尾——TS collector 包主体删除（留墓碑）、shadow 双跑链（§6.2/§6 第 2、3 条）与 `check-deps.sh` 的生成器重铸门禁（§5）一并退役，本 spec 中「TS 侧仍如何」的描述自此为历史记录。2026-12-14：v0.7.1 删除墓碑本体与 `ccusage` 依赖，`check-deps.sh`/`deps` job 与 `ccusage-golden` 语料随二进制来源一同退役，install-collector 的 git 安装路径与 upgrade-utils 步进机制删除，`packageManager` 配置面停止读写（§5/§7 有落地记录）。**
 本 spec 是实施契约：实施过程中偏离此处必须先更新本文件。
 
 ## 0. 已批准的决策（用户拍板，不重开）
@@ -74,7 +74,9 @@ clients/go/
 3. **下载**：sync/preview 时检测两者皆无 → 下载期望版本到 `<configDir>/bin/`，sha512 不符即拒用。**hook 模式禁止下载**（禁联网纪律），只用已有版本否则该 source unavailable。（当前 Go/TS collector 都没有 `doctor` 子命令。）
 - 版本策略（D3）：`clients/go/internal/ccusage/version.go` 记录期望版本；升级依赖时跑 §5 门禁。期望版本一般等于 TS 侧 package.json 的版本（升级同 PR 双改）。
 
-## 5. 依赖升级门禁（D3 的兜底机制）
+## 5. 依赖升级门禁（D3 的兜底机制；**2026-12-14 随 v0.7.1 整体退役，本章为历史记录**）
+
+**v0.7.1 落地记录**：墓碑包删除后，工作区不再声明 `ccusage`，`check-deps.sh` 失去唯一的二进制来源；该脚本、`deps` job 与 `ccusage-golden` 语料随之删除（金样本自 v0.7.0 起已冻结并由 Go 测试对提交字节自校验，人工重铸按各生成器脚本头的配方用 `CCUSAGE_BIN` 执行）。以下为退役前的形态：
 
 `clients/go/scripts/check-deps.sh`（CI 跑；已实现，金样本在 `clients/go/testdata/ccusage-golden/`）。S5 之后这层门禁的作用只剩「金样本仍能从冻结的 20.0.33 二进制复现」——客户端本身不再依赖 ccusage，CI 通过墓碑 `packages/collector/package.json` 的依赖提供该二进制：
 1. 对 ccusage：取固定 fixture 会话树，用二进制跑 `claude daily --json --breakdown` / `claude session --json`（含 `--config clients/go/internal/pricing/ccusage.json`——Go 侧拷贝自 2026-12-12 起为唯一权威，collector 侧副本与其 CI diff gate 已随 v0.7.0 删除；与原采集调用同形），键序规范化后与金样本 diff；shape 变化 → 退出码 1，人工审后 `--update` 重铸。版本闸门：二进制版本必须等于金样本冻结的语料版本（`check-deps.sh` 内的字面量），否则直接拒绝。旧/新双版本对照留给 CI 传入 `CCUSAGE_BIN` 两次调用。
@@ -97,6 +99,7 @@ clients/go/
 - 全部 source 走 Go 且稳定 2 周 → 默认值翻转为 `go`，TS collector 标记 deprecated。**已发生（v0.5.0，2026-12-11）**：缺省客户端翻转完成。
 - TS collector 退役（2026-12-12 起，issue #59）：`clientType: git` 与 `perSource` 的 `ts`/`git` 条目自 v0.5.1 起弃用（对仍在 git 模式的安装，`status.mjs` 输出 `tsCollectorDeprecated` 提示与按形态而定的迁移指引；纯 binary 安装不输出；README/SKILL 公告；上游冻结回滚点分支 `ts-collector-final` 指向 v0.5.0，不移动不删除）；v0.6.0 起在 setup/sync/安装入口 fail-closed（已实现：`ts-retirement.mjs` 统一拒绝文案与迁移三步；sync 在升级步骤之后重解析——自动迁移把配置翻成 binary 时同一轮即改走二进制，仍为 git 则拒绝）、v0.7.0 删除 `packages/collector`（保留墓碑 cli 打印迁移指引）。删除之前本包仍是 `shadow` 发布门禁的依赖。阶段 2 进展（2026-12-12）：定价金样本生成器已脱钩——改由 `scripts/lib/ccusage-pricing-overrides.mts`（自 v0.5.1 树的独立副本，机械切片）生成，按接受项仅由金样本 diff 守护、跨语言活参照消失；`ccusage.json` 权威化到 Go 侧拷贝（CI diff gate 保留到删包）。`shadow` 门禁的 Go-only 替代已于 2026-12-12 上线（`TestPreviewGoldensMatchFixtures`：6 文件源 preview + claude/codex hook + antigravity-cli 快照金样本；12 工具源「未安装→空、不发起 session」为 `TestEveryToolSourceSkipsTheSessionReportOnAnEmptyDaily`；GUI 两源不进 CI）。antigravity 语料合并为单一写入器（`cmd/shadow-fixtures -antigravity-root`，shadow job 改调它，`scripts/antigravity-fixture.mts` 同批删除），金样本与 shadow 不再双写。接受项：shadow 曾以真实 ccusage 二进制对 12 个子命令名做哨兵（TS 侧「未安装」与 Go 侧「命令不存在失败」的差异）；Go-only 侧到 3b 前仍由 `check-deps.sh` 的 `gen-tool-goldens.mjs --check` 覆盖：它在真实 20.0.33 二进制上对每一源实跑 `daily`/`session` 子命令（守护的是子命令在真实二进制上可调用与报告形状，不是 TS 侧 collector 的调用代码），3b 删包时该哨兵随之退役、记录在案。shadow 本体按计划在 v0.7.0 同批删除。
 - **v0.7.0 落地记录（2026-12-13）**：`packages/collector` 缩减为墓碑（provider/测试/bin 全删，留 package.json + tsconfig + 自包含 cli.ts）；旧 checkout 的自动迁移删除，`sync.mjs` 对解析到 git 的配置在构建 invocation 时即拒绝；`upgrade.mjs` 只剩 `--to-binary`（checkout 升级与 archive fallback 删除，launcher/notify/schedule 迁移并入该命令）；shadow 链（Go `shadow` 子命令、`shadow-dual-run.mjs`、CI `shadow` job 与 `release.needs` 条目、antigravity shadow 调试入口、`packages/collector/ccusage.json` 及其 diff gate）整体删除；`check-deps.sh` 的五个生成器 `--check` 退役，金样本冻结由 Go 测试自校验；`schedule.mjs`/`install-schedule.mjs` 不再注入 `TOKENBOARD_PACKAGE_MANAGER`。上文「3b 前由 gen-tool-goldens --check 覆盖 12 子命令哨兵」的接受项自此兑现为退役记录。
+- **v0.7.1 落地记录（2026-12-14）**：墓碑（`packages/collector/` 三个文件）整体删除，lockfile 收缩掉 collector importer 与 `ccusage` 及其依赖；`check-deps.sh`、`deps` CI job 与 `clients/go/testdata/ccusage-golden/` 随二进制来源退役；`install-collector.mjs` 二进制化（`buildInstallCollectorPlan`/`resolveGitInstallOptions`/step runner/self-update lock 段全删），`upgrade-utils.mjs` 删除、仅存的 `hasPinnedSource`/`isDefaultBranchRef` 迁入 `setup-options.mjs`；`packageManager` 面停止读写（`readPackageManager`/`packageManagerCommand`/setup 写入/status 字段删除，profile-scoped 键位保留以冻结存量配形态）。发布说明写明：长期陈旧的 checkout 拉取本版后首轮可能一次性 ENOENT（墓碑已不存在），下一轮升级后的 skill 会给出迁移指引。
 
 ## 8. 升级通道
 
