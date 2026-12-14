@@ -128,11 +128,14 @@ test('a bare --release-tag fails with one line instead of installing latest', ()
 test('a malformed saved config stops the install instead of using defaults', () => {
   const directory = mkdtempSync(join(tmpdir(), 'tokenboard-installer-config-'))
   try {
-    writeFileSync(join(directory, 'config.json'), '{"uploadToken": "tb_supersecret_XYZ",')
+    // The unquoted value makes V8 echo source text ("...tb_supersec...") in its
+    // parse message; a value-less syntax error would make the leak assertion
+    // vacuous. The short fragment keeps the check meaningful under V8's truncation.
+    writeFileSync(join(directory, 'config.json'), '{"uploadToken": tb_supersecret_XYZ}')
     const result = runCollector(['--client', 'binary'], directory)
     assert.equal(result.status, 1)
     assert.match(result.stderr, /not valid JSON/)
-    assert.equal(result.stderr.includes('tb_supersecret_XYZ'), false)
+    assert.equal(result.stderr.includes('supersec'), false, 'the parse message must not echo config content')
     assert.equal(result.stderr.trim().split('\n').length, 1)
   } finally {
     rmSync(directory, { recursive: true, force: true })

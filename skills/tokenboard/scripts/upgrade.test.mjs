@@ -73,11 +73,6 @@ test('migrateToBinaryClient moves the installed schedule and notify handler off 
 // there — the retired checkout upgrade aborted before this step on a failed
 // refresh, and catching the error must not silently drop that ordering.
 
-// codex review round 2 (P1): a schedule entry that still runs `node …/sync.mjs`
-// keeps working; pointing it at a launcher that failed to install breaks every
-// scheduled tick. The entry may only move once the launcher is verifiably
-// there — the retired checkout upgrade aborted before this step on a failed
-// refresh, and catching the error must not silently drop that ordering.
 test('a failed launcher install leaves the installed schedule untouched', async () => {
   const calls = []
   const logs = []
@@ -226,10 +221,6 @@ test('migrateToBinaryClient honors an explicit release repo, tag and base URL', 
 // machine quietly starts updating from the default repository instead of the
 // one it was installed from.
 
-// The install-time release source has to outlive the install: every later
-// automatic `self-update` resolves the feed on its own, and without this the
-// machine quietly starts updating from the default repository instead of the
-// one it was installed from.
 test('migrateToBinaryClient records a non-default release source', async () => {
   const merged = []
   await migrateToBinaryClient({
@@ -255,9 +246,6 @@ test('migrateToBinaryClient records a non-default release source', async () => {
 // repository explicitly must clear the recorded override, or the next
 // self-update keeps following the old feed and refuses to move.
 
-// The escape hatch for a machine stuck on a retired feed: passing the default
-// repository explicitly must clear the recorded override, or the next
-// self-update keeps following the old feed and refuses to move.
 test('migrateToBinaryClient clears a recorded feed when the default is passed explicitly', async () => {
   const merged = []
   const installed = []
@@ -287,9 +275,6 @@ test('migrateToBinaryClient clears a recorded feed when the default is passed ex
 // install-collector follows; otherwise a mirror-backed machine would silently
 // move onto the public feed.
 
-// With no feed flags the recorded feed is reused, the same rule
-// install-collector follows; otherwise a mirror-backed machine would silently
-// move onto the public feed.
 test('migrateToBinaryClient reuses the recorded feed when no flags are given', async () => {
   const merged = []
   const installed = []
@@ -320,8 +305,6 @@ test('migrateToBinaryClient reuses the recorded feed when no flags are given', a
 // A tag pins one install; pinning it into the config would freeze the client
 // on that version forever, since self-update reads the same field.
 
-// A tag pins one install; pinning it into the config would freeze the client
-// on that version forever, since self-update reads the same field.
 test('migrateToBinaryClient never records the pinned tag', async () => {
   const merged = []
   await migrateToBinaryClient({
@@ -413,9 +396,6 @@ test('migrateToBinaryClient surfaces a malformed saved config instead of using d
 // v0.7.0 it must print the replacement guidance and exit nonzero instead of
 // silently doing nothing (or anything).
 
-// upgrade.mjs without --to-binary used to run the checkout upgrade; since
-// v0.7.0 it must print the replacement guidance and exit nonzero instead of
-// silently doing nothing (or anything).
 test('the upgrade CLI without --to-binary refuses with the retirement guidance', () => {
   const result = spawnSync(process.execPath, [fileURLToPath(new URL('./upgrade.mjs', import.meta.url))], {
     encoding: 'utf8',
@@ -432,11 +412,6 @@ test('the upgrade CLI without --to-binary refuses with the retirement guidance',
 // real reader (the other migrateToBinaryClient tests inject readSavedConfig,
 // which covers the consumer, not the mapping).
 
-// The stored-feed reader is what decides an unflagged --to-binary: a missing
-// config means "defaults", a malformed one surfaces instead of silently
-// installing from the default feed. Both halves are exercised here through the
-// real reader (the other migrateToBinaryClient tests inject readSavedConfig,
-// which covers the consumer, not the mapping).
 test('the stored-feed reader treats a missing config as empty and surfaces a malformed one', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tokenboard-upgrade-feed-'))
   const previous = process.env.TOKENBOARD_CONFIG_DIR
@@ -480,7 +455,3 @@ test('the stored-feed reader treats a missing config as empty and surfaces a mal
     rmSync(dir, { recursive: true, force: true })
   }
 })
-
-// movePath backs the 'replace' step restored above: a cross-device rename
-// falls back to copy+remove, and a failure during the remove must leave
-// neither a half-moved destination nor a deleted source.
