@@ -84,3 +84,27 @@
 - `apps/web` 定向 vitest：`deploy-config` 65/65、`install-command` 22/22、`version` 6/6。
 - `pnpm typecheck`、`pnpm format:check`：通过。
 - 新增用例均先红后绿：尾斜杠部署、空白 URL、默认分支引导、release URL 泄露、sync skill 目录、launcher env/profile。
+
+## 八、第三轮对抗复评（2026-12-14，提交 4bc0f0f1 之后）
+
+第二轮的对抗评审覆盖 `f9cceb49..ded07bee`：0 P0/P1，2 项 P2，10 项 P3（其中 3 项已被 4bc0f0f1 修掉）。本轮修复余下各项：
+
+| # | 位置 | 处理 |
+|---|---|---|
+| 1 | 三个及以上尾斜杠的默认源被部署校验放行、页面按默认抑制 `--repo-url`，而 git 克隆 `TokenBoard///` 实测 404（P2） | 页面把默认源统一输出为规范拼写 `defaultCollectorRepoUrl`；新增 `///` 用例 |
+| 2 | 默认分支归一为 null 后克隆由 `--depth 1 --no-checkout` 退化为全量克隆（P2，行为/性能回归） | 无 ref 的克隆改回 `git clone --depth 1`（不带 `--no-checkout` 时浅克隆落在 origin 默认分支）；显式 ref 仍走 `--no-checkout` + 解析 |
+| 3 | `sync` 的 `config.collectorDir` 未 trim（P3，手写配置下刷新路径指空） | `configuredCollectorDir` 统一 trim，repoDir 与 skillDir 共用；新增带空白用例 |
+| 4 | Go `selfupdate` 只读根级 `collectorDir/repoRef`，profile-only 手写配置下与 launcher/sync 分歧（P3） | `readCollectorCheckoutConfig` 按 `activeServer/servers` 覆盖（profile 为对象才覆盖，null/非对象保持根值）；新增 Go 用例 |
+| 5 | `status.mjs` 用 `redactUrlCredentials` 打印已存储的 `releaseBaseUrl`，`id:secret@host` 形态仍泄露（P3，实测） | 只输出可解析的 `scheme://host`，其余输出 `(invalid)`；新增泄露用例（红先绿后） |
+| 6 | `sync` 注释把 language server 写成 hook 路径孙进程（P3） | 改为「sync 子进程；hook 模式只可能走 sqlite3」的准确措辞 |
+| 7 | README 说 fork「改用自家 release feed」，但安装页不生成 feed 参数（P3） | 写明需手动在 setup/install-collector 追加 `--release-repo` / `--release-base-url` |
+| 8 | `docs/specs/go-client-spec.md` 对 skillDir/launcher 解析的描述落后于本轮实现（P3） | 更新为 config.skillDir → collectorDir（profile 优先）→ 环境 → 默认布局，并注明 Go pull 同序 |
+| 9 | 字面量漂移守卫对将来的常量收敛不友好（P3） | 保留并记入 Ruling：脚本是带副作用入口，跨文件守卫只能读源码字面量；收敛常量时同步改守卫 |
+
+第三轮验证：`node --test skills/tokenboard/scripts/*.test.mjs` 1170/1170、`go test ./internal/selfupdate` 通过；`deploy-config` 65/65、`install-command` 22/22、`version` 6/6；`pnpm typecheck`、`format:check` 通过。全量 skill 套件在一次高负载运行中 `mergeConfig preserves concurrent server profile updates across processes` 失败一次，单跑与复跑均通过（既有并发用例对调度敏感，非本轮改动引入），此处如实记录。
+
+### Rulings（第三轮）
+
+- **`assertReleaseBaseUrl` 不再输出任何 host**：错误只报期望形状。为保留诊断而输出 `parsed.hostname` 会把 `id:secret@host` 的 userinfo 暴露为 host，输出 `parsed.protocol` 又可能带出 `glpat-...:` 这样的凭据；调用方上下文（flag 名）已足够定位。成本：错误行少了目标主机提示。
+- **字面量漂移守卫继续读源码**：`check/write-production-config.mjs` 是执行即校验的入口脚本，导入会触发副作用；在脚本内拆出可导入常量属于结构调整，不在审计范围。守卫的脆弱性在收敛常量时以一次测试更新为代价。
+- **裸 `master`/`main` 一律视为默认分支**：安装页不再表达「恰好叫 main 的自建分支」；`refs/heads/main` 仍是显式 pin。受支持的部署里默认仓库只有 master，fork 源已被部署校验拒绝。成本：自定义 fork 的裸 main 语义不可表达。
