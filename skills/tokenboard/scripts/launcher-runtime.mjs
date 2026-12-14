@@ -70,8 +70,29 @@ export function launcherConfigDir(env) {
 // Installed layout: <configDir>/TokenBoard is the collector checkout, and the
 // skill lives at <collector>/skills/tokenboard. TOKENBOARD_SKILL_DIR wins when
 // set so tests (and unusual installs) can pin the target.
+//
+// A migrated scheduled entry invokes only the launcher, without that variable,
+// so a custom checkout would otherwise be looked for at the default layout and
+// exit 75 on every tick. Resolve the recorded config.collectorDir first and
+// the environment override second, mirroring sync.mjs (`config.collectorDir ||
+// collectorDir()`). The config holds the upload token, so nothing here reports
+// its contents; an unreadable or malformed file falls back to the default.
+function recordedCollectorDir(configDir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'))
+    return typeof parsed?.collectorDir === 'string' && parsed.collectorDir.trim() ? parsed.collectorDir : null
+  } catch {
+    return null
+  }
+}
+
 export function launcherSkillDir(env, configDir) {
-  return env.TOKENBOARD_SKILL_DIR || join(configDir, 'TokenBoard', 'skills', 'tokenboard')
+  if (env.TOKENBOARD_SKILL_DIR) return env.TOKENBOARD_SKILL_DIR
+  const collector =
+    recordedCollectorDir(configDir) ||
+    String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() ||
+    join(configDir, 'TokenBoard')
+  return join(collector, 'skills', 'tokenboard')
 }
 
 export function isSkillHealthy({ skillDir, scriptRelative, fs }) {

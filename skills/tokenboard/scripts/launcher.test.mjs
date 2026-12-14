@@ -129,6 +129,29 @@ test('launcher config dir resolution trims whitespace like resolveStateDir', () 
   assert.equal(launcherConfigDir({}), join(homedir(), '.tokenboard'))
 })
 
+// A migrated scheduled entry runs `<configDir>/bin/tokenboard-launcher.mjs`,
+// which carries no TOKENBOARD_SKILL_DIR. sync resolves the checkout from the
+// recorded config.collectorDir first, so the launcher has to read the same
+// record; without it, an install whose collector lives anywhere but
+// <configDir>/TokenBoard exits 75 on every scheduled tick.
+test('the launcher honors the recorded collectorDir', (t) => {
+  const { configDir } = newSetup(t)
+  const collector = join(configDir, 'custom', 'TokenBoard')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ collectorDir: collector }))
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
 test('a healthy skill directory spawns the requested script and inherits its exit code', (t) => {
   const { configDir, skillDir } = newSetup(t)
   writeCompleteSkill(skillDir)
