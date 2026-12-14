@@ -8,7 +8,6 @@ import { binaryFileName, readVersion } from './client-binary.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactPath } from './redact-path.mjs'
-import { redactUrlCredentials } from './redact-credentials.mjs'
 import { deviceLinkStatus } from './device-link.mjs'
 import { hookStatus } from './hooks.mjs'
 import { readNotifyWorkerErrors } from './notify.mjs'
@@ -132,17 +131,35 @@ export function buildStatus({
     ...(clientVersion ? { clientVersion } : {}),
     // A recorded non-default feed can leave a binary install pinned to a
     // retired "latest", and nothing else in status explains why it does not
-    // move. Reported for binary installs only; a private mirror's base URL may
-    // carry userinfo, so it goes through the same redaction as every log line.
+    // move. Reported for binary installs only; the base URL is reduced to its
+    // http(s) origin (or `(invalid)`), so userinfo never reaches the report.
     ...(config.clientType === 'binary' && (hasValue(config.releaseRepo) || hasValue(config.releaseBaseUrl))
       ? {
           releaseFeed: {
-            ...(hasValue(config.releaseRepo) ? { repo: config.releaseRepo } : {}),
-            ...(hasValue(config.releaseBaseUrl) ? { baseUrl: redactUrlCredentials(String(config.releaseBaseUrl)) } : {})
+            ...(hasValue(config.releaseRepo) ? { repo: releaseRepoLabel(config.releaseRepo) } : {}),
+            ...(hasValue(config.releaseBaseUrl) ? { baseUrl: releaseBaseUrlOrigin(config.releaseBaseUrl) } : {})
           }
         }
       : {})
   }
+}
+
+// A stored feed URL is a diagnostic, not a value to reproduce. Report the
+// origin only: redaction handles `scheme://user:pass@`, but a hand-edited
+// `id:secret@host` spelling parses with a scheme and would otherwise print its
+// userinfo. Anything that does not parse to an http(s) origin is not echoed.
+// A feed repo is an owner/name slug. Anything else is not usable by the
+// client, and a pasted credential must not be echoed as a repo name.
+function releaseRepoLabel(value) {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(value)) ? String(value) : '(invalid)'
+}
+
+function releaseBaseUrlOrigin(value) {
+  try {
+    const url = new URL(String(value))
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url.origin
+  } catch {}
+  return '(invalid)'
 }
 
 function publicClientStatus(client) {

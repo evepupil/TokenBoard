@@ -16,9 +16,18 @@ export function isDefaultBranchRef(repoRef) {
 // explicit source choice wherever it comes from (recorded config, this run's
 // flags, or the environment). The GA binary default would silently drop it, so
 // the client-type resolvers keep the checkout path for it.
+//
+// The comparison ignores a trailing `.git` and trailing slash: the deployed
+// config sometimes spells the default repository without `.git`, and that
+// spelling names the same repository, not a fork.
+function normalizeRepoUrl(url) {
+  return typeof url === 'string' ? url.replace(/\/+$/, '').replace(/\.git$/, '') : url
+}
+
 export function hasPinnedSource({ repoUrl, repoRef } = {}, defaultRepoUrl) {
   const pinnedRef = Boolean(repoRef) && !isDefaultBranchRef(repoRef)
-  return (typeof repoUrl === 'string' && repoUrl !== '' && repoUrl !== defaultRepoUrl) || pinnedRef
+  const repo = normalizeRepoUrl(repoUrl)
+  return (typeof repo === 'string' && repo !== '' && repo !== normalizeRepoUrl(defaultRepoUrl)) || pinnedRef
 }
 
 // resolveSetupClientType resolves the client setup asks install-collector to
@@ -84,7 +93,7 @@ export function readSetupBaseUrl({ flags = {}, env = process.env } = {}) {
 
 // The pairing code and the returned upload token cross the network on this URL
 // in the clear over plain HTTP, so the setup boundary matches the upload
-// endpoint's rule (`packages/collector/src/endpoint.ts`): https anywhere, http
+// endpoint's rule (`clients/go/internal/cli/endpoint.go`): https anywhere, http
 // only for a loopback host. There is no mirror or LAN exception — the pairing
 // code is a credential, and a typo'd `http://` is exactly the mistake that
 // hands it to the network.

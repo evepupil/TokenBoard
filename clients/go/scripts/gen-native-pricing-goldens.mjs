@@ -613,9 +613,10 @@ const document = {
 const rendered = JSON.stringify(document, null, 2) + '\n'
 rmSync(workDir, { recursive: true, force: true })
 
-// --check is the CI drift gate: ccusage is re-run and its answer compared
-// against the committed file byte for byte. It never writes, so a drifted
-// ccusage cannot silently replace the anchor of the pricing parity chain.
+// --check is the manual drift gate (CI stopped re-minting goldens in v0.7.0,
+// issue #59): ccusage is re-run and its answer compared against the committed
+// file byte for byte. It never writes, so a drifted ccusage cannot silently
+// replace the anchor of the pricing parity chain.
 if (checkOnly) {
   let committed
   try {

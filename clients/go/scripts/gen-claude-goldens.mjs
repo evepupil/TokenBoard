@@ -416,7 +416,9 @@ const encoded = JSON.stringify(document, null, 2) + '\n'
 if (checkOnly) {
   // Re-mint in memory and compare the committed bytes, the way the codex, tool,
   // copilot and pricing gates do: a drifted fixture or a ccusage output change
-  // fails CI instead of leaving these goldens stale.
+  // fails the check instead of leaving these goldens stale. CI stopped re-minting
+  // these generators in v0.7.0 (issue #59); run --check by hand after a reviewed
+  // fixture change.
   if (!existsSync(goldensPath)) {
     console.error(
       `gen-claude-goldens: --check: missing golden ${relative(repoRoot, goldensPath)}; run without --check to mint it.`

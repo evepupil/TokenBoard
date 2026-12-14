@@ -5,8 +5,10 @@ import {
   buildInstallCollectorArgs,
   buildWarmHookCursorArgs,
   createPairingCodeFromDeviceLink,
+  hasPinnedSource,
   readSetupBaseUrl,
   resolveSetupInstallOptions,
+  resolveSetupClientType,
   shouldUseDeviceLink,
   shouldWarmHookCursorsBeforeInstall
 } from './setup-options.mjs'
@@ -63,6 +65,23 @@ test('explicit setup flags override saved server profile values', () => {
       codexSymlinkRoots: ['/srv/codex-archive']
     }
   )
+})
+
+// The project default is spelled with `.git` in the deployed config, but the
+// same repository without it (or with a trailing slash) is not a fork pin:
+// treating it as one would flip every such install onto the retired git client.
+test('a default repository spelled without .git is not a pinned source', () => {
+  const projectDefault = 'https://github.com/evepupil/TokenBoard.git'
+  for (const spelling of [
+    projectDefault,
+    'https://github.com/evepupil/TokenBoard',
+    'https://github.com/evepupil/TokenBoard/'
+  ]) {
+    assert.equal(hasPinnedSource({ repoUrl: spelling }, projectDefault), false, spelling)
+    assert.equal(resolveSetupClientType({ flags: { 'repo-url': spelling }, env: {}, profile: {} }), 'binary')
+  }
+  assert.equal(hasPinnedSource({ repoUrl: 'https://github.com/example/TokenBoard.git' }, projectDefault), true)
+  assert.equal(hasPinnedSource({ repoRef: 'feat/topic' }, projectDefault), true)
 })
 
 test('setup carries the binary client choice from flag, env or profile', () => {

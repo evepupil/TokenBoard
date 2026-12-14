@@ -1709,10 +1709,24 @@ test('the archive and checksum downloads carry the feed credential as a header',
 })
 
 test('a rejected release base URL never echoes its credential', () => {
-  for (const value of ['ftp://user:tok@mirror.example', 'http://user:tok@mirror.example']) {
+  // The malformed spelling is the one the redactor's `scheme://` rule cannot
+  // see: a typo'd `https//user:secret@host` must not reach the error line.
+  // `id:secret@host` parses as a scheme (`id:`) with userinfo after it, so a
+  // wrong-scheme rejection that prints the value leaks the token too.
+  for (const value of [
+    'ftp://user:tok@mirror.example',
+    'http://user:tok@mirror.example',
+    'https//user:tok3n@mirror.example',
+    'glpat-s3cr3t:x@mirror.example'
+  ]) {
     assert.throws(
       () => assertReleaseBaseUrl(value),
-      (error) => !String(error.message).includes('tok@') && !String(error.message).includes('user:')
+      (error) =>
+        !String(error.message).includes(value) &&
+        !String(error.message).includes('tok@') &&
+        !String(error.message).includes('tok3n') &&
+        !String(error.message).includes('user:') &&
+        !String(error.message).includes('glpat')
     )
   }
 })

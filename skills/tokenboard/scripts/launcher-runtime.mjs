@@ -70,8 +70,45 @@ export function launcherConfigDir(env) {
 // Installed layout: <configDir>/TokenBoard is the collector checkout, and the
 // skill lives at <collector>/skills/tokenboard. TOKENBOARD_SKILL_DIR wins when
 // set so tests (and unusual installs) can pin the target.
-export function launcherSkillDir(env, configDir) {
-  return env.TOKENBOARD_SKILL_DIR || join(configDir, 'TokenBoard', 'skills', 'tokenboard')
+//
+// A migrated scheduled entry invokes only the launcher, without that variable,
+// so a custom checkout would otherwise be looked for at the default layout and
+// exit 75 on every tick. Resolve the recorded config.collectorDir first and
+// the environment override second, mirroring sync.mjs (`config.collectorDir ||
+// collectorDir()`). The config holds the upload token, so nothing here reports
+// its contents; an unreadable or malformed file falls back to the default.
+function recordedCollectorDir(configDir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'))
+    // sync reads the normalized config. With an active server profile that
+    // projection drops profile-scoped root keys and overlays the profile's
+    // values, so collectorDir is the profile's when it exists — even if the
+    // root carries one, and undefined when the profile omits it.
+    const active = parsed?.activeServer
+    const servers = parsed?.servers
+    const profile = active && servers && typeof servers === 'object' ? servers[active] : null
+    if (profile && typeof profile === 'object') return stringDir(profile.collectorDir)
+    return stringDir(parsed?.collectorDir)
+  } catch {
+    return null
+  }
+}
+
+function stringDir(value) {
+  return typeof value === 'string' && value.trim() ? value : null
+}
+
+export function launcherSkillDir(env, configDir, homeDir = homedir()) {
+  if (env.TOKENBOARD_SKILL_DIR) return env.TOKENBOARD_SKILL_DIR
+  // config.json lives in the config directory, which is CONFIG_DIR or the
+  // default ~/.tokenboard even when a split install moved the state directory;
+  // sync and the Go pull guard resolve the same file.
+  const configFileDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() || join(homeDir, '.tokenboard')
+  const collector =
+    recordedCollectorDir(configFileDir) ||
+    String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() ||
+    join(configDir, 'TokenBoard')
+  return join(collector, 'skills', 'tokenboard')
 }
 
 export function isSkillHealthy({ skillDir, scriptRelative, fs }) {

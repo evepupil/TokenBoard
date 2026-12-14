@@ -1071,9 +1071,10 @@ test('setup refuses a recorded git profile before activating it', async () => {
     assert.match(result.stderr, /recorded clientType/)
     assert.match(result.stderr, /--to-binary/)
     // The refusal precedes every write: the config file is byte-for-byte the
-    // fixture. The activation branch would add top-level packageManager and
-    // scheduleTimes, so a comparison of the server key set alone stays green
-    // even when the gate runs after the write.
+    // fixture. The activation branch would add scheduleTimes (updatedAt comes
+    // from the schedule install later, which --skip-schedule skips), so a
+    // comparison of the server key set alone stays green even when the gate
+    // runs after the write.
     assert.equal(readFileSync(configPath, 'utf8'), fixture)
   } finally {
     rmSync(directory, { recursive: true, force: true })

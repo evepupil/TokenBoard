@@ -7,10 +7,10 @@ import (
 )
 
 // TestCredentialEnvKeysAreTheDocumentedSet pins the exact scrub list on the Go
-// side. The skill's child-env.test.mjs already cross-checks the skill list
-// against the TypeScript collector list, but nothing compared the Go copy, so a
-// key removed or renamed here would ship a silently weaker scrub with no red
-// test. This closes that half of the three-way contract AGENTS.md describes.
+// side. The skill's child-env.test.mjs pins its own list, but nothing compared
+// the Go copy, so a key removed or renamed here would ship a silently weaker
+// scrub with no red test. This closes that half of the two-sided contract
+// AGENTS.md describes (the TS collector's mirror went with the package).
 func TestCredentialEnvKeysAreTheDocumentedSet(t *testing.T) {
 	want := []string{
 		"TOKENBOARD_ARCHIVE_URL",
@@ -25,7 +25,7 @@ func TestCredentialEnvKeysAreTheDocumentedSet(t *testing.T) {
 	}
 	sort.Strings(got)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("credentialEnvKeys = %v, want %v (the key set must match the TS and skill lists)", got, want)
+		t.Fatalf("credentialEnvKeys = %v, want %v (the key set must match the skill list and AGENTS.md)", got, want)
 	}
 }
 

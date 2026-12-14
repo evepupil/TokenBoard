@@ -7,7 +7,10 @@ export function createBashUpdateExistingRepoCommands(repoUrl: string, repoRef: s
 }
 
 export function createBashCloneRepoCommands(repoUrl: string, repoRef: string | null) {
-  if (!repoRef) return [`git clone ${escapeBashArg(repoUrl)} "$repo"`]
+  // A shallow clone without --no-checkout lands on origin's default branch, so
+  // the default-ref path keeps the shallow fetch it had before; resolving the
+  // branch by name is only needed when a specific ref must be checked out.
+  if (!repoRef) return [`git clone --depth 1 ${escapeBashArg(repoUrl)} "$repo"`]
   return [
     `git clone --depth 1 --no-checkout ${escapeBashArg(repoUrl)} "$repo"`,
     ...createBashCheckoutRepoRefCommands(repoRef)
@@ -73,7 +76,9 @@ export function createPowerShellUpdateExistingRepoCommands(repoUrl: string, repo
 }
 
 export function createPowerShellCloneRepoCommands(repoUrl: string, repoRef: string | null) {
-  if (!repoRef) return [`Invoke-Git clone ${escapePowerShellArg(repoUrl)} $repo`]
+  // See the bash variant: a plain shallow clone checks out origin's default
+  // branch; the --no-checkout dance is only for resolving an explicit ref.
+  if (!repoRef) return [`Invoke-Git clone --depth 1 ${escapePowerShellArg(repoUrl)} $repo`]
   return [
     `Invoke-Git clone --depth 1 --no-checkout ${escapePowerShellArg(repoUrl)} $repo`,
     ...createPowerShellCheckoutRepoRefCommands(repoRef)

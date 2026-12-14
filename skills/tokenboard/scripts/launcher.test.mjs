@@ -16,7 +16,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test from 'node:test'
-import { findRecoverySources, launcherConfigDir, runLauncherCli } from './launcher-runtime.mjs'
+import { findRecoverySources, launcherConfigDir, launcherSkillDir, runLauncherCli } from './launcher-runtime.mjs'
 import {
   ensureLauncher,
   launcherFileName,
@@ -127,6 +127,190 @@ test('launcher config dir resolution trims whitespace like resolveStateDir', () 
     '/tmp/config'
   )
   assert.equal(launcherConfigDir({}), join(homedir(), '.tokenboard'))
+})
+
+// A migrated scheduled entry runs `<configDir>/bin/tokenboard-launcher.mjs`,
+// which carries no TOKENBOARD_SKILL_DIR. sync resolves the checkout from the
+// recorded config.collectorDir first, so the launcher has to read the same
+// record; without it, an install whose collector lives anywhere but
+// <configDir>/TokenBoard exits 75 on every scheduled tick.
+test('the launcher honors the recorded collectorDir', (t) => {
+  const { configDir } = newSetup(t)
+  const collector = join(configDir, 'custom', 'TokenBoard')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ collectorDir: collector }))
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
+test('the launcher falls back to TOKENBOARD_COLLECTOR_DIR', (t) => {
+  // The environment override is the other supported way to move the checkout.
+  // The launcher runs without TOKENBOARD_SKILL_DIR, so this branch is what
+  // keeps that install's scheduled tick on the right tree.
+  const { configDir } = newSetup(t)
+  const collector = join(configDir, 'env-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir, TOKENBOARD_COLLECTOR_DIR: collector },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
+test('the launcher reads collectorDir through the active server profile', (t) => {
+  // sync reads the normalized config, where collectorDir may live in the
+  // active server profile. A hand-edited config that omits the root copy must
+  // resolve the same way or the scheduled tick looks in the default layout.
+  const { configDir } = newSetup(t)
+  const collector = join(configDir, 'profile-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(
+    join(configDir, 'config.json'),
+    JSON.stringify({
+      activeServer: 'https://tokenboard.example.com',
+      servers: { 'https://tokenboard.example.com': { collectorDir: collector } }
+    })
+  )
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
+test('the launcher prefers the active server profile over a root collectorDir', (t) => {
+  // normalizeActiveServerConfig drops profile-scoped root keys once an active
+  // profile exists, so sync ignores a root collectorDir in that shape. The
+  // launcher has to prefer the profile too, or the two run against different
+  // trees and the launched sync cannot find the skill it was told to run.
+  const { configDir } = newSetup(t)
+  const profileCollector = join(configDir, 'profile-collector')
+  const skillDir = join(profileCollector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeCompleteSkill(join(configDir, 'root-collector', 'skills', 'tokenboard'))
+  writeFileSync(
+    join(configDir, 'config.json'),
+    JSON.stringify({
+      collectorDir: join(configDir, 'root-collector'),
+      activeServer: 'https://tokenboard.example.com',
+      servers: { 'https://tokenboard.example.com': { collectorDir: profileCollector } }
+    })
+  )
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+  assert.equal(spawns[0].options.env.TOKENBOARD_SKILL_DIR, skillDir)
+})
+
+test('the launcher ignores a root collectorDir when the active profile omits it', (t) => {
+  // The normalized config answers undefined in this shape, so the launcher
+  // falls through to the environment override and then the default layout.
+  const { configDir } = newSetup(t)
+  const skillDir = join(configDir, 'env-collector', 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(
+    join(configDir, 'config.json'),
+    JSON.stringify({
+      collectorDir: join(configDir, 'root-collector'),
+      activeServer: 'https://tokenboard.example.com',
+      servers: { 'https://tokenboard.example.com': {} }
+    })
+  )
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: {
+      TOKENBOARD_STATE_DIR: configDir,
+      TOKENBOARD_CONFIG_DIR: configDir,
+      TOKENBOARD_COLLECTOR_DIR: join(configDir, 'env-collector')
+    },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+})
+
+test('the launcher reads config.json from the config dir in a split install', (t) => {
+  // A split install keeps state in TOKENBOARD_STATE_DIR and config.json in
+  // TOKENBOARD_CONFIG_DIR. The recorded checkout lives in the config file, so
+  // the launcher must read it from there even though its layout root is the
+  // state directory.
+  const { configDir: stateDir } = newSetup(t)
+  const configDir = mkdtempSync(join(tmpdir(), 'launcher-config-'))
+  t.after(() => rmSync(configDir, { recursive: true, force: true }))
+  const collector = join(stateDir, 'split-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ collectorDir: collector }))
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: stateDir, TOKENBOARD_CONFIG_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
+})
+
+test('the launcher reads config.json from the config dir when only STATE_DIR is set', (t) => {
+  // A STATE_DIR-only install keeps config.json at the default config dir,
+  // which sync and the Go pull guard resolve as CONFIG_DIR or ~/.tokenboard.
+  // Falling back to the state directory would miss the recorded checkout.
+  const stateDir = mkdtempSync(join(tmpdir(), 'launcher-state-'))
+  const homeDir = mkdtempSync(join(tmpdir(), 'launcher-home-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }))
+  const collector = join(stateDir, 'state-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  const configDir = join(homeDir, '.tokenboard')
+  mkdirSync(configDir, { recursive: true })
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ collectorDir: collector }))
+
+  assert.equal(launcherSkillDir({ TOKENBOARD_STATE_DIR: stateDir }, stateDir, homeDir), skillDir)
+})
+
+test('the launcher uses the default layout without any override', (t) => {
+  const { configDir, skillDir } = newSetup(t)
+  writeCompleteSkill(skillDir)
+  const { runtime, spawns } = makeRuntime()
+  const code = runLauncherCli({
+    argv: syncArgs,
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
+    runtime
+  })
+  assert.equal(code, 0)
+  assert.equal(spawns.length, 1)
+  assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
 })
 
 test('a healthy skill directory spawns the requested script and inherits its exit code', (t) => {

@@ -21,6 +21,22 @@ const REQUIRED_RATE_LIMIT_BINDINGS = new Map([
   ['RATE_LIMIT_300', { limit: 300, period: 60 }]
 ])
 
+// v0.6.0 retired the git-mode client. The install page forwards a non-default
+// repo URL or a pinned ref to setup as --repo-url/--repo-ref, and setup refuses
+// that; a deployment configured that way would pass every other check here and
+// ship install prompts that always fail. Both variables therefore stay at the
+// project defaults, and a fork installs the binary from its own release feed
+// (--release-repo/--release-base-url) instead. Keep these values in sync with
+// defaultCollectorRepoUrl in app/features/device/components/install-command-commands.ts.
+const DEFAULT_COLLECTOR_REPO_URL = 'https://github.com/evepupil/TokenBoard.git'
+const DEFAULT_COLLECTOR_REPO_REFS = new Set(['master', 'main'])
+
+function normalizeRepoUrl(url) {
+  return String(url)
+    .replace(/\/+$/, '')
+    .replace(/\.git$/, '')
+}
+
 const configPath = resolve(CONFIG_FILE)
 
 if (!existsSync(configPath)) {
@@ -363,14 +379,31 @@ function validateCollectorRepoUrl(value) {
   if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port || url.username || url.password) {
     fail(`${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REPO_URL must be a valid https GitHub repository URL.`)
   }
-  if (!/^\/[^/]+\/[^/]+(?:\.git)?$/.test(url.pathname) || url.search || url.hash) {
+  // The install page and setup-options accept a trailing slash as the same
+  // source, so normalize it before the shape check instead of rejecting a
+  // spelling the page can express.
+  const pathname = url.pathname.replace(/\/+$/, '')
+  if (!/^\/[^/]+\/[^/]+(?:\.git)?$/.test(pathname) || url.search || url.hash) {
     fail(`${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REPO_URL must be a valid https GitHub repository URL.`)
+  }
+  if (normalizeRepoUrl(value) !== normalizeRepoUrl(DEFAULT_COLLECTOR_REPO_URL)) {
+    fail(
+      `${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REPO_URL must be the project default (${DEFAULT_COLLECTOR_REPO_URL}): ` +
+        'the git-mode client is retired, and the install page forwards a fork or mirror URL to setup, which refuses it. ' +
+        'Fork deployments keep the default here and install the binary from their own release feed instead.'
+    )
   }
 }
 
 function validateCollectorRepoRef(value) {
   if (!value.trim() || /\s/.test(value)) {
     fail(`${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REF must be a non-empty branch or ref name.`)
+  }
+  if (!DEFAULT_COLLECTOR_REPO_REFS.has(value)) {
+    fail(
+      `${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REF must be the project default branch (master or main): ` +
+        'a pinned ref is forwarded to setup as --repo-ref, which the retired git client cannot satisfy.'
+    )
   }
 }
 

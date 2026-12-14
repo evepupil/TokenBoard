@@ -956,6 +956,40 @@ test('status reports a recorded release feed for a binary install, redacted', ()
   assert.deepEqual(status.releaseFeed, { repo: 'MisonL/TokenBoard', baseUrl: 'https://mirror.example' })
 })
 
+// The redactor only recognizes userinfo after `scheme://`. A stored value in
+// another spelling (a hand-edited config bypasses the install-time check) must
+// not reach the report, so the feed line reports the origin only, or nothing
+// recognizable at all.
+test('status never echoes an unparseable release base URL', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {
+      clientType: 'binary',
+      timezone: 'UTC',
+      source: 'all',
+      releaseRepo: 'MisonL/TokenBoard',
+      releaseBaseUrl: 'glpat-s3cr3t:x@mirror.example'
+    }
+  })
+  assert.deepEqual(status.releaseFeed, { repo: 'MisonL/TokenBoard', baseUrl: '(invalid)' })
+})
+
+test('status reports an unrecognizable release repo as invalid', () => {
+  // The repo field is a owner/name slug; anything else is not a feed the
+  // client could use, and echoing a pasted credential would leak it.
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {
+      clientType: 'binary',
+      timezone: 'UTC',
+      source: 'all',
+      releaseBaseUrl: 'https://mirror.example',
+      releaseRepo: 'glpat-s3cr3t:x@mirror.example'
+    }
+  })
+  assert.deepEqual(status.releaseFeed, { repo: '(invalid)', baseUrl: 'https://mirror.example' })
+})
+
 // A git install has no released binary to report.
 test('status omits the client block for a git install', () => {
   const status = buildStatus({

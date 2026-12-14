@@ -547,7 +547,7 @@ async function runSync({ flags, invocation, logs }) {
 
 // The collector's own stdout/stderr must reach the scheduled log through the same credential
 // redaction the parent's log lines go through. Inheriting the log fds (`stdio: [...fd]`) writes
-// the child's output straight into a file that outlives the terminal — a provider or `ccusage`
+// the child's output straight into a file that outlives the terminal — a client or provider
 // error echoing `tb_upload_…` or `https://user:token@host/…` would land there intact. Capture
 // instead and forward each line through `redactUrlCredentials`. The child still inherits the real
 // terminal when there is no log file,
@@ -556,8 +556,11 @@ async function runSync({ flags, invocation, logs }) {
 // Output streams line by line instead of accumulating in a 64 MiB buffer: a run killed
 // mid-flight keeps everything it already printed, memory stays flat regardless of run length,
 // and per-line redaction is equivalent because every redact rule is single-line anchored.
-// A hook run's child is the collector, which spawns ccusage (or a language server) of its
-// own. Killing only the direct child leaves those grandchildren running: the collector is
+// A sync run's child is the client, which may spawn a sqlite3 binary
+// (TOKENBOARD_SQLITE_BIN) or, when the selected source includes Antigravity
+// GUI/IDE, the Antigravity language server. Killing only the direct child
+// leaves those
+// grandchildren running: the client is
 // gone, but the scan that blew the budget keeps burning CPU and memory with nothing left to
 // stop it. Spawning detached makes the child a process-group leader on POSIX, so the kill
 // can take the whole tree.
@@ -688,7 +691,8 @@ function pipeRedacted(stream, fd, write) {
 }
 
 // After the child exits, the stdio pipes stay open as long as any orphaned grandchild
-// (ccusage, tsx) that inherited them is still running: the 'end' events never fire and the
+// (a sqlite3 binary, or any other child that inherited them) is still running: the 'end'
+// events never fire and the
 // run would hang forever on a process that is already gone. The logs already hold everything
 // the child printed, so once the drain grace elapses the parent destroys whichever pipes have
 // not settled; their 'error'/'end' handlers in pipeRedacted then resolve the promises. A
@@ -808,7 +812,9 @@ export function buildSyncInvocation({
 }) {
   const mode = flags.mode || 'sync'
   const source = flags.source || config.source || 'all'
-  const repoDir = config.collectorDir || collectorDir()
+  const repoDir = configuredCollectorDir(config) || String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() || collectorDir()
+  const stateDir =
+    (env.TOKENBOARD_STATE_DIR || '').trim() || (env.TOKENBOARD_CONFIG_DIR || '').trim() || join(homeDir, '.tokenboard')
   // Installs predating the recorded clientType have a checkout but no
   // `clientType` key. Resolving them to git is what turns them into the
   // retirement error below instead of a spawn failure against a binary they
@@ -888,17 +894,18 @@ export function buildSyncInvocation({
     ...(config.releaseRepo ? onlyWhenUnset('TOKENBOARD_RELEASE_REPO', config.releaseRepo) : {}),
     ...(config.releaseBaseUrl ? onlyWhenUnset('TOKENBOARD_RELEASE_BASE_URL', config.releaseBaseUrl) : {}),
     // The Go client refreshes this skill tree after a successful self-update.
-    // launcher-runtime resolves the same path from the installed launcher;
-    // passing it explicitly keeps a binary-only install (no checkout, no
-    // config.skillDir) on the same directory the launcher executes.
+    // The launcher resolves the same path from its installed copy; passing it
+    // explicitly keeps a binary-only install (no checkout, no config.skillDir)
+    // on the same directory the launcher executes. A custom collectorDir keeps
+    // the skill tree inside that checkout, so the fallback follows it (config,
+    // then the environment override) instead of assuming the default layout.
     ...onlyWhenUnset(
       'TOKENBOARD_SKILL_DIR',
       config.skillDir ||
         join(
-          (env.TOKENBOARD_STATE_DIR || '').trim() ||
-            (env.TOKENBOARD_CONFIG_DIR || '').trim() ||
-            join(homeDir, '.tokenboard'),
-          'TokenBoard',
+          configuredCollectorDir(config) ||
+            String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() ||
+            join(stateDir, 'TokenBoard'),
           'skills',
           'tokenboard'
         )
@@ -934,6 +941,10 @@ export function buildSyncInvocation({
     shell: false,
     env: sharedEnv
   }
+}
+
+function configuredCollectorDir(config) {
+  return typeof config.collectorDir === 'string' ? config.collectorDir.trim() : ''
 }
 
 function normalizeUntilFlag(value) {

@@ -12,9 +12,8 @@ import (
 
 // The server's own floor between upload attempts (Retry-After), kept across runs.
 // The in-process retry sleeps at most maxRetryDelayMs of it; the rest is persisted here
-// for the scheduled runner to read before it re-collects. The file is shared with the TS
-// collector (packages/collector/src/upload-deferral.ts — same name, same shape) and read
-// by the skill scripts (`upload-deferral.mjs`).
+// for the scheduled runner to read before it re-collects. The file is read by the skill
+// scripts (`upload-deferral.mjs`); the TS collector's copy went with the package (v0.7.0).
 //
 // The record is advisory: the collector never refuses to upload because of it (that
 // would let one malformed header stall a machine). A successful upload clears it.

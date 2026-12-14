@@ -272,7 +272,7 @@ function createHarness(platform) {
         PATH: '/usr/bin:/bin',
         USER: 'tokenboard-test'
       },
-      readConfig: () => ({ packageManager: 'pnpm' }),
+      readConfig: () => ({ timezone: 'Asia/Shanghai' }),
       mergeConfig: (patch) => {
         mergedPatches.push(patch)
       },

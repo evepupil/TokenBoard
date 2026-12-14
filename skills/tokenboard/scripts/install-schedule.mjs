@@ -80,7 +80,6 @@ export function installSchedule(options = {}) {
 
 function installWindows(runtime, scheduleTimes) {
   requireCommand(runtime, 'schtasks.exe')
-  const config = runtime.readConfig()
   const wrapperPath = join(runtime.configDir, windowsWrapperName)
   runtime.mkdir(runtime.configDir, { recursive: true })
   runtime.writeFile(
@@ -126,7 +125,6 @@ export function buildWindowsStaleTaskCleanupArgs(scheduleTimes) {
 function installMac(runtime, scheduleTimes) {
   requireCommand(runtime, 'launchctl')
 
-  const config = runtime.readConfig()
   const agentDir = join(runtime.homeDir, 'Library', 'LaunchAgents')
   const logDir = join(runtime.configDir, 'logs')
   runtime.mkdir(agentDir, { recursive: true })

@@ -79,13 +79,16 @@ func configFileDir(env func(string) string) string {
 	return filepath.Join(home, ".tokenboard")
 }
 
-// collectorCheckoutConfig is the two config.json fields the pull guard reads.
-// The launcher writes camelCase keys; nothing else in the file is modelled —
-// it also holds credentials (the upload token lives there), so the file is
-// parsed and discarded and never logged.
+// collectorCheckoutConfig models only what the pull guard reads. The file also
+// holds credentials (the upload token lives there), so it is parsed and
+// discarded and never logged. The Node config normalization drops
+// profile-scoped root keys when the active server profile is an object, so
+// collectorDir/repoRef resolve from that profile; malformed containers (a
+// non-object servers/profile) leave the root values in place, exactly as the
+// Node side does.
 type collectorCheckoutConfig struct {
-	CollectorDir string `json:"collectorDir"`
-	RepoRef      string `json:"repoRef"`
+	CollectorDir string
+	RepoRef      string
 }
 
 func readCollectorCheckoutConfig(env func(string) string) collectorCheckoutConfig {
@@ -93,11 +96,63 @@ func readCollectorCheckoutConfig(env func(string) string) collectorCheckoutConfi
 	if err != nil {
 		return collectorCheckoutConfig{}
 	}
-	var config collectorCheckoutConfig
-	if err := json.Unmarshal(body, &config); err != nil {
+	// Node strips a UTF-8 BOM before JSON.parse.
+	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return collectorCheckoutConfig{}
 	}
+	config := collectorCheckoutConfig{
+		CollectorDir: rawStringField(raw, "collectorDir"),
+		RepoRef:      rawStringField(raw, "repoRef"),
+	}
+	activeServer := rawStringField(raw, "activeServer")
+	if activeServer == "" {
+		return config
+	}
+	servers, ok := rawObjectField(raw, "servers")
+	if !ok {
+		return config
+	}
+	profileRaw, ok := servers[activeServer]
+	if !ok {
+		return config
+	}
+	profile, ok := rawObject(profileRaw)
+	if !ok {
+		return config
+	}
+	config.CollectorDir = rawStringField(profile, "collectorDir")
+	config.RepoRef = rawStringField(profile, "repoRef")
 	return config
+}
+
+func rawStringField(raw map[string]json.RawMessage, key string) string {
+	value, ok := raw[key]
+	if !ok {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(value, &text); err != nil {
+		return ""
+	}
+	return text
+}
+
+func rawObjectField(raw map[string]json.RawMessage, key string) (map[string]json.RawMessage, bool) {
+	value, ok := raw[key]
+	if !ok {
+		return nil, false
+	}
+	return rawObject(value)
+}
+
+func rawObject(value json.RawMessage) (map[string]json.RawMessage, bool) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(value, &object); err != nil || object == nil {
+		return nil, false
+	}
+	return object, true
 }
 
 // resolveCollectorCheckout mirrors the launcher's resolution order: the

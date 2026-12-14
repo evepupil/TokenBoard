@@ -4,6 +4,19 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
+
+// v0.6.0 retired the git-mode client: the install page forwards a non-default
+// repo URL or a pinned ref to setup, which refuses it. A generated deployment
+// must therefore keep both at the project defaults (fork installs use their own
+// release feed instead). Keep in sync with check-production-config.mjs.
+const DEFAULT_COLLECTOR_REPO_URL = 'https://github.com/evepupil/TokenBoard.git'
+const DEFAULT_COLLECTOR_REPO_REFS = new Set(['master', 'main'])
+
+function normalizeRepoUrl(url) {
+  return String(url)
+    .replace(/\/+$/, '')
+    .replace(/\.git$/, '')
+}
 const packageDir = resolve(scriptDir, '..')
 
 const inputFile = resolve(packageDir, process.argv[2] || 'wrangler.production.example.jsonc')
@@ -236,14 +249,29 @@ function validateCollectorRepoUrl(value) {
   if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port || url.username || url.password) {
     fail('TOKENBOARD_COLLECTOR_REPO_URL must be a valid https GitHub repository URL.')
   }
-  if (!/^\/[^/]+\/[^/]+(?:\.git)?$/.test(url.pathname) || url.search || url.hash) {
+  // The install page and setup-options accept a trailing slash as the same
+  // source, so normalize it before the shape check instead of rejecting a
+  // spelling the page can express.
+  const pathname = url.pathname.replace(/\/+$/, '')
+  if (!/^\/[^/]+\/[^/]+(?:\.git)?$/.test(pathname) || url.search || url.hash) {
     fail('TOKENBOARD_COLLECTOR_REPO_URL must be a valid https GitHub repository URL.')
+  }
+  if (normalizeRepoUrl(value) !== normalizeRepoUrl(DEFAULT_COLLECTOR_REPO_URL)) {
+    fail(
+      `TOKENBOARD_COLLECTOR_REPO_URL must be the project default (${DEFAULT_COLLECTOR_REPO_URL}): the git-mode client is retired, ` +
+        'and the install page forwards a fork or mirror URL to setup, which refuses it.'
+    )
   }
 }
 
 function validateCollectorRepoRef(value) {
   if (!value.trim() || /\s/.test(value)) {
     fail('TOKENBOARD_COLLECTOR_REF must be a non-empty branch or ref name.')
+  }
+  if (!DEFAULT_COLLECTOR_REPO_REFS.has(value)) {
+    fail(
+      'TOKENBOARD_COLLECTOR_REF must be the project default branch (master or main): a pinned ref cannot be installed.'
+    )
   }
 }
 

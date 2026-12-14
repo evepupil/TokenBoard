@@ -18,8 +18,9 @@ var loopbackHosts = map[string]bool{
 }
 
 // assertSecureEndpoint rejects an endpoint that would send the upload token over
-// an unencrypted, non-loopback connection. It mirrors the TS collector's check so
-// the two clients refuse the same configurations.
+// an unencrypted, non-loopback connection. It mirrors the skill's setup boundary
+// (skills/tokenboard/scripts/setup-options.mjs) so pairing and uploads refuse the
+// same configurations.
 func assertSecureEndpoint(endpoint string) error {
 	if strings.TrimSpace(endpoint) == "" {
 		return nil
