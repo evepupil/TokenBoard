@@ -25,7 +25,7 @@
 
 **非目标**
 - 不改服务端（Worker/API/D1 schema）；不改上传协议。
-- ~~不替换 ccusage 的解析职责（继续 spawn 其二进制读 Claude Code/Codex 等来源）。~~ → 已改为原生采集（2026-11-10，见 §4）；TS collector 的 ccusage 过渡策略随该包在 v0.7.0 删除而结束（墓碑 package.json 仍声明依赖，供 `deps` job 取冻结二进制）。
+- ~~不替换 ccusage 的解析职责（继续 spawn 其二进制读 Claude Code/Codex 等来源）。~~ → 已改为原生采集（2026-11-10，见 §4）；TS collector 的 ccusage 过渡策略随该包在 v0.7.0 删除而结束；v0.7.1 又删掉了墓碑本体与 `deps` job/`check-deps.sh`，工作区不再声明 `ccusage`。
 - 不做 GUI；不做自建定价源；不改 hook 语义（含「hook 模式禁联网」纪律）。
 - 迁移期不改 TS collector 的行为语义（冻结只收 bugfix，避免影子基线移动）。
 
