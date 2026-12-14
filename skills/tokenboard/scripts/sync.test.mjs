@@ -258,6 +258,24 @@ test('sync invocation keeps the default skill layout when nothing overrides it',
   )
 })
 
+test('sync invocation trims a padded recorded collectorDir', () => {
+  // A hand-edited config can surround the path with spaces; the launcher and
+  // the Go pull guard trim it, so sync must not hand the client a padded
+  // TOKENBOARD_SKILL_DIR that points nowhere and silently skips the refresh.
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '  /srv/tokenboard-checkout  '
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_SKILL_DIR, join('/srv/tokenboard-checkout', 'skills', 'tokenboard'))
+})
+
 test('sync invocation keeps the recorded skillDir override', () => {
   const invocation = buildSyncInvocation({
     env: {},

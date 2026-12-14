@@ -341,7 +341,7 @@ pnpm --filter @tokenboard/web run deploy
 | `TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS` | `24` | 定时定价同步间隔小时数（`1`–`168`） |
 | `TOKENBOARD_MODEL_PRICING_SOURCE_URL` | `https://models.dev/api.json` | 模型定价目录源地址，详见 [动态模型定价说明](docs/model-pricing.md) |
 
-生产配置校验同时要求：`workers_dev: false`、HTTPS 协议的 `BETTER_AUTH_URL`、合法生产路由与 D1 UUID、`TOKENBOARD_COLLECTOR_REPO_URL` / `TOKENBOARD_COLLECTOR_REF` 必须是项目默认仓库与默认分支（v0.6.0 起 git 模式客户端已退役，安装页无法表达 fork 源或固定分支；fork 部署保留默认值，改用自家 release feed 安装二进制）、`*/15 * * * *` 通知 Cron 触发器以及合法数值范围的保留/批处理参数。如遇未先执行 D1 migration 就误发布导致的故障，请参照 [生产恢复演练手册](docs/reviews/UPSTREAM-PRODUCTION-RECOVERY-2026-07-16.md) 处置。
+生产配置校验同时要求：`workers_dev: false`、HTTPS 协议的 `BETTER_AUTH_URL`、合法生产路由与 D1 UUID、`TOKENBOARD_COLLECTOR_REPO_URL` / `TOKENBOARD_COLLECTOR_REF` 必须是项目默认仓库与默认分支（v0.6.0 起 git 模式客户端已退役，安装页无法表达 fork 源或固定分支）。fork 部署保留这两个默认值；安装页不会生成自定义 feed 参数，需要从自家 release 安装二进制时，手动在 `setup.mjs` / `install-collector.mjs` 命令上追加 `--release-repo` / `--release-base-url`。其余校验包括 `*/15 * * * *` 通知 Cron 触发器以及合法数值范围的保留/批处理参数。如遇未先执行 D1 migration 就误发布导致的故障，请参照 [生产恢复演练手册](docs/reviews/UPSTREAM-PRODUCTION-RECOVERY-2026-07-16.md) 处置。
 
 ---
 

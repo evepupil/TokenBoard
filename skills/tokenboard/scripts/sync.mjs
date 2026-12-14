@@ -556,8 +556,9 @@ async function runSync({ flags, invocation, logs }) {
 // Output streams line by line instead of accumulating in a 64 MiB buffer: a run killed
 // mid-flight keeps everything it already printed, memory stays flat regardless of run length,
 // and per-line redaction is equivalent because every redact rule is single-line anchored.
-// A hook run's child is the client, which may spawn a sqlite3 binary (TOKENBOARD_SQLITE_BIN)
-// or the Antigravity language server. Killing only the direct child leaves those
+// A sync run's child is the client, which may spawn a sqlite3 binary
+// (TOKENBOARD_SQLITE_BIN) or, outside hook mode, the Antigravity language
+// server. Killing only the direct child leaves those
 // grandchildren running: the client is
 // gone, but the scan that blew the budget keeps burning CPU and memory with nothing left to
 // stop it. Spawning detached makes the child a process-group leader on POSIX, so the kill
@@ -810,7 +811,7 @@ export function buildSyncInvocation({
 }) {
   const mode = flags.mode || 'sync'
   const source = flags.source || config.source || 'all'
-  const repoDir = config.collectorDir || collectorDir()
+  const repoDir = configuredCollectorDir(config) || collectorDir()
   const stateDir =
     (env.TOKENBOARD_STATE_DIR || '').trim() || (env.TOKENBOARD_CONFIG_DIR || '').trim() || join(homeDir, '.tokenboard')
   // Installs predating the recorded clientType have a checkout but no
@@ -901,7 +902,9 @@ export function buildSyncInvocation({
       'TOKENBOARD_SKILL_DIR',
       config.skillDir ||
         join(
-          config.collectorDir || String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() || join(stateDir, 'TokenBoard'),
+          configuredCollectorDir(config) ||
+            String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() ||
+            join(stateDir, 'TokenBoard'),
           'skills',
           'tokenboard'
         )
@@ -937,6 +940,10 @@ export function buildSyncInvocation({
     shell: false,
     env: sharedEnv
   }
+}
+
+function configuredCollectorDir(config) {
+  return typeof config.collectorDir === 'string' ? config.collectorDir.trim() : ''
 }
 
 function normalizeUntilFlag(value) {

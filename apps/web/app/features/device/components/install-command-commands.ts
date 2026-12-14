@@ -59,7 +59,13 @@ function configuredCollectorRepoUrl(input: CommandInput) {
   // padded values while still passing. The page receives the raw Worker
   // variable, so trim here as well; otherwise a padded default would be
   // forwarded as a pin and the cloned URL would carry spaces.
-  return input.collectorRepoUrl?.trim() || defaultCollectorRepoUrl
+  const value = input.collectorRepoUrl?.trim()
+  if (!value) return defaultCollectorRepoUrl
+  // A default source is emitted in its canonical spelling. Normalizing is one
+  // thing, but git still sees the raw argument: `.../TokenBoard///` clones
+  // as a 404 while the page treats it as the default and suppresses
+  // --repo-url, so the prompt would fail on every install.
+  return isDefaultCollectorRepoUrl(value) ? defaultCollectorRepoUrl : value
 }
 
 function createInstallPromptContext(input: InstallPromptInput) {

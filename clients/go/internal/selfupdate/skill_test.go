@@ -884,6 +884,51 @@ func TestPullTokenBoardCheckoutHonorsTheRecordedCollectorDir(t *testing.T) {
 	}
 }
 
+// The Node config normalization drops profile-scoped root keys once an active
+// server profile exists. A hand-written config can therefore record the
+// checkout (and ref) only inside the profile; the pull guard must resolve the
+// same value the launcher and sync see, not a root copy the normalization
+// ignores.
+func TestResolveCollectorCheckoutFollowsTheActiveServerProfile(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const origin = "https://tokenboard.example.com"
+	profileCheckout := filepath.Join(root, "profile-checkout")
+	configBody, err := json.Marshal(map[string]any{
+		"collectorDir": filepath.Join(root, "root-checkout"),
+		"repoRef":      "master",
+		"activeServer": origin,
+		"servers": map[string]any{
+			origin: map[string]any{
+				"collectorDir": profileCheckout,
+				"repoRef":      "release/main",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), configBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(key string) string {
+		if key == "TOKENBOARD_CONFIG_DIR" {
+			return configDir
+		}
+		return ""
+	}
+	checkout, ref := resolveCollectorCheckout(env)
+	if checkout != profileCheckout {
+		t.Fatalf("checkout = %q, want the active profile's %q", checkout, profileCheckout)
+	}
+	if ref != "release/main" {
+		t.Fatalf("ref = %q, want the active profile's release/main", ref)
+	}
+}
+
 // A recorded repoRef names the branch the automatic pull may target (the Node
 // automatic upgrade refuses to leave it, so the Go pull must not guess a
 // different branch either): a branch ref keeps the pull working when

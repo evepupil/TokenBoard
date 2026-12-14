@@ -94,7 +94,7 @@ describe('InstallCommand', () => {
     expect(prompt).toContain('只有用户明确要求不安装 hooks 时，才允许添加 --skip-hook')
     expect(prompt).toContain('install-hook.mjs --source all 补装 Codex / Claude Code hooks')
     expect(prompt).toContain('网页检测或表单确认的 --timezone')
-    expect(prompt).toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
+    expect(prompt).toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
     expect(prompt).toContain('git -C "$repo" pull --ff-only')
     expect(prompt).toContain('rm -rf "$repo"')
     expect(prompt).toContain('skills/tokenboard/scripts/setup.mjs')
@@ -155,10 +155,10 @@ describe('InstallCommand', () => {
       collectorRepoUrl: 'https://github.com/example/TokenBoard.git'
     })
 
-    expect(prompt).toContain("git clone 'https://github.com/example/TokenBoard.git'")
+    expect(prompt).toContain("git clone --depth 1 'https://github.com/example/TokenBoard.git'")
     expect(prompt).toContain("--repo-url 'https://github.com/example/TokenBoard.git'")
     expect(prompt).toContain('--repo-url "https://github.com/example/TokenBoard.git"')
-    expect(prompt).not.toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
+    expect(prompt).not.toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
   })
 
   test('allows deployments to pin a collector ref for feature branch installs', () => {
@@ -206,14 +206,16 @@ describe('InstallCommand', () => {
   test('generates platform-specific one-command uninstall instructions', () => {
     const commands = createUninstallCommands()
 
-    expect(commands.bash).toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
+    expect(commands.bash).toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
     expect(commands.bash).toContain('git -C "$repo" pull --ff-only')
     expect(commands.bash).toContain('rm -rf "$repo"')
     expect(commands.bash).toContain('device-link recovery state')
     expect(commands.bash).toContain('skills/tokenboard/scripts/uninstall.mjs" --all')
     expect(commands.bash).not.toContain('```')
     expect(commands.bash).not.toContain('Windows PowerShell')
-    expect(commands.powerShell).toContain('Invoke-Git clone "https://github.com/evepupil/TokenBoard.git" $repo')
+    expect(commands.powerShell).toContain(
+      'Invoke-Git clone --depth 1 "https://github.com/evepupil/TokenBoard.git" $repo'
+    )
     expect(commands.powerShell).toContain('device-link recovery state')
     expect(commands.powerShell).toContain('skills\\tokenboard\\scripts\\uninstall.mjs") --all')
     expect(commands.powerShell).not.toContain('```')
@@ -223,14 +225,16 @@ describe('InstallCommand', () => {
   test('generates platform-specific one-command hook install instructions', () => {
     const commands = createInstallHookCommands()
 
-    expect(commands.bash).toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
+    expect(commands.bash).toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
     expect(commands.bash).toContain('git -C "$repo" pull --ff-only')
     expect(commands.bash).toContain('skills/tokenboard/scripts/install-hook.mjs" --source all')
     expect(commands.bash).toContain(
       '# all installs Codex and Claude Code hooks; install Antigravity CLI capture separately with --source antigravity-cli.'
     )
     expect(commands.bash).not.toContain('```')
-    expect(commands.powerShell).toContain('Invoke-Git clone "https://github.com/evepupil/TokenBoard.git" $repo')
+    expect(commands.powerShell).toContain(
+      'Invoke-Git clone --depth 1 "https://github.com/evepupil/TokenBoard.git" $repo'
+    )
     expect(commands.powerShell).toContain('skills\\tokenboard\\scripts\\install-hook.mjs") --source all')
     expect(commands.powerShell).toContain(
       '# all installs Codex and Claude Code hooks; install Antigravity CLI capture separately with --source antigravity-cli.'
@@ -244,7 +248,7 @@ describe('InstallCommand', () => {
       timezone: 'Asia/Shanghai'
     })
 
-    expect(commands.bash).toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
+    expect(commands.bash).toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
     expect(commands.bash).toContain('git -C "$repo" pull --ff-only')
     expect(commands.bash).toContain('Explicit recovery path')
     expect(commands.bash).toContain('TOKENBOARD_CODEX_BATCH_SIZE=200')
@@ -255,7 +259,9 @@ describe('InstallCommand', () => {
     expect(commands.bash).not.toContain('--pairing-code')
     expect(commands.bash).not.toContain('installClaim')
     expect(commands.bash).not.toContain('```')
-    expect(commands.powerShell).toContain('Invoke-Git clone "https://github.com/evepupil/TokenBoard.git" $repo')
+    expect(commands.powerShell).toContain(
+      'Invoke-Git clone --depth 1 "https://github.com/evepupil/TokenBoard.git" $repo'
+    )
     expect(commands.powerShell).toContain('$env:TOKENBOARD_CODEX_BATCH_SIZE = "200"')
     expect(commands.powerShell).toContain('skills\\tokenboard\\scripts\\setup.mjs") --use-device-link')
     expect(commands.powerShell).toContain('--base-url "https://tokenboard.example"')
@@ -318,7 +324,7 @@ describe('InstallCommand', () => {
       expect(commands).not.toContain('refs/remotes/origin/main"')
     }
     expect(prompt).toContain('ls-remote --symref origin HEAD')
-    expect(prompt).toContain('git clone \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
+    expect(prompt).toContain('git clone --depth 1 \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
     expect(prompt).toContain('git -C "$repo" pull --ff-only')
     expect(mainHook.bash).toContain('ls-remote --symref origin HEAD')
     expect(mainHook.bash).toContain('git -C "$repo" pull --ff-only')
@@ -351,7 +357,18 @@ describe('InstallCommand', () => {
     expect(reconnect.bash).not.toContain('--repo-url')
     expect(reconnect.powerShell).not.toContain('--repo-url')
     expect(gitSlash).not.toContain('--repo-url')
-    expect(gitSlash).toContain('git clone \'https://github.com/evepupil/TokenBoard.git/\' "$repo"')
+    // A default source is emitted in its canonical spelling: git does not accept
+    // arbitrary slash runs, so the prompt must not reproduce the raw argument.
+    expect(gitSlash).toContain('git clone --depth 1 \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
+    expect(gitSlash).not.toContain("TokenBoard.git/'")
+    const slashRun = createInstallPrompt({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      pairingCode: 'pair_123',
+      collectorRepoUrl: 'https://github.com/evepupil/TokenBoard///'
+    })
+    expect(slashRun).not.toContain('--repo-url')
+    expect(slashRun).toContain('git clone --depth 1 \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
   })
 
   test('trims whitespace around the configured collector source', () => {
@@ -371,7 +388,7 @@ describe('InstallCommand', () => {
     expect(prompt).not.toContain("--repo-ref 'master'")
     expect(prompt).not.toContain('--repo-ref "master"')
     expect(prompt).not.toContain("' https://")
-    expect(prompt).toContain('git clone \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
+    expect(prompt).toContain('git clone --depth 1 \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
     expect(prompt).not.toContain('+refs/heads/master:')
     expect(prompt).toContain('ls-remote --symref origin HEAD')
   })
@@ -470,9 +487,11 @@ describe('InstallCommand', () => {
       collectorRepoUrl: 'https://github.com/example/TokenBoard.git'
     })
 
-    expect(commands.bash).toContain("git clone 'https://github.com/example/TokenBoard.git'")
-    expect(commands.powerShell).toContain('Invoke-Git clone "https://github.com/example/TokenBoard.git" $repo')
-    expect(commands.bash).not.toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
+    expect(commands.bash).toContain("git clone --depth 1 'https://github.com/example/TokenBoard.git'")
+    expect(commands.powerShell).toContain(
+      'Invoke-Git clone --depth 1 "https://github.com/example/TokenBoard.git" $repo'
+    )
+    expect(commands.bash).not.toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
   })
 
   test('keeps the combined uninstall prompt available for agent handoff', () => {
@@ -489,10 +508,14 @@ describe('InstallCommand', () => {
       collectorRepoUrl: 'https://github.com/example/TokenBoard.git'
     })
 
-    expect(commands.bash).toContain("git clone 'https://github.com/example/TokenBoard.git'")
-    expect(commands.powerShell).toContain('Invoke-Git clone "https://github.com/example/TokenBoard.git" $repo')
-    expect(commands.bash).not.toContain("git clone 'https://github.com/evepupil/TokenBoard.git'")
-    expect(commands.powerShell).not.toContain('Invoke-Git clone "https://github.com/evepupil/TokenBoard.git" $repo')
+    expect(commands.bash).toContain("git clone --depth 1 'https://github.com/example/TokenBoard.git'")
+    expect(commands.powerShell).toContain(
+      'Invoke-Git clone --depth 1 "https://github.com/example/TokenBoard.git" $repo'
+    )
+    expect(commands.bash).not.toContain("git clone --depth 1 'https://github.com/evepupil/TokenBoard.git'")
+    expect(commands.powerShell).not.toContain(
+      'Invoke-Git clone --depth 1 "https://github.com/evepupil/TokenBoard.git" $repo'
+    )
   })
 
   test('escapes install prompt command arguments for shells', () => {

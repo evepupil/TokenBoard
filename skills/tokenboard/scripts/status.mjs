@@ -8,7 +8,6 @@ import { binaryFileName, readVersion } from './client-binary.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { errorMessage } from './error-message.mjs'
 import { redactPath } from './redact-path.mjs'
-import { redactUrlCredentials } from './redact-credentials.mjs'
 import { deviceLinkStatus } from './device-link.mjs'
 import { hookStatus } from './hooks.mjs'
 import { readNotifyWorkerErrors } from './notify.mjs'
@@ -138,11 +137,23 @@ export function buildStatus({
       ? {
           releaseFeed: {
             ...(hasValue(config.releaseRepo) ? { repo: config.releaseRepo } : {}),
-            ...(hasValue(config.releaseBaseUrl) ? { baseUrl: redactUrlCredentials(String(config.releaseBaseUrl)) } : {})
+            ...(hasValue(config.releaseBaseUrl) ? { baseUrl: releaseBaseUrlOrigin(config.releaseBaseUrl) } : {})
           }
         }
       : {})
   }
+}
+
+// A stored feed URL is a diagnostic, not a value to reproduce. Report the
+// origin only: redaction handles `scheme://user:pass@`, but a hand-edited
+// `id:secret@host` spelling parses with a scheme and would otherwise print its
+// userinfo. Anything that does not parse to an http(s) origin is not echoed.
+function releaseBaseUrlOrigin(value) {
+  try {
+    const url = new URL(String(value))
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url.origin
+  } catch {}
+  return '(invalid)'
 }
 
 function publicClientStatus(client) {

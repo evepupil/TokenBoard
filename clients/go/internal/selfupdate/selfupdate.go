@@ -79,11 +79,19 @@ func configFileDir(env func(string) string) string {
 	return filepath.Join(home, ".tokenboard")
 }
 
-// collectorCheckoutConfig is the two config.json fields the pull guard reads.
-// The launcher writes camelCase keys; nothing else in the file is modelled —
-// it also holds credentials (the upload token lives there), so the file is
-// parsed and discarded and never logged.
+// collectorCheckoutConfig models only what the pull guard reads. The file also
+// holds credentials (the upload token lives there), so it is parsed and
+// discarded and never logged. With an active server profile the Node config
+// normalization drops profile-scoped root keys and overlays the profile, so
+// collectorDir/repoRef resolve from the active profile when it is an object.
 type collectorCheckoutConfig struct {
+	CollectorDir string                     `json:"collectorDir"`
+	RepoRef      string                     `json:"repoRef"`
+	ActiveServer string                     `json:"activeServer"`
+	Servers      map[string]json.RawMessage `json:"servers"`
+}
+
+type collectorCheckoutProfile struct {
 	CollectorDir string `json:"collectorDir"`
 	RepoRef      string `json:"repoRef"`
 }
@@ -96,6 +104,15 @@ func readCollectorCheckoutConfig(env func(string) string) collectorCheckoutConfi
 	var config collectorCheckoutConfig
 	if err := json.Unmarshal(body, &config); err != nil {
 		return collectorCheckoutConfig{}
+	}
+	if config.ActiveServer != "" {
+		if raw, ok := config.Servers[config.ActiveServer]; ok {
+			var profile *collectorCheckoutProfile
+			if err := json.Unmarshal(raw, &profile); err == nil && profile != nil {
+				config.CollectorDir = profile.CollectorDir
+				config.RepoRef = profile.RepoRef
+			}
+		}
 	}
 	return config
 }
