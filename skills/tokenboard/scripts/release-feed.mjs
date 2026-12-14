@@ -1,18 +1,13 @@
 import { defaultReleaseRepo } from './client-binary.mjs'
 
-// resolveReleaseFeed decides which release feed an install uses and what the config
-// should record for later `self-update` runs.
+// resolveReleaseFeed resolves the feed inputs for setup's pre-flight: a feed supplied
+// explicitly — by flag or environment — wins over the stored override, and an empty
+// value means "use the default" (for the base URL, "clear it"). The install itself
+// resolves and records the feed through resolveReleaseFeedForInstall in
+// client-binary.mjs; the old patch/remove recording contract went with the git
+// install path in v0.7.1.
 //
-// A feed supplied explicitly — by flag or environment — wins over the stored override
-// and is persisted exactly. Switching back to the default repository is an explicit
-// action too: it removes the stored override rather than recording nothing, because a
-// config that keeps the old override would silently resolve the previous feed forever
-// (`mergeConfig` preserves fields a patch does not mention). An empty value means
-// "use the default", which for the base URL means "clear it" — the default feed is
-// addressed by the repository alone.
-//
-// With nothing explicit, the stored override (or the default) is used and the config
-// is left untouched, so a plain re-install keeps the current feed.
+// With nothing explicit, the stored override (or the default) is used.
 export function resolveReleaseFeed({ flags = {}, env = process.env, saved = {} } = {}) {
   const repoInput = flags['release-repo'] !== undefined ? flags['release-repo'] : env.TOKENBOARD_RELEASE_REPO
   const baseInput =
@@ -28,18 +23,7 @@ export function resolveReleaseFeed({ flags = {}, env = process.env, saved = {} }
 
   const repo = explicitRepo ? requestedRepo || defaultReleaseRepo : saved.releaseRepo || defaultReleaseRepo
   const baseUrl = explicitBase ? requestedBase || undefined : saved.releaseBaseUrl || undefined
-
-  const patch = {}
-  const remove = []
-  if (explicitRepo) {
-    if (requestedRepo && requestedRepo !== defaultReleaseRepo) patch.releaseRepo = requestedRepo
-    else remove.push('releaseRepo')
-  }
-  if (explicitBase) {
-    if (requestedBase) patch.releaseBaseUrl = requestedBase
-    else remove.push('releaseBaseUrl')
-  }
-  return { repo, baseUrl, patch, remove }
+  return { repo, baseUrl }
 }
 
 // A tag is never recorded — it pins one install — so the only decisions are "use this

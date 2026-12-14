@@ -93,7 +93,7 @@ export function readSetupBaseUrl({ flags = {}, env = process.env } = {}) {
 
 // The pairing code and the returned upload token cross the network on this URL
 // in the clear over plain HTTP, so the setup boundary matches the upload
-// endpoint's rule (`packages/collector/src/endpoint.ts`): https anywhere, http
+// endpoint's rule (`clients/go/internal/cli/endpoint.go`): https anywhere, http
 // only for a loopback host. There is no mirror or LAN exception — the pairing
 // code is a credential, and a typo'd `http://` is exactly the mistake that
 // hands it to the network.

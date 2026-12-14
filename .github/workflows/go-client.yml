@@ -288,7 +288,8 @@ jobs:
   # the same packages; the focused run here is kept because it is the step
   # that names the failure when an adapter golden breaks.
   #
-  # Only fetch-native-pricing.mjs has a CI test below. The per-adapter goldens
+  # Only fetch-native-pricing.test.mjs has its own CI test below; the vendored
+  # child-env.test.mjs rides along in that same step. The per-adapter goldens
   # (gen-claude-goldens.mjs, gen-codex-goldens.mjs, gen-native-pricing-goldens,
   # gen-tool-goldens, gen-copilot-goldens) are frozen since v0.7.0 (issue #59):
   # the adapter tests below self-validate against the committed bytes, and the
@@ -320,8 +321,9 @@ jobs:
       # whole package rather than a subset of the golden tests.
       - name: native pricing tests
         working-directory: clients/go
-        # -count=1 mirrors the `test` job: findShippedConfig reads the
-        # shipped ccusage.json from outside the Go module at runtime.
+        # -count=1 mirrors the `test` job: the golden tests read fixture files
+        # (and the shipped ccusage.json) at runtime, which the Go test cache
+        # does not track.
         run: go test ./internal/nativepricing/... -race -count=1
 
       # The Claude adapter is the in-process replacement for ccusage claude:

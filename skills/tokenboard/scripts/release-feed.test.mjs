@@ -4,17 +4,15 @@ import { defaultReleaseRepo } from './client-binary.mjs'
 import { parseArgs } from './config.mjs'
 import { assertReleaseInputs, resolveReleaseFeed, resolveReleaseTag } from './release-feed.mjs'
 
-// The feed a binary install records has to outlive the install: every later
-// `self-update` resolves it from the config. `mergeConfig` preserves fields a patch
-// does not mention, so an explicit switch back to the default must *clear* the stored
-// override — recording nothing would silently keep resolving the old feed.
+// The pre-flight resolver only decides which feed the inputs name; the install
+// records it through resolveReleaseFeedForInstall. An explicit default must still
+// resolve to the default even over a recorded override — that is what lets the
+// installer see the switch-back request.
 
 test('nothing explicit resolves the default and touches nothing', () => {
   assert.deepEqual(resolveReleaseFeed({ flags: {}, env: {}, saved: {} }), {
     repo: defaultReleaseRepo,
-    baseUrl: undefined,
-    patch: {},
-    remove: []
+    baseUrl: undefined
   })
 })
 
@@ -27,9 +25,7 @@ test('nothing explicit keeps a recorded override', () => {
     }),
     {
       repo: 'other/TokenBoard',
-      baseUrl: 'https://github.example',
-      patch: {},
-      remove: []
+      baseUrl: 'https://github.example'
     }
   )
 })
@@ -43,16 +39,13 @@ test('an explicit custom feed is resolved and recorded', () => {
     }),
     {
       repo: 'other/TokenBoard',
-      baseUrl: 'https://github.example',
-      patch: { releaseRepo: 'other/TokenBoard', releaseBaseUrl: 'https://github.example' },
-      remove: []
+      baseUrl: 'https://github.example'
     }
   )
 })
 
-// Switching back: the default repository must be usable *and* the override removed,
-// or the next self-update resolves the previous mirror again.
-test('an explicit default repository switches back and clears the override', () => {
+// Switching back: the resolved feed must be the default even over a recorded mirror.
+test('an explicit default repository resolves to the default', () => {
   assert.deepEqual(
     resolveReleaseFeed({
       flags: { 'release-repo': defaultReleaseRepo },
@@ -61,9 +54,7 @@ test('an explicit default repository switches back and clears the override', () 
     }),
     {
       repo: defaultReleaseRepo,
-      baseUrl: undefined,
-      patch: {},
-      remove: ['releaseRepo']
+      baseUrl: undefined
     }
   )
 })
@@ -77,9 +68,7 @@ test('an explicit empty base URL clears the recorded override', () => {
     }),
     {
       repo: 'other/TokenBoard',
-      baseUrl: undefined,
-      patch: {},
-      remove: ['releaseBaseUrl']
+      baseUrl: undefined
     }
   )
 })
@@ -92,7 +81,6 @@ test('the inline --release-base-url= spelling reaches the clear path through par
   assert.deepEqual(flags, { 'release-base-url': '' })
   const feed = resolveReleaseFeed({ flags, env: {}, saved: { releaseBaseUrl: 'https://github.example' } })
   assert.equal(feed.baseUrl, undefined)
-  assert.deepEqual(feed.remove, ['releaseBaseUrl'])
 })
 
 // A bare flag is rejected rather than treated as a clear, whichever way it was spelled.
@@ -111,9 +99,7 @@ test('environment values count as explicit and are recorded', () => {
     }),
     {
       repo: 'other/TokenBoard',
-      baseUrl: 'https://github.example',
-      patch: { releaseRepo: 'other/TokenBoard', releaseBaseUrl: 'https://github.example' },
-      remove: []
+      baseUrl: 'https://github.example'
     }
   )
 })
@@ -125,7 +111,6 @@ test('a flag wins over the environment', () => {
     saved: {}
   })
   assert.equal(feed.repo, 'flag/TokenBoard')
-  assert.deepEqual(feed.patch, { releaseRepo: 'flag/TokenBoard' })
 })
 
 // A bare `--release-repo` with no value parses as `true`; treating that as "clear"

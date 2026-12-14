@@ -934,7 +934,7 @@ function configDirFromEnvironment(env = process.env) {
 //
 // A scanner or backup tool can hold a freshly written file long enough for
 // rename to answer EPERM or EBUSY, and a short backoff clears it. This is the
-// synchronous twin of packages/collector's rename-atomic.ts, which the state
+// synchronous twin of the Go client's internal/renameatomic, which its state
 // writes use; recovery here runs synchronously inside runWithSyncLock.
 const renameRetryDelaysMs = [50, 150, 400]
 

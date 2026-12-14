@@ -1711,7 +1711,11 @@ test('the archive and checksum downloads carry the feed credential as a header',
 test('a rejected release base URL never echoes its credential', () => {
   // The malformed spelling is the one the redactor's `scheme://` rule cannot
   // see: a typo'd `https//user:secret@host` must not reach the error line.
-  for (const value of ['ftp://user:tok@mirror.example', 'http://user:tok@mirror.example', 'https//user:tok3n@mirror.example']) {
+  for (const value of [
+    'ftp://user:tok@mirror.example',
+    'http://user:tok@mirror.example',
+    'https//user:tok3n@mirror.example'
+  ]) {
     assert.throws(
       () => assertReleaseBaseUrl(value),
       (error) =>

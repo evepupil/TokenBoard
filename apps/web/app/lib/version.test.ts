@@ -42,6 +42,9 @@ describe('version constants', () => {
     expect(skill).toContain(`> v${clientVersion} (`)
   })
 
+  // docs/specs/README.md's status line is deliberately not pinned here: it
+  // changes only when a release changes a spec's status, not on every cut
+  // (AGENTS.md 发版顺序).
   test('the CHANGELOG has a section for clientVersion', () => {
     const changelog = readFileSync(fileURLToPath(new URL('../../../../CHANGELOG.md', import.meta.url)), 'utf8')
     expect(changelog).toContain(`## [${clientVersion}]`)

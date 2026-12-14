@@ -1632,7 +1632,7 @@ test('pre-collect warnings never own the terminal failure line', () => {
     'TokenBoard client version 0.3.0 (was 0.2.0)',
     'TokenBoard binary recovery skipped: EBUSY',
     'TokenBoard self-update skipped: fetch failed',
-    'TokenBoard upgrade skipped: Refusing to upgrade a collector checkout with uncommitted changes',
+    'TokenBoard binary recovery skipped: the target is missing',
     'TokenBoard release check could not be recorded (permission denied)',
     'TokenBoard release check could not be discarded (permission denied)',
     'TokenBoard upload: server asked for a retry no earlier than 2026-11-29T10:01:00.000Z',

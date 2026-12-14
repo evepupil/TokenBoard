@@ -547,7 +547,7 @@ async function runSync({ flags, invocation, logs }) {
 
 // The collector's own stdout/stderr must reach the scheduled log through the same credential
 // redaction the parent's log lines go through. Inheriting the log fds (`stdio: [...fd]`) writes
-// the child's output straight into a file that outlives the terminal — a provider or `ccusage`
+// the child's output straight into a file that outlives the terminal — a client or provider
 // error echoing `tb_upload_…` or `https://user:token@host/…` would land there intact. Capture
 // instead and forward each line through `redactUrlCredentials`. The child still inherits the real
 // terminal when there is no log file,
@@ -556,8 +556,9 @@ async function runSync({ flags, invocation, logs }) {
 // Output streams line by line instead of accumulating in a 64 MiB buffer: a run killed
 // mid-flight keeps everything it already printed, memory stays flat regardless of run length,
 // and per-line redaction is equivalent because every redact rule is single-line anchored.
-// A hook run's child is the collector, which spawns ccusage (or a language server) of its
-// own. Killing only the direct child leaves those grandchildren running: the collector is
+// A hook run's child is the client, which may spawn a sqlite3 binary (TOKENBOARD_SQLITE_BIN)
+// or a status-line command of its own. Killing only the direct child leaves those
+// grandchildren running: the client is
 // gone, but the scan that blew the budget keeps burning CPU and memory with nothing left to
 // stop it. Spawning detached makes the child a process-group leader on POSIX, so the kill
 // can take the whole tree.
@@ -688,7 +689,8 @@ function pipeRedacted(stream, fd, write) {
 }
 
 // After the child exits, the stdio pipes stay open as long as any orphaned grandchild
-// (ccusage, tsx) that inherited them is still running: the 'end' events never fire and the
+// (a sqlite3 binary, a status-line command) that inherited them is still running: the 'end'
+// events never fire and the
 // run would hang forever on a process that is already gone. The logs already hold everything
 // the child printed, so once the drain grace elapses the parent destroys whichever pipes have
 // not settled; their 'error'/'end' handlers in pipeRedacted then resolve the promises. A
