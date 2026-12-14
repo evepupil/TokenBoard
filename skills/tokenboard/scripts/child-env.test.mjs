@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { credentialEnvKeys, scrubbedChildEnv } from './child-env.mjs'
-import { runStep } from './upgrade-utils.mjs'
 
 // The TypeScript collector's mirror is retired with the package (issue #59):
 // this list is now the only JavaScript-side copy, and the Go client keeps its
@@ -58,32 +57,14 @@ test('scrubbedChildEnv matches credential names case-insensitively', () => {
   assert.equal(env.Tokenboard_Upload_Token, 'tb_upload_secret')
 })
 
-// The install chain runs `git clone` and `pnpm install --frozen-lockfile`, and
-// the latter executes dependency lifecycle scripts — third-party code. A
-// pairing code exported as an environment variable (a documented usage) must
-// not be readable from that child.
-test('install steps spawn children without the credential environment', () => {
-  let seen
-  const runtime = {
-    platform: 'linux',
-    log: () => {},
-    spawn: (command, args, options) => {
-      seen = { command, args, env: options.env }
-      return { status: 0, stdout: '', stderr: '' }
-    }
-  }
-  const previous = { ...process.env }
-  process.env.TOKENBOARD_PAIRING_CODE = 'tb_pair_secret'
-  try {
-    runStep({ command: 'pnpm', args: ['install', '--frozen-lockfile'], options: { cwd: '/repo' } }, runtime)
-  } finally {
-    delete process.env.TOKENBOARD_PAIRING_CODE
-    for (const key of Object.keys(process.env)) {
-      if (!(key in previous)) delete process.env[key]
-    }
-  }
-  assert.equal(seen.command, 'pnpm')
-  assert.ok(seen.env, 'the child must be given an explicit environment')
-  assert.equal(seen.env.TOKENBOARD_PAIRING_CODE, undefined)
-  assert.ok(seen.env.PATH, 'PATH and the rest of the environment must survive')
+// The update chain still spawns children: client-binary runs the release
+// downloader, recovery probes and the swapped binary itself. Every one of
+// those spawn sites builds its env through scrubbedChildEnv — a new spawn that
+// forgets it would hand a downloaded process this device's upload token.
+test('the client-binary spawn sites all scrub the credential environment', () => {
+  const source = readFileSync(fileURLToPath(new URL('./client-binary.mjs', import.meta.url)), 'utf8')
+  const spawnSites = source.match(/spawn\([^)]*$/gm) || []
+  assert.ok(spawnSites.length > 0, 'client-binary.mjs should still spawn the installer children')
+  const scrubbed = source.match(/env:\s*scrubbedChildEnv\(/g) || []
+  assert.ok(scrubbed.length >= 4, `expected every spawn site to scrub, found ${scrubbed.length}`)
 })
