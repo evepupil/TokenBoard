@@ -49,13 +49,16 @@ export function assertReleaseBaseUrl(baseUrl) {
   const value = String(baseUrl)
   // The value may carry `user:token@` for an authenticated mirror; an error
   // message travels to terminals and scheduled logs, so it never echoes the
-  // credential back.
+  // credential back. A value that does not parse is not echoed at all: a
+  // typo'd scheme (`https//user:token@host`) is exactly where the redactor's
+  // `scheme://` rule cannot see the userinfo (release-feed.mjs draws the same
+  // line), and a malformed string is no diagnostic anyway.
   const shown = redactUrlCredentials(JSON.stringify(value))
   let parsed
   try {
     parsed = new URL(value)
   } catch {
-    throw new Error(`Invalid release base URL ${shown}; expected https://host`)
+    throw new Error('Invalid release base URL; expected https://host')
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`Invalid release base URL ${shown}; expected https://host`)
