@@ -1,4 +1,16 @@
 export const defaultCollectorRepoUrl = 'https://github.com/evepupil/TokenBoard.git'
+
+// The deployed config may spell the project repository without `.git` or with a
+// trailing slash. Both name the same source, so neither may be forwarded as a
+// pin: setup resolves a pinned source to the retired git client and refuses
+// (skills/tokenboard/scripts/setup-options.mjs normalizes the same way).
+function normalizeRepoUrl(url: string) {
+  return url.replace(/\/+$/, '').replace(/\.git$/, '')
+}
+
+function isDefaultCollectorRepoUrl(url: string) {
+  return normalizeRepoUrl(url) === normalizeRepoUrl(defaultCollectorRepoUrl)
+}
 import {
   createBashCloneRepoCommands,
   createBashUpdateExistingRepoCommands,
@@ -51,7 +63,7 @@ function createInstallPromptContext(input: InstallPromptInput) {
     powerShellPairingCode: escapePowerShellArg(input.pairingCode),
     powerShellBaseUrl: escapePowerShellArg(input.baseUrl),
     powerShellTimezone: escapePowerShellArg(input.timezone),
-    setupRepoArg: collectorRepoUrl === defaultCollectorRepoUrl ? null : collectorRepoUrl,
+    setupRepoArg: isDefaultCollectorRepoUrl(collectorRepoUrl) ? null : collectorRepoUrl,
     setupRepoRefArg: collectorRepoRef && !isDefaultBranchRef(collectorRepoRef) ? collectorRepoRef : null
   }
 }
@@ -210,14 +222,16 @@ function createDeviceLinkReconnectCommandContext(input: DeviceLinkReconnectComma
   return {
     bashBaseUrl: escapeBashArg(input.baseUrl),
     bashTimezone: escapeBashArg(input.timezone),
-    bashSetupRepoArg:
-      collectorRepoUrl === defaultCollectorRepoUrl ? '' : ` --repo-url ${escapeBashArg(collectorRepoUrl)}`,
+    bashSetupRepoArg: isDefaultCollectorRepoUrl(collectorRepoUrl)
+      ? ''
+      : ` --repo-url ${escapeBashArg(collectorRepoUrl)}`,
     bashSetupRepoRefArg:
       collectorRepoRef && !isDefaultBranchRef(collectorRepoRef) ? ` --repo-ref ${escapeBashArg(collectorRepoRef)}` : '',
     powerShellBaseUrl: escapePowerShellArg(input.baseUrl),
     powerShellTimezone: escapePowerShellArg(input.timezone),
-    powerShellSetupRepoArg:
-      collectorRepoUrl === defaultCollectorRepoUrl ? '' : ` --repo-url ${escapePowerShellArg(collectorRepoUrl)}`,
+    powerShellSetupRepoArg: isDefaultCollectorRepoUrl(collectorRepoUrl)
+      ? ''
+      : ` --repo-url ${escapePowerShellArg(collectorRepoUrl)}`,
     powerShellSetupRepoRefArg:
       collectorRepoRef && !isDefaultBranchRef(collectorRepoRef)
         ? ` --repo-ref ${escapePowerShellArg(collectorRepoRef)}`

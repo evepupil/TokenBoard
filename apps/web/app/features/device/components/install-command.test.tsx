@@ -308,6 +308,27 @@ describe('InstallCommand', () => {
     expect(reconnect.powerShell).not.toContain('--repo-ref')
   })
 
+  test('does not forward a default repository spelled without .git', () => {
+    // The deployed config may spell the project repository without `.git` (or
+    // with a trailing slash). That is the same source, and forwarding it would
+    // make setup treat the install as a pinned checkout and refuse it.
+    const prompt = createInstallPrompt({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      pairingCode: 'pair_123',
+      collectorRepoUrl: 'https://github.com/evepupil/TokenBoard'
+    })
+    const reconnect = createDeviceLinkReconnectCommands({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      collectorRepoUrl: 'https://github.com/evepupil/TokenBoard/'
+    })
+
+    expect(prompt).not.toContain('--repo-url')
+    expect(reconnect.bash).not.toContain('--repo-url')
+    expect(reconnect.powerShell).not.toContain('--repo-url')
+  })
+
   test('generates branch-pinned hook install instructions when configured', () => {
     const commands = createInstallHookCommands({
       collectorRepoUrl: 'https://github.com/example/TokenBoard.git',

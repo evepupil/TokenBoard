@@ -693,6 +693,82 @@ describe('Wrangler deploy config', () => {
     expect(stateMigration).toContain('Historical usage is backfilled by the scheduled Worker job with a bounded cursor')
   })
 
+  // v0.6.0 retired the git-mode client: the install page forwards a non-default
+  // repo URL or a pinned ref to setup, which refuses it. A deployment that set
+  // either variable would pass every check and ship install prompts that always
+  // fail, so the generator and the checker both require the project defaults.
+  test('production config generator refuses a collector source the install page cannot represent', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-wrangler-'))
+    const outputFile = join(tempDir, 'wrangler.production.ci.jsonc')
+
+    try {
+      for (const [repoUrl, repoRef] of [
+        ['https://github.com/example/TokenBoard.git', 'master'],
+        ['https://github.com/evepupil/TokenBoard.git', 'feat/topic']
+      ]) {
+        const result = spawnSync(
+          process.execPath,
+          [resolve(packageDir, 'scripts/write-production-config.mjs'), 'wrangler.production.example.jsonc', outputFile],
+          {
+            cwd: packageDir,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
+              BETTER_AUTH_URL: 'https://tokenboard.example.com',
+              TOKENBOARD_COLLECTOR_REPO_URL: repoUrl,
+              TOKENBOARD_COLLECTOR_REF: repoRef,
+              D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
+            }
+          }
+        )
+        expect(result.status, `${repoUrl} @ ${repoRef}`).toBe(1)
+        expect(result.stderr).toMatch(/project default/)
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('production config check refuses a fork collector source', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-wrangler-'))
+    const outputFile = join(tempDir, 'wrangler.production.ci.jsonc')
+
+    try {
+      const generate = spawnSync(
+        process.execPath,
+        [resolve(packageDir, 'scripts/write-production-config.mjs'), 'wrangler.production.example.jsonc', outputFile],
+        {
+          cwd: packageDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
+            BETTER_AUTH_URL: 'https://tokenboard.example.com',
+            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
+            TOKENBOARD_COLLECTOR_REF: 'master',
+            D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
+          }
+        }
+      )
+      expect(generate.status).toBe(0)
+      writeFileSync(
+        outputFile,
+        readFileSync(outputFile, 'utf8').replace('evepupil/TokenBoard.git', 'example/TokenBoard.git')
+      )
+
+      const check = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+        cwd: packageDir,
+        encoding: 'utf8',
+        env: { ...process.env, TOKENBOARD_WRANGLER_CONFIG: outputFile }
+      })
+      expect(check.status).toBe(1)
+      expect(check.stderr).toMatch(/project default/)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('production config generator replaces placeholders from CI environment', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-wrangler-'))
     const outputFile = join(tempDir, 'wrangler.production.ci.jsonc')
@@ -708,7 +784,7 @@ describe('Wrangler deploy config', () => {
             ...process.env,
             TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
             BETTER_AUTH_URL: 'https://tokenboard.example.com',
-            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
             TOKENBOARD_COLLECTOR_REF: 'master',
             D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
           }
@@ -720,7 +796,7 @@ describe('Wrangler deploy config', () => {
       const generated = readFileSync(outputFile, 'utf8')
       expect(generated).toContain('"pattern": "tokenboard.example.com"')
       expect(generated).toContain('"BETTER_AUTH_URL": "https://tokenboard.example.com"')
-      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/MisonL/TokenBoard.git"')
+      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/evepupil/TokenBoard.git"')
       expect(generated).toContain('"TOKENBOARD_COLLECTOR_REF": "master"')
       expect(generated).toContain('"TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "30"')
       expect(generated).toContain('"TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT": "50"')
@@ -767,8 +843,8 @@ describe('Wrangler deploy config', () => {
             ...process.env,
             TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
             BETTER_AUTH_URL: 'https://tokenboard.example.com',
-            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
-            TOKENBOARD_COLLECTOR_REF: 'research/agy-token-support-plan',
+            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
+            TOKENBOARD_COLLECTOR_REF: 'master',
             TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '14',
             TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT: '25',
             TOKENBOARD_USAGE_SUMMARY_STRICT: 'true',
@@ -782,8 +858,8 @@ describe('Wrangler deploy config', () => {
       expect(result.status).toBe(0)
 
       const generated = readFileSync(outputFile, 'utf8')
-      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/MisonL/TokenBoard.git"')
-      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REF": "research/agy-token-support-plan"')
+      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/evepupil/TokenBoard.git"')
+      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REF": "master"')
       expect(generated).toContain('"TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "14"')
       expect(generated).toContain('"TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT": "25"')
       expect(generated).toContain('"TOKENBOARD_USAGE_SUMMARY_STRICT": "true"')
@@ -848,7 +924,7 @@ describe('Wrangler deploy config', () => {
               ...process.env,
               TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
               BETTER_AUTH_URL: 'https://tokenboard.example.com',
-              TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+              TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
               TOKENBOARD_COLLECTOR_REF: 'master',
               TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '30',
               TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT: '50',
@@ -882,7 +958,7 @@ describe('Wrangler deploy config', () => {
         )
         .replace(
           '"TOKENBOARD_COLLECTOR_REPO_URL": "<tokenboard-collector-repo-url>"',
-          '"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/MisonL/TokenBoard.git"'
+          '"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/evepupil/TokenBoard.git"'
         )
         .replace('"TOKENBOARD_COLLECTOR_REF": "<tokenboard-collector-ref>"', '"TOKENBOARD_COLLECTOR_REF": "master"')
         .replace('"database_id": "<your-d1-database-id>"', '"database_id": "11111111-1111-4111-8111-111111111111"')
@@ -1100,7 +1176,7 @@ describe('Wrangler deploy config', () => {
           TOKENBOARD_PNPM_CLI: pnpmStub,
           TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
           BETTER_AUTH_URL: 'https://tokenboard.example.com',
-          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
           TOKENBOARD_COLLECTOR_REF: 'master',
           TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '7',
           TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT: '20',
@@ -1118,7 +1194,7 @@ describe('Wrangler deploy config', () => {
       const generated = readFileSync(join(tempDir, 'wrangler.production.ci.jsonc'), 'utf8')
       expect(generated).toContain('"pattern": "tokenboard.example.com"')
       expect(generated).toContain('"BETTER_AUTH_URL": "https://tokenboard.example.com"')
-      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/MisonL/TokenBoard.git"')
+      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/evepupil/TokenBoard.git"')
       expect(generated).toContain('"TOKENBOARD_COLLECTOR_REF": "master"')
       expect(generated).toContain('"TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "7"')
       expect(generated).toContain('"TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT": "20"')
@@ -1178,7 +1254,7 @@ describe('Wrangler deploy config', () => {
           TOKENBOARD_PNPM_CLI: shellStub,
           TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
           BETTER_AUTH_URL: 'https://tokenboard.example.com',
-          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
           TOKENBOARD_COLLECTOR_REF: 'master',
           D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
         }
@@ -1462,7 +1538,7 @@ describe('Wrangler deploy config', () => {
             ...process.env,
             TOKENBOARD_WORKER_ROUTE: badRoute,
             BETTER_AUTH_URL: 'https://tokenboard.example.com',
-            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
             TOKENBOARD_COLLECTOR_REF: 'master',
             D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
           }
@@ -1494,7 +1570,7 @@ describe('Wrangler deploy config', () => {
             ...process.env,
             TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
             BETTER_AUTH_URL: betterAuthUrl,
-            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+            TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
             TOKENBOARD_COLLECTOR_REF: 'master',
             D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
           }
@@ -1721,7 +1797,7 @@ describe('Wrangler deploy config', () => {
           ...process.env,
           TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
           BETTER_AUTH_URL: 'https://accounts.example.com',
-          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
           TOKENBOARD_COLLECTOR_REF: 'master',
           D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
         }
@@ -1744,7 +1820,7 @@ describe('Wrangler deploy config', () => {
           ...process.env,
           TOKENBOARD_WORKER_ROUTE: '*.example.com',
           BETTER_AUTH_URL: 'https://tokenboard.example.com',
-          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/MisonL/TokenBoard.git',
+          TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
           TOKENBOARD_COLLECTOR_REF: 'master',
           D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
         }
@@ -1828,7 +1904,7 @@ function filledProductionExample() {
     )
     .replace(
       '"TOKENBOARD_COLLECTOR_REPO_URL": "<tokenboard-collector-repo-url>"',
-      '"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/MisonL/TokenBoard.git"'
+      '"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/evepupil/TokenBoard.git"'
     )
     .replace('"TOKENBOARD_COLLECTOR_REF": "<tokenboard-collector-ref>"', '"TOKENBOARD_COLLECTOR_REF": "master"')
     .replace(
@@ -1861,7 +1937,7 @@ function resourceControlDefault(name: string) {
   if (name === 'TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS') return '90'
   if (name === 'TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE') return '5'
   if (name === 'TOKENBOARD_MODEL_PRICING_SOURCE_URL') return 'https://models.dev/api.json'
-  if (name === 'TOKENBOARD_COLLECTOR_REPO_URL') return 'https://github.com/MisonL/TokenBoard.git'
+  if (name === 'TOKENBOARD_COLLECTOR_REPO_URL') return 'https://github.com/evepupil/TokenBoard.git'
   if (name === 'TOKENBOARD_COLLECTOR_REF') return 'master'
   throw new Error(`Unknown resource control variable ${name}`)
 }
