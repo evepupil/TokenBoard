@@ -43,7 +43,7 @@ on:
       - '.node-version'
       - '.github/workflows/go-client.yml'      # The gates below read these files even though no source under them
       # moves: format:check uses the prettier config, typecheck follows
-      # tsconfig.base.json and collector's tsconfig, the skill suite reads
+      # tsconfig.base.json, the skill suite reads
       # .npmrc / README / the package.json engines, and the workspace file
       # shapes installs. A change to any of them must re-run the gates it
       # feeds, or the invariant ships unchecked.
@@ -54,7 +54,7 @@ on:
       - '.prettierignore'
       - 'README.md'
       - 'apps/web/package.json'
-      # The collector and Go tests mirror server contract files (the ingest error-detail
+      # The Go tests mirror server contract files (the ingest error-detail
       # cap and the ingest row-outcome statuses) by reading them directly; a server-side
       # edit alone must re-run those mirror tests or the copies drift unchecked.
       - 'apps/web/app/features/ingest/error-details.ts'
@@ -83,7 +83,7 @@ on:
       - '.node-version'
       - '.github/workflows/go-client.yml'      # The gates below read these files even though no source under them
       # moves: format:check uses the prettier config, typecheck follows
-      # tsconfig.base.json and collector's tsconfig, the skill suite reads
+      # tsconfig.base.json, the skill suite reads
       # .npmrc / README / the package.json engines, and the workspace file
       # shapes installs. A change to any of them must re-run the gates it
       # feeds, or the invariant ships unchecked.
@@ -94,7 +94,7 @@ on:
       - '.prettierignore'
       - 'README.md'
       - 'apps/web/package.json'
-      # The collector and Go tests mirror server contract files (the ingest error-detail
+      # The Go tests mirror server contract files (the ingest error-detail
       # cap and the ingest row-outcome statuses) by reading them directly; a server-side
       # edit alone must re-run those mirror tests or the copies drift unchecked.
       - 'apps/web/app/features/ingest/error-details.ts'
@@ -165,13 +165,12 @@ jobs:
           GOOS=windows GOARCH=arm64 go vet ./...
           GOOS=darwin GOARCH=arm64 go vet ./...
 
-  # Spec §5: the ccusage JSON shape is the one contract with no upstream schema
-  # or changelog, so this gate is the only defence against a silent drift.
-  # The TS collector is the reference implementation the Go client is compared
-  # against, so its types must stay sound even though the tests run through
-  # vitest (which does not typecheck). A memo typed as the wrong promise broke
-  # the build while every runtime test stayed green; this step is what catches
-  # that class of mistake.
+  # The ccusage JSON shape lost its TypeScript reference implementation when
+  # the collector was deleted (v0.7.1, issue #59); the contract now lives in
+  # the Go golden samples, which the go-client job diffs. This gate covers the
+  # types of the remaining workspace packages, which their runtime tests do
+  # not check: a memo typed as the wrong promise broke the build while every
+  # runtime test stayed green.
   typecheck:
     name: workspace typecheck
     runs-on: ubuntu-latest
@@ -189,10 +188,9 @@ jobs:
 
       - run: pnpm -r typecheck
 
-  # The TypeScript collector was retired in v0.6.0 and removed in v0.7.0
-  # (issue #59): the collector package is a tombstone whose test script passes
-  # with no tests. What this job actually covers now is usage-core, the skill
-  # scripts, formatting, and the Go golden freshness checks.
+  # The TypeScript collector is gone: deleted outright in v0.7.1 (issue #59).
+  # What this job actually covers is usage-core, the skill scripts,
+  # formatting, and the Go golden freshness checks.
   #
   # Scoped to the packages this workflow triggers on, plus the skill scripts that
   # drive the client. `apps/web` runs its own suite in web.yml; folding it in here
@@ -212,13 +210,12 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Heavy collector tests take seconds each and the runner is shared. The
-      # collector's vitest config sets a 30s suite-level timeout, and the
-      # heaviest cases carry their own longer ones, so a failure here is real
-      # rather than the default being hit under load.
+      # usage-core runs under vitest's stock timeouts now that the collector's
+      # raised suite timeout is gone; the runner is shared, so a timeout here
+      # is worth reading as a load signal before it is read as a regression.
       - run: pnpm --filter @tokenboard/usage-core test
 
-      # The skill scripts are what users actually run, they share the collector's
+      # The skill scripts are what users actually run, they share the Go client's
       # cursor and backoff protocols, and until now nothing exercised them on CI:
       # a change that only touched skills/ ran no test at all.
       - name: skill script tests

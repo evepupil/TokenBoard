@@ -203,7 +203,7 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 
 这些不变量诞生于 TS/Go 双实现的对照期；TS 侧删除后，它们退化为「Go 实现与冻结 v0.5.0 树的文件形状/哈希兼容性」与 Go 自身的计费正确性约束，破坏其中任何一条都会让回滚树无法直接并跑或让 `snapshotHash` 与历史金样本分叉：
 
-- **凭据不得进入第三方子进程环境**（Go `ccusage.ScrubCredentialEnv`；Go 客户端已不再 spawn ccusage，该函数现在只被 `selfupdate` 的探测与 dev-only 的 `cmd/parity` 使用）。`npx`/`pnpm dlx` 会下载执行第三方包，`TOKENBOARD_UPLOAD_TOKEN`/`TOKENBOARD_PAIRING_CODE`/`TOKENBOARD_RELEASE_BASE_URL`/`TOKENBOARD_REPO_URL`/`TOKENBOARD_ARCHIVE_URL` 不得出现在其 env 里；新增 provider 时不要绕过这个过滤。skill 侧的同一名单在 `skills/tokenboard/scripts/child-env.mjs`（`client-binary.mjs` 的每个 spawn 站点都用 `scrubbedChildEnv` 构造子进程环境，下载并运行的是 release 二进制）；TS collector 的镜像已随包删除，现在是两处对照的契约，由 `skills/tokenboard/scripts/child-env.test.mjs` 与 Go 侧测试各自钉住，改动需同步。
+- **凭据不得进入第三方子进程环境**（Go `ccusage.ScrubCredentialEnv`；Go 客户端已不再 spawn ccusage，该函数现在只被 `selfupdate` 的探测与 dev-only 的 `cmd/parity` 使用）。`npx`/`pnpm dlx` 会下载执行第三方包，`TOKENBOARD_UPLOAD_TOKEN`/`TOKENBOARD_PAIRING_CODE`/`TOKENBOARD_RELEASE_BASE_URL`/`TOKENBOARD_REPO_URL`/`TOKENBOARD_ARCHIVE_URL` 不得出现在其 env 里；新增 provider 时不要绕过这个过滤。skill 侧的同一名单在 `skills/tokenboard/scripts/child-env.mjs`（`client-binary.mjs` 中除 `runSelfUpdate` 外每个含 spawn 的函数都用 `scrubbedChildEnv` 构造子进程环境；`runSelfUpdate` 运行的是已安装的可信客户端、必须携带 release feed 环境，测试按函数粒度钉住这份名单）；TS collector 的镜像已随包删除，现在是两处对照的契约，由 `skills/tokenboard/scripts/child-env.test.mjs` 与 Go 侧测试各自钉住，改动需同步。
 - **Codex 静态费率用运行时除法**：`internal/collect/providers/codex/context_pricing.go` 的 `codexDivisor` 是 `var` 而非 `const`——Go 对无类型常量表达式精确求值后舍入一次，JS 是 double 除法再舍入一次，`0.2/1e6` 一类字面量两边差 1 ULP，会让 `snapshotHash` 与 JS 侧分叉（退役前的 shadow 双跑即以此报 diff）。`TestStaticRatesMatchTheJavaScriptDoubles` 钉住位模式。
 - **公开端点 `/api/public/model-pricing` 有 IP 限流**（`publicModelPricingRead` 120/60s），**Worker Cache 命中不计费**（命中零 D1 读，限流在缓存查询之后、读 D1 之前执行；公开卡片同此放置）。Worker Cache 只存 200，所以带随机 `cursor` 的请求每次都直达 D1，不能撤掉这道闸。匿名成本上限（五个公开读策略 + `ingestIp`/`ingestCheckIp` 两个 IP 盾）由 Workers Rate Limiting binding（`wrangler*.jsonc` 的 `ratelimits`，计数按 Cloudflare location 近似）承载；token/用户级上限（`ingest`/`ingestCheck`/`notificationsForm`/`devicesForm`/`profileForm`/`publicCardPreview`，后者为用户级）与 15 分钟窗口策略保留 `api_rate_limits` D1 精确计数。`app/lib/rate-limit.ts` 的 `enforceRequestRateLimit` 是所有路由的唯一入口，按策略 id 选择后端；binding 缺失时回落 D1。新增/调整策略时同步改 `apps/web/scripts/check-production-config.mjs` 的期望集合（部署前 fail-fast）。
 - **上传端点强制 https**，loopback（`localhost`/`127.0.0.1`/`::1`）例外（TS `endpoint.ts`，Go `cli/endpoint.go`）。上传请求一律 `redirect: 'manual'` / `CheckRedirect`（Go 同 host 异 port 会带 Authorization 转发）。
@@ -653,7 +653,7 @@ git rev-list --left-right --count master...origin/master
 
 ### Client 与兼容性注意事项
 
-- Go 客户端不依赖外部 usage 工具；改动依赖（例如金样本语料的 ccusage 版本）时必须同步更新 provider 测试、金样本和 `pnpm-lock.yaml`。
+- Go 客户端不依赖外部 usage 工具，工作区自 v0.7.1 起也不再声明 `ccusage`：ccusage 侧的金样本语料是冻结副本（`clients/go/internal/nativepricing/data/`、`scripts/lib/ccusage-pricing-overrides.mts`），改动它们时只需同步 provider 测试与金样本，`pnpm install` 不再牵动这条线。
 - 判断 client 健康状态时，区分 client 代码问题、主机网络问题和用户未配置问题。
 - TokenBoard 定时同步日志默认位于用户配置目录下的 `logs/daily-sync.out.log` 和 `logs/daily-sync.err.log`。
 - 项目要求 Node.js `^22.23.4 || ^24.22.1 || >=26.12.1`、pnpm `10.21.0`；低于该范围时 `setup.mjs`/`sync.mjs`/`install-collector.mjs`/`upgrade.mjs` 入口只打印警告、不阻塞执行（安全建议而非硬拒，见 `skills/tokenboard/scripts/node-version.mjs`；根 `.npmrc` 有意不设 `engine-strict`，安装同样只警告）。改这条线要同步三个 `package.json` 的 `engines`、`.npmrc`、README 和 SKILL.md 的排障文案，`node-floor-docs.test.mjs` 会守住一致性。缺少本地来源应按 unavailable 处理，不能创建空目录伪造成功。

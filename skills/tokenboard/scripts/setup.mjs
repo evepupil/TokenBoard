@@ -37,7 +37,7 @@ import {
 import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
 
 const usage =
-  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--package-manager pnpm|bun|npm] [--client binary] [--repo-url URL] [--repo-ref REF] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
+  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--client binary] [--repo-url URL] [--repo-ref REF] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
 
 if (printHelpIfRequested(process.argv.slice(2), usage)) {
   process.exit(0)

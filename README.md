@@ -168,7 +168,7 @@ node skills/tokenboard/scripts/uninstall.mjs --remove-config
 node skills/tokenboard/scripts/uninstall.mjs --all
 ```
 
-Go 单二进制客户端安装与采集均不依赖任何包管理器；`TOKENBOARD_PACKAGE_MANAGER` 只服务于已删除的 TypeScript 检出采集器——v0.7.0 起同步与计划任务不再注入或读取它，setup 仍会记录该值但不再影响采集。
+Go 单二进制客户端安装与采集均不依赖任何包管理器；`TOKENBOARD_PACKAGE_MANAGER` 与 `--package-manager` 随 v0.7.1 退役——不再注入、读取或校验，`status.mjs` 也不再输出；存量 config 里的该键原样保留但无任何执行路径。
 
 ### 3. 校验 release 产物（可选）
 

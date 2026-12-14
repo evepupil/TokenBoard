@@ -1,8 +1,3 @@
-# The Go golden generators mint and byte-compare these with their own
-# canonicalize step (stable key order, fixed indentation). Reformatting them
-# here would make every later manual `--check` run report drift.
-clients/go/testdata/ccusage-golden/
-
 # The preview goldens are minted by the Go test with UPDATE_PREVIEW_GOLDENS=1
 # and compared byte-for-byte; prettier must not sit between the two gates.
 clients/go/internal/cli/testdata/preview-goldens/
