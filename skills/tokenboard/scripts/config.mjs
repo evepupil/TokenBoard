@@ -71,16 +71,6 @@ export function collectorDir() {
   return process.env.TOKENBOARD_COLLECTOR_DIR || join(configDir(), 'TokenBoard')
 }
 
-export function readPackageManager(flags = {}, config = {}) {
-  const value = flags['package-manager'] || process.env.TOKENBOARD_PACKAGE_MANAGER || config.packageManager || 'pnpm'
-
-  if (value === 'pnpm' || value === 'bun' || value === 'npm') {
-    return value
-  }
-
-  throw new Error(`Unsupported package manager: ${value}. Expected pnpm, bun, or npm.`)
-}
-
 // Which collector implementation this machine runs: the released Go binary
 // (the default since the client went GA) or the legacy git checkout. Existing
 // installs carry a recorded clientType; a recorded 'git' is an explicit legacy
@@ -182,18 +172,6 @@ export function resolveClientForSource({ flags = {}, env = process.env, config =
     )
   }
   return defaultClient
-}
-
-export function packageManagerCommand(packageManager, platform = process.platform) {
-  if (platform !== 'win32') {
-    return packageManager
-  }
-
-  if (packageManager === 'bun' || packageManager === 'pnpm') {
-    return `${packageManager}.exe`
-  }
-
-  return 'npm.cmd'
 }
 
 export function readConfig() {
@@ -505,6 +483,8 @@ const profileScopedRootKeys = new Set([
   'collectorDir',
   'repoUrl',
   'repoRef',
+  // Frozen legacy key: nothing writes or reads it since v0.7.1, but keeping it
+  // profile-scoped keeps existing configs normalizing byte-identically.
   'packageManager',
   'clientType',
   'perSource',

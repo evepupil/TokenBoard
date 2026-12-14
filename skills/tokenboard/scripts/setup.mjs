@@ -8,7 +8,6 @@ import {
   hasActiveServerProfile,
   parseArgs,
   readConfig,
-  readPackageManager,
   serverOriginFromEndpoint,
   withServerProfile,
   writeConfig
@@ -136,13 +135,11 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
       defaultScheduleTimes: dailyScheduleTimes
     })
     resolvedInstallOptions = installOptions
-    const profilePackageManager = readPackageManager({ 'package-manager': installOptions.packageManager })
     const profileScheduleTimes = parseScheduleTimes(installOptions.scheduleTimesInput)
     const nextConfig = withServerProfile(latestConfig, serverOrigin, {
       ...latestProfile,
       repoUrl: installOptions.repoUrl,
       repoRef: installOptions.repoRef,
-      packageManager: profilePackageManager,
       scheduleTimes: profileScheduleTimes,
       ...(installOptions.codexSymlinkRoots === undefined
         ? {}
@@ -225,7 +222,6 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
       defaultScheduleTimes: dailyScheduleTimes
     })
     resolvedInstallOptions = installOptions
-    const pairedPackageManager = readPackageManager({ 'package-manager': installOptions.packageManager })
     const pairedScheduleTimes = parseScheduleTimes(installOptions.scheduleTimesInput)
     const nextConfig = withServerProfile(latestConfig, pairedServerOrigin, {
       endpoint: paired.endpoint,
@@ -237,7 +233,6 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
       source: 'all',
       repoUrl: installOptions.repoUrl,
       repoRef: installOptions.repoRef,
-      packageManager: pairedPackageManager,
       scheduleTimes: pairedScheduleTimes,
       ...(installOptions.codexSymlinkRoots === undefined
         ? {}
@@ -275,7 +270,6 @@ const installOptions =
     profile: activeProfile,
     defaultScheduleTimes: dailyScheduleTimes
   })
-const packageManager = readPackageManager({ 'package-manager': installOptions.packageManager })
 const scheduleTimes = parseScheduleTimes(installOptions.scheduleTimesInput)
 const installFlags = {
   ...flags,
@@ -351,7 +345,6 @@ if (!flags['skip-collector']) {
     buildInstallCollectorArgs({
       flags: installFlags,
       clientType: installOptions.clientType,
-      packageManager,
       installCollectorScript: scriptPath('./install-collector.mjs')
     }),
     {
@@ -385,18 +378,14 @@ if (!flags['skip-schedule']) {
 }
 
 if (!flags['skip-initial-sync']) {
-  const sync = spawnSync(
-    process.execPath,
-    [scriptPath('./sync.mjs'), ...buildInitialSyncArgs({ flags, packageManager })],
-    {
-      stdio: 'inherit'
-    }
-  )
+  const sync = spawnSync(process.execPath, [scriptPath('./sync.mjs'), ...buildInitialSyncArgs({ flags })], {
+    stdio: 'inherit'
+  })
   if (sync.status !== 0) process.exit(sync.status ?? 1)
 }
 
 if (shouldWarmHookCursorsBeforeInstall(flags)) {
-  const warm = spawnSync(process.execPath, [scriptPath('./sync.mjs'), ...buildWarmHookCursorArgs({ packageManager })], {
+  const warm = spawnSync(process.execPath, [scriptPath('./sync.mjs'), ...buildWarmHookCursorArgs()], {
     stdio: 'inherit'
   })
   if (warm.status !== 0) process.exit(warm.status ?? 1)
