@@ -98,11 +98,12 @@ function stringDir(value) {
   return typeof value === 'string' && value.trim() ? value : null
 }
 
-export function launcherSkillDir(env, configDir) {
+export function launcherSkillDir(env, configDir, homeDir = homedir()) {
   if (env.TOKENBOARD_SKILL_DIR) return env.TOKENBOARD_SKILL_DIR
-  // config.json lives in the config directory, which a split install can move
-  // away from the state directory this launcher uses for its default layout.
-  const configFileDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() || configDir
+  // config.json lives in the config directory, which is CONFIG_DIR or the
+  // default ~/.tokenboard even when a split install moved the state directory;
+  // sync and the Go pull guard resolve the same file.
+  const configFileDir = String(env.TOKENBOARD_CONFIG_DIR ?? '').trim() || join(homeDir, '.tokenboard')
   const collector =
     recordedCollectorDir(configFileDir) ||
     String(env.TOKENBOARD_COLLECTOR_DIR ?? '').trim() ||

@@ -929,6 +929,116 @@ func TestResolveCollectorCheckoutFollowsTheActiveServerProfile(t *testing.T) {
 	}
 }
 
+// The Node normalization only treats a profile as active when servers and the
+// selected profile are objects; malformed containers leave the root values in
+// place, while an object profile without the key clears the profile-scoped root
+// value. The Go guard models the same shapes instead of failing the whole file
+// and falling back to zero values.
+func TestResolveCollectorCheckoutHandlesMalformedProfileShapes(t *testing.T) {
+	const origin = "https://tokenboard.example.com"
+	cases := []struct {
+		name string
+		body string
+		want string
+		ref  string
+	}{
+		{
+			name: "servers array keeps root",
+			body: `{"collectorDir":"/root","repoRef":"master","servers":[]}`,
+			want: "/root",
+			ref:  "master",
+		},
+		{
+			name: "servers string keeps root",
+			body: `{"collectorDir":"/root","repoRef":"master","servers":"x"}`,
+			want: "/root",
+			ref:  "master",
+		},
+		{
+			name: "non-string activeServer keeps root",
+			body: `{"collectorDir":"/root","repoRef":"master","activeServer":5,"servers":{"x":{"collectorDir":"/p"}}}`,
+			want: "/root",
+			ref:  "master",
+		},
+		{
+			name: "array profile keeps root",
+			body: `{"collectorDir":"/root","repoRef":"master","activeServer":"` + origin + `","servers":{"` + origin + `":[]}}`,
+			want: "/root",
+			ref:  "master",
+		},
+		{
+			name: "null profile keeps root",
+			body: `{"collectorDir":"/root","repoRef":"master","activeServer":"` + origin + `","servers":{"` + origin + `":null}}`,
+			want: "/root",
+			ref:  "master",
+		},
+		{
+			name: "object profile without the key clears root",
+			body: `{"collectorDir":"/root","repoRef":"master","activeServer":"` + origin + `","servers":{"` + origin + `":{}}}`,
+			want: "",
+			ref:  "",
+		},
+		{
+			name: "non-string profile collectorDir clears root",
+			body: `{"collectorDir":"/root","repoRef":"master","activeServer":"` + origin + `","servers":{"` + origin + `":{"collectorDir":5}}}`,
+			want: "",
+			ref:  "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			configDir := filepath.Join(root, "config")
+			if err := os.MkdirAll(configDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env := func(key string) string {
+				if key == "TOKENBOARD_CONFIG_DIR" {
+					return configDir
+				}
+				return ""
+			}
+			checkout, ref := resolveCollectorCheckout(env)
+			wantCheckout := tc.want
+			if wantCheckout == "" {
+				wantCheckout = filepath.Join(configDir, "TokenBoard")
+			}
+			if checkout != wantCheckout {
+				t.Fatalf("checkout = %q, want %q", checkout, wantCheckout)
+			}
+			if ref != tc.ref {
+				t.Fatalf("ref = %q, want %q", ref, tc.ref)
+			}
+		})
+	}
+}
+
+// Node strips a UTF-8 BOM before parsing; the guard must read the same file.
+func TestResolveCollectorCheckoutAcceptsAUTF8BOM(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := append([]byte{0xef, 0xbb, 0xbf}, []byte(`{"collectorDir":"/bom-checkout"}`)...)
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(key string) string {
+		if key == "TOKENBOARD_CONFIG_DIR" {
+			return configDir
+		}
+		return ""
+	}
+	checkout, _ := resolveCollectorCheckout(env)
+	if checkout != "/bom-checkout" {
+		t.Fatalf("checkout = %q, want /bom-checkout", checkout)
+	}
+}
+
 // A recorded repoRef names the branch the automatic pull may target (the Node
 // automatic upgrade refuses to leave it, so the Go pull must not guess a
 // different branch either): a branch ref keeps the pull working when

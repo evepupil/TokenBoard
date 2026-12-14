@@ -276,6 +276,23 @@ test('sync invocation trims a padded recorded collectorDir', () => {
   assert.equal(invocation.env.TOKENBOARD_SKILL_DIR, join('/srv/tokenboard-checkout', 'skills', 'tokenboard'))
 })
 
+test('sync invocation trims the environment collectorDir consistently', () => {
+  // repoDir drives the legacy-checkout probe; the skill target already trims.
+  // A padded environment value must resolve to the same path for both.
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_COLLECTOR_DIR: '  /env/tokenboard-checkout  ' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.repoDir, '/env/tokenboard-checkout')
+  assert.equal(invocation.env.TOKENBOARD_SKILL_DIR, join('/env/tokenboard-checkout', 'skills', 'tokenboard'))
+})
+
 test('sync invocation keeps the recorded skillDir override', () => {
   const invocation = buildSyncInvocation({
     env: {},

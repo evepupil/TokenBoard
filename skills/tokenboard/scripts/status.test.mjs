@@ -974,6 +974,22 @@ test('status never echoes an unparseable release base URL', () => {
   assert.deepEqual(status.releaseFeed, { repo: 'MisonL/TokenBoard', baseUrl: '(invalid)' })
 })
 
+test('status reports an unrecognizable release repo as invalid', () => {
+  // The repo field is a owner/name slug; anything else is not a feed the
+  // client could use, and echoing a pasted credential would leak it.
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {
+      clientType: 'binary',
+      timezone: 'UTC',
+      source: 'all',
+      releaseBaseUrl: 'https://mirror.example',
+      releaseRepo: 'glpat-s3cr3t:x@mirror.example'
+    }
+  })
+  assert.deepEqual(status.releaseFeed, { repo: '(invalid)', baseUrl: 'https://mirror.example' })
+})
+
 // A git install has no released binary to report.
 test('status omits the client block for a git install', () => {
   const status = buildStatus({

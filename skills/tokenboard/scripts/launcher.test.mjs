@@ -16,7 +16,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test from 'node:test'
-import { findRecoverySources, launcherConfigDir, runLauncherCli } from './launcher-runtime.mjs'
+import { findRecoverySources, launcherConfigDir, launcherSkillDir, runLauncherCli } from './launcher-runtime.mjs'
 import {
   ensureLauncher,
   launcherFileName,
@@ -143,7 +143,7 @@ test('the launcher honors the recorded collectorDir', (t) => {
   const { runtime, spawns } = makeRuntime()
   const code = runLauncherCli({
     argv: syncArgs,
-    env: { TOKENBOARD_STATE_DIR: configDir },
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
     runtime
   })
   assert.equal(code, 0)
@@ -163,7 +163,7 @@ test('the launcher falls back to TOKENBOARD_COLLECTOR_DIR', (t) => {
   const { runtime, spawns } = makeRuntime()
   const code = runLauncherCli({
     argv: syncArgs,
-    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_COLLECTOR_DIR: collector },
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir, TOKENBOARD_COLLECTOR_DIR: collector },
     runtime
   })
   assert.equal(code, 0)
@@ -190,7 +190,7 @@ test('the launcher reads collectorDir through the active server profile', (t) =>
   const { runtime, spawns } = makeRuntime()
   const code = runLauncherCli({
     argv: syncArgs,
-    env: { TOKENBOARD_STATE_DIR: configDir },
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
     runtime
   })
   assert.equal(code, 0)
@@ -220,7 +220,7 @@ test('the launcher prefers the active server profile over a root collectorDir', 
   const { runtime, spawns } = makeRuntime()
   const code = runLauncherCli({
     argv: syncArgs,
-    env: { TOKENBOARD_STATE_DIR: configDir },
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
     runtime
   })
   assert.equal(code, 0)
@@ -246,7 +246,11 @@ test('the launcher ignores a root collectorDir when the active profile omits it'
   const { runtime, spawns } = makeRuntime()
   const code = runLauncherCli({
     argv: syncArgs,
-    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_COLLECTOR_DIR: join(configDir, 'env-collector') },
+    env: {
+      TOKENBOARD_STATE_DIR: configDir,
+      TOKENBOARD_CONFIG_DIR: configDir,
+      TOKENBOARD_COLLECTOR_DIR: join(configDir, 'env-collector')
+    },
     runtime
   })
   assert.equal(code, 0)
@@ -277,13 +281,31 @@ test('the launcher reads config.json from the config dir in a split install', (t
   assert.equal(spawns[0].args[0], join(skillDir, 'scripts', 'sync.mjs'))
 })
 
+test('the launcher reads config.json from the config dir when only STATE_DIR is set', (t) => {
+  // A STATE_DIR-only install keeps config.json at the default config dir,
+  // which sync and the Go pull guard resolve as CONFIG_DIR or ~/.tokenboard.
+  // Falling back to the state directory would miss the recorded checkout.
+  const stateDir = mkdtempSync(join(tmpdir(), 'launcher-state-'))
+  const homeDir = mkdtempSync(join(tmpdir(), 'launcher-home-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }))
+  const collector = join(stateDir, 'state-collector')
+  const skillDir = join(collector, 'skills', 'tokenboard')
+  writeCompleteSkill(skillDir)
+  const configDir = join(homeDir, '.tokenboard')
+  mkdirSync(configDir, { recursive: true })
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ collectorDir: collector }))
+
+  assert.equal(launcherSkillDir({ TOKENBOARD_STATE_DIR: stateDir }, stateDir, homeDir), skillDir)
+})
+
 test('the launcher uses the default layout without any override', (t) => {
   const { configDir, skillDir } = newSetup(t)
   writeCompleteSkill(skillDir)
   const { runtime, spawns } = makeRuntime()
   const code = runLauncherCli({
     argv: syncArgs,
-    env: { TOKENBOARD_STATE_DIR: configDir },
+    env: { TOKENBOARD_STATE_DIR: configDir, TOKENBOARD_CONFIG_DIR: configDir },
     runtime
   })
   assert.equal(code, 0)

@@ -136,7 +136,7 @@ export function buildStatus({
     ...(config.clientType === 'binary' && (hasValue(config.releaseRepo) || hasValue(config.releaseBaseUrl))
       ? {
           releaseFeed: {
-            ...(hasValue(config.releaseRepo) ? { repo: config.releaseRepo } : {}),
+            ...(hasValue(config.releaseRepo) ? { repo: releaseRepoLabel(config.releaseRepo) } : {}),
             ...(hasValue(config.releaseBaseUrl) ? { baseUrl: releaseBaseUrlOrigin(config.releaseBaseUrl) } : {})
           }
         }
@@ -148,6 +148,12 @@ export function buildStatus({
 // origin only: redaction handles `scheme://user:pass@`, but a hand-edited
 // `id:secret@host` spelling parses with a scheme and would otherwise print its
 // userinfo. Anything that does not parse to an http(s) origin is not echoed.
+// A feed repo is an owner/name slug. Anything else is not usable by the
+// client, and a pasted credential must not be echoed as a repo name.
+function releaseRepoLabel(value) {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(value)) ? String(value) : '(invalid)'
+}
+
 function releaseBaseUrlOrigin(value) {
   try {
     const url = new URL(String(value))
