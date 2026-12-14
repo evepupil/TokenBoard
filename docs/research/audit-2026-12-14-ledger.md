@@ -96,7 +96,7 @@
 | 3 | `sync` 的 `config.collectorDir` 未 trim（P3，手写配置下刷新路径指空） | `configuredCollectorDir` 统一 trim，repoDir 与 skillDir 共用；新增带空白用例 |
 | 4 | Go `selfupdate` 只读根级 `collectorDir/repoRef`，profile-only 手写配置下与 launcher/sync 分歧（P3） | `readCollectorCheckoutConfig` 按 `activeServer/servers` 覆盖（profile 为对象才覆盖，null/非对象保持根值）；新增 Go 用例 |
 | 5 | `status.mjs` 用 `redactUrlCredentials` 打印已存储的 `releaseBaseUrl`，`id:secret@host` 形态仍泄露（P3，实测） | 只输出可解析的 `scheme://host`，其余输出 `(invalid)`；新增泄露用例（红先绿后） |
-| 6 | `sync` 注释把 language server 写成 hook 路径孙进程（P3） | 改为「sync 子进程；hook 模式只可能走 sqlite3」的准确措辞 |
+| 6 | `sync` 注释把 language server 写成 hook 路径孙进程（P3） | 改为「sync 子进程；自动 hook 路径（只收 claude-code/codex）不经过 language server，手动 `--hook` 搭配非 hook 来源仍可能触发」的准确措辞 |
 | 7 | README 说 fork「改用自家 release feed」，但安装页不生成 feed 参数（P3） | 写明需手动在 setup/install-collector 追加 `--release-repo` / `--release-base-url` |
 | 8 | `docs/specs/go-client-spec.md` 对 skillDir/launcher 解析的描述落后于本轮实现（P3） | 更新为 config.skillDir → collectorDir（profile 优先）→ 环境 → 默认布局，并注明 Go pull 同序 |
 | 9 | 字面量漂移守卫对将来的常量收敛不友好（P3） | 保留并记入 Ruling：脚本是带副作用入口，跨文件守卫只能读源码字面量；收敛常量时同步改守卫 |
@@ -117,10 +117,30 @@
 |---|---|---|
 | 1 | `status.mjs` 的 releaseFeed 注释仍说走通用脱敏（实现已改为 origin/(invalid)） | `3cee20d1`：注释改为 origin/(invalid) 口径 |
 | 2 | split 安装（`TOKENBOARD_STATE_DIR` 与 `TOKENBOARD_CONFIG_DIR` 分离）launcher 从 state 目录读 config.json，漏掉记录的 collectorDir（既有边界，非回归） | `3cee20d1`：config.json 改从 `TOKENBOARD_CONFIG_DIR` 读；新增 split 用例（红先绿后） |
-| 3 | 畸形 `servers` 形状（数组/非对象）下 Go 与 Node 的 profile 覆盖方向不同 | Ruling：任何写者都不产出这些形状，最坏后果是 pull guard 选默认 checkout 并只告警跳过快进，不拉错仓库、不删数据 |
+| 3 | 畸形 `servers` 形状（数组/非对象）下 Go 与 Node 的 profile 覆盖方向不同 | 当轮按 Ruling 保留；对抗复评指出这是新引入的窄口径回归后，已在 `054b940e` 改为逐字段解码（见第十节） |
 
 同轮验证：skill 全量 1171/1171、Windows 真机 1160 通过 / 11 跳过 / 0 失败；评审方另跑 `deploy-config` 定向、status/sync/launcher/antigravity 197 项与 Go `internal/selfupdate`，均通过。
 
 ### Rulings（最终放行）
 
-- **畸形 `servers` 形状不修**：`servers` 为数组或 `servers[active]` 为非对象时，Go 的 unmarshal 失败会退回根值/默认，而 Node 归一化可能丢弃根键；合法写者不产出这些形状，且 Go 的最坏行为是跳过 pull 并告警。成本：手写畸形配置下 Go 与界面可能指向不同 checkout。
+- **畸形 `servers` 形状**：当轮先按 Ruling 保留，复评指出窄口径回归后改为逐字段解码（见第十节）。
+
+## 十、对抗复评确认与收尾（2026-12-14，提交 054b940e）
+
+原对抗评审者复查 `dcc6746e` 后确认第二轮各项修复均成立（0 P0/P1/P2），并指出 3 项收尾 P3（其中 split 安装修复不完整、Go 畸形容器为 172efeb1 新引入的窄口径回归）与 3 项既有/措辞项。全部处理：
+
+| # | 位置 | 处理 |
+|---|---|---|
+| 1 | STATE-only split 安装下 launcher 仍从 state 目录读 config.json，而 sync/Go 读 CONFIG_DIR 或 `~/.tokenboard` | `054b940e`：configFileDir 统一为 CONFIG_DIR → `~/.tokenboard`；新增 STATE-only 用例（假 home）并给既有 launcher 用例补 CONFIG_DIR 隔离 |
+| 2 | Go 对畸形 `servers`/`activeServer`/profile 类型的严格解析会丢弃根值（新引入） | `054b940e`：改为逐字段 RawMessage 解码，非对象容器保留根值、对象 profile 缺键清空根值，与 Node 同序；BOM 剥离；新增 8 个畸形形态 + BOM 用例（红先绿后） |
+| 3 | sync 的 env `TOKENBOARD_COLLECTOR_DIR` 未 trim（repoDir 与 skillDir 不对称） | `054b940e`：repoDir 复用 trim 后的 env；新增用例（红先绿后） |
+| 4 | spec 误称 launcher 读 `config.skillDir` | `054b940e`：改为 sync 与 launcher 各自顺序，注明 launcher 不读 config.skillDir |
+| 5 | ledger「hook 只可能走 sqlite3」过满（手动 `--hook` + 非 hook 来源） | 改为「自动 hook 路径不经过 language server」 |
+| 6 | status 对 `releaseRepo` 原样回显（既有） | `054b940e`：非 owner/name 形状输出 `(invalid)`；新增用例 |
+| 7 | 非默认源带 `///` 页面不清理（既有，非受支持部署） | Ruling：部署校验拒绝 fork/镜像源，此类配置无法到达安装页 |
+
+同轮验证：skill 全量 1174/1174、Windows 真机 1163 通过 / 11 跳过 / 0 失败；`go test ./internal/selfupdate` 通过、`gofmt -l` 空；web 定向 93/93；`pnpm typecheck`、`format:check` 通过；CI 12 项全绿。
+
+### Ruling（第十轮）
+
+- **非默认 collector 源不做页面侧清理**：受支持的部署只允许项目默认仓库（部署校验 fail-fast），非默认源只可能来自手写配置；页面保留其原始拼写以免掩盖配置错误，setup 也会因 git 退役拒绝。成本：非受支持配置的错误信息来自 setup，而不是页面。
