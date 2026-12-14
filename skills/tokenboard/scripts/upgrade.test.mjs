@@ -432,19 +432,6 @@ test('the upgrade CLI without --to-binary refuses with the retirement guidance',
 // real reader (the other migrateToBinaryClient tests inject readSavedConfig,
 // which covers the consumer, not the mapping).
 
-// upgrade.mjs without --to-binary used to run the checkout upgrade; since
-// v0.7.0 it must print the replacement guidance and exit nonzero instead of
-// silently doing nothing (or anything).
-test('the upgrade CLI without --to-binary refuses with the retirement guidance', () => {
-  const result = spawnSync(process.execPath, [fileURLToPath(new URL('./upgrade.mjs', import.meta.url))], {
-    encoding: 'utf8',
-    timeout: 30_000
-  })
-  assert.equal(result.status, 1, result.stderr)
-  assert.match(result.stderr, /retired in v0\.7\.0/)
-  assert.match(result.stderr, /upgrade\.mjs --to-binary/)
-})
-
 // The stored-feed reader is what decides an unflagged --to-binary: a missing
 // config means "defaults", a malformed one surfaces instead of silently
 // installing from the default feed. Both halves are exercised here through the

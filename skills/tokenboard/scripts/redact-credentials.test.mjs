@@ -88,6 +88,3 @@ test('redaction covers a webhook secret carried as a URL path segment', () => {
     '{"url":"https://discord.com/api/webhooks/<redacted>","name":"x"}'
   )
 })
-
-// Cleanup after a completed swap must not fail the operation: with bestEffort
-// a held file logs and continues, without it the error still fails the step.

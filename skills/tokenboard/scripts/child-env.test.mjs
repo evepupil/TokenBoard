@@ -57,14 +57,37 @@ test('scrubbedChildEnv matches credential names case-insensitively', () => {
   assert.equal(env.Tokenboard_Upload_Token, 'tb_upload_secret')
 })
 
-// The update chain still spawns children: client-binary runs the release
-// downloader, recovery probes and the swapped binary itself. Every one of
-// those spawn sites builds its env through scrubbedChildEnv — a new spawn that
-// forgets it would hand a downloaded process this device's upload token.
-test('the client-binary spawn sites all scrub the credential environment', () => {
+// The update chain still spawns children: client-binary runs the archive
+// tool, version probes and the installed client itself. Every spawn-containing
+// function must build its child env through scrubbedChildEnv; the one
+// allowlisted exception is runSelfUpdate, which runs the installed client and
+// has to carry the release-feed env it was installed with. The check is
+// function-granular so a refactor inside a function keeps its meaning, and a
+// new spawner function fails the name list.
+test('every client-binary spawner scrubs the credential environment', () => {
   const source = readFileSync(fileURLToPath(new URL('./client-binary.mjs', import.meta.url)), 'utf8')
-  const spawnSites = source.match(/spawn\([^)]*$/gm) || []
-  assert.ok(spawnSites.length > 0, 'client-binary.mjs should still spawn the installer children')
-  const scrubbed = source.match(/env:\s*scrubbedChildEnv\(/g) || []
-  assert.ok(scrubbed.length >= 4, `expected every spawn site to scrub, found ${scrubbed.length}`)
+  const starts = []
+  const pattern = /^(?:export )?(?:async )?function (\w+)/gm
+  let match
+  while ((match = pattern.exec(source)) !== null) starts.push({ name: match[1], at: match.index })
+  const spawners = []
+  for (let index = 0; index < starts.length; index += 1) {
+    const body = source.slice(starts[index].at, index + 1 < starts.length ? starts[index + 1].at : source.length)
+    if (/\bspawn(Sync)?\(/.test(body)) spawners.push({ name: starts[index].name, body })
+  }
+  assert.deepEqual(spawners.map((entry) => entry.name).sort(), [
+    'readVersion',
+    'runExternal',
+    'runSelfUpdate',
+    'runsVersion',
+    'verifyExecutable'
+  ])
+  for (const entry of spawners) {
+    if (entry.name === 'runSelfUpdate') continue
+    assert.match(
+      entry.body,
+      /env:\s*scrubbedChildEnv\(\)/,
+      `${entry.name} must build its child env through scrubbedChildEnv`
+    )
+  }
 })

@@ -123,6 +123,22 @@ test('a bare --release-tag fails with one line instead of installing latest', ()
   assert.equal(result.stderr.trim().split('\n').length, 1)
 })
 
+// A config that exists but cannot be parsed must stop the install before anything is
+// downloaded; the message names the file and the parse position, never its contents.
+test('a malformed saved config stops the install instead of using defaults', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-installer-config-'))
+  try {
+    writeFileSync(join(directory, 'config.json'), '{"uploadToken": "tb_supersecret_XYZ",')
+    const result = runCollector(['--client', 'binary'], directory)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /not valid JSON/)
+    assert.equal(result.stderr.includes('tb_supersecret_XYZ'), false)
+    assert.equal(result.stderr.trim().split('\n').length, 1)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test('the retired git install plan is gone', async () => {
   const module = await import('./install-collector.mjs')
   assert.equal(module.buildInstallCollectorPlan, undefined)
