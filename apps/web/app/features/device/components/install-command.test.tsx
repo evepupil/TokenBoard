@@ -288,13 +288,17 @@ describe('InstallCommand', () => {
   test('does not forward a default-branch collector ref to setup', () => {
     // The deployed page sets TOKENBOARD_COLLECTOR_REF=master. Forwarding it to
     // setup would record a repoRef that the installer treats as an explicit
-    // source choice, forcing official installs onto the git client.
+    // source choice, forcing official installs onto the git client. The git
+    // bootstrap must treat it as "the default branch" as well: fetching a
+    // literal `main` from this repository fails, and the checkout it should
+    // follow is whatever origin HEAD points at.
     const prompt = createInstallPrompt({
       baseUrl: 'https://tokenboard.example',
       timezone: 'Asia/Shanghai',
       pairingCode: 'pair_123',
       collectorRepoRef: 'master'
     })
+    const mainHook = createInstallHookCommands({ collectorRepoRef: 'main' })
     const reconnect = createDeviceLinkReconnectCommands({
       baseUrl: 'https://tokenboard.example',
       timezone: 'Asia/Shanghai',
@@ -306,6 +310,19 @@ describe('InstallCommand', () => {
     expect(prompt).not.toContain('--repo-ref master')
     expect(reconnect.bash).not.toContain('--repo-ref')
     expect(reconnect.powerShell).not.toContain('--repo-ref')
+
+    for (const commands of [prompt, mainHook.bash, mainHook.powerShell]) {
+      expect(commands).not.toContain('+refs/heads/master:')
+      expect(commands).not.toContain('+refs/heads/main:')
+      expect(commands).not.toContain("refs/remotes/origin/master'")
+      expect(commands).not.toContain('refs/remotes/origin/main"')
+    }
+    expect(prompt).toContain('ls-remote --symref origin HEAD')
+    expect(prompt).toContain('git clone \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
+    expect(prompt).toContain('git -C "$repo" pull --ff-only')
+    expect(mainHook.bash).toContain('ls-remote --symref origin HEAD')
+    expect(mainHook.bash).toContain('git -C "$repo" pull --ff-only')
+    expect(mainHook.powerShell).toContain('$defaultBranchLine = git -C $repo ls-remote --symref origin HEAD')
   })
 
   test('does not forward a default repository spelled without .git', () => {
@@ -327,6 +344,28 @@ describe('InstallCommand', () => {
     expect(prompt).not.toContain('--repo-url')
     expect(reconnect.bash).not.toContain('--repo-url')
     expect(reconnect.powerShell).not.toContain('--repo-url')
+  })
+
+  test('trims whitespace around the configured collector source', () => {
+    // The deploy check trims before validating, so a hand-edited config with
+    // padded values passes. The page receives the untrimmed Worker variable;
+    // leaving the padding in place would make the default comparison fail and
+    // emit a prompt whose `git clone` argument carries spaces.
+    const prompt = createInstallPrompt({
+      baseUrl: 'https://tokenboard.example',
+      timezone: 'Asia/Shanghai',
+      pairingCode: 'pair_123',
+      collectorRepoUrl: ' https://github.com/evepupil/TokenBoard.git ',
+      collectorRepoRef: ' master '
+    })
+
+    expect(prompt).not.toContain('--repo-url')
+    expect(prompt).not.toContain("--repo-ref 'master'")
+    expect(prompt).not.toContain('--repo-ref "master"')
+    expect(prompt).not.toContain("' https://")
+    expect(prompt).toContain('git clone \'https://github.com/evepupil/TokenBoard.git\' "$repo"')
+    expect(prompt).not.toContain('+refs/heads/master:')
+    expect(prompt).toContain('ls-remote --symref origin HEAD')
   })
 
   test('generates branch-pinned hook install instructions when configured', () => {

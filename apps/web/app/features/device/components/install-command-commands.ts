@@ -42,17 +42,33 @@ type DeviceLinkReconnectCommandInput = CommandInput & {
 // A ref naming a default branch is not a pin. The deployed page sets
 // TOKENBOARD_COLLECTOR_REF=master, and forwarding it to setup would record a
 // repoRef that the installer treats as an explicit source choice — forcing
-// official installs onto the git client and off the binary default.
+// official installs onto the git client and off the binary default. The git
+// bootstrap treats it the same way: a default branch is resolved from
+// `origin HEAD` (install-command-git.ts), because a literal `main` on a
+// repository whose default is `master` would fail to fetch.
 function isDefaultBranchRef(ref: string | null) {
   return ref === 'master' || ref === 'main'
 }
 
+function gitCheckoutRef(ref: string | null) {
+  return ref && !isDefaultBranchRef(ref) ? ref : null
+}
+
+function configuredCollectorRepoUrl(input: CommandInput) {
+  // The deploy check trims before validating, so a hand-edited config may hold
+  // padded values while still passing. The page receives the raw Worker
+  // variable, so trim here as well; otherwise a padded default would be
+  // forwarded as a pin and the cloned URL would carry spaces.
+  return input.collectorRepoUrl?.trim() || defaultCollectorRepoUrl
+}
+
 function createInstallPromptContext(input: InstallPromptInput) {
-  const collectorRepoUrl = input.collectorRepoUrl || defaultCollectorRepoUrl
+  const collectorRepoUrl = configuredCollectorRepoUrl(input)
   const collectorRepoRef = normalizeOptionalRef(input.collectorRepoRef)
   return {
     collectorRepoUrl,
     collectorRepoRef,
+    gitRepoRef: gitCheckoutRef(collectorRepoRef),
     bashRepoUrl: escapeBashArg(collectorRepoUrl),
     bashRepoRef: collectorRepoRef ? escapeBashArg(collectorRepoRef) : null,
     bashPairingCode: escapeBashArg(input.pairingCode),
@@ -64,7 +80,7 @@ function createInstallPromptContext(input: InstallPromptInput) {
     powerShellBaseUrl: escapePowerShellArg(input.baseUrl),
     powerShellTimezone: escapePowerShellArg(input.timezone),
     setupRepoArg: isDefaultCollectorRepoUrl(collectorRepoUrl) ? null : collectorRepoUrl,
-    setupRepoRefArg: collectorRepoRef && !isDefaultBranchRef(collectorRepoRef) ? collectorRepoRef : null
+    setupRepoRefArg: gitCheckoutRef(collectorRepoRef)
   }
 }
 
@@ -118,11 +134,11 @@ function createInstallPromptBashBlock(context: ReturnType<typeof createInstallPr
     'set -euo pipefail',
     'repo="$HOME/.tokenboard/TokenBoard"',
     'if [ -d "$repo/.git" ]; then',
-    ...indent(createBashUpdateExistingRepoCommands(context.collectorRepoUrl, context.collectorRepoRef)),
+    ...indent(createBashUpdateExistingRepoCommands(context.collectorRepoUrl, context.gitRepoRef)),
     'else',
     '  if [ -e "$repo" ]; then rm -rf "$repo"; fi',
     '  mkdir -p "$HOME/.tokenboard"',
-    ...indent(createBashCloneRepoCommands(context.collectorRepoUrl, context.collectorRepoRef)),
+    ...indent(createBashCloneRepoCommands(context.collectorRepoUrl, context.gitRepoRef)),
     'fi',
     `TOKENBOARD_CODEX_BATCH_SIZE=200 node "$repo/skills/tokenboard/scripts/setup.mjs" --pairing-code ${context.bashPairingCode} --base-url ${context.bashBaseUrl} --timezone ${context.bashTimezone} --schedule-times "09:00,12:00,18:00,23:00"${setupRepoArg}${setupRepoRefArg}`,
     '```'
@@ -139,11 +155,11 @@ function createInstallPromptPowerShellBlock(context: ReturnType<typeof createIns
     'function Invoke-Git { git @args; if ($LASTEXITCODE -ne 0) { throw "git failed with exit code $LASTEXITCODE" } }',
     '$repo = Join-Path $HOME ".tokenboard\\TokenBoard"',
     'if (Test-Path (Join-Path $repo ".git")) {',
-    ...indent(createPowerShellUpdateExistingRepoCommands(context.collectorRepoUrl, context.collectorRepoRef)),
+    ...indent(createPowerShellUpdateExistingRepoCommands(context.collectorRepoUrl, context.gitRepoRef)),
     '} else {',
     '  if (Test-Path $repo) { Remove-Item -Recurse -Force $repo }',
     '  New-Item -ItemType Directory -Force (Split-Path $repo) | Out-Null',
-    ...indent(createPowerShellCloneRepoCommands(context.collectorRepoUrl, context.collectorRepoRef)),
+    ...indent(createPowerShellCloneRepoCommands(context.collectorRepoUrl, context.gitRepoRef)),
     '}',
     '$env:TOKENBOARD_CODEX_BATCH_SIZE = "200"',
     `node (Join-Path $repo "skills\\tokenboard\\scripts\\setup.mjs") --pairing-code ${context.powerShellPairingCode} --base-url ${context.powerShellBaseUrl} --timezone ${context.powerShellTimezone} --schedule-times "09:00,12:00,18:00,23:00"${setupRepoArg}${setupRepoRefArg}`,
@@ -217,41 +233,39 @@ export function createUninstallCommand(input: CommandInput = {}) {
 }
 
 function createDeviceLinkReconnectCommandContext(input: DeviceLinkReconnectCommandInput) {
-  const collectorRepoUrl = input.collectorRepoUrl || defaultCollectorRepoUrl
+  const collectorRepoUrl = configuredCollectorRepoUrl(input)
   const collectorRepoRef = normalizeOptionalRef(input.collectorRepoRef)
+  const gitRepoRef = gitCheckoutRef(collectorRepoRef)
   return {
     bashBaseUrl: escapeBashArg(input.baseUrl),
     bashTimezone: escapeBashArg(input.timezone),
     bashSetupRepoArg: isDefaultCollectorRepoUrl(collectorRepoUrl)
       ? ''
       : ` --repo-url ${escapeBashArg(collectorRepoUrl)}`,
-    bashSetupRepoRefArg:
-      collectorRepoRef && !isDefaultBranchRef(collectorRepoRef) ? ` --repo-ref ${escapeBashArg(collectorRepoRef)}` : '',
+    bashSetupRepoRefArg: gitRepoRef ? ` --repo-ref ${escapeBashArg(gitRepoRef)}` : '',
     powerShellBaseUrl: escapePowerShellArg(input.baseUrl),
     powerShellTimezone: escapePowerShellArg(input.timezone),
     powerShellSetupRepoArg: isDefaultCollectorRepoUrl(collectorRepoUrl)
       ? ''
       : ` --repo-url ${escapePowerShellArg(collectorRepoUrl)}`,
-    powerShellSetupRepoRefArg:
-      collectorRepoRef && !isDefaultBranchRef(collectorRepoRef)
-        ? ` --repo-ref ${escapePowerShellArg(collectorRepoRef)}`
-        : ''
+    powerShellSetupRepoRefArg: gitRepoRef ? ` --repo-ref ${escapePowerShellArg(gitRepoRef)}` : ''
   }
 }
 
 function createBootstrapCommands(input: CommandInput) {
-  const collectorRepoUrl = input.collectorRepoUrl || defaultCollectorRepoUrl
+  const collectorRepoUrl = configuredCollectorRepoUrl(input)
   const collectorRepoRef = normalizeOptionalRef(input.collectorRepoRef)
+  const gitRepoRef = gitCheckoutRef(collectorRepoRef)
   return {
     bash: [
       'set -euo pipefail',
       'repo="$HOME/.tokenboard/TokenBoard"',
       'if [ -d "$repo/.git" ]; then',
-      ...indent(createBashUpdateExistingRepoCommands(collectorRepoUrl, collectorRepoRef)),
+      ...indent(createBashUpdateExistingRepoCommands(collectorRepoUrl, gitRepoRef)),
       'else',
       '  if [ -e "$repo" ]; then rm -rf "$repo"; fi',
       '  mkdir -p "$HOME/.tokenboard"',
-      ...indent(createBashCloneRepoCommands(collectorRepoUrl, collectorRepoRef)),
+      ...indent(createBashCloneRepoCommands(collectorRepoUrl, gitRepoRef)),
       'fi'
     ].filter(Boolean),
     powerShell: [
@@ -259,11 +273,11 @@ function createBootstrapCommands(input: CommandInput) {
       'function Invoke-Git { git @args; if ($LASTEXITCODE -ne 0) { throw "git failed with exit code $LASTEXITCODE" } }',
       '$repo = Join-Path $HOME ".tokenboard\\TokenBoard"',
       'if (Test-Path (Join-Path $repo ".git")) {',
-      ...indent(createPowerShellUpdateExistingRepoCommands(collectorRepoUrl, collectorRepoRef)),
+      ...indent(createPowerShellUpdateExistingRepoCommands(collectorRepoUrl, gitRepoRef)),
       '} else {',
       '  if (Test-Path $repo) { Remove-Item -Recurse -Force $repo }',
       '  New-Item -ItemType Directory -Force (Split-Path $repo) | Out-Null',
-      ...indent(createPowerShellCloneRepoCommands(collectorRepoUrl, collectorRepoRef)),
+      ...indent(createPowerShellCloneRepoCommands(collectorRepoUrl, gitRepoRef)),
       '}'
     ].filter(Boolean)
   }

@@ -379,7 +379,11 @@ function validateCollectorRepoUrl(value) {
   if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port || url.username || url.password) {
     fail(`${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REPO_URL must be a valid https GitHub repository URL.`)
   }
-  if (!/^\/[^/]+\/[^/]+(?:\.git)?$/.test(url.pathname) || url.search || url.hash) {
+  // The install page and setup-options accept a trailing slash as the same
+  // source, so normalize it before the shape check instead of rejecting a
+  // spelling the page can express.
+  const pathname = url.pathname.replace(/\/+$/, '')
+  if (!/^\/[^/]+\/[^/]+(?:\.git)?$/.test(pathname) || url.search || url.hash) {
     fail(`${CONFIG_FILE} vars.TOKENBOARD_COLLECTOR_REPO_URL must be a valid https GitHub repository URL.`)
   }
   if (normalizeRepoUrl(value) !== normalizeRepoUrl(DEFAULT_COLLECTOR_REPO_URL)) {

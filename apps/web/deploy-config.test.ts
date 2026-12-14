@@ -23,6 +23,7 @@ import { describe, expect, test, vi } from 'vitest'
 // while the six 30s in-process sqlite cases keep their budget.
 vi.setConfig({ testTimeout: 60_000 })
 import { runSqliteScript } from './app/test/sqlite-script'
+import { defaultCollectorRepoUrl } from './app/features/device/components/install-command-commands'
 
 const packageDir = dirname(fileURLToPath(import.meta.url))
 
@@ -44,8 +45,12 @@ describe('Wrangler deploy config', () => {
     expect(config).toContain('"routes"')
     expect(config).toContain('"pattern": "tokenboard.chaosyn.com"')
     expect(config).toContain('"BETTER_AUTH_URL": "https://tokenboard.chaosyn.com"')
-    expect(config).toContain('"TOKENBOARD_COLLECTOR_REPO_URL"')
-    expect(config).toContain('"TOKENBOARD_COLLECTOR_REF"')
+    // Deploy validation covers the private production config and, through the
+    // generator, CI; the tracked config is what Workers Builds deploys on a
+    // merge. A fork URL or pinned ref here ships install prompts that always
+    // fail, so pin the values themselves rather than their key names.
+    expect(config).toContain(`"TOKENBOARD_COLLECTOR_REPO_URL": "${defaultCollectorRepoUrl}"`)
+    expect(config).toMatch(/"TOKENBOARD_COLLECTOR_REF": "(?:master|main)"/)
     expect(config).toContain('"TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "30"')
     expect(config).toContain('"TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT": "50"')
     expect(config).toContain('"TOKENBOARD_USAGE_SUMMARY_STRICT": "true"')
@@ -69,6 +74,38 @@ describe('Wrangler deploy config', () => {
     expect(deploymentScript).toContain("'deploy', '--config'")
     expect(productionCheckScript).toContain("new URL('../wrangler.production.jsonc', import.meta.url)")
     expect(productionCheckScript).not.toContain("|| 'wrangler.jsonc'")
+  })
+
+  test('the install page, deploy scripts, and skill defaults name the same repository', () => {
+    // Nothing imports these constants across the package boundary, so a change
+    // to the project default could otherwise move the page and the deploy gate
+    // apart: the page would treat the new default as official while the
+    // checker still requires the old one, or the reverse. Both directions ship
+    // an install prompt that fails.
+    const sources = {
+      'scripts/check-production-config.mjs': readPackageFile('scripts/check-production-config.mjs'),
+      'scripts/write-production-config.mjs': readPackageFile('scripts/write-production-config.mjs'),
+      'app/lib/local-dev-adapter.ts': readPackageFile('app/lib/local-dev-adapter.ts'),
+      '../../skills/tokenboard/scripts/upgrade.mjs': readPackageFile('../../skills/tokenboard/scripts/upgrade.mjs'),
+      '../../skills/tokenboard/scripts/install-collector.mjs': readPackageFile(
+        '../../skills/tokenboard/scripts/install-collector.mjs'
+      )
+    }
+    for (const [file, source] of Object.entries(sources)) {
+      expect(source, file).toContain(`'${defaultCollectorRepoUrl}'`)
+    }
+    // The nav link shows the repository without the clone suffix.
+    expect(readPackageFile('app/components/app-nav.tsx')).toContain(
+      `'${defaultCollectorRepoUrl.replace(/\.git$/, '')}'`
+    )
+    // The deploy scripts accept exactly the default branch names the install
+    // page suppresses; neither side may learn a third spelling alone.
+    for (const file of ['scripts/check-production-config.mjs', 'scripts/write-production-config.mjs']) {
+      expect(readPackageFile(file), file).toContain("new Set(['master', 'main'])")
+    }
+    expect(readPackageFile('app/features/device/components/install-command-commands.ts')).toContain(
+      "ref === 'master' || ref === 'main'"
+    )
   })
 
   test('tracked production example documents required deploy fields without private values', () => {
@@ -769,6 +806,50 @@ describe('Wrangler deploy config', () => {
     }
   })
 
+  test('production config accepts the default collector source in its documented spellings', () => {
+    // The install page and setup-options treat a trailing slash or a missing
+    // `.git` as the same default source. The deploy scripts must agree: a
+    // spelling they reject while the page accepts it blocks a legal deploy.
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-wrangler-'))
+    const outputFile = join(tempDir, 'wrangler.production.ci.jsonc')
+
+    try {
+      for (const repoUrl of [
+        'https://github.com/evepupil/TokenBoard',
+        'https://github.com/evepupil/TokenBoard/',
+        'https://github.com/evepupil/TokenBoard.git/'
+      ]) {
+        const generate = spawnSync(
+          process.execPath,
+          [resolve(packageDir, 'scripts/write-production-config.mjs'), 'wrangler.production.example.jsonc', outputFile],
+          {
+            cwd: packageDir,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
+              BETTER_AUTH_URL: 'https://tokenboard.example.com',
+              TOKENBOARD_COLLECTOR_REPO_URL: repoUrl,
+              TOKENBOARD_COLLECTOR_REF: 'main',
+              D1_DATABASE_ID: '11111111-1111-4111-8111-111111111111'
+            }
+          }
+        )
+        expect(generate.status, `${repoUrl}: ${generate.stderr}`).toBe(0)
+        expect(readFileSync(outputFile, 'utf8')).toContain(`"TOKENBOARD_COLLECTOR_REPO_URL": "${repoUrl.trim()}"`)
+
+        const check = spawnSync(process.execPath, [resolve(packageDir, 'scripts/check-production-config.mjs')], {
+          cwd: packageDir,
+          encoding: 'utf8',
+          env: { ...process.env, TOKENBOARD_WRANGLER_CONFIG: outputFile }
+        })
+        expect(check.status, `${repoUrl}: ${check.stderr}`).toBe(0)
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('production config generator replaces placeholders from CI environment', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-wrangler-'))
     const outputFile = join(tempDir, 'wrangler.production.ci.jsonc')
@@ -844,7 +925,10 @@ describe('Wrangler deploy config', () => {
             TOKENBOARD_WORKER_ROUTE: 'tokenboard.example.com',
             BETTER_AUTH_URL: 'https://tokenboard.example.com',
             TOKENBOARD_COLLECTOR_REPO_URL: 'https://github.com/evepupil/TokenBoard.git',
-            TOKENBOARD_COLLECTOR_REF: 'master',
+            // `main` is a legal default-branch spelling but not the branch this
+            // value comes from elsewhere in these tests: it proves the
+            // generator forwards the environment instead of hardcoding master.
+            TOKENBOARD_COLLECTOR_REF: 'main',
             TOKENBOARD_DAILY_REPORT_HISTORY_DAYS: '14',
             TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT: '25',
             TOKENBOARD_USAGE_SUMMARY_STRICT: 'true',
@@ -859,7 +943,7 @@ describe('Wrangler deploy config', () => {
 
       const generated = readFileSync(outputFile, 'utf8')
       expect(generated).toContain('"TOKENBOARD_COLLECTOR_REPO_URL": "https://github.com/evepupil/TokenBoard.git"')
-      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REF": "master"')
+      expect(generated).toContain('"TOKENBOARD_COLLECTOR_REF": "main"')
       expect(generated).toContain('"TOKENBOARD_DAILY_REPORT_HISTORY_DAYS": "14"')
       expect(generated).toContain('"TOKENBOARD_USAGE_SUMMARY_BACKFILL_LIMIT": "25"')
       expect(generated).toContain('"TOKENBOARD_USAGE_SUMMARY_STRICT": "true"')

@@ -11,7 +11,7 @@
 [![Live Demo](https://img.shields.io/badge/Live-tokenboard.chaosyn.com-6C50F6?style=flat-square&labelColor=121116)](https://tokenboard.chaosyn.com/)
 [![Sources](https://img.shields.io/badge/AI%20Tools-21%20Sources-E2492C?style=flat-square&labelColor=121116)](#21-个工具源适配矩阵)
 [![Stack](https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-C04BD9?style=flat-square&labelColor=121116)](#架构与原理)
-[![Server](https://img.shields.io/badge/Server-v0.2.11-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
+[![Server](https://img.shields.io/badge/Server-v0.2.12-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
 [![Client](https://img.shields.io/badge/Client-v0.7.1-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Prompt%20Upload-121116?style=flat-square&labelColor=E8E6EF)](#隐私与安全护栏)
 
@@ -330,8 +330,8 @@ pnpm --filter @tokenboard/web run deploy
 | --- | ---: | --- |
 | `TOKENBOARD_WORKER_ROUTE` | 必填 | 生产自定义域名主机名 |
 | `BETTER_AUTH_URL` | 必填 | 规范 `https://...` 站点源地址 |
-| `TOKENBOARD_COLLECTOR_REPO_URL` | 必填 | 安装提示词中引用的 GitHub 仓库地址 |
-| `TOKENBOARD_COLLECTOR_REF` | 必填 | 安装提示词中引用的分支 / Ref |
+| `TOKENBOARD_COLLECTOR_REPO_URL` | 必填 | 必须是项目默认仓库 `https://github.com/evepupil/TokenBoard.git`（可省略 `.git` 或带尾斜杠）。部署校验会拒绝 fork / 镜像地址 |
+| `TOKENBOARD_COLLECTOR_REF` | 必填 | 必须是项目默认分支 `master` 或 `main`。部署校验会拒绝固定分支或 tag |
 | `TOKENBOARD_DAILY_REPORT_HISTORY_DAYS` | `30` | 日报快照保留天数（`1`–`31`） |
 | `TOKENBOARD_WEBHOOK_LOG_RETENTION_DAYS` | `90` | Webhook 投递日志保留天数（`1`–`365`） |
 | `TOKENBOARD_WEBHOOK_CRON_BATCH_SIZE` | `5` | 每次 Cron 最多投递条数（`1`–`50`） |
@@ -341,7 +341,7 @@ pnpm --filter @tokenboard/web run deploy
 | `TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS` | `24` | 定时定价同步间隔小时数（`1`–`168`） |
 | `TOKENBOARD_MODEL_PRICING_SOURCE_URL` | `https://models.dev/api.json` | 模型定价目录源地址，详见 [动态模型定价说明](docs/model-pricing.md) |
 
-生产配置校验同时要求：`workers_dev: false`、HTTPS 协议的 `BETTER_AUTH_URL`、合法生产路由与 D1 UUID、显式 `TOKENBOARD_COLLECTOR_REPO_URL` / `TOKENBOARD_COLLECTOR_REF`、`*/15 * * * *` 通知 Cron 触发器以及合法数值范围的保留/批处理参数。如遇未先执行 D1 migration 就误发布导致的故障，请参照 [生产恢复演练手册](docs/reviews/UPSTREAM-PRODUCTION-RECOVERY-2026-07-16.md) 处置。
+生产配置校验同时要求：`workers_dev: false`、HTTPS 协议的 `BETTER_AUTH_URL`、合法生产路由与 D1 UUID、`TOKENBOARD_COLLECTOR_REPO_URL` / `TOKENBOARD_COLLECTOR_REF` 必须是项目默认仓库与默认分支（v0.6.0 起 git 模式客户端已退役，安装页无法表达 fork 源或固定分支；fork 部署保留默认值，改用自家 release feed 安装二进制）、`*/15 * * * *` 通知 Cron 触发器以及合法数值范围的保留/批处理参数。如遇未先执行 D1 migration 就误发布导致的故障，请参照 [生产恢复演练手册](docs/reviews/UPSTREAM-PRODUCTION-RECOVERY-2026-07-16.md) 处置。
 
 ---
 
