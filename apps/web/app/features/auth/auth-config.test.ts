@@ -21,6 +21,10 @@ describe('auth rate limit configuration', () => {
   test('resolves the client from the Cloudflare header, not the unset x-forwarded-for', () => {
     expect(source).toContain("ipAddressHeaders: ['cf-connecting-ip']")
   })
+
+  test('disables the per-instance schema check that would introspect D1 on every auth request', () => {
+    expect(source).toMatch(/database:\s*\{\s*validateSchema:\s*false\s*\}/)
+  })
 })
 
 // Session cookies are signed with `BETTER_AUTH_SECRET`, so falling back to a value that is
