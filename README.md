@@ -125,7 +125,7 @@ flowchart LR
 | `opencode` | `~/.local/share/opencode/opencode.db`（支持 `XDG_DATA_HOME`；SQL 内 `json_extract` 只读投影） | 自报费用 | 无 |
 | `pi` | `~/.pi/agent/sessions/**/*.jsonl`（`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`） | 自报费用 | 无 |
 | `grok-build` | `~/.grok/{sessions,archived_sessions}/**/updates.jsonl`（`GROK_HOME`） | 费用不可用（固定 `0` 并显式标注） | 无 |
-| `deepseek-harness` | `~/.dsh/sessions/**/session.jsonl[.zstd]`（`DSH_HOME`、`DSH_SESSION_ROOT`） | 费用不可用（固定 `0` 并显式标注） | 无 |
+| `deepseek-harness` | `~/.dsh/sessions/**/session[.v<N>].jsonl[.zstd]`（N≥1；`DSH_HOME`、`DSH_SESSION_ROOT`；同一会话目录取最高代数） | 费用不可用（固定 `0` 并显式标注） | 无 |
 
 ### 工具族来源（12 项）
 
@@ -245,7 +245,7 @@ pnpm --filter @tokenboard/web exec wrangler secret put WEBHOOK_ENCRYPTION_KEY
 ### 隐私与安全护栏
 
 - **严格零正文上传**：所有本地读取器仅提取 `token`、`model`、`timestamp`、去重哈希与会话数；绝不读取或上传任何对话正文、Prompt/Completion、工具参数、本地路径、邮箱或明文上传 Token。
-- **最小读取面**：OpenCode 通过只读方式打开 SQLite 并在 SQL 内部使用 `json_extract` 投影字段，完整消息 blob 从不进入采集器进程；SQLite 优先使用 Node 内置 `node:sqlite`，缺失时回退 `sqlite3`（可用 `TOKENBOARD_SQLITE_BIN` 显式指定）。目录扫描严格限制深度、不跟随符号链接并跳过超限文件。
+- **最小读取面**：OpenCode 通过只读方式打开 SQLite 并在 SQL 内部使用 `json_extract` 投影字段，完整消息 blob 从不进入采集器进程；SQLite 优先使用 Node 内置 `node:sqlite`，缺失时回退 `sqlite3`（可用 `TOKENBOARD_SQLITE_BIN` 显式指定）。目录扫描严格限制深度、不跟随符号链接并跳过超限文件；DeepSeek Harness 是例外：压缩日志超限或目录扫描被深度/条目上限截断都会使该来源失败（不静默丢数据），普通日志流式读取、不设大小上限。
 - **子进程凭据剥离**：调用第三方工具或升级脚本前自动剔除 `TOKENBOARD_UPLOAD_TOKEN`、`TOKENBOARD_PAIRING_CODE` 等敏感环境变量；上传请求强制 HTTPS（仅 loopback 放行）且禁止自动跟随重定向。
 - **敏感设备凭据保护**：`~/.tokenboard/device-link.json` 为本机敏感恢复凭据，安装流程永不打印 claim，设备重连必须显式传入 `--use-device-link`；历史无 `device_id` 的旧 Token 归入 `legacy` 设备并在汇总视图中自动去重。
 
