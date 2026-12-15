@@ -435,7 +435,7 @@ function hasExplicitDefaultHttpsPort(value) {
 
 function validateProductionRoute(value) {
   // wrangler rejects wildcard operators in custom domains outright ("Wildcard operators (*)
-  // are not allowed in Custom Domains", verified against wrangler 4.148.0 dry-run), and this
+  // are not allowed in Custom Domains", verified against wrangler 4.173.1 dry-run), and this
   // config requires `custom_domain: true` (see check-production-route.mjs). Catching the `*`
   // here fails at config-check time with a precise message instead of a late dry-run error.
   if (value.trim().includes('*')) {

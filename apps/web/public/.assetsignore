@@ -3,7 +3,7 @@
 # build artifact by default — a sourcemap or build-metadata file dropped there would ship
 # with no review point. This inverts the default: ignore everything, then re-include only
 # the files that are meant to be public. wrangler matches these with gitignore semantics
-# (verified against wrangler 4.148.0: root-level strays are ignored, the three re-included
+# (verified against wrangler 4.173.1: root-level strays are ignored, the three re-included
 # paths are kept).
 /*
 !/logo.svg
