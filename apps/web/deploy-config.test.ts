@@ -249,6 +249,10 @@ describe('Wrangler deploy config', () => {
     expect(schemaCheck).toContain('FROM pairing_codes')
     expect(schemaCheck).toContain('pairing_type')
     expect(schemaCheck).toContain('FROM audit_logs')
+    expect(schemaCheck).toContain('FROM users')
+    expect(schemaCheck).toContain('FROM sessions')
+    expect(schemaCheck).toContain('accounts.access_token_expires_at')
+    expect(schemaCheck).toContain('FROM verifications')
   })
 
   test('critical production schema check rejects pre-device schema and accepts current migrations', () => {

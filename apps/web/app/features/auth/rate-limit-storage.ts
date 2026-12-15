@@ -8,14 +8,13 @@ import { windowExpiredSql } from '../../lib/rate-limit'
 // default storage is an in-process Map: Workers isolates do not share memory, so each
 // isolate would count separately and the cap would mean nothing.
 //
-// This storage backs the limiter with the same D1 table the app's own rate limiting uses,
-// and implements `consume` so the increment is a single atomic upsert. Better Auth's
-// fallback path without `consume` is explicitly best-effort ("simultaneous requests can
-// each pass the check before either write lands"), which is the wrong guarantee for a
-// credential endpoint.
+// This storage backs the limiter with the same D1 table the app's own rate limiting uses.
+// Better Auth 1.7's storage contract is a single `consume` call (the separate get/set
+// fallback was removed upstream because it cannot enforce a distributed limit under
+// concurrent requests), so the increment is one atomic upsert.
 //
 // The window is fixed — `reset_at` is anchored at the first request and held for the whole
-// window — where Better Auth's own `decideConsume` rolls (`now - lastRequest > window`).
+// window — where Better Auth's own `decideConsume` rolls (`now - lastRequest >= window`).
 // The two differ only at a boundary, where a caller can land `max` requests at the tail of
 // one window and `max` more at the head of the next: 6 rather than 3 over a 10.2s span,
 // measured. That is the standard, bounded cost of fixed-window limiting, and it is the
@@ -26,43 +25,9 @@ export type RateLimitRule = { window: number; max: number }
 export type RateLimitDecision = { allowed: boolean; retryAfter: number | null }
 
 type RateLimitRow = { count: number; resetAt: string }
-type StoredRateLimit = { key: string; count: number; lastRequest: number }
 
 export function createD1RateLimitStorage(db: D1Database) {
   return {
-    // `get`/`set` are required by the storage contract but are only reached when `consume`
-    // is absent, which it is not here. They are implemented against the same row rather
-    // than left as stubs so the two paths cannot disagree if a future version calls them.
-    async get(key: string): Promise<StoredRateLimit | null> {
-      const row = await db
-        .prepare('SELECT count, updated_at as updatedAt FROM api_rate_limits WHERE key = ? LIMIT 1')
-        .bind(await authRateLimitKey(key))
-        .first<{ count: number; updatedAt: string }>()
-      if (!row) return null
-      const lastRequest = Date.parse(row.updatedAt)
-      return { key, count: Number(row.count), lastRequest: Number.isFinite(lastRequest) ? lastRequest : 0 }
-    },
-
-    async set(key: string, value: StoredRateLimit): Promise<void> {
-      const lastRequest = Number.isFinite(value.lastRequest) ? value.lastRequest : Date.now()
-      await db
-        .prepare(
-          `INSERT INTO api_rate_limits (key, count, reset_at, updated_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET
-             count = excluded.count,
-             reset_at = excluded.reset_at,
-             updated_at = excluded.updated_at`
-        )
-        .bind(
-          await authRateLimitKey(key),
-          Number.isFinite(value.count) ? value.count : 0,
-          new Date(lastRequest).toISOString(),
-          new Date(lastRequest).toISOString()
-        )
-        .run()
-    },
-
     async consume(key: string, rule: RateLimitRule): Promise<RateLimitDecision> {
       const now = Date.now()
       const nowIso = new Date(now).toISOString()

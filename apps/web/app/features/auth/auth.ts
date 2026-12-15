@@ -29,7 +29,8 @@ export function createAuth(
     // limiter off on this deployment. The storage is D1-backed for the same reason the
     // default in-memory Map is unsuitable here: isolates do not share memory, so the
     // per-isolate count would let a caller multiply the cap by however many isolates
-    // answer. Its built-in rules (3 requests / 10s on /sign-in and /sign-up) then apply.
+    // answer. Its built-in rules (3 requests / 10s on /sign-in, /sign-up, /change-password
+    // and /change-email) then apply.
     rateLimit: {
       enabled: true,
       customStorage: createD1RateLimitStorage(env.DB)
@@ -42,6 +43,14 @@ export function createAuth(
     advanced: {
       ipAddress: {
         ipAddressHeaders: ['cf-connecting-ip']
+      },
+      // Better Auth 1.7 validates the database schema on an auth instance's first use,
+      // before the rate limiter. This app builds an instance per request (middleware,
+      // service, and the catch-all auth route), so the check would introspect every D1
+      // table on every auth request. Schema compatibility is pinned by auth-d1.test.ts
+      // against the full migration chain and by verify-critical-schema.sql at deploy time.
+      database: {
+        validateSchema: false
       }
     },
     user: {
