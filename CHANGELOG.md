@@ -12,6 +12,10 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+### Security
+
+- **Go 客户端依赖安全补丁。** `golang.org/x/net` 升到 v0.64.0、`golang.org/x/crypto` 升到 v0.61.0，`clients/go/go.mod` 的 `toolchain` 从 `go1.27.4` 提到 `go1.27.5`：修复可达的 GO-2026-7051（IDNA 处理过量 CPU，经配置的 endpoint URL 归一化触发），并覆盖标准库 `net/http` 与 x/net 的 GO-2026-7052；发布构建与本地构建都随 `clients/go/go.mod` 的 toolchain 走，`govulncheck ./...` 无剩余漏洞。
+
 ## [0.7.2] - 2026-12-14
 
 ### Security
