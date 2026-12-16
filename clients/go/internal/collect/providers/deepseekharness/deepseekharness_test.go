@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/klauspost/compress/zstd"
 )
@@ -100,7 +99,10 @@ func dshHome(t *testing.T, files map[string]dshFile) string {
 			t.Fatal(err)
 		}
 		var payload []byte
-		if spec.compress {
+		if len(spec.lines) == 0 {
+			// No lines at all is DSH's pending-empty file: zero bytes.
+			payload = nil
+		} else if spec.compress {
 			payload = compressLines(t, spec.lines)
 		} else {
 			payload = []byte(strings.Join(spec.lines, "\n") + "\n")
@@ -331,7 +333,7 @@ func TestIgnoresAQuotedSequence(t *testing.T) {
 	}
 }
 
-// Handing every frame the full 256 MiB cap bounds the *result* but not the
+// Handing every frame the full decoded cap bounds the *result* but not the
 // peak: the frames already decoded plus one more at full size can reach twice
 // the cap. Each frame is handed what is left instead. The peak-memory property
 // cannot be observed from the output alone — both strategies produce identical
@@ -341,18 +343,24 @@ func TestBoundsEachFrameByRemainingBudget(t *testing.T) {
 	firstLine := newMessage().withUsage(map[string]any{"inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0}).at(eventMs, 1).render(t) + "\n"
 	secondLine := newMessage().withUsage(map[string]any{"inputTokens": 200, "outputTokens": 20, "cacheReadTokens": 0}).at(eventMs+1000, 2).render(t)
 
-	if got := frameBudget(0); got != sessionscan.MaxSessionFileBytes {
-		t.Errorf("frameBudget(0) = %d, want %d", got, sessionscan.MaxSessionFileBytes)
+	// The single-frame ceiling binds while the log still has more than that
+	// much total budget left.
+	if got := frameBudget(0); got != int(maxSingleFrameDecodedBytes) {
+		t.Errorf("frameBudget(0) = %d, want the single-frame cap %d", got, int(maxSingleFrameDecodedBytes))
 	}
-	if got := frameBudget(len(firstLine)); got != sessionscan.MaxSessionFileBytes-len(firstLine) {
-		t.Errorf("frameBudget(%d) = %d, want %d", len(firstLine), got, sessionscan.MaxSessionFileBytes-len(firstLine))
+	if got := frameBudget(int64(len(firstLine))); got != int(maxSingleFrameDecodedBytes) {
+		t.Errorf("frameBudget(%d) = %d, want the single-frame cap", len(firstLine), got)
 	}
-	// The clamp keeps the case where the total lands exactly on the cap
+	// Near the total budget, what is left under the total binds instead.
+	if got := frameBudget(defaultMaxDecompressedBytes - 1000); got != 1000 {
+		t.Errorf("frameBudget(total-1000) = %d, want 1000", got)
+	}
+	// The floor keeps the case where the total lands exactly on the cap
 	// decodable instead of passing a zero budget through.
-	if got := frameBudget(sessionscan.MaxSessionFileBytes); got != 1 {
+	if got := frameBudget(defaultMaxDecompressedBytes); got != 1 {
 		t.Errorf("frameBudget(cap) = %d, want 1", got)
 	}
-	if got := frameBudget(sessionscan.MaxSessionFileBytes + 100); got != 1 {
+	if got := frameBudget(defaultMaxDecompressedBytes + 100); got != 1 {
 		t.Errorf("frameBudget(over cap) = %d, want 1", got)
 	}
 
@@ -417,7 +425,7 @@ func TestKeepsCacheReadsAndWritesInTheirOwnBuckets(t *testing.T) {
 func TestIgnoresEventsOtherThanAssistantMessagesWithUsage(t *testing.T) {
 	home := dshHome(t, map[string]dshFile{
 		"project/session-a/session.jsonl": {lines: []string{
-			marshalJSON(t, map[string]any{"type": "session", "version": 1, "id": "s", "createdAt": eventMs, "cwd": "/work"}),
+			marshalJSON(t, map[string]any{"type": "session", "version": 0, "id": "s", "createdAt": eventMs, "cwd": "/work"}),
 			marshalJSON(t, map[string]any{"type": "turn/start", "seq": 1, "time": eventMs, "data": map[string]any{"turn": 1}}),
 			marshalJSON(t, map[string]any{"type": "user/message", "seq": 2, "time": eventMs, "data": map[string]any{"content": "a prompt"}}),
 			marshalJSON(t, map[string]any{"type": "assistant/chunk", "seq": 3, "time": eventMs, "data": map[string]any{"chunk": map[string]any{"text": "delta"}}}),

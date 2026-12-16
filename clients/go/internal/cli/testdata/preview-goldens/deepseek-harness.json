@@ -11,5 +11,57 @@
     "timezone": "UTC",
     "totalTokens": 1736,
     "usageDate": "2026-07-31"
+  },
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0,
+    "inputTokens": 40,
+    "model": "unknown",
+    "outputTokens": 4,
+    "sessionCount": 1,
+    "source": "deepseek-harness",
+    "timezone": "UTC",
+    "totalTokens": 44,
+    "usageDate": "2026-08-03"
+  },
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0,
+    "inputTokens": 5,
+    "model": "deepseek-v4-pro",
+    "outputTokens": 1,
+    "sessionCount": 1,
+    "source": "deepseek-harness",
+    "timezone": "UTC",
+    "totalTokens": 6,
+    "usageDate": "2026-08-03"
+  },
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0,
+    "inputTokens": 7,
+    "model": "deepseek-v4-pro",
+    "outputTokens": 1,
+    "sessionCount": 1,
+    "source": "deepseek-harness",
+    "timezone": "UTC",
+    "totalTokens": 8,
+    "usageDate": "2026-08-02"
+  },
+  {
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "costUsd": 0,
+    "inputTokens": 9,
+    "model": "deepseek-v4-pro",
+    "outputTokens": 1,
+    "sessionCount": 1,
+    "source": "deepseek-harness",
+    "timezone": "UTC",
+    "totalTokens": 10,
+    "usageDate": "2026-08-01"
   }
 ]

@@ -20,6 +20,10 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 - **README SVG 卡片把缓存读占比标成「缓存读」，不再写「缓存命中」。** 卡片副标题展示的比率是缓存读占全部 Tokens 的比例（与看板「缓存率」一致），旧文案「缓存命中」会被读成命中率；英文 `Cache` 同步改为 `Cache read`。
 
+### Fixed
+
+- **DeepSeek Harness 的 v1–v4 会话日志重新可见，用量按官方 tokenUsage 口径折叠。** 旧实现只匹配 `session.jsonl[.zstd]`，DSH 迁移到 `session.v4.jsonl[.zstd]` 后整源在默认窗口内静默为空，日报与 Webhook 从未出现 `deepseek-harness`。现在按规范文法识别 `session[.v<N>].jsonl[.zstd]` 且每个会话目录只取最高代数；v0/v1 保持原有 `assistant/message` 口径，v2+ 按 DSH 自身的 tokenUsage 折叠（message 优先 `data.usage`、缺失时用流内最后一个 usage chunk；attempt 只取流内最后一个 usage chunk；同一 `(turn, step)` 的相邻样本替换，`llm/retry-started` 只关闭替换槽、不撤回已计的重试用量），并剔除 seeded fork 在 `session/end-seed`（`data.inherited: true`）之前继承的父会话用量。未知版本 fail-closed，v0 头部的 `version` 必须是 0（与文件名代数相等）；数值字段拒绝 JSON `-0`，代数日志非空却读不出会话头时 fail-closed（零字节的代数日志才按 pending empty 跳过）。普通文本日志流式读取、不设大小上限；压缩/解压上限提高到 512 MiB / 4 GiB（单帧 1 GiB），超限使该来源失败而不是跳过（跳过会让服务端历史被动下降）；`since` 窗口外的旧文件按 mtime 预过滤，不再每次解码全部历史。`compaction/summary` 调用不计入，与 DSH 自身口径一致。
+
 ### Security
 
 - **Go 客户端依赖安全补丁。** `golang.org/x/net` 升到 v0.64.0、`golang.org/x/crypto` 升到 v0.61.0，`clients/go/go.mod` 的 `toolchain` 从 `go1.27.4` 提到 `go1.27.5`：修复可达的 GO-2026-7051（IDNA 处理过量 CPU，经配置的 endpoint URL 归一化触发），并覆盖标准库 `net/http` 与 x/net 的 GO-2026-7052；发布构建与本地构建都随 `clients/go/go.mod` 的 toolchain 走，`govulncheck ./...` 无剩余漏洞。

@@ -113,7 +113,7 @@ TokenBoard 是一个面向多用户的 AI token 使用统计平台，而不是�
   - OpenCode: `~/.local/share/opencode/opencode.db` 的 `message` 表，SQL 内投影 token 字段（`XDG_DATA_HOME` 可覆盖）
   - Pi: `~/.pi/agent/sessions/**/*.jsonl` 的 `usage` 与 `cost`（`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` 可覆盖）
   - Grok Build: `~/.grok/{sessions,archived_sessions}/**/updates.jsonl` 的 `turn_completed` 事件（`GROK_HOME` 可覆盖）
-  - DeepSeek Harness: `~/.dsh/sessions/**/session.jsonl[.zstd]` 的 `assistant/message` 事件（`DSH_HOME`、`DSH_SESSION_ROOT` 可覆盖）
+  - DeepSeek Harness: `~/.dsh/sessions/**/session[.v<N>].jsonl[.zstd]`（N≥1），v2+ 读 `assistant/message` / `assistant/attempt` 的 usage 与 `llm/retry-started`，v0/v1 只读 `assistant/message` 的 `data.usage`（`DSH_HOME`、`DSH_SESSION_ROOT` 可覆盖）
 - 数据上传：HTTPS `POST /api/v1/ingest`
 
 ### 部署
@@ -186,7 +186,11 @@ OpenCode / Pi / Grok Build / DeepSeek Harness 约束：
 - Pi 的 session 文件是 `id`/`parentId` 树，fork 会复制共享历史，必须按 entry id 去重；usage 载体包含 assistant message、toolResult、compaction、branch_summary 四类。
 - Pi 的 cache write 按 TTL 分两档：`cacheWrite` 与 `cacheWrite1h`，两者都属 cache creation，必须同时累加，漏掉后者会少记用量。订阅额度模型的 `cost` 各项为真实的 0。
 - DSH 日志默认 zstd 且为拼接帧，Node 的 `zstdDecompress` 对整段拼接流只解第一帧（24.22 起改为全解，不能依赖任一行为），必须自行按帧头定界后逐帧解压；尾帧被写入截断属正常情况，不得视为错误。
-- 扫描用户主目录下的 session 必须 bounded：限制递归深度、不跟随 symlink、跳过超限文件、逐行流式读取。
+- DSH 日志文件名是代数文法 `session[.v<N>].jsonl[.zstd]`（v0 无代数后缀，N≥1 且无前导零；`*.tmp`、`session.lock` 不是日志）。同一会话目录只读**最高代数**：迁移写出完整的新代数副本且永不改写旧副本，跨代数合并会把同一会话重复计。带文件头的日志其 `version` 必须等于文件名代数；高于本客户端支持的版本（当前 4）必须 fail-closed，不得回退读旧代数。只有无代数后缀的旧日志允许无头（按 v0 接受）；有代数后缀、字节非空却读不出会话头的日志 fail-closed，零字节的代数日志才按 DSH 的 pending empty 跳过并记诊断。数值字段只接受非负安全整数，JSON `-0` 视为非法（与 DSH codec 一致）。
+- DSH v0/v1 只认 `assistant/message` 的 `data.usage`；v2+ 按官方 tokenUsage 折叠：`assistant/message` 优先 `data.usage`、缺失时取流内最后一个 `chunk.type === 'usage'`，`assistant/attempt` 只取流内最后一个 usage chunk；同一 `(turn, step)` 的相邻样本替换，`llm/retry-started` 只关闭替换槽（已计的重试 attempt 不撤回）。`compaction/summary` 不计入。
+- DSH seeded fork 必须剔除 `session/end-seed` 且 `data.inherited === true` 之前的继承用量（v0/v1 用头部 `seedLength`）；找不到切点的 seeded 会话整会话跳过，不得猜测——计入会把父会话用量重复上传。
+- DSH 超限（压缩 512 MiB / 解压 4 GiB，单帧 1 GiB，以及目录扫描的深度/条目上限被截断）必须让该来源失败，不得跳过文件（跳过会让服务端历史被动下降）；`since` 窗口外的旧文件可按 mtime 预过滤（保留 24h 余量），窗口内不得按 mtime 丢数据。
+- 扫描用户主目录下的 session 必须 bounded：限制递归深度、不跟随 symlink、逐行流式读取。默认跳过超限文件；**DSH 例外**：压缩日志超限使来源失败而不是跳过（见上一条），普通文本日志流式读取、不设大小上限。
 - 这四类来源不安装 hook，不得进入 hook mode 采集，也不得参与 hook cursor warm。
 - 未安装的来源在 `--source all` 中按 unavailable 跳过；真实读取失败必须报错，禁止静默丢数据。
 

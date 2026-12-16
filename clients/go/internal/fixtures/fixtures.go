@@ -208,6 +208,11 @@ func writePi(agentDir string) (string, error) {
 // truncated (a live log being written), and a session directory that holds both
 // encodings with an overlapping sequence — the three shapes the provider's
 // frame reader and its per-directory dedup exist for.
+//
+// The versioned sessions cover the generation rules: a migrated directory where
+// only the highest generation counts, a seeded fork whose inherited prefix is
+// excluded up to the end-seed marker, and a retried step where the attempt's
+// stream usage and the message that follows both count.
 func writeDeepSeekHarness(home string) (string, error) {
 	sessions := filepath.Join(home, "sessions", "project")
 	message := func(seq int64, occurredAtMs int64, input, output int64) map[string]any {
@@ -271,6 +276,71 @@ func writeDeepSeekHarness(home string) (string, error) {
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(sessions, "session-3", "session.jsonl.zstd"), compressed, 0o600); err != nil {
+		return "", err
+	}
+
+	header := func(version int, extra map[string]any) map[string]any {
+		record := map[string]any{
+			"type": "session", "version": version, "id": "s", "createdAt": 1785528000000, "cwd": "/work",
+		}
+		for key, value := range extra {
+			record[key] = value
+		}
+		return record
+	}
+
+	// Migrated session: the unversioned copy is complete but stale; only the
+	// v4 generation counts.
+	if err := writeJSONL(filepath.Join(sessions, "session-4", "session.jsonl"), []any{
+		header(0, nil),
+		message(1, 1785614400000, 900, 90),
+	}); err != nil {
+		return "", err
+	}
+	if err := writeJSONL(filepath.Join(sessions, "session-4", "session.v4.jsonl"), []any{
+		header(4, nil),
+		message(1, 1785614410000, 9, 1),
+	}); err != nil {
+		return "", err
+	}
+
+	// Seeded fork: usage before the inherited end-seed marker belongs to the
+	// parent and must not be counted again.
+	if err := writeJSONL(filepath.Join(sessions, "session-5", "session.v4.jsonl"), []any{
+		header(4, map[string]any{"isSeeded": true}),
+		message(1, 1785700800000, 500, 50),
+		map[string]any{
+			"type": "session/end-seed", "seq": 10, "time": 1785700800500,
+			"data": map[string]any{"inherited": true},
+		},
+		message(11, 1785700801000, 7, 1),
+	}); err != nil {
+		return "", err
+	}
+
+	// Retried step: the attempt's stream usage and the message that follows
+	// both count because the retry closes the replacement slot without
+	// subtracting the billed attempt.
+	attempt := map[string]any{
+		"type": "assistant/attempt", "seq": 1, "time": 1785787200000,
+		"data": map[string]any{
+			"turn": 1, "step": 0,
+			"stream": []any{
+				map[string]any{"type": "chunk", "chunk": map[string]any{
+					"type": "usage", "usage": map[string]any{"inputTokens": 40, "outputTokens": 4},
+				}},
+			},
+		},
+	}
+	if err := writeJSONL(filepath.Join(sessions, "session-6", "session.v4.jsonl"), []any{
+		header(4, nil),
+		attempt,
+		map[string]any{
+			"type": "llm/retry-started", "seq": 2, "time": 1785787200100,
+			"data": map[string]any{"turn": 1, "step": 0},
+		},
+		message(3, 1785787201000, 5, 1),
+	}); err != nil {
 		return "", err
 	}
 	return home, nil
