@@ -652,7 +652,7 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
       return isEn ? 'All-time volume' : '全周期累计'
     }
     case 'totalTokensWithoutCacheRead':
-      return isEn ? `Cache ${formatPercentRate(totalRate)}` : `缓存命中 ${formatPercentRate(totalRate)}`
+      return isEn ? `Cache read ${formatPercentRate(totalRate)}` : `缓存读 ${formatPercentRate(totalRate)}`
     case 'totalCacheReadRate': {
       if (totalRate > 0.05 && totalRate < 0.999) {
         const mult = (1 / (1 - totalRate)).toFixed(1)
@@ -667,7 +667,7 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
       return isEn ? `Month ${formatUsd(input.monthCostUsd)}` : `本月 ${formatUsd(input.monthCostUsd)}`
     }
     case 'monthTokens':
-      return isEn ? `Cache ${formatPercentRate(monthRate)}` : `缓存命中 ${formatPercentRate(monthRate)}`
+      return isEn ? `Cache read ${formatPercentRate(monthRate)}` : `缓存读 ${formatPercentRate(monthRate)}`
     case 'monthTokensWithoutCacheRead':
       return isEn ? `Cache ${formatPercentRate(monthRate)}` : `本月缓存 ${formatPercentRate(monthRate)}`
     case 'monthCacheReadRate': {
