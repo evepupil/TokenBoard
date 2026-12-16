@@ -59,8 +59,14 @@ describe('daily report history', () => {
       source: 'codex',
       totalTokens: 1200,
       totalTokensWithoutCacheRead: 900,
+      inputTokens: 700,
+      cacheReadTokens: 300,
+      cacheHitRate: 0.3,
       cacheReadRate: 0.25
     })
+    // The share page derives the hit rate from these totals, so the parser
+    // must round-trip them, not just the rate the writer already computed.
+    expect(history[0].topModels[0]).toMatchObject({ inputTokens: 700, cacheReadTokens: 300, cacheHitRate: 0.3 })
     expect(history[0].scheduleSlot).toBe('2026-04-29T18:00')
     expect(history[0].reportUrl).toBe('/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(history[0].topModels[0].model).toBe('gpt-5')
@@ -253,6 +259,9 @@ function sampleReport(): DailyTokenReport {
         source: 'codex',
         totalTokens: 1200,
         totalTokensWithoutCacheRead: 900,
+        inputTokens: 700,
+        cacheReadTokens: 300,
+        cacheHitRate: 0.3,
         cacheReadRate: 0.25
       }
     ],
@@ -261,6 +270,9 @@ function sampleReport(): DailyTokenReport {
         model: 'gpt-5',
         totalTokens: 1200,
         totalTokensWithoutCacheRead: 900,
+        inputTokens: 700,
+        cacheReadTokens: 300,
+        cacheHitRate: 0.3,
         cacheReadRate: 0.25,
         costUsd: 1.23
       }

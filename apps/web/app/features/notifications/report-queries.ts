@@ -1,4 +1,4 @@
-import { cacheReadRateFromTotals } from '../../lib/usage-metrics'
+import { cacheHitRate, cacheReadRateFromTotals } from '../../lib/usage-metrics'
 import { costUnavailableSourcesSql } from '../../lib/usage-cost'
 import { effectiveDailyUsageSummaryWith, usageSummaryScopeSql, usageSummaryValue } from '../usage/deduped-daily-usage'
 import type { DailyTokenReport } from './adapters'
@@ -6,6 +6,8 @@ import type { DailyTokenReport } from './adapters'
 type ReportTotalsRow = {
   totalTokens: number | null
   totalTokensWithoutCacheRead: number | null
+  inputTokens: number | null
+  cacheReadTokens: number | null
   costUsd: number | null
   sessionCount: number | null
   sourceSplit: unknown
@@ -32,6 +34,10 @@ export async function getDailyTokenReport(input: {
     dashboardUrl: input.dashboardUrl,
     totalTokens: Number(totals?.totalTokens ?? 0),
     totalTokensWithoutCacheRead: Number(totals?.totalTokensWithoutCacheRead ?? 0),
+    cacheHitRate: cacheHitRate({
+      inputTokens: Number(totals?.inputTokens ?? 0),
+      cacheReadTokens: Number(totals?.cacheReadTokens ?? 0)
+    }),
     cacheReadRate: cacheReadRateFromTotals({
       totalTokens: Number(totals?.totalTokens ?? 0),
       totalTokensWithoutCacheRead: Number(totals?.totalTokensWithoutCacheRead ?? 0)
@@ -42,6 +48,12 @@ export async function getDailyTokenReport(input: {
       source: row.source,
       totalTokens: row.totalTokens,
       totalTokensWithoutCacheRead: row.totalTokensWithoutCacheRead,
+      inputTokens: row.inputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheHitRate: cacheHitRate({
+        inputTokens: Number(row.inputTokens ?? 0),
+        cacheReadTokens: Number(row.cacheReadTokens ?? 0)
+      }),
       cacheReadRate: cacheReadRateFromTotals({
         totalTokens: row.totalTokens,
         totalTokensWithoutCacheRead: row.totalTokensWithoutCacheRead
@@ -51,6 +63,12 @@ export async function getDailyTokenReport(input: {
       model: row.model,
       totalTokens: row.totalTokens,
       totalTokensWithoutCacheRead: row.totalTokensWithoutCacheRead,
+      inputTokens: row.inputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheHitRate: cacheHitRate({
+        inputTokens: Number(row.inputTokens ?? 0),
+        cacheReadTokens: Number(row.cacheReadTokens ?? 0)
+      }),
       cacheReadRate: cacheReadRateFromTotals({
         totalTokens: row.totalTokens,
         totalTokensWithoutCacheRead: row.totalTokensWithoutCacheRead
@@ -78,6 +96,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
             model,
             COALESCE(SUM(total_tokens), 0) as total_tokens,
             COALESCE(SUM(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read,
+            COALESCE(SUM(input_tokens), 0) as input_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
             COALESCE(SUM(CASE
               WHEN source IN (${costUnavailableSourcesSql}) THEN 0
               ELSE cost_usd
@@ -90,7 +110,9 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
           SELECT
             source,
             COALESCE(SUM(total_tokens), 0) as total_tokens,
-            COALESCE(SUM(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read
+            COALESCE(SUM(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read,
+            COALESCE(SUM(input_tokens), 0) as input_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens
           FROM aggregate_usage
           GROUP BY source
         ),
@@ -99,6 +121,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
             model_totals.model,
             model_totals.total_tokens,
             model_totals.total_tokens_without_cache_read,
+            model_totals.input_tokens,
+            model_totals.cache_read_tokens,
             model_totals.cost_usd,
             (
               SELECT json_group_array(json_object('source', ordered_model_sources.source))
@@ -114,6 +138,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
               model,
               COALESCE(SUM(total_tokens), 0) as total_tokens,
               COALESCE(SUM(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read,
+              COALESCE(SUM(input_tokens), 0) as input_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
               COALESCE(SUM(cost_usd), 0) as cost_usd
             FROM aggregate_usage
             GROUP BY model
@@ -122,19 +148,25 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
         SELECT
           COALESCE(SUM(aggregate_usage.total_tokens), 0) as totalTokens,
           COALESCE(SUM(aggregate_usage.total_tokens_without_cache_read), 0) as totalTokensWithoutCacheRead,
+          COALESCE(SUM(aggregate_usage.input_tokens), 0) as inputTokens,
+          COALESCE(SUM(aggregate_usage.cache_read_tokens), 0) as cacheReadTokens,
           COALESCE(SUM(aggregate_usage.cost_usd), 0) as costUsd,
           COALESCE(SUM(aggregate_usage.session_count), 0) as sessionCount,
           (
             SELECT COALESCE(json_group_array(json_object(
               'source', ordered_sources.source,
               'totalTokens', ordered_sources.total_tokens,
-              'totalTokensWithoutCacheRead', ordered_sources.total_tokens_without_cache_read
+              'totalTokensWithoutCacheRead', ordered_sources.total_tokens_without_cache_read,
+              'inputTokens', ordered_sources.input_tokens,
+              'cacheReadTokens', ordered_sources.cache_read_tokens
             )), '[]')
             FROM (
               SELECT
                 source,
                 total_tokens,
-                total_tokens_without_cache_read
+                total_tokens_without_cache_read,
+                input_tokens,
+                cache_read_tokens
               FROM source_usage
               ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC
             ) AS ordered_sources
@@ -144,6 +176,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
               'model', ordered_models.model,
               'totalTokens', ordered_models.total_tokens,
               'totalTokensWithoutCacheRead', ordered_models.total_tokens_without_cache_read,
+              'inputTokens', ordered_models.input_tokens,
+              'cacheReadTokens', ordered_models.cache_read_tokens,
               'costUsd', ordered_models.cost_usd,
               'sourceSplit', json(ordered_models.source_split)
             )), '[]')
@@ -152,6 +186,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
                 model,
                 total_tokens,
                 total_tokens_without_cache_read,
+                input_tokens,
+                cache_read_tokens,
                 cost_usd,
                 source_split
               FROM model_usage
@@ -193,7 +229,9 @@ function parseSourceSplitItem(value: unknown, column: string) {
   return {
     source: reportString(item.source, column),
     totalTokens: reportNumber(item.totalTokens, column),
-    totalTokensWithoutCacheRead: reportNumber(item.totalTokensWithoutCacheRead, column)
+    totalTokensWithoutCacheRead: reportNumber(item.totalTokensWithoutCacheRead, column),
+    inputTokens: reportOptionalNumber(item.inputTokens, column),
+    cacheReadTokens: reportOptionalNumber(item.cacheReadTokens, column)
   }
 }
 
@@ -203,6 +241,8 @@ function parseTopModelItem(value: unknown, column: string) {
     model: reportString(item.model, column),
     totalTokens: reportNumber(item.totalTokens, column),
     totalTokensWithoutCacheRead: reportNumber(item.totalTokensWithoutCacheRead, column),
+    inputTokens: reportOptionalNumber(item.inputTokens, column),
+    cacheReadTokens: reportOptionalNumber(item.cacheReadTokens, column),
     costUsd: reportNumber(item.costUsd, column),
     sourceSplit: reportModelSourceSplit(item.sourceSplit, column)
   }
@@ -235,4 +275,11 @@ function reportNumber(value: unknown, column: string) {
     throw new Error(`Invalid daily token report ${column}`)
   }
   return value
+}
+
+// 旧历史行没有 input/cacheRead 字段；缺失时由下游回落到 undefined，
+// 存在但不是数字仍然报错。
+function reportOptionalNumber(value: unknown, column: string) {
+  if (value === undefined) return undefined
+  return reportNumber(value, column)
 }

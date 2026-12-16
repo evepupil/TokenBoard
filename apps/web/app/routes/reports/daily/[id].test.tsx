@@ -2,6 +2,7 @@ import { renderToString } from 'hono/jsx/dom/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { getOptionalUser } from '../../../features/auth/middleware'
 import { getDailyReportHistoryById } from '../../../features/notifications/report-share'
+import type { DailyReportHistoryItem } from '../../../features/notifications/report-history-item'
 import { ApiError } from '../../../lib/errors'
 import { GET } from './[id]'
 
@@ -63,6 +64,46 @@ describe('daily report share route', () => {
     expect(html).toContain('gpt-5')
     expect(html).not.toContain('app-surface-contained min-w-0')
     expect(html).not.toContain('退出登录')
+    // A history row stored before the input totals existed must not show a
+    // fabricated hit rate.
+    expect(html).not.toContain('命中率')
+  })
+
+  test('renders the gateway cache hit rate from stored input totals', async () => {
+    mockedGetDailyReportHistoryById.mockResolvedValue(
+      reportItem({
+        sourceSplit: [
+          {
+            source: 'codex',
+            totalTokens: 1200,
+            totalTokensWithoutCacheRead: 900,
+            inputTokens: 700,
+            cacheReadTokens: 300,
+            cacheReadRate: 0.25
+          }
+        ],
+        topModels: [
+          {
+            model: 'gpt-5',
+            totalTokens: 1200,
+            totalTokensWithoutCacheRead: 900,
+            inputTokens: 700,
+            cacheReadTokens: 300,
+            cacheReadRate: 0.25,
+            costUsd: 1.23
+          }
+        ]
+      }) as never
+    )
+    const response = (await GET[0](
+      pageContext('drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa') as never,
+      async () => undefined
+    )) as Response
+    const html = await response.text()
+
+    expect(response.status).toBe(200)
+    expect(html).toContain('(命中率 30%)')
+    expect(html).toContain('缓存率 25% / 命中率 30%')
   })
 
   test('returns 404 when a shared daily report id is missing', async () => {
@@ -260,8 +301,8 @@ function pageContext(id: string, cookie?: string, env?: Record<string, unknown>,
 }
 
 function reportItem(
-  overrides: Partial<ReturnType<typeof reportItemBase>> & { detailsParseError?: string | null } = {}
-) {
+  overrides: Partial<DailyReportHistoryItem> & { detailsParseError?: string | null } = {}
+): DailyReportHistoryItem {
   return { ...reportItemBase(), ...overrides }
 }
 

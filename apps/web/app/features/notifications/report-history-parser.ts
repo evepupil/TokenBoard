@@ -27,6 +27,9 @@ function parseSourceSplitItem(value: unknown, column: string): DailyTokenReport[
     source: historyString(item.source, column),
     totalTokens: historyNumber(item.totalTokens, column),
     totalTokensWithoutCacheRead: historyNumber(item.totalTokensWithoutCacheRead, column),
+    inputTokens: optionalHistoryNumber(item.inputTokens, column),
+    cacheReadTokens: optionalHistoryNumber(item.cacheReadTokens, column),
+    cacheHitRate: optionalHistoryNumber(item.cacheHitRate, column),
     cacheReadRate: optionalHistoryNumber(item.cacheReadRate, column)
   }
 }
@@ -37,6 +40,9 @@ function parseTopModelItem(value: unknown, column: string): DailyTokenReport['to
     model: historyString(item.model, column),
     totalTokens: historyNumber(item.totalTokens, column),
     totalTokensWithoutCacheRead: historyNumber(item.totalTokensWithoutCacheRead, column),
+    inputTokens: optionalHistoryNumber(item.inputTokens, column),
+    cacheReadTokens: optionalHistoryNumber(item.cacheReadTokens, column),
+    cacheHitRate: optionalHistoryNumber(item.cacheHitRate, column),
     cacheReadRate: optionalHistoryNumber(item.cacheReadRate, column),
     costUsd: historyNumber(item.costUsd, column),
     sourceSplit: optionalHistoryModelSourceSplit(item.sourceSplit, column)

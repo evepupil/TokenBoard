@@ -1,4 +1,4 @@
-import { cacheReadRateFromTotals, formatPercentRate } from '../../lib/usage-metrics'
+import { cacheHitRate, cacheReadRateFromTotals, formatHitRatePercent, formatPercentRate } from '../../lib/usage-metrics'
 import {
   formatCostWithAvailability,
   formatModelCostWithAvailability,
@@ -27,6 +27,9 @@ export type DailyTokenReport = {
   previewLabel?: string
   totalTokens: number
   totalTokensWithoutCacheRead: number
+  inputTokens?: number
+  cacheReadTokens?: number
+  cacheHitRate?: number
   cacheReadRate?: number
   costUsd: number
   sessionCount: number
@@ -34,12 +37,18 @@ export type DailyTokenReport = {
     source: string
     totalTokens: number
     totalTokensWithoutCacheRead: number
+    inputTokens?: number
+    cacheReadTokens?: number
+    cacheHitRate?: number
     cacheReadRate?: number
   }>
   topModels: Array<{
     model: string
     totalTokens: number
     totalTokensWithoutCacheRead: number
+    inputTokens?: number
+    cacheReadTokens?: number
+    cacheHitRate?: number
     cacheReadRate?: number
     costUsd: number
     sourceSplit?: Array<{ source: string }>
@@ -141,7 +150,7 @@ export function formatWeComDailyReport(report: DailyTokenReport) {
     '',
     `> 总消耗：<font color="info">${formatInteger(report.totalTokens)} token</font>`,
     `> 去缓存读：<font color="info">${formatInteger(report.totalTokensWithoutCacheRead)} token</font>`,
-    `> 缓存率：<font color="comment">${formatReportCacheRate(report)}</font>`,
+    `> 缓存率：<font color="comment">${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}</font>`,
     `> 费用：<font color="warning">${escapeWeComMarkdownText(formatCostWithAvailability(report.costUsd, report.sourceSplit))}</font> / 会话：${formatInteger(report.sessionCount)}`,
     '',
     '**主要来源**',
@@ -164,7 +173,7 @@ export function formatDingTalkDailyReport(report: DailyTokenReport) {
     '',
     `**总消耗**：${formatInteger(report.totalTokens)} token  `,
     `**去缓存读**：${formatInteger(report.totalTokensWithoutCacheRead)} token  `,
-    `**缓存率**：${formatReportCacheRate(report)}  `,
+    `**缓存率**：${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}  `,
     `**费用**：${formatCostWithAvailability(report.costUsd, report.sourceSplit)} / 会话：${formatInteger(report.sessionCount)}`,
     '',
     '**主要来源**',
@@ -185,7 +194,7 @@ export function formatFeishuDailyReport(report: DailyTokenReport) {
     `> ${escapeFeishuMarkdownText(report.reportDate)} / ${escapeFeishuMarkdownText(report.timezone)}`,
     `> **总消耗**：${formatInteger(report.totalTokens)} token`,
     `> **去缓存读**：${formatInteger(report.totalTokensWithoutCacheRead)} token`,
-    `> **缓存率**：${formatReportCacheRate(report)}`,
+    `> **缓存率**：${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}`,
     `> **费用**：${escapeFeishuMarkdownText(formatCostWithAvailability(report.costUsd, report.sourceSplit))} / 会话：${formatInteger(report.sessionCount)}`,
     '',
     '**主要来源**',
@@ -203,7 +212,7 @@ export function formatDailyReport(report: DailyTokenReport) {
     `## ${reportTitle(report)}`,
     `日期：${report.reportDate}`,
     '',
-    `${report.displayName} 在 ${report.reportDate} 共消耗 ${formatInteger(report.totalTokens)} token，去掉缓存读后为 ${formatInteger(report.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(report)}。`,
+    `${report.displayName} 在 ${report.reportDate} 共消耗 ${formatInteger(report.totalTokens)} token，去掉缓存读后为 ${formatInteger(report.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}。`,
     `预估费用 ${formatCostWithAvailability(report.costUsd, report.sourceSplit)}，共完成 ${formatInteger(report.sessionCount)} 个会话。`,
     '',
     '主要来源',
@@ -244,7 +253,7 @@ function formatWeComSourceSplit(report: DailyTokenReport) {
     .slice(0, wecomListLimit)
     .flatMap((item) => [
       `- **${escapeWeComMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokensWithoutCacheRead)} token`,
-      `  <font color="comment">含缓存读 ${formatInteger(item.totalTokens)} / 缓存率 ${formatReportCacheRate(item)}${formatSourceCostSuffix(item.source)}</font>`
+      `  <font color="comment">含缓存读 ${formatInteger(item.totalTokens)} / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}</font>`
     ])
   return appendHiddenCount(items, report.sourceSplit.length)
 }
@@ -255,7 +264,7 @@ function formatWeComTopModels(report: DailyTokenReport) {
     .slice(0, wecomListLimit)
     .flatMap((item) => [
       `- **${escapeWeComMarkdownText(item.model)}**：${formatInteger(item.totalTokensWithoutCacheRead)} token / <font color="warning">${escapeWeComMarkdownText(formatModelCost(item, report))}</font>`,
-      `  <font color="comment">缓存率 ${formatReportCacheRate(item)}</font>`
+      `  <font color="comment">缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}</font>`
     ])
   return appendHiddenCount(items, report.topModels.length)
 }
@@ -280,7 +289,7 @@ function formatDingTalkSourceSplit(report: DailyTokenReport) {
     .slice(0, dingtalkListLimit)
     .flatMap((item) => [
       `- **${escapeDingTalkMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokensWithoutCacheRead)} token`,
-      `  - 含缓存读 ${formatInteger(item.totalTokens)} token / 缓存率 ${formatReportCacheRate(item)}${formatSourceCostSuffix(item.source)}`
+      `  - 含缓存读 ${formatInteger(item.totalTokens)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
     ])
   return appendDingTalkHiddenCount(items, report.sourceSplit.length)
 }
@@ -291,7 +300,7 @@ function formatDingTalkTopModels(report: DailyTokenReport) {
     .slice(0, dingtalkListLimit)
     .flatMap((item) => [
       `- **${escapeDingTalkMarkdownText(item.model)}**：${formatInteger(item.totalTokensWithoutCacheRead)} token / ${formatModelCost(item, report)}`,
-      `  - 缓存率 ${formatReportCacheRate(item)}`
+      `  - 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}`
     ])
   return appendDingTalkHiddenCount(items, report.topModels.length)
 }
@@ -302,7 +311,7 @@ function formatFeishuSourceSplit(report: DailyTokenReport) {
     .slice(0, wecomListLimit)
     .flatMap((item) => [
       `- **${escapeFeishuMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokensWithoutCacheRead)} token`,
-      `  - 含缓存读 ${formatInteger(item.totalTokens)} token / 缓存率 ${formatReportCacheRate(item)}${formatSourceCostSuffix(item.source)}`
+      `  - 含缓存读 ${formatInteger(item.totalTokens)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
     ])
   return appendFeishuHiddenCount(items, report.sourceSplit.length)
 }
@@ -313,7 +322,7 @@ function formatFeishuTopModels(report: DailyTokenReport) {
     .slice(0, wecomListLimit)
     .flatMap((item) => [
       `- **${escapeFeishuMarkdownText(item.model)}**：${formatInteger(item.totalTokensWithoutCacheRead)} token / ${formatModelCost(item, report)}`,
-      `  - 缓存率 ${formatReportCacheRate(item)}`
+      `  - 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}`
     ])
   return appendFeishuHiddenCount(items, report.topModels.length)
 }
@@ -327,7 +336,7 @@ function formatSourceSplit(report: DailyTokenReport) {
   if (report.sourceSplit.length === 0) return ['暂无数据']
   return report.sourceSplit.map(
     (item) =>
-      `- ${formatSource(item.source)}：${formatInteger(item.totalTokensWithoutCacheRead)} token，含缓存读 ${formatInteger(item.totalTokens)} token，缓存率 ${formatReportCacheRate(item)}${formatSourceCostSuffix(item.source)}`
+      `- ${formatSource(item.source)}：${formatInteger(item.totalTokensWithoutCacheRead)} token，含缓存读 ${formatInteger(item.totalTokens)} token，缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
   )
 }
 
@@ -335,7 +344,7 @@ function formatTopModels(report: DailyTokenReport) {
   if (report.topModels.length === 0) return ['暂无数据']
   return report.topModels.map(
     (item) =>
-      `- ${item.model}：${formatInteger(item.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(item)}，${formatModelCost(item, report)}`
+      `- ${item.model}：${formatInteger(item.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}，${formatModelCost(item, report)}`
   )
 }
 
@@ -346,6 +355,24 @@ function formatModelCost(item: DailyTokenReport['topModels'][number], report: Da
 function formatSourceCostSuffix(source: string) {
   const note = formatSourceCostNote(source)
   return note ? ` / ${note}` : ''
+}
+
+// 缓存命中率与上游网关口径一致（缓存读 / (新输入 + 缓存读)）。条目同时携带
+// 输入与缓存读合计时按这两项现算，保证与快照页同一公式；只有本版之前的条目
+// 才回落到随行保存的比率，两者都没有就留空。单项合计不足以成率（缺项按 0
+// 补会伪造 0% 或 100%），直接留空。
+function formatCacheHitSuffix(input: { inputTokens?: number; cacheReadTokens?: number; cacheHitRate?: number }) {
+  const rate = formatReportCacheHitRate(input)
+  return rate === '' ? '' : ` / 命中率 ${rate}`
+}
+
+function formatReportCacheHitRate(input: { inputTokens?: number; cacheReadTokens?: number; cacheHitRate?: number }) {
+  const rate =
+    input.inputTokens !== undefined && input.cacheReadTokens !== undefined
+      ? cacheHitRate({ inputTokens: input.inputTokens, cacheReadTokens: input.cacheReadTokens })
+      : input.cacheHitRate
+  if (rate === undefined) return ''
+  return formatHitRatePercent(rate)
 }
 
 function formatReportCacheRate(input: {

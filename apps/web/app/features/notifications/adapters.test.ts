@@ -39,6 +39,90 @@ describe('notification adapters', () => {
       '[查看本次日报](https://tokenboard.example.com/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)'
     )
     expect(text).not.toContain('[查看排行榜](https://tokenboard.example.com/leaderboards)')
+    // A legacy report without input/cache-read totals must not print a
+    // fabricated hit rate.
+    expect(text).not.toContain('命中率')
+  })
+
+  test('adds the gateway cache hit rate to all four templates', () => {
+    const hitRateReport: DailyTokenReport = {
+      ...report,
+      inputTokens: 700,
+      cacheReadTokens: 300,
+      cacheHitRate: 0.3,
+      sourceSplit: [
+        {
+          source: 'codex',
+          totalTokens: 800,
+          totalTokensWithoutCacheRead: 620,
+          inputTokens: 220,
+          cacheReadTokens: 180,
+          cacheHitRate: 0.45
+        },
+        {
+          source: 'claude-code',
+          totalTokens: 400,
+          totalTokensWithoutCacheRead: 280,
+          inputTokens: 480,
+          cacheReadTokens: 120,
+          cacheHitRate: 0.2
+        }
+      ],
+      topModels: [
+        {
+          model: 'gpt-5',
+          totalTokens: 800,
+          totalTokensWithoutCacheRead: 620,
+          inputTokens: 220,
+          cacheReadTokens: 180,
+          cacheHitRate: 0.45,
+          costUsd: 0.8
+        }
+      ]
+    }
+
+    const text = formatDailyReport(hitRateReport)
+    expect(text).toContain('缓存率 25% / 命中率 30%。')
+    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23% / 命中率 45%')
+    expect(text).toContain('Claude Code：280 token，含缓存读 400 token，缓存率 30% / 命中率 20%')
+    expect(text).toContain('gpt-5：620 token，缓存率 23% / 命中率 45%，$0.80')
+
+    const wecomText = formatWeComDailyReport(hitRateReport)
+    expect(wecomText).toContain('> 缓存率：<font color="comment">25% / 命中率 30%</font>')
+    expect(wecomText).toContain('含缓存读 800 / 缓存率 23% / 命中率 45%</font>')
+
+    const dingtalkText = formatDingTalkDailyReport(hitRateReport)
+    expect(dingtalkText).toContain('**缓存率**：25% / 命中率 30%')
+    expect(dingtalkText).toContain('含缓存读 800 token / 缓存率 23% / 命中率 45%')
+
+    const feishuText = formatFeishuDailyReport(hitRateReport)
+    expect(feishuText).toContain('> **缓存率**：25% / 命中率 30%')
+    expect(feishuText).toContain('含缓存读 800 token / 缓存率 23% / 命中率 45%')
+  })
+
+  test('derives the hit rate from stored input totals when only those exist', () => {
+    const text = formatDailyReport({
+      ...report,
+      sourceSplit: [
+        { source: 'codex', totalTokens: 800, totalTokensWithoutCacheRead: 620, inputTokens: 220, cacheReadTokens: 180 }
+      ],
+      topModels: [{ model: 'gpt-5', totalTokens: 800, totalTokensWithoutCacheRead: 620, costUsd: 0.8 }]
+    })
+
+    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23% / 命中率 45%')
+    // The model row has neither a rate nor input totals, so it stays bare.
+    expect(text).toContain('gpt-5：620 token，缓存率 23%，$0.80')
+  })
+
+  test('omits the hit rate when only one input-side total is stored', () => {
+    // Filling the missing total with 0 would print a fabricated 0% or 100%.
+    const text = formatDailyReport({
+      ...report,
+      sourceSplit: [{ source: 'codex', totalTokens: 800, totalTokensWithoutCacheRead: 620, inputTokens: 220 }]
+    })
+
+    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23%')
+    expect(text).not.toContain('命中率')
   })
 
   test('labels Antigravity CLI cost as unavailable in daily reports', () => {
