@@ -16,17 +16,33 @@ describe('getUsageSummary', () => {
                 return {
                   todayTokens: 300,
                   todayTokensWithoutCacheRead: 220,
+                  todayInputTokens: 100,
+                  todayCacheReadTokens: 80,
                   todayCostUsd: 0.42,
                   todayCostAvailable: 1,
                   monthTokens: 1200,
                   monthTokensWithoutCacheRead: 900,
+                  monthInputTokens: 300,
+                  monthCacheReadTokens: 300,
                   monthCostUsd: 1.7,
                   monthCostAvailable: 0,
                   lastSyncedAt: '2026-04-28T08:00:00.000Z',
                   deviceCount: 2,
                   sourceSplit: JSON.stringify([
-                    { source: 'claude-code', totalTokens: 800, totalTokensWithoutCacheRead: 650 },
-                    { source: 'codex', totalTokens: 400, totalTokensWithoutCacheRead: 250 }
+                    {
+                      source: 'claude-code',
+                      totalTokens: 800,
+                      totalTokensWithoutCacheRead: 650,
+                      inputTokens: 500,
+                      cacheReadTokens: 150
+                    },
+                    {
+                      source: 'codex',
+                      totalTokens: 400,
+                      totalTokensWithoutCacheRead: 250,
+                      inputTokens: 100,
+                      cacheReadTokens: 150
+                    }
                   ])
                 }
               },
@@ -49,18 +65,32 @@ describe('getUsageSummary', () => {
       todayTokens: 300,
       todayTokensWithoutCacheRead: 220,
       todayCacheReadRate: 80 / 300,
+      todayCacheHitRate: 80 / 180,
       todayCostUsd: 0.42,
       todayCostAvailable: true,
       monthTokens: 1200,
       monthTokensWithoutCacheRead: 900,
       monthCacheReadRate: 300 / 1200,
+      monthCacheHitRate: 0.5,
       monthCostUsd: 1.7,
       monthCostAvailable: false,
       lastSyncedAt: '2026-04-28T08:00:00.000Z',
       deviceCount: 2,
       sourceSplit: [
-        { source: 'claude-code', totalTokens: 800, totalTokensWithoutCacheRead: 650, cacheReadRate: 150 / 800 },
-        { source: 'codex', totalTokens: 400, totalTokensWithoutCacheRead: 250, cacheReadRate: 150 / 400 }
+        {
+          source: 'claude-code',
+          totalTokens: 800,
+          totalTokensWithoutCacheRead: 650,
+          cacheReadRate: 150 / 800,
+          cacheHitRate: 150 / 650
+        },
+        {
+          source: 'codex',
+          totalTokens: 400,
+          totalTokensWithoutCacheRead: 250,
+          cacheReadRate: 150 / 400,
+          cacheHitRate: 150 / 250
+        }
       ]
     })
     expect(bindings[0]).toEqual(['seed-user', '2026-04-28', '2026-04-01'])
@@ -75,6 +105,8 @@ describe('getUsageSummary', () => {
     )
     expect(sqlStatements[0]).not.toContain('CASE WHEN daily_usage_summary.usage_date')
     expect(sqlStatements[0]).toContain('total_tokens_without_cache_read')
+    expect(sqlStatements[0]).toContain('month_usage.input_tokens')
+    expect(sqlStatements[0]).toContain('month_usage.cache_read_tokens')
     expect(sqlStatements[0]).toContain('deduped_daily_usage')
     expect(sqlStatements[0]).toContain('ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC')
     // Device stats are an aggregate scoped to the signed-in user, so they always produce exactly
@@ -116,11 +148,13 @@ describe('getUsageSummary', () => {
       todayTokens: 0,
       todayTokensWithoutCacheRead: 0,
       todayCacheReadRate: 0,
+      todayCacheHitRate: undefined,
       todayCostUsd: 0,
       todayCostAvailable: true,
       monthTokens: 0,
       monthTokensWithoutCacheRead: 0,
       monthCacheReadRate: 0,
+      monthCacheHitRate: undefined,
       monthCostUsd: 0,
       monthCostAvailable: true,
       lastSyncedAt: null,

@@ -189,6 +189,8 @@ function ReportList(props: {
   )
 }
 
+const integerFormatter = new Intl.NumberFormat('en-US')
+
 function formatInteger(value: number) {
-  return new Intl.NumberFormat('en-US').format(value)
+  return integerFormatter.format(value)
 }

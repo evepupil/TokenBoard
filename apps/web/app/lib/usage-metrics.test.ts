@@ -45,6 +45,11 @@ describe('usage metrics', () => {
   test('formats whole and sub-one-percent rates', () => {
     expect(formatPercentRate(0.25)).toBe('25%')
     expect(formatPercentRate(0.004)).toBe('0.4%')
+    // Near-total values keep their tail instead of rounding up to 100%.
+    expect(formatPercentRate(0.996)).toBe('99.6%')
+    expect(formatPercentRate(0.9996)).toBe('99.96%')
+    expect(formatPercentRate(0.99999)).toBe('99.999%')
+    expect(formatPercentRate(1)).toBe('100%')
   })
 
   test('keeps two decimals so a near-total hit rate never rounds to 100%', () => {

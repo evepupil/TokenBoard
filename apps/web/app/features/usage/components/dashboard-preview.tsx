@@ -6,7 +6,7 @@ import {
   type FolioSegment
 } from '../../../components/charts/folio-charts'
 import { LinkButton } from '../../../components/ui/button'
-import { formatPercentRate } from '../../../lib/usage-metrics'
+import { formatHitRatePercent, formatPercentRate } from '../../../lib/usage-metrics'
 import type { DashboardSummary } from '../service'
 import { formatCostUnavailableNotice, formatSource } from '../source-format'
 import { UsageMetricCard, UsageMetricGrid } from './usage-metric-card'
@@ -80,7 +80,10 @@ export function DashboardPreview(props: {
             label="今日不含缓存读"
             value={formatUsageMetricInteger(props.summary.todayTokensWithoutCacheRead)}
           />
-          <UsageMetricCard label="今日缓存率" value={formatPercentRate(props.summary.todayCacheReadRate)} />
+          <UsageMetricCard
+            label="今日缓存率"
+            value={cacheRateMetric(props.summary.todayCacheReadRate, props.summary.todayCacheHitRate)}
+          />
           <UsageMetricCard
             label="今日费用"
             value={formatUsageMetricUsdWithCostAvailability(
@@ -94,7 +97,10 @@ export function DashboardPreview(props: {
             label="本月不含缓存读"
             value={formatUsageMetricInteger(props.summary.monthTokensWithoutCacheRead)}
           />
-          <UsageMetricCard label="本月缓存率" value={formatPercentRate(props.summary.monthCacheReadRate)} />
+          <UsageMetricCard
+            label="本月缓存率"
+            value={cacheRateMetric(props.summary.monthCacheReadRate, props.summary.monthCacheHitRate)}
+          />
           <UsageMetricCard
             label="本月费用"
             value={formatUsageMetricUsdWithCostAvailability(
@@ -234,6 +240,7 @@ export function DashboardPreview(props: {
                           <p class="mt-1 break-words font-mono text-xs text-[var(--app-muted)] [overflow-wrap:anywhere]">
                             {formatInteger(item.totalTokensWithoutCacheRead)} 不含缓存读 /{' '}
                             {formatInteger(item.totalTokens)} total / 缓存率 {formatPercentRate(item.cacheReadRate)}
+                            {cacheHitSuffix(item.cacheHitRate)}
                           </p>
                           <div class="mt-2 h-1.5 overflow-hidden bg-[var(--app-viz-neutral)]">
                             <div
@@ -379,8 +386,21 @@ function CollectorTimezoneMismatchWarning(props: { timezone: string; mismatchedU
   )
 }
 
+const integerFormatter = new Intl.NumberFormat('en-US')
+
 function formatInteger(value: number) {
-  return new Intl.NumberFormat('en-US').format(value)
+  return integerFormatter.format(value)
+}
+
+// 缓存率卡片在数据带输入侧合计时补一行「命中率」，口径与日报一致；缺输入侧
+// 合计时保持原样，不按其它口径补算。
+function cacheRateMetric(rate: number, hitRate?: number) {
+  const value = formatPercentRate(rate)
+  return hitRate === undefined ? value : { value, exactValue: value, detail: `命中率 ${formatHitRatePercent(hitRate)}` }
+}
+
+function cacheHitSuffix(hitRate?: number) {
+  return hitRate === undefined ? '' : ` / 命中率 ${formatHitRatePercent(hitRate)}`
 }
 
 function formatPercent(value: number, total: number) {
