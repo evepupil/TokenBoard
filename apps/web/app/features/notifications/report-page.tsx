@@ -1,7 +1,7 @@
 import { AppNav } from '../../components/app-nav'
 import { FolioCacheWaffle } from '../../components/charts/folio-charts'
 import { LinkButton } from '../../components/ui/button'
-import { formatPercentRate } from '../../lib/usage-metrics'
+import { cacheHitRate, formatHitRatePercent, formatPercentRate } from '../../lib/usage-metrics'
 import {
   formatCostUnavailableNotice,
   formatModelCostWithAvailability,
@@ -13,6 +13,8 @@ import { formatUsageMetricInteger, formatUsageMetricUsdWithAvailability } from '
 import { scheduleSlotLabel, type DailyReportHistoryItem } from './report-history-item'
 
 export function SharedDailyReportPage(props: { report: DailyReportHistoryItem; viewerEmail?: string }) {
+  const cacheRate = formatPercentRate(props.report.cacheReadRate ?? 0)
+  const hitRate = reportHitRate(props.report)
   return (
     <main class="min-h-screen bg-[var(--app-bg)] px-4 py-4 text-[var(--app-text)] sm:px-8 sm:py-6">
       <title>{props.report.displayName} token 日报 - TokenBoard</title>
@@ -42,7 +44,10 @@ export function SharedDailyReportPage(props: { report: DailyReportHistoryItem; v
             label="不含缓存读"
             value={formatUsageMetricInteger(props.report.totalTokensWithoutCacheRead)}
           />
-          <UsageMetricCard label="缓存率" value={formatPercentRate(props.report.cacheReadRate ?? 0)} />
+          <UsageMetricCard
+            label="缓存率"
+            value={hitRate ? { value: cacheRate, exactValue: cacheRate, detail: `命中率 ${hitRate}` } : cacheRate}
+          />
           <UsageMetricCard label="费用" value={formatReportCost(props.report)} />
         </UsageMetricGrid>
 
@@ -55,7 +60,7 @@ export function SharedDailyReportPage(props: { report: DailyReportHistoryItem; v
               items={props.report.sourceSplit.map((item) => ({
                 name: formatSource(item.source),
                 value: `${formatInteger(item.totalTokensWithoutCacheRead)} / ${formatInteger(item.totalTokens)} tokens`,
-                meta: `缓存率 ${formatPercentRate(item.cacheReadRate ?? 0)}`
+                meta: `缓存率 ${formatPercentRate(item.cacheReadRate ?? 0)}${itemHitRateSuffix(item)}`
               }))}
             />
             <div class="border-t border-[var(--app-border)] pt-6">
@@ -76,7 +81,7 @@ export function SharedDailyReportPage(props: { report: DailyReportHistoryItem; v
               items={props.report.topModels.map((item) => ({
                 name: item.model,
                 value: `${formatInteger(item.totalTokensWithoutCacheRead)} / ${formatInteger(item.totalTokens)} tokens`,
-                meta: `${formatReportModelCost(item, props.report)} · 缓存率 ${formatPercentRate(item.cacheReadRate ?? 0)}`
+                meta: `${formatReportModelCost(item, props.report)} · 缓存率 ${formatPercentRate(item.cacheReadRate ?? 0)}${itemHitRateSuffix(item)}`
               }))}
             />
           </div>
@@ -84,6 +89,35 @@ export function SharedDailyReportPage(props: { report: DailyReportHistoryItem; v
       </section>
     </main>
   )
+}
+
+// 与 Webhook 日报同一口径：命中率 = 缓存读 /（新输入 + 缓存读）。两项合计齐全
+// 时按它们现算，保证与消息、与总览卡片同一公式；只有本版之前的快照才回落到
+// 随行保存的比率，单项合计不足以成率（缺项按 0 补会伪造 0% 或 100%）。
+function itemHitRate(item: { inputTokens?: number; cacheReadTokens?: number; cacheHitRate?: number }) {
+  const rate =
+    item.inputTokens !== undefined && item.cacheReadTokens !== undefined
+      ? cacheHitRate({ inputTokens: item.inputTokens, cacheReadTokens: item.cacheReadTokens })
+      : item.cacheHitRate
+  return rate === undefined ? null : formatHitRatePercent(rate)
+}
+
+function itemHitRateSuffix(item: { inputTokens?: number; cacheReadTokens?: number; cacheHitRate?: number }) {
+  const rate = itemHitRate(item)
+  return rate === null ? '' : ` / 命中率 ${rate}`
+}
+
+function reportHitRate(report: DailyReportHistoryItem) {
+  if (report.detailsParseError || report.sourceSplit.length === 0) return null
+  let inputTokens = 0
+  let cacheReadTokens = 0
+  for (const item of report.sourceSplit) {
+    if (item.inputTokens === undefined || item.cacheReadTokens === undefined) return null
+    inputTokens += item.inputTokens
+    cacheReadTokens += item.cacheReadTokens
+  }
+  const rate = cacheHitRate({ inputTokens, cacheReadTokens })
+  return rate === undefined ? null : formatHitRatePercent(rate)
 }
 
 function formatReportCost(report: DailyReportHistoryItem) {
@@ -155,6 +189,8 @@ function ReportList(props: {
   )
 }
 
+const integerFormatter = new Intl.NumberFormat('en-US')
+
 function formatInteger(value: number) {
-  return new Intl.NumberFormat('en-US').format(value)
+  return integerFormatter.format(value)
 }

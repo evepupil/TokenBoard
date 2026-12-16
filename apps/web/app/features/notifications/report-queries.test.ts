@@ -38,6 +38,7 @@ describe('notification report queries', () => {
       reportDate: '2026-06-02',
       totalTokens: 2350,
       totalTokensWithoutCacheRead: 2060,
+      cacheHitRate: 290 / 1940,
       cacheReadRate: 290 / 2350,
       costUsd: 3.15,
       sessionCount: 8,
@@ -46,18 +47,27 @@ describe('notification report queries', () => {
           source: 'codex',
           totalTokens: 1450,
           totalTokensWithoutCacheRead: 1250,
+          inputTokens: 950,
+          cacheReadTokens: 200,
+          cacheHitRate: 200 / 1150,
           cacheReadRate: 200 / 1450
         },
         {
           source: 'claude-code',
           totalTokens: 600,
           totalTokensWithoutCacheRead: 550,
+          inputTokens: 400,
+          cacheReadTokens: 50,
+          cacheHitRate: 50 / 450,
           cacheReadRate: 50 / 600
         },
         {
           source: 'antigravity-cli',
           totalTokens: 300,
           totalTokensWithoutCacheRead: 260,
+          inputTokens: 300,
+          cacheReadTokens: 40,
+          cacheHitRate: 40 / 340,
           cacheReadRate: 40 / 300
         }
       ],
@@ -66,6 +76,9 @@ describe('notification report queries', () => {
           model: 'gpt-5',
           totalTokens: 1300,
           totalTokensWithoutCacheRead: 1160,
+          inputTokens: 1000,
+          cacheReadTokens: 140,
+          cacheHitRate: 140 / 1140,
           cacheReadRate: 140 / 1300,
           costUsd: 1.25,
           sourceSplit: [{ source: 'antigravity-cli' }, { source: 'codex' }]
@@ -74,6 +87,9 @@ describe('notification report queries', () => {
           model: 'claude-sonnet-4-5',
           totalTokens: 600,
           totalTokensWithoutCacheRead: 550,
+          inputTokens: 400,
+          cacheReadTokens: 50,
+          cacheHitRate: 50 / 450,
           cacheReadRate: 50 / 600,
           costUsd: 1.25,
           sourceSplit: [{ source: 'claude-code' }]
@@ -82,6 +98,9 @@ describe('notification report queries', () => {
           model: 'gpt-5-mini',
           totalTokens: 450,
           totalTokensWithoutCacheRead: 350,
+          inputTokens: 250,
+          cacheReadTokens: 100,
+          cacheHitRate: 100 / 350,
           cacheReadRate: 100 / 450,
           costUsd: 0.65,
           sourceSplit: [{ source: 'codex' }]

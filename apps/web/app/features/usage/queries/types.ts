@@ -11,11 +11,13 @@ export type UsageSummary = {
   todayTokens: number
   todayTokensWithoutCacheRead: number
   todayCacheReadRate: number
+  todayCacheHitRate?: number
   todayCostUsd: number
   todayCostAvailable: boolean
   monthTokens: number
   monthTokensWithoutCacheRead: number
   monthCacheReadRate: number
+  monthCacheHitRate?: number
   monthCostUsd: number
   monthCostAvailable: boolean
   lastSyncedAt: string | null
@@ -25,6 +27,7 @@ export type UsageSummary = {
     totalTokens: number
     totalTokensWithoutCacheRead: number
     cacheReadRate: number
+    cacheHitRate?: number
   }>
 }
 

@@ -78,9 +78,20 @@ describe('public card svg renderer', () => {
     expect(svg).toContain('No Cache Read')
     expect(svg).toContain('Monthly No Cache Read')
     expect(svg).toContain('Today No Cache Read')
+    expect(svg).toContain('Cache read 72%')
     expect(svg).toContain('345,678')
     expect(svg).toContain('45,678')
     expect(svg).toContain('860')
+  })
+
+  test('labels the cache share as cache read instead of cache hits', () => {
+    const svg = renderUsageCardSvg(input, {
+      language: 'zh',
+      metrics: ['totalTokensWithoutCacheRead']
+    })
+
+    expect(svg).toContain('缓存读 72%')
+    expect(svg).not.toContain('缓存命中')
   })
 
   test('renders cache read rate metrics', () => {

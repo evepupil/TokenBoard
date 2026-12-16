@@ -11,18 +11,32 @@ describe('DashboardPreview', () => {
           todayTokens: 5926469,
           todayTokensWithoutCacheRead: 1264069,
           todayCacheReadRate: 80 / 300,
+          todayCacheHitRate: 80 / 180,
           todayCostUsd: 0.42,
           todayCostAvailable: true,
           monthTokens: 9027123784974,
           monthTokensWithoutCacheRead: 680228706,
           monthCacheReadRate: 300 / 1200,
+          monthCacheHitRate: 0.6,
           monthCostUsd: 1.7,
           monthCostAvailable: true,
           lastSyncedAt: '2026-04-28T08:00:00.000Z',
           deviceCount: 2,
           sourceSplit: [
-            { source: 'claude-code', totalTokens: 800, totalTokensWithoutCacheRead: 600, cacheReadRate: 200 / 800 },
-            { source: 'codex', totalTokens: 400, totalTokensWithoutCacheRead: 300, cacheReadRate: 100 / 400 }
+            {
+              source: 'claude-code',
+              totalTokens: 800,
+              totalTokensWithoutCacheRead: 600,
+              cacheReadRate: 200 / 800,
+              cacheHitRate: 0.4
+            },
+            {
+              source: 'codex',
+              totalTokens: 400,
+              totalTokensWithoutCacheRead: 300,
+              cacheReadRate: 100 / 400,
+              cacheHitRate: 0.5
+            }
           ],
           mismatchedUsageTimezones: [],
           dailyTrend: [
@@ -68,6 +82,10 @@ describe('DashboardPreview', () => {
     expect(html).toContain('aria-hidden="true"')
     expect(html).toContain('今日缓存率')
     expect(html).toContain('本月缓存率')
+    expect(html).toContain('命中率 44.44%')
+    expect(html).toContain('命中率 60%')
+    expect(html).toContain('缓存率 25% / 命中率 40%')
+    expect(html).toContain('缓存率 25% / 命中率 50%')
     expect(html).toContain('data-usage-metric-grid="true"')
     expect(html).toContain('data-usage-metric-card="true"')
     expect(html).toContain('app-metric-card')
