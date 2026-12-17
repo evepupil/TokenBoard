@@ -1046,6 +1046,14 @@ func readLogLines(filePath string, stderr func(line string), maxCompressed int64
 	if err != nil {
 		return facts, err
 	}
+	// One decoder for every frame of this file: a DSH log typically appends one
+	// frame per write and can hold tens of thousands of them, so constructing a
+	// decoder per frame would dominate the decode.
+	frameDecoder, err := zstdframes.NewFrameDecoder()
+	if err != nil {
+		return facts, err
+	}
+	defer frameDecoder.Close()
 
 	decodedBytes := int64(0)
 	pending := make([]byte, 0, 64*1024)
@@ -1076,7 +1084,7 @@ func readLogLines(filePath string, stderr func(line string), maxCompressed int64
 		// per-frame ceiling bounds the allocation a single frame can demand.
 		remaining := maxDecoded - decodedBytes
 		budget := frameBudgetWithin(decodedBytes, maxDecoded)
-		decoded, err := zstdframes.DecompressFrame(compressed, frame, budget)
+		decoded, err := frameDecoder.DecompressFrame(compressed, frame, budget)
 		if err != nil {
 			if errors.Is(err, zstdframes.ErrOutputTooLarge) {
 				if remaining > int64(budget) {
