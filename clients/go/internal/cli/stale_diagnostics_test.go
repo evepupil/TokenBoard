@@ -143,13 +143,13 @@ func TestReportWithheldOutcomesClockAdviceFollowsTheObservedSkew(t *testing.T) {
 	if !strings.Contains(out, "newer collectedAt") {
 		t.Fatalf("the report does not say what the server actually holds:\n%s", out)
 	}
-	// The one thing the verdict DOES pin down is the writer's identity: the
-	// server keys rows by (user, device, source, date, model) and the device id
-	// comes from the upload token's own row, so a different token means a
-	// different key and cannot have written this row. The report must therefore
-	// point at the token, not at a guess about which machine ran.
-	if !strings.Contains(out, "carrying this same upload token") {
-		t.Fatalf("the report does not point at the upload token as the shared identity:\n%s", out)
+	// The one thing the verdict DOES pin down is the writer's device, not the
+	// exact token string: the server keys rows by (user, device, source, date,
+	// model) and the device id comes from the upload token's own row, so a
+	// different device id means a different key and cannot have written this
+	// row — but a rotated token keeps the device id with a new hash.
+	if !strings.Contains(out, "bound to this same device id") {
+		t.Fatalf("the report does not point at the device id as the shared identity:\n%s", out)
 	}
 
 	// Inside the header's own resolution the reading is not a clock fault.

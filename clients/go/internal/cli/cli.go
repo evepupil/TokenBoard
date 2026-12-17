@@ -542,14 +542,17 @@ func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
 	// latency, so a reading inside that band cannot distinguish a sub-second
 	// clock fault from an in-sync clock.
 	if skew > 2*time.Second || skew < -2*time.Second {
-		// Direction is the actionable half. A stale verdict means the timestamp
-		// this machine sent looked OLD to the server, so a clock running behind
-		// is the matching fault; a fast clock would produce the opposite verdict.
+		// Direction is the actionable half, and it is reliable here: outside the
+		// band the truncation bias (at most 1s) cannot flip the sign. A stale
+		// verdict means the timestamp this machine sent looked OLD to the server,
+		// so a clock running behind is the matching fault; a fast clock produces
+		// the opposite verdict, because the server clamps a future collectedAt
+		// down to its own receipt time.
 		reading := "ahead of"
 		if skew < 0 {
 			reading = "behind"
 		}
-		fmt.Fprintf(stderr, "TokenBoard upload: the server holds a newer collectedAt than the rows just sent and the local clock reads %s %s the server's — check this machine's clock and timezone settings\n",
+		fmt.Fprintf(stderr, "TokenBoard upload: the server holds a newer collectedAt than the rows just sent and the local clock reads about %s %s the server's — check this machine's clock and timezone settings\n",
 			skew.Abs().Round(time.Millisecond), reading)
 		return
 	}
@@ -558,12 +561,12 @@ func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
 	// run overlap was measured away (240 runs, zero overlap), yet an earlier
 	// version of this log blamed a concurrent upload.
 	//
-	// What the verdict does pin down is the writer's identity, because the
-	// server keys rows by (user, device, source, date, model) and the device id
-	// comes from the upload token's own row. A different token means a different
-	// device id and a different key, so it cannot have written this row. The
-	// newer row therefore came from another upload CARRYING THIS TOKEN.
-	fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt for these rows than the one just sent, and the local clock agrees with the server's to within 2s (the Date header's own resolution), so this machine's clock is not the cause — the newer row was written by another upload carrying this same upload token (another machine or installation configured with it, or a second run of this one); the usageDates above show how long these rows have been stuck")
+	// What the verdict does pin down is the writer's device, because the server
+	// keys rows by (user, device, source, date, model) and the device id comes
+	// from the upload token's own row. A different device id means a different
+	// key, so it cannot have written this row. The newer row therefore came
+	// from another upload bound to THIS device id.
+	fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt for these rows than the one just sent, and the local clock agrees with the server's to within 2s (the Date header's own resolution), so this machine's clock is not the cause — the newer row came from another upload bound to this same device id: another installation or a rotated token on this device, or a copy of this token on another machine; the usageDates above show how long these rows have been stuck")
 }
 
 // maxLoggedValueRunes is the contract's own model-name bound
