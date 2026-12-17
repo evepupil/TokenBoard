@@ -89,6 +89,15 @@ describe('leaderboard fragment route', () => {
     expect(mockedGetLeaderboard.mock.calls[0][1]).toMatchObject({ viewerUserId: null })
   })
 
+  test('reports stage timings alongside the no-store board', async () => {
+    mockedGetOptionalUser.mockResolvedValue(null)
+
+    const response = (await GET[0](context('') as never, async () => undefined)) as Response
+
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
+    expect(response.headers.get('Server-Timing')).toMatch(/^auth;dur=\d+\.\d, timezone;dur=\d+\.\d, leaderboard;dur=\d+\.\d$/)
+  })
+
   // The fragment rebuilds the same board the page does, so it is the same anonymous read
   // amplifier and must carry the same ceiling; without it the tab click is the way around the
   // page's cap. The ceiling has to fire before the board is built.
@@ -111,8 +120,13 @@ function context(cookie: string, rateLimitCount = 1) {
       query: (name: string) => new URL(request.url).searchParams.get(name),
       header: (name: string) => (name === 'cookie' ? cookie : undefined)
     },
-    header: (name: string, value: string) => {
-      headers.set(name, value)
+    header: (name: string, value: string, options?: { append?: boolean }) => {
+      // Mirrors Hono: an append joins with the existing values, anything else replaces.
+      if (options?.append && headers.has(name)) {
+        headers.set(name, `${headers.get(name)}, ${value}`)
+      } else {
+        headers.set(name, value)
+      }
     },
     html: (body: unknown, status = 200) => new Response(String(body), { status, headers }),
     json: (body: unknown, status = 200) => Response.json(body, { status })

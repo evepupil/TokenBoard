@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -17,6 +18,58 @@ describe('listLeaderboard against SQLite', () => {
   const tempDirs: string[] = []
   afterEach(() => {
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('scopes model and source aggregation to public participants before grouping', async () => {
+    const { path } = createDb(tempDirs, {
+      profiles: [
+        profile('u_public', 'public', { isPublic: 1, participates: 1 }),
+        profile('u_private', 'private', { isPublic: 0, participates: 1 }),
+        profile('u_optout', 'optout', { isPublic: 1, participates: 0 })
+      ],
+      summaries: [
+        summary({ user: 'u_public', source: 'codex', model: 'public-model', total: 100 }),
+        summary({ user: 'u_private', source: 'codex', model: 'private-model', total: 1000 }),
+        summary({ user: 'u_optout', source: 'codex', model: 'optout-model', total: 2000 })
+      ]
+    })
+    const sqlite = new DatabaseSync(path)
+    let aggregationUsers: string[] = []
+    const db = {
+      prepare(sql: string) {
+        return {
+          bind(...values: unknown[]) {
+            return {
+              async all() {
+                // Count the placeholders the prefix actually binds, so the probe is correct in
+                // both strict and fallback modes (strict binds 2, fallback binds 4) instead of
+                // hard-coding one mode's count.
+                const boundary = sql.indexOf('user_primary_model AS (')
+                const prefix = sql.slice(0, boundary)
+                const prefixPlaceholders = (prefix.match(/\?/g) ?? []).length
+                const scopedSql = `${prefix}scope_probe AS (
+                  SELECT user_id FROM public_leaderboard_usage GROUP BY user_id
+                ) SELECT user_id FROM scope_probe ORDER BY user_id`
+                aggregationUsers = (
+                  sqlite.prepare(scopedSql).all(...(values.slice(0, prefixPlaceholders) as never[])) as {
+                    user_id: string
+                  }[]
+                ).map((row) => row.user_id)
+                return { results: sqlite.prepare(sql).all(...values as never[]) }
+              }
+            }
+          }
+        }
+      }
+    } as unknown as D1Database
+    try {
+      const entries = await listLeaderboard(db, monthly({ summaryStrict: true }))
+      expect(aggregationUsers).toEqual(['u_public'])
+      expect(entries.map((entry) => entry.primaryModel)).toEqual(['public-model'])
+      expect(entries[0]?.sourceBreakdown).toEqual([{ source: 'codex', share: 1 }])
+    } finally {
+      sqlite.close()
+    }
   })
 
   test('only returns public, leaderboard-participating profiles for every metric', async () => {
