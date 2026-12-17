@@ -401,6 +401,96 @@ func TestReusableFrameDecoderRecoversAfterAnOverBudgetFrame(t *testing.T) {
 	}
 }
 
+// Close releases the decoder; using it afterwards must fail rather than
+// silently keep decoding.
+func TestReusableFrameDecoderRejectsUseAfterClose(t *testing.T) {
+	stream := compress(t, "one\n")
+	frame := mustFrame(t, stream)
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder.Close()
+	if _, err := decoder.DecompressFrame(stream, frame, 4096); err == nil {
+		t.Error("DecompressFrame after Close succeeded, want an error")
+	}
+}
+
+// A zero budget is clamped to one byte, matching the TS side, so a
+// single-byte frame still decodes and a larger one is rejected.
+func TestReusableFrameDecoderClampsAZeroBudgetToOneByte(t *testing.T) {
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	one := compress(t, "a")
+	decoded, err := decoder.DecompressFrame(one, mustFrame(t, one), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded) != "a" {
+		t.Errorf("decoded = %q, want %q", decoded, "a")
+	}
+	two := compress(t, "ab")
+	if _, err := decoder.DecompressFrame(two, mustFrame(t, two), 0); !errors.Is(err, ErrOutputTooLarge) {
+		t.Errorf("two-byte frame with budget 0 err = %v, want ErrOutputTooLarge", err)
+	}
+}
+
+// A frame that fails to decode — here a flipped payload byte caught by the
+// content checksum — must not poison the decoder: the next Reset has to
+// decode the following frame cleanly.
+func TestReusableFrameDecoderRecoversAfterACorruptFrame(t *testing.T) {
+	corrupt := compress(t, "0123456789")
+	corrupt[len(corrupt)-5] ^= 0xff // payload byte, just before the 4-byte checksum
+	good := compress(t, "next\n")
+	stream := concatenate(corrupt, good)
+	frames, err := ScanFrames(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	if _, err := decoder.DecompressFrame(stream, frames[0], 4096); err == nil {
+		t.Fatal("corrupt frame decoded without error")
+	}
+	decoded, err := decoder.DecompressFrame(stream, frames[1], 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded) != "next\n" {
+		t.Errorf("decoded = %q, want %q", decoded, "next\n")
+	}
+}
+
+// Reverting to a decoder per frame would not change any output, so pin the
+// allocation cost instead: constructing a decoder allocates about five times
+// as much per frame as resetting the reusable one (measured 16 vs 3 on this
+// toolchain).
+func TestReusableFrameDecoderKeepsPerFrameAllocationsLow(t *testing.T) {
+	stream := compress(t, "hello world\n")
+	frame := mustFrame(t, stream)
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	var decodeErr error
+	allocs := testing.AllocsPerRun(200, func() {
+		_, decodeErr = decoder.DecompressFrame(stream, frame, 4096)
+	})
+	if decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if allocs > 8 {
+		t.Errorf("allocs per reused frame = %.1f, want <= 8; a decoder per frame costs about 16", allocs)
+	}
+}
+
 // blockTypes reports the block type of each block in a frame, so a test can
 // assert the encoder really produced the block kind it claims to cover.
 func blockTypes(t *testing.T, stream []byte, frame FrameRange) []int {

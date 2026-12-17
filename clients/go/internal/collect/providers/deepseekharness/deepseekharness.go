@@ -1046,8 +1046,8 @@ func readLogLines(filePath string, stderr func(line string), maxCompressed int64
 	if err != nil {
 		return facts, err
 	}
-	// One decoder for every frame of this file: a DSH log appends one frame
-	// per write and can hold tens of thousands of them, so constructing a
+	// One decoder for every frame of this file: a DSH log typically appends one
+	// frame per write and can hold tens of thousands of them, so constructing a
 	// decoder per frame would dominate the decode.
 	frameDecoder, err := zstdframes.NewFrameDecoder()
 	if err != nil {

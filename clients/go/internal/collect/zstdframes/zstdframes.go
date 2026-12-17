@@ -161,10 +161,11 @@ var ErrOutputTooLarge = errors.New("decompressed output exceeds the budget")
 const maxWindowBytes = 64 * 1024 * 1024
 
 // FrameDecoder decodes one frame at a time with a single zstd.Decoder, reset
-// for each frame. DeepSeek Harness writes one frame per small append, so a
-// session log can carry tens of thousands of frames; constructing a decoder
-// per frame reallocates its window and history state every time and dominates
-// the decode. One FrameDecoder is not safe for concurrent use.
+// for each frame. DeepSeek Harness typically writes one frame per small
+// append, so a session log can carry tens of thousands of frames;
+// constructing a decoder per frame reallocates its window and history state
+// every time and dominates the decode. One FrameDecoder is not safe for
+// concurrent use.
 type FrameDecoder struct {
 	decoder *zstd.Decoder
 }
