@@ -65,7 +65,7 @@ is sent and exits with a one-line error.
 
 > **The default binary feed publishes releases.** `--to-binary` and `self-update` point at
 > `evepupil/TokenBoard` (`defaultReleaseRepo` in `client-binary.mjs`); its latest release is
-> v0.7.3 (2026-12-16). To use a custom mirror or pin one release, pass `--release-repo` /
+> v0.7.4 (2026-12-17). To use a custom mirror or pin one release, pass `--release-repo` /
 > `--release-tag` / `--release-base-url` (or the matching `TOKENBOARD_RELEASE_*` variables).
 > A feed passed explicitly is recorded for later self-updates; switching back to the default
 > is explicit too — `--release-repo evepupil/TokenBoard` clears a recorded repository and
