@@ -467,6 +467,29 @@ func TestReusableFrameDecoderRecoversAfterACorruptFrame(t *testing.T) {
 	}
 }
 
+// The decoder caps the history window at maxWindowBytes so a hostile frame
+// cannot claim a multi-gigabyte window and have the decoder allocate it. The
+// hand-built frame below declares a 128 MiB window (window descriptor 0x88:
+// Exponent 17) in a structurally valid header carrying one raw byte.
+func TestReusableFrameDecoderRejectsAnOversizedWindow(t *testing.T) {
+	stream := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x88, 0x09, 0x00, 0x00, 'a'}
+	frames, err := ScanFrames(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want 1", len(frames))
+	}
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	if decoded, err := decoder.DecompressFrame(stream, frames[0], 4096); err == nil {
+		t.Fatalf("decoded %q from a 128 MiB window frame, want an error", decoded)
+	}
+}
+
 // Reverting to a decoder per frame would not change any output, so pin the
 // allocation cost instead: constructing a decoder allocates about five times
 // as much per frame as resetting the reusable one (measured 16 vs 3 on this
@@ -479,12 +502,16 @@ func TestReusableFrameDecoderKeepsPerFrameAllocationsLow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer decoder.Close()
+	var decoded []byte
 	var decodeErr error
 	allocs := testing.AllocsPerRun(200, func() {
-		_, decodeErr = decoder.DecompressFrame(stream, frame, 4096)
+		decoded, decodeErr = decoder.DecompressFrame(stream, frame, 4096)
 	})
 	if decodeErr != nil {
 		t.Fatal(decodeErr)
+	}
+	if string(decoded) != "hello world\n" {
+		t.Fatalf("decoded = %q, want %q", decoded, "hello world\n")
 	}
 	if allocs > 8 {
 		t.Errorf("allocs per reused frame = %.1f, want <= 8; a decoder per frame costs about 16", allocs)
