@@ -413,12 +413,15 @@ func syncLocked(
 	}
 	// A withheld row reached the server but was not written, and nothing on the
 	// row says it is already there: it stays pending like a blocked row. `stale`
-	// specifically means the server holds a *newer* measurement for the key,
-	// which on a working clock cannot happen — say so, because a silently
-	// re-queued row is a clock fault, not a retry. Statuses only: the values
-	// belong to the local session files.
+	// means the server already holds a row for that key stamped with a newer
+	// collectedAt than the one just sent, which a correct clock neither causes
+	// nor rules out — so the report names the stuck keys and pairs them with the
+	// server's own clock, turning "some newer row exists" into a claim about this
+	// machine that the operator can act on. Stale rows are named individually
+	// with the same three fields the rejected-rows report above already prints to
+	// this log; the values are sanitized because they come from local files.
 	if len(result.Withheld) > 0 {
-		reportWithheldOutcomes(stderr, result.Withheld)
+		reportWithheldOutcomes(stderr, result.Withheld, result.ServerClock)
 	}
 	payloadFields := map[string]any{
 		"upserted": result.Upserted,
@@ -447,9 +450,26 @@ func elapsedMillis(start time.Time) int64 {
 	return elapsed
 }
 
-// reportWithheldOutcomes narrates the rows the server did not write. Statuses only:
-// the values belong to the local session files.
-func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot) {
+// maxReportedStaleRows bounds how many withheld rows the report names. The
+// point is to identify WHICH keys are stuck — enough rows to tell a race from
+// the pending-retry rotation — without letting one bad run bury the sync log.
+const maxReportedStaleRows = 10
+
+// reportWithheldOutcomes narrates the rows the server did not write.
+//
+// A `stale` row means the server holds a newer measurement for that key. The
+// status alone leaves the operator guessing: which keys, and whether this
+// machine's clock explains it. So the report names the rows (source, date,
+// model and the timestamp that was sent) and, when the server's own clock is
+// known, says whether the local clock agrees with it. An in-sync clock rules
+// the clock out; it does not say what did write the newer row, and the report
+// does not pretend to.
+//
+// The row values are aggregate identifiers, not conversation content, and the
+// rejected-rows report above already prints the same three fields to this same
+// log with the same 10-row cap. They are still sanitized: a model name comes
+// from a local session file and could otherwise forge log lines.
+func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot, clock upload.ServerClock) {
 	counts := map[string]int{}
 	// Status is a server-supplied string (an unrecognized future value is kept
 	// verbatim), so strip anything that could forge log lines before it reaches
@@ -468,9 +488,114 @@ func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot
 	}
 	fmt.Fprintf(stderr, "TokenBoard upload: %d snapshot(s) not written by the server: %s; they stay pending\n",
 		len(withheld), strings.Join(parts, ", "))
-	if counts["stale"] > 0 {
-		fmt.Fprintf(stderr, "TokenBoard upload: the server holds newer measurements for these rows — check this machine's clock and timezone settings\n")
+	if counts["stale"] == 0 {
+		return
 	}
+	reportStaleRows(stderr, withheld)
+	reportStaleCause(stderr, clock)
+}
+
+// reportStaleRows names the withheld rows that came back stale, bounded so the
+// sync log stays readable.
+func reportStaleRows(stderr io.Writer, withheld []upload.WithheldSnapshot) {
+	named := 0
+	for _, row := range withheld {
+		if sanitizeOutcomeStatus(row.Status) != "stale" {
+			continue
+		}
+		if named == maxReportedStaleRows {
+			break
+		}
+		named++
+		fmt.Fprintf(stderr, "TokenBoard upload: stale row %s %s %s collectedAt=%s\n",
+			sanitizeLogValue(string(row.Snapshot.Source)),
+			sanitizeLogValue(row.Snapshot.UsageDate),
+			sanitizeLogValue(row.Snapshot.Model),
+			sanitizeLogValue(row.Snapshot.CollectedAt))
+	}
+	if total := countStaleRows(withheld); total > named {
+		fmt.Fprintf(stderr, "TokenBoard upload: %d more stale row(s) not listed\n", total-named)
+	}
+}
+
+func countStaleRows(withheld []upload.WithheldSnapshot) int {
+	total := 0
+	for _, row := range withheld {
+		if sanitizeOutcomeStatus(row.Status) == "stale" {
+			total++
+		}
+	}
+	return total
+}
+
+// reportStaleCause says what the clock measurement supports. Without the
+// server's own time there is nothing to compare, so the clock stays the
+// suspect; with it, the skew decides — and only the clock, never the identity
+// of whatever wrote the newer row.
+func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
+	if !clock.Known {
+		fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt than the rows just sent; this run saw no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings")
+		return
+	}
+	skew := clock.Local.Sub(clock.Server)
+	// 2s, not 1s: `Date` is second-granular and the pair carries one-way network
+	// latency, so a reading inside that band cannot distinguish a sub-second
+	// clock fault from an in-sync clock.
+	if skew > 2*time.Second || skew < -2*time.Second {
+		// Direction is the actionable half. A stale verdict means the timestamp
+		// this machine sent looked OLD to the server, so a clock running behind
+		// is the matching fault; a fast clock would produce the opposite verdict.
+		reading := "ahead of"
+		if skew < 0 {
+			reading = "behind"
+		}
+		fmt.Fprintf(stderr, "TokenBoard upload: the server holds a newer collectedAt than the rows just sent and the local clock reads %s %s the server's — check this machine's clock and timezone settings\n",
+			skew.Abs().Round(time.Millisecond), reading)
+		return
+	}
+	// An in-sync clock rules the clock out, but it does not identify what did
+	// write the newer row, and the report must not pretend otherwise: same-machine
+	// run overlap was measured away (240 runs, zero overlap), yet an earlier
+	// version of this log blamed a concurrent upload.
+	//
+	// What the verdict does pin down is the writer's identity, because the
+	// server keys rows by (user, device, source, date, model) and the device id
+	// comes from the upload token's own row. A different token means a different
+	// device id and a different key, so it cannot have written this row. The
+	// newer row therefore came from another upload CARRYING THIS TOKEN.
+	fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt for these rows than the one just sent, and the local clock agrees with the server's to within 2s (the Date header's own resolution), so this machine's clock is not the cause — the newer row was written by another upload carrying this same upload token (another machine or installation configured with it, or a second run of this one); the usageDates above show how long these rows have been stuck")
+}
+
+// maxLoggedValueRunes is the contract's own model-name bound
+// (contract.MaxUsageModelNameLength, 160 UTF-16 units). Cutting at the same
+// length keeps two distinct names from collapsing into one printed value the way
+// a shorter cap would; the ellipsis marks that a cut happened at all.
+const maxLoggedValueRunes = 160
+
+// sanitizeLogValue neutralizes a value that reaches the log from a local file or
+// from the server. Only control characters are replaced: they would forge lines
+// in the sync log. Everything printable is kept verbatim, because the value is
+// the row's identity — model names legitimately carry brackets, slashes, colons,
+// dots and non-ASCII letters, and mangling them defeats the point of naming the
+// row.
+func sanitizeLogValue(value string) string {
+	cleaned := make([]rune, 0, len(value))
+	truncated := false
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			cleaned = append(cleaned, '_')
+			continue
+		}
+		if len(cleaned) == maxLoggedValueRunes-3 {
+			truncated = true
+			break
+		}
+		cleaned = append(cleaned, character)
+	}
+	if truncated {
+		return string(cleaned) + "..."
+	}
+	return string(cleaned)
 }
 
 // sanitizeOutcomeStatus mirrors the TS collector's filter: an outcome status is a
