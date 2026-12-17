@@ -23,7 +23,9 @@ describe('server timing', () => {
     let received: unknown
     app.get('/', async (c) => {
       try {
-        await measureServerTiming(c, 'usage', async () => { throw failure })
+        await measureServerTiming(c, 'usage', async () => {
+          throw failure
+        })
       } catch (error) {
         received = error
       }

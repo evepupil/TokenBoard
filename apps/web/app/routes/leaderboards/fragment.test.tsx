@@ -95,7 +95,9 @@ describe('leaderboard fragment route', () => {
     const response = (await GET[0](context('') as never, async () => undefined)) as Response
 
     expect(response.headers.get('Cache-Control')).toBe('no-store')
-    expect(response.headers.get('Server-Timing')).toMatch(/^auth;dur=\d+\.\d, timezone;dur=\d+\.\d, leaderboard;dur=\d+\.\d$/)
+    expect(response.headers.get('Server-Timing')).toMatch(
+      /^auth;dur=\d+\.\d, timezone;dur=\d+\.\d, leaderboard;dur=\d+\.\d$/
+    )
   })
 
   // The fragment rebuilds the same board the page does, so it is the same anonymous read

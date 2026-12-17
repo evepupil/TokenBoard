@@ -55,7 +55,7 @@ describe('listLeaderboard against SQLite', () => {
                     user_id: string
                   }[]
                 ).map((row) => row.user_id)
-                return { results: sqlite.prepare(sql).all(...values as never[]) }
+                return { results: sqlite.prepare(sql).all(...(values as never[])) }
               }
             }
           }
