@@ -160,6 +160,33 @@ var ErrOutputTooLarge = errors.New("decompressed output exceeds the budget")
 // is what actually caps a frame's decoded size.
 const maxWindowBytes = 64 * 1024 * 1024
 
+// FrameDecoder decodes one frame at a time with a single zstd.Decoder, reset
+// for each frame. DeepSeek Harness writes one frame per small append, so a
+// session log can carry tens of thousands of frames; constructing a decoder
+// per frame reallocates its window and history state every time and dominates
+// the decode. One FrameDecoder is not safe for concurrent use.
+type FrameDecoder struct {
+	decoder *zstd.Decoder
+}
+
+// NewFrameDecoder builds a reusable frame decoder. Close it when done.
+func NewFrameDecoder() (*FrameDecoder, error) {
+	decoder, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(maxWindowBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &FrameDecoder{decoder: decoder}, nil
+}
+
+// Close releases the decoder's internal state. The FrameDecoder must not be
+// used afterwards.
+func (d *FrameDecoder) Close() {
+	d.decoder.Close()
+}
+
 // DecompressFrame decodes one frame, refusing to produce more than maxOutput
 // bytes. The budget is enforced on the output itself rather than through a
 // decoder memory limit: WithDecoderMaxMemory caps the window, not the decoded
@@ -167,21 +194,19 @@ const maxWindowBytes = 64 * 1024 * 1024
 // byte past the budget — enough to prove the frame is too large without ever
 // materializing the whole expansion — so a decompression bomb is rejected
 // before it allocates past the budget.
-func DecompressFrame(buffer []byte, frame FrameRange, maxOutput int) ([]byte, error) {
+func (d *FrameDecoder) DecompressFrame(buffer []byte, frame FrameRange, maxOutput int) ([]byte, error) {
 	if maxOutput < 1 {
 		// The TS side clamps to 1 so an empty trailing frame stays decodable
 		// when the running total lands exactly on the cap.
 		maxOutput = 1
 	}
-	decoder, err := zstd.NewReader(bytes.NewReader(buffer[frame.Start:frame.End]),
-		zstd.WithDecoderConcurrency(1),
-		zstd.WithDecoderMaxMemory(maxWindowBytes),
-	)
-	if err != nil {
+	// bytes.NewReader does not implement the Bytes() shortcut klauspost uses
+	// for small buffers, so the stream path stays in effect and the output
+	// budget keeps bounding what is materialized.
+	if err := d.decoder.Reset(bytes.NewReader(buffer[frame.Start:frame.End])); err != nil {
 		return nil, err
 	}
-	defer decoder.Close()
-	decoded, err := io.ReadAll(io.LimitReader(decoder, int64(maxOutput)+1))
+	decoded, err := io.ReadAll(io.LimitReader(d.decoder, int64(maxOutput)+1))
 	if err != nil {
 		return nil, err
 	}
@@ -189,4 +214,15 @@ func DecompressFrame(buffer []byte, frame FrameRange, maxOutput int) ([]byte, er
 		return nil, ErrOutputTooLarge
 	}
 	return decoded, nil
+}
+
+// DecompressFrame decodes one frame with a decoder of its own. Callers
+// decoding more than one frame should hold a FrameDecoder and reuse it.
+func DecompressFrame(buffer []byte, frame FrameRange, maxOutput int) ([]byte, error) {
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		return nil, err
+	}
+	defer decoder.Close()
+	return decoder.DecompressFrame(buffer, frame, maxOutput)
 }

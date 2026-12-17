@@ -349,6 +349,58 @@ func TestStopsAtATruncatedSkippableFrame(t *testing.T) {
 	}
 }
 
+// A FrameDecoder reuses one zstd.Decoder across frames via Reset. DSH writes
+// one frame per small append, so a single session file can hold tens of
+// thousands of frames and constructing a decoder per frame dominates the
+// decode.
+func TestReusableFrameDecoderDecodesEveryFrame(t *testing.T) {
+	stream := concatenate(compress(t, "one\n"), compress(t, "two\n"), compress(t, "three\n"))
+	frames, err := ScanFrames(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	for index, want := range []string{"one\n", "two\n", "three\n"} {
+		decoded, err := decoder.DecompressFrame(stream, frames[index], 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(decoded) != want {
+			t.Errorf("frame %d = %q, want %q", index, decoded, want)
+		}
+	}
+}
+
+// An over-budget frame is abandoned mid-stream (the reader stops one byte
+// past the budget); the next Reset must still produce a clean decode for the
+// following frame.
+func TestReusableFrameDecoderRecoversAfterAnOverBudgetFrame(t *testing.T) {
+	stream := concatenate(compress(t, "0123456789"), compress(t, "next\n"))
+	frames, err := ScanFrames(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := NewFrameDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	if _, err := decoder.DecompressFrame(stream, frames[0], 5); !errors.Is(err, ErrOutputTooLarge) {
+		t.Fatalf("over-budget err = %v, want ErrOutputTooLarge", err)
+	}
+	decoded, err := decoder.DecompressFrame(stream, frames[1], 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded) != "next\n" {
+		t.Errorf("decoded = %q, want %q", decoded, "next\n")
+	}
+}
+
 // blockTypes reports the block type of each block in a frame, so a test can
 // assert the encoder really produced the block kind it claims to cover.
 func blockTypes(t *testing.T, stream []byte, frame FrameRange) []int {
