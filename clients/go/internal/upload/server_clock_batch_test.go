@@ -45,8 +45,11 @@ func TestUploadSamplesLocalClockAtHeaderArrival(t *testing.T) {
 	if !result.ServerClock.Known {
 		t.Fatal("server clock not captured")
 	}
-	// The body took 1.5s; the local sample must not have moved with it.
-	if skew := result.ServerClock.Local.Sub(result.ServerClock.Server); skew > time.Second {
+	// The body took 1.5s; the local sample must not have moved with it. The
+	// bound matches the diagnostic's own 2s threshold: the server time is
+	// floored to the whole second, so a correct pairing can still measure up
+	// to ~1s of apparent skew from truncation alone (verified 3/300 red at 1s).
+	if skew := result.ServerClock.Local.Sub(result.ServerClock.Server); skew > 2*time.Second {
 		t.Fatalf("local clock sampled %s after the server's, so a slow body looks like clock skew", skew)
 	}
 }

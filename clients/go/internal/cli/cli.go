@@ -542,12 +542,16 @@ func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
 	// latency, so a reading inside that band cannot distinguish a sub-second
 	// clock fault from an in-sync clock.
 	if skew > 2*time.Second || skew < -2*time.Second {
-		// Direction is the actionable half, and it is reliable here: outside the
-		// band the truncation bias (at most 1s) cannot flip the sign. A stale
-		// verdict means the timestamp this machine sent looked OLD to the server,
-		// so a clock running behind is the matching fault; a fast clock produces
-		// the opposite verdict, because the server clamps a future collectedAt
-		// down to its own receipt time.
+		// Direction is the actionable half. The measurement's bias is
+		// one-directional — `Date` is floored to the second and the pair carries
+		// one-way latency, both pushing the reading positive — and the ±2s band
+		// absorbs it: a negative ("behind") reading understates the fault, and
+		// "ahead of" is claimed only outside the band, where the bias can no
+		// longer manufacture it. A stale verdict means the timestamp this
+		// machine sent looked OLD to the server, so a clock running behind is
+		// the matching fault; a fast clock produces the opposite verdict,
+		// because the server clamps a future collectedAt down to its own
+		// receipt time.
 		reading := "ahead of"
 		if skew < 0 {
 			reading = "behind"
@@ -556,23 +560,24 @@ func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
 			skew.Abs().Round(time.Millisecond), reading)
 		return
 	}
-	// An in-sync clock rules the clock out, but it does not identify what did
-	// write the newer row, and the report must not pretend otherwise: same-machine
-	// run overlap was measured away (240 runs, zero overlap), yet an earlier
-	// version of this log blamed a concurrent upload.
+	// An in-sync clock rules out a clock fault LARGER than the band, but the
+	// band is ~2s wide (second-granular Date plus one-way latency): a sub-2s
+	// difference cannot be measured here and cannot be excluded as the thing
+	// that decided a close race, so the message must claim only the exclusion
+	// the measurement actually supports.
 	//
 	// What the verdict does pin down is the writer's device, because the server
 	// keys rows by (user, device, source, date, model) and the device id comes
 	// from the upload token's own row. A different device id means a different
 	// key, so it cannot have written this row. The newer row therefore came
 	// from another upload bound to THIS device id.
-	fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt for these rows than the one just sent, and the local clock agrees with the server's to within 2s (the Date header's own resolution), so this machine's clock is not the cause — the newer row came from another upload bound to this same device id: another installation or a rotated token on this device, or a copy of this token on another machine; the usageDates above show how long these rows have been stuck")
+	fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt for these rows than the one just sent, and no clock fault larger than about 2s is excluded — smaller differences cannot be measured here and can still decide a close race; the newer row came from another upload bound to this same device id: another installation or a rotated token on this device, or a copy of this token on another machine. The usage dates the rows cover are listed above")
 }
 
 // maxLoggedValueRunes is the contract's own model-name bound
-// (contract.MaxUsageModelNameLength, 160 UTF-16 units). Cutting at the same
-// length keeps two distinct names from collapsing into one printed value the way
-// a shorter cap would; the ellipsis marks that a cut happened at all.
+// (contract.MaxUsageModelNameLength, 160 UTF-16 units). Values that fit it are
+// printed whole; the ellipsis budget belongs only to values that exceed it, so
+// a legal 160-rune name is never marked as cut.
 const maxLoggedValueRunes = 160
 
 // sanitizeLogValue neutralizes a value that reaches the log from a local file or
@@ -580,25 +585,23 @@ const maxLoggedValueRunes = 160
 // in the sync log. Everything printable is kept verbatim, because the value is
 // the row's identity — model names legitimately carry brackets, slashes, colons,
 // dots and non-ASCII letters, and mangling them defeats the point of naming the
-// row.
+// row. The replacement is one rune for one rune, so a value's length is
+// unchanged by the cleaning and can be checked before anything is cut.
 func sanitizeLogValue(value string) string {
 	cleaned := make([]rune, 0, len(value))
-	truncated := false
 	for _, character := range value {
 		if character < 0x20 || character == 0x7f {
 			cleaned = append(cleaned, '_')
 			continue
 		}
-		if len(cleaned) == maxLoggedValueRunes-3 {
-			truncated = true
-			break
-		}
 		cleaned = append(cleaned, character)
 	}
-	if truncated {
-		return string(cleaned) + "..."
+	if len(cleaned) <= maxLoggedValueRunes {
+		return string(cleaned)
 	}
-	return string(cleaned)
+	// Over the bound: cut with room for the visible ellipsis so the printed
+	// value still totals maxLoggedValueRunes.
+	return string(cleaned[:maxLoggedValueRunes-3]) + "..."
 }
 
 // sanitizeOutcomeStatus mirrors the TS collector's filter: an outcome status is a

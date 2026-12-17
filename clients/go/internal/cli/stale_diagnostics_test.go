@@ -127,21 +127,31 @@ func TestReportWithheldOutcomesClockAdviceFollowsTheObservedSkew(t *testing.T) {
 	if strings.Contains(out, "check this machine's clock") {
 		t.Fatalf("a 0.3s skew still told the operator to check the clock:\n%s", out)
 	}
-	if !strings.Contains(out, "local clock agrees with the server's to within 2s") {
-		t.Fatalf("the measured skew is not reported:\n%s", out)
+	if !strings.Contains(out, "no clock fault larger than about 2s is excluded") {
+		t.Fatalf("the report does not state the band the measurement excludes:\n%s", out)
 	}
 	// The clock being in sync rules the clock out. It does NOT identify what did
 	// write the newer row, and naming one candidate as the cause is what this
 	// diagnostic got wrong before: same-machine run overlap was measured away
 	// (240 runs, zero overlap), yet the log kept blaming a concurrent run.
-	if strings.Contains(out, "a concurrent run uploaded them first") {
-		t.Fatalf("the report asserted a concurrent run as the cause:\n%s", out)
+	// The clock being in sync rules out a LARGE fault, but the band is ~2s wide
+	// (second-granular Date plus latency), so a sub-2s difference cannot be
+	// measured and cannot be excluded as the thing that decided a close race.
+	// The message must claim only the exclusion it measured.
+	if strings.Contains(out, "not the cause") {
+		t.Fatalf("the report claimed more than the band can exclude:\n%s", out)
 	}
-	if !strings.Contains(out, "not the cause") {
+	if !strings.Contains(out, "excluded") {
 		t.Fatalf("the report does not say what the measurement excludes:\n%s", out)
 	}
 	if !strings.Contains(out, "newer collectedAt") {
 		t.Fatalf("the report does not say what the server actually holds:\n%s", out)
+	}
+	// The band branch reports no direction: a sub-2s reading is dominated by the
+	// Date header's floor and network latency, and both bias the measurement in
+	// one direction (positive), so a small "ahead of" is not a signal.
+	if strings.Contains(out, "ahead of") || strings.Contains(out, "behind") {
+		t.Fatalf("the in-band report claimed a direction the band cannot measure:\n%s", out)
 	}
 	// The one thing the verdict DOES pin down is the writer's device, not the
 	// exact token string: the server keys rows by (user, device, source, date,
@@ -150,6 +160,15 @@ func TestReportWithheldOutcomesClockAdviceFollowsTheObservedSkew(t *testing.T) {
 	// row — but a rotated token keeps the device id with a new hash.
 	if !strings.Contains(out, "bound to this same device id") {
 		t.Fatalf("the report does not point at the device id as the shared identity:\n%s", out)
+	}
+	// usageDate identifies which day's usage the row covers, not when the row
+	// got stuck: a historical date can hit a stale verdict on its very first
+	// retry. Reading it as a stuck-duration exaggerates the fault.
+	if strings.Contains(out, "how long these rows have been stuck") {
+		t.Fatalf("the report read usageDate as a stuck duration:\n%s", out)
+	}
+	if !strings.Contains(out, "usage dates the rows cover") {
+		t.Fatalf("the report does not say what the listed dates mean:\n%s", out)
 	}
 
 	// Inside the header's own resolution the reading is not a clock fault.
@@ -172,10 +191,12 @@ func TestReportWithheldOutcomesClockAdviceFollowsTheObservedSkew(t *testing.T) {
 	if !strings.Contains(buffer.String(), "check this machine's clock") {
 		t.Fatalf("a 45s skew must still raise the clock warning:\n%s", buffer.String())
 	}
-	// A real fault must not be described as an agreement, or the second branch's
-	// "clock is not the cause" reading would be reachable from a skewed clock.
-	if strings.Contains(buffer.String(), "local clock agrees with the server") {
-		t.Fatalf("a 45s skew was still described as agreeing with the server:\n%s", buffer.String())
+	// A real fault must not fall through to the in-band message: the skew branch
+	// names the fault and its direction, the band branch only hedges. Asserting
+	// the band message's own marker stays absent keeps the two branches distinct
+	// even if their wording drifts apart later.
+	if strings.Contains(buffer.String(), "no clock fault larger than about 2s") {
+		t.Fatalf("a 45s skew was still hedged as in-band:\n%s", buffer.String())
 	}
 	// Direction is the actionable half: a stale verdict means the timestamp this
 	// machine sent looked OLD to the server, so a clock running behind is the
@@ -223,8 +244,26 @@ func TestReportWithheldOutcomesKeepsLegitimateModelNames(t *testing.T) {
 }
 
 // The bound is the contract's own (160 UTF-16 units), and a cut must be visible
-// so a reader knows the name is not complete.
+// so a reader knows the name is not complete. A name that FITS the contract
+// bound must be printed whole: the ellipsis budget belongs to over-long values,
+// not to a legal 160-rune name.
 func TestReportWithheldOutcomesMarksTruncation(t *testing.T) {
+	for _, length := range []int{157, 158, 159, 160} {
+		name := strings.Repeat("m", length)
+		var buffer bytes.Buffer
+		reportWithheldOutcomes(&buffer, []upload.WithheldSnapshot{{
+			Status:   "stale",
+			Snapshot: contract.Snapshot{Source: contract.SourceClaudeCode, UsageDate: "2026-12-17", Model: name},
+		}}, upload.ServerClock{})
+
+		if !strings.Contains(buffer.String(), " "+name+" collectedAt=") {
+			t.Errorf("a %d-rune model name within the contract bound was altered:\n%s", length, buffer.String())
+		}
+		if strings.Contains(buffer.String(), "...") {
+			t.Errorf("a %d-rune model name was marked truncated:\n%s", length, buffer.String())
+		}
+	}
+
 	long := strings.Repeat("m", 200)
 	var buffer bytes.Buffer
 	reportWithheldOutcomes(&buffer, []upload.WithheldSnapshot{{
