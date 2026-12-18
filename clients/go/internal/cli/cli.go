@@ -494,7 +494,7 @@ func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot
 		return
 	}
 	reportStaleRows(stderr, withheld)
-	reportStaleCause(stderr, withheld)
+	reportStaleCause(stderr, withheld, countStaleRows(withheld))
 }
 
 // reportStaleRows names the withheld rows that came back stale, bounded so the
@@ -541,17 +541,15 @@ const staleDeviceAttribution = "the newer row came from another upload bound to 
 // are grouped by the verdict of the reading the response that classified them
 // carried: a run can upload several batches minutes apart, and borrowing one
 // batch's reading for another batch's rows would state a fact nobody measured.
-// Each group prints once, with its own row count.
-func reportStaleCause(stderr io.Writer, withheld []upload.WithheldSnapshot) {
+// Each group prints once, with its own row count and the range of the numbers
+// its rows actually measured. totalStale is the number of stale rows in the
+// run, so the in-band line can say which rows the capped listing covers.
+func reportStaleCause(stderr io.Writer, withheld []upload.WithheldSnapshot, totalStale int) {
 	type groupKey struct {
 		known   bool
 		verdict upload.ClockVerdict
 	}
-	type staleGroup struct {
-		clock upload.ServerClock
-		count int
-	}
-	groups := map[groupKey]*staleGroup{}
+	groups := map[groupKey]*staleCauseGroup{}
 	for _, row := range withheld {
 		if sanitizeOutcomeStatus(row.Status) != "stale" {
 			continue
@@ -559,10 +557,14 @@ func reportStaleCause(stderr io.Writer, withheld []upload.WithheldSnapshot) {
 		key := groupKey{known: row.Clock.Known, verdict: row.Clock.Verdict()}
 		group := groups[key]
 		if group == nil {
-			group = &staleGroup{clock: row.Clock}
+			group = &staleCauseGroup{}
 			groups[key] = group
 		}
-		group.count++
+		group.record(row.Clock)
+	}
+	datesTail := ". The usage dates the rows cover are listed above"
+	if listed := min(totalStale, maxReportedStaleRows); listed < totalStale {
+		datesTail = fmt.Sprintf(". The usage dates the rows cover are listed above for %d of %d stale rows", listed, totalStale)
 	}
 	// Most actionable first: a slow clock is the one direction that produces a
 	// stale verdict, then the provably-fast case (a clock fault, but not one
@@ -578,42 +580,125 @@ func reportStaleCause(stderr io.Writer, withheld []upload.WithheldSnapshot) {
 		if group == nil {
 			continue
 		}
-		fmt.Fprintln(stderr, staleCauseLine(group.clock, group.count))
+		fmt.Fprintln(stderr, staleCauseLine(key.known, key.verdict, group, datesTail))
 	}
 }
 
-// staleCauseLine is one verdict group's sentence.
-func staleCauseLine(clock upload.ServerClock, count int) string {
-	prefix := fmt.Sprintf("TokenBoard upload: %d stale row(s): ", count)
+// staleCauseGroup collects the stale rows of one verdict, keeping the range of
+// the numbers the line will print. A run can upload several batches minutes
+// apart, so the readings inside a verdict need not be equal; printing one
+// row's skew and resolution as the whole group's would state a threshold the
+// slower rows did not measure.
+type staleCauseGroup struct {
+	count   int
+	skewMin time.Duration
+	skewMax time.Duration
+	resMin  time.Duration
+	resMax  time.Duration
+}
+
+func (g *staleCauseGroup) record(clock upload.ServerClock) {
+	g.count++
 	if !clock.Known {
-		return prefix + "the server holds a newer collectedAt than the rows just sent and this run saw no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings; " + staleDeviceAttribution
+		return
 	}
 	skew := clock.Local.Sub(clock.Server)
-	switch clock.Verdict() {
+	resolution := clock.Resolution()
+	if g.count == 1 {
+		g.skewMin, g.skewMax = skew, skew
+		g.resMin, g.resMax = resolution, resolution
+		return
+	}
+	if skew < g.skewMin {
+		g.skewMin = skew
+	}
+	if skew > g.skewMax {
+		g.skewMax = skew
+	}
+	if resolution < g.resMin {
+		g.resMin = resolution
+	}
+	if resolution > g.resMax {
+		g.resMax = resolution
+	}
+}
+
+// staleCauseLine is one verdict group's sentence. datesTail describes what the
+// capped row listing above covers; only the in-band branch points at it.
+func staleCauseLine(known bool, verdict upload.ClockVerdict, group *staleCauseGroup, datesTail string) string {
+	prefix := fmt.Sprintf("TokenBoard upload: %d stale row(s): ", group.count)
+	if !known {
+		return prefix + "the server holds a newer collectedAt than the rows just sent and this run saw no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings; " + staleDeviceAttribution
+	}
+	skewText := signedSecondsSpan(group.skewMin, group.skewMax)
+	resolutionText := durationSpan(group.resMin, group.resMax)
+	switch verdict {
 	case upload.ClockLocalBehind:
 		// The reading's error is one-signed (it can only inflate the skew
 		// toward "ahead"), so a reading this far behind proves the fault with
 		// no latency allowance — and a stale verdict is exactly what a clock
-		// running behind produces.
-		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock reads about %s behind the server's — check this machine's clock and timezone settings; %s",
-			prefix, skew.Abs().Round(100*time.Millisecond), staleDeviceAttribution)
+		// running behind produces. The reading's latency adds to the true
+		// offset rather than shaving it, so |skew| is the fault's floor, and
+		// the magnitudes differ per row (different batches, different links):
+		// print both as lower bounds / ranges so no row overstates what it
+		// measured.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock reads at least about %s behind the server's — check this machine's clock and timezone settings; %s",
+			prefix, durationSpan(-group.skewMax, -group.skewMin), staleDeviceAttribution)
 	case upload.ClockLocalAhead:
 		// A fast clock is a real clock fault, but it cannot produce a stale
 		// verdict: the server clamps a future collectedAt to its own receipt
 		// time. The advice must not send the operator to fix the clock as if
 		// that explained the stuck rows.
-		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock runs ahead of the server's by more than the measurement resolution (skew %+.2fs, resolution %.1fs) — a fast clock cannot cause this verdict, because the server clamps a future collectedAt to its own receipt time; %s",
-			prefix, skew.Seconds(), clock.Resolution().Seconds(), staleDeviceAttribution)
+		//
+		// The threshold proves the true offset exceeds the base band, not the
+		// (wider) resolution, so name the band.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock runs ahead of the server's by more than the measurement band (skew %s, resolution %s) — a fast clock cannot cause this verdict, because the server clamps a future collectedAt to its own receipt time; %s",
+			prefix, skewText, resolutionText, staleDeviceAttribution)
 	default:
 		// The skew stays inside what the Date header's truncation and the
 		// measured round trip can manufacture. That excludes a clock fault
 		// larger than the resolution — but a smaller difference cannot be
 		// measured here and cannot be excluded as the thing that decided a
 		// close race, so the message must claim only the exclusion the
-		// measurement supports.
-		return fmt.Sprintf("%sthe server holds a newer collectedAt for these rows than the one just sent, and this machine's clock is within the measured resolution of the server's (skew %+.2fs, resolution %.1fs) — a clock fault larger than the resolution is excluded, but a smaller difference cannot be measured here and can still decide a close race; %s. The usage dates the rows cover are listed above",
-			prefix, skew.Seconds(), clock.Resolution().Seconds(), staleDeviceAttribution)
+		// measurement supports. When the rows' resolutions differ, the claim
+		// stays per-row; a single resolution is stated once for the group.
+		claim := "a clock fault larger than the resolution is excluded"
+		if resolutionText != durationSpanSingle(group.resMin) {
+			claim = "a clock fault larger than each row's resolution is excluded"
+		}
+		return fmt.Sprintf("%sthe server holds a newer collectedAt for these rows than the one just sent, and this machine's clock is within the measured resolution of the server's (skew %s, resolution %s) — %s, but a smaller difference cannot be measured here and can still decide a close race; %s%s",
+			prefix, skewText, resolutionText, claim, staleDeviceAttribution, datesTail)
 	}
+}
+
+// durationSpan prints one duration when the two endpoints round to the same
+// value, and "low to high" when they differ.
+func durationSpan(min, max time.Duration) string {
+	low := durationText(min)
+	high := durationText(max)
+	if low == high {
+		return low
+	}
+	return low + " to " + high
+}
+
+// durationText formats a duration with one decimal for the log line, so a
+// group's range reads with the same precision at both ends.
+func durationText(value time.Duration) string {
+	return fmt.Sprintf("%.1fs", value.Round(100*time.Millisecond).Seconds())
+}
+
+func durationSpanSingle(value time.Duration) string {
+	return durationText(value)
+}
+
+func signedSecondsSpan(min, max time.Duration) string {
+	low := fmt.Sprintf("%+.2fs", min.Seconds())
+	high := fmt.Sprintf("%+.2fs", max.Seconds())
+	if low == high {
+		return low
+	}
+	return low + " to " + high
 }
 
 // maxLoggedValueRunes is the contract's own model-name bound

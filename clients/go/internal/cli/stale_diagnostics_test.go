@@ -217,6 +217,14 @@ func TestReportWithheldOutcomesClockAdviceFollowsTheObservedSkew(t *testing.T) {
 	if !strings.Contains(out, "behind") {
 		t.Fatalf("a clock reading behind the server was not reported as such:\n%s", out)
 	}
+	// The reading's own latency adds to the true offset, so |skew| is the
+	// floor of the fault, not its size: the line must say "at least".
+	if !strings.Contains(out, "at least about") {
+		t.Fatalf("the behind branch printed the lower bound as the magnitude:\n%s", out)
+	}
+	if strings.Contains(out, "reads about 45.0s behind") {
+		t.Fatalf("the behind branch claimed an exact magnitude:\n%s", out)
+	}
 	if !strings.Contains(out, "bound to this same device id") {
 		t.Fatalf("the behind branch lost the device attribution:\n%s", out)
 	}
@@ -232,6 +240,15 @@ func TestReportWithheldOutcomesClockAdviceFollowsTheObservedSkew(t *testing.T) {
 	out = report(clockAt(45*time.Second, 60*time.Millisecond))
 	if !strings.Contains(out, "ahead of") {
 		t.Fatalf("a clock reading ahead of the server was not reported as such:\n%s", out)
+	}
+	// The threshold only proves the true offset exceeds the base band; the
+	// resolution is wider still (band + truncation + round trip), so the line
+	// must not claim the clock is ahead by the whole resolution.
+	if !strings.Contains(out, "by more than the measurement band") {
+		t.Fatalf("the ahead branch does not name the bound the threshold proves:\n%s", out)
+	}
+	if strings.Contains(out, "ahead of the server's by more than the measurement resolution") {
+		t.Fatalf("the ahead branch overstated the proven magnitude as the resolution:\n%s", out)
 	}
 	if strings.Contains(out, "behind") {
 		t.Fatalf("a clock reading ahead of the server was reported as behind:\n%s", out)
@@ -281,6 +298,64 @@ func TestReportWithheldOutcomesGroupsStaleRowsByTheirOwnClockReading(t *testing.
 	}
 	if !strings.HasPrefix(lines[7], "TokenBoard upload: 1 stale row(s):") || !strings.Contains(lines[7], "no usable server Date") {
 		t.Fatalf("unknown-clock group line wrong:\n%s", lines[7])
+	}
+}
+
+// A verdict group can hold rows whose measured resolutions differ (a slow
+// batch inflates the round trip). The group line must not print one row's
+// numbers as if they applied to every row: a 4s skew on a 5s round trip is
+// excluded only above 8s, not above another row's 3.1s.
+func TestReportWithheldOutcomesStatesTheRangeOfReadingsWithinAGroup(t *testing.T) {
+	withheld := []upload.WithheldSnapshot{
+		staleRow("fast-link", knownClock(300*time.Millisecond, 60*time.Millisecond)),
+		staleRow("slow-link", knownClock(4*time.Second, 5*time.Second)),
+	}
+	var buffer bytes.Buffer
+	reportWithheldOutcomes(&buffer, withheld)
+
+	out := buffer.String()
+	if strings.Contains(out, "resolution 3.1s)") {
+		t.Fatalf("the group line printed one row's resolution as the whole group's:\n%s", out)
+	}
+	if !strings.Contains(out, "2 stale row(s):") || !strings.Contains(out, "skew +0.30s to +4.00s") {
+		t.Fatalf("the group line does not span both rows' skews:\n%s", out)
+	}
+	if !strings.Contains(out, "resolution 3.1s to 8.0s") {
+		t.Fatalf("the group line does not span both rows' resolutions:\n%s", out)
+	}
+	if !strings.Contains(out, "each row's resolution") {
+		t.Fatalf("a multi-resolution group claims a single exclusion threshold:\n%s", out)
+	}
+
+	// Behind readings keep their own magnitudes too.
+	var behind bytes.Buffer
+	reportWithheldOutcomes(&behind, []upload.WithheldSnapshot{
+		staleRow("less-behind", knownClock(-45*time.Second, 60*time.Millisecond)),
+		staleRow("more-behind", knownClock(-50*time.Second, 60*time.Millisecond)),
+	})
+	if !strings.Contains(behind.String(), "about 45.0s to 50.0s behind") {
+		t.Fatalf("the behind group printed one row's magnitude for both:\n%s", behind.String())
+	}
+}
+
+// Past the 10-row listing cap the sentence "the usage dates the rows cover are
+// listed above" is false — only the first rows are listed. The group line has
+// to say which rows it is describing.
+func TestReportWithheldOutcomesScopesTheListedDatesToTheCap(t *testing.T) {
+	withheld := make([]upload.WithheldSnapshot, 0, 12)
+	for index := 0; index < 12; index++ {
+		withheld = append(withheld, staleRow(fmt.Sprintf("m%02d", index), knownClock(300*time.Millisecond, 60*time.Millisecond)))
+	}
+
+	var buffer bytes.Buffer
+	reportWithheldOutcomes(&buffer, withheld)
+
+	out := buffer.String()
+	if !strings.Contains(out, "listed above for 10 of 12 stale rows") {
+		t.Fatalf("the group line claims every row's usage date was listed:\n%s", out)
+	}
+	if strings.Contains(out, "listed above\n") {
+		t.Fatalf("the uncapped sentence survived the truncation:\n%s", out)
 	}
 }
 
