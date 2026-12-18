@@ -139,6 +139,9 @@ describe('listLeaderboard', () => {
       endDateExclusive: '2026-05-01'
     })
 
+    expect(sqlStatements[0]).toContain('public_leaderboard_usage AS (')
+    expect(sqlStatements[0].match(/FROM public_leaderboard_usage\b/g)).toHaveLength(2)
+    expect(sqlStatements[0]).toContain('JOIN public_leaderboard_usage AS effective_daily_usage_summary ON')
     expect(sqlStatements[0]).toContain('user_primary_model AS (')
     expect(sqlStatements[0]).toContain('user_source_tokens AS (')
     expect(sqlStatements[0]).toContain('LEFT JOIN user_primary_model ON user_primary_model.user_id = profiles.user_id')

@@ -7,6 +7,7 @@ import { getLeaderboard } from '../../features/leaderboards/service'
 import { leaderboardDocumentTitle } from '../../features/leaderboards/title'
 import { resolveViewerTimezone } from '../../features/leaderboards/viewer-timezone'
 import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../lib/rate-limit'
+import { measureServerTiming } from '../../lib/server-timing'
 
 export default createRoute(async (c) => {
   // The board itself is public, but the nav renders the signed-in viewer's email. This route
@@ -27,26 +28,24 @@ export default createRoute(async (c) => {
     policy: readRateLimitPolicies.publicLeaderboardRead,
     subject: clientIpRateLimitSubject(c.req.raw.headers)
   })
-  const user = await getOptionalUser(c)
+  const user = await measureServerTiming(c, 'auth', () => getOptionalUser(c))
   const period = leaderboardPeriodSchema.catch('daily').parse(c.req.query('period'))
   const metric = leaderboardMetricSchema.catch('tokens').parse(c.req.query('metric'))
   // The board is public, so an anonymous viewer has no profile: their browser's own zone is
   // what their "today" means, and it is already in the cookie the client sets. Resolved through
   // the shared helper so this route and the fragment it swaps in cannot disagree about the day.
-  const timezone = await resolveViewerTimezone({
-    db: c.env.DB,
-    userId: user?.id ?? null,
-    cookieHeader: c.req.header('cookie')
-  })
+  const timezone = await measureServerTiming(c, 'timezone', () =>
+    resolveViewerTimezone({
+      db: c.env.DB,
+      userId: user?.id ?? null,
+      cookieHeader: c.req.header('cookie')
+    })
+  )
   // The panel highlights the signed-in viewer's own row, so the page and the fragment that
   // swaps in for it both pass the id from the session they already read. An anonymous viewer
   // passes `null`, and nobody is flagged.
-  const view = await getLeaderboard(
-    c.env.DB,
-    { period, metric, viewerUserId: user?.id ?? null },
-    new Date(),
-    c.env,
-    timezone
+  const view = await measureServerTiming(c, 'leaderboard', () =>
+    getLeaderboard(c.env.DB, { period, metric, viewerUserId: user?.id ?? null }, new Date(), c.env, timezone)
   )
 
   return c.render(

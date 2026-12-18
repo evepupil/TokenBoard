@@ -6,6 +6,7 @@ import { resolveViewerTimezone } from '../../features/leaderboards/viewer-timezo
 import { getOptionalUser } from '../../features/auth/middleware'
 import { jsonError } from '../../lib/http'
 import { clientIpRateLimitSubject, enforceRequestRateLimit, readRateLimitPolicies } from '../../lib/rate-limit'
+import { measureServerTiming } from '../../lib/server-timing'
 
 export const GET = createRoute(async (c) => {
   // The panel's day boundaries depend on the viewer's zone, so the rendered board is
@@ -25,21 +26,19 @@ export const GET = createRoute(async (c) => {
     // The fetch carries the session cookie when there is one, so this route resolves the zone
     // exactly as the full page does. Reading only the browser cookie here made a user who had
     // set their zone by hand see one day's board on load and another's after clicking a tab.
-    const user = await getOptionalUser(c)
-    const timezone = await resolveViewerTimezone({
-      db: c.env.DB,
-      userId: user?.id ?? null,
-      cookieHeader: c.req.header('cookie')
-    })
+    const user = await measureServerTiming(c, 'auth', () => getOptionalUser(c))
+    const timezone = await measureServerTiming(c, 'timezone', () =>
+      resolveViewerTimezone({
+        db: c.env.DB,
+        userId: user?.id ?? null,
+        cookieHeader: c.req.header('cookie')
+      })
+    )
     // Same session read as the full page, so the fragment flags the viewer's own row exactly as
     // the panel it replaces did. Resolving the highlight from the cookie instead would drop it
     // the moment a signed-in user clicked a tab.
-    const view = await getLeaderboard(
-      c.env.DB,
-      { period, metric, viewerUserId: user?.id ?? null },
-      new Date(),
-      c.env,
-      timezone
+    const view = await measureServerTiming(c, 'leaderboard', () =>
+      getLeaderboard(c.env.DB, { period, metric, viewerUserId: user?.id ?? null }, new Date(), c.env, timezone)
     )
 
     return c.html(

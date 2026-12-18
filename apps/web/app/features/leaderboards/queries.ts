@@ -78,6 +78,18 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
           }),
           summaryStrict: input.summaryStrict
         })},
+        -- Only public participants can rank, but both detail aggregates below are grouped over
+        -- the whole window before that filter would be applied. Restricting the rows first lets
+        -- them run per public user (user_id/usage_date index) instead of over every uploader.
+        -- SELECT * is deliberate: the column set is shared with the aggregates below, so a new
+        -- column flows through both at once.
+        public_leaderboard_usage AS (
+          SELECT * FROM effective_daily_usage_summary
+          WHERE user_id IN (
+            SELECT user_id FROM profiles
+            WHERE is_public = 1 AND participates_in_leaderboards = 1
+          )
+        ),
         user_primary_model AS (
           SELECT user_id, model
           FROM (
@@ -88,7 +100,7 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
                 PARTITION BY user_id
                 ORDER BY COALESCE(total(total_tokens), 0) DESC, model ASC
               ) as primaryModelRank
-            FROM effective_daily_usage_summary
+            FROM public_leaderboard_usage
             GROUP BY user_id, model
           )
           WHERE primaryModelRank = 1
@@ -102,7 +114,7 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
             )), '[]') as sourceTokens
           FROM (
             SELECT user_id, source, COALESCE(total(total_tokens), 0) as total_tokens
-            FROM effective_daily_usage_summary
+            FROM public_leaderboard_usage
             GROUP BY user_id, source
           )
           GROUP BY user_id
@@ -124,7 +136,7 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
           user_primary_model.model as primaryModel,
           user_source_tokens.sourceTokens as sourceTokens
         FROM profiles
-        JOIN effective_daily_usage_summary ON effective_daily_usage_summary.user_id = profiles.user_id
+        JOIN public_leaderboard_usage AS effective_daily_usage_summary ON effective_daily_usage_summary.user_id = profiles.user_id
         LEFT JOIN user_primary_model ON user_primary_model.user_id = profiles.user_id
         LEFT JOIN user_source_tokens ON user_source_tokens.user_id = profiles.user_id
         WHERE profiles.is_public = 1
