@@ -628,7 +628,10 @@ func (g *staleCauseGroup) record(clock upload.ServerClock) {
 func staleCauseLine(known bool, verdict upload.ClockVerdict, group *staleCauseGroup, datesTail string) string {
 	prefix := fmt.Sprintf("TokenBoard upload: %d stale row(s): ", group.count)
 	if !known {
-		return prefix + "the server holds a newer collectedAt than the rows just sent and this run saw no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings; " + staleDeviceAttribution
+		// Scoped to the rows' own responses: another batch in the same run
+		// may have carried a usable Date header, so the line must not claim
+		// the whole run lacked one.
+		return prefix + "the server holds a newer collectedAt than the rows just sent and the responses that reported these rows carried no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings; " + staleDeviceAttribution
 	}
 	skewText := signedSecondsSpan(group.skewMin, group.skewMax)
 	resolutionText := durationSpan(group.resMin, group.resMax)

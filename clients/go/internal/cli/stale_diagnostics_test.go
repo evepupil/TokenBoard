@@ -299,6 +299,15 @@ func TestReportWithheldOutcomesGroupsStaleRowsByTheirOwnClockReading(t *testing.
 	if !strings.HasPrefix(lines[7], "TokenBoard upload: 1 stale row(s):") || !strings.Contains(lines[7], "no usable server Date") {
 		t.Fatalf("unknown-clock group line wrong:\n%s", lines[7])
 	}
+	// The unknown group covers only the rows whose OWN response had no usable
+	// Date. Another batch in the same run did produce a reading, so the line
+	// must not tell the operator the whole run lacked one.
+	if strings.Contains(out, "this run saw no usable server Date header") {
+		t.Fatalf("the unknown group made a run-wide claim the known groups contradict:\n%s", out)
+	}
+	if !strings.Contains(lines[7], "carried no usable server Date header") {
+		t.Fatalf("the unknown line does not scope the missing reading to its own rows:\n%s", lines[7])
+	}
 }
 
 // A verdict group can hold rows whose measured resolutions differ (a slow
