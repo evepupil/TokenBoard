@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
@@ -413,10 +414,14 @@ func syncLocked(
 	}
 	// A withheld row reached the server but was not written, and nothing on the
 	// row says it is already there: it stays pending like a blocked row. `stale`
-	// specifically means the server holds a *newer* measurement for the key,
-	// which on a working clock cannot happen — say so, because a silently
-	// re-queued row is a clock fault, not a retry. Statuses only: the values
-	// belong to the local session files.
+	// means the server already holds a row for that key stamped with a newer
+	// collectedAt than the one just sent, which a correct clock neither causes
+	// nor rules out — so the report names the stuck keys and pairs each with the
+	// clock reading from the batch response that classified it, turning "some
+	// newer row exists" into a claim about this machine that the operator can
+	// act on. Stale rows are named individually with the same three fields the
+	// rejected-rows report above already prints to this log; the values are
+	// sanitized because they come from local files.
 	if len(result.Withheld) > 0 {
 		reportWithheldOutcomes(stderr, result.Withheld)
 	}
@@ -447,8 +452,25 @@ func elapsedMillis(start time.Time) int64 {
 	return elapsed
 }
 
-// reportWithheldOutcomes narrates the rows the server did not write. Statuses only:
-// the values belong to the local session files.
+// maxReportedStaleRows bounds how many withheld rows the report names. The
+// point is to identify WHICH keys are stuck — enough rows to tell a race from
+// the pending-retry rotation — without letting one bad run bury the sync log.
+const maxReportedStaleRows = 10
+
+// reportWithheldOutcomes narrates the rows the server did not write.
+//
+// A `stale` row means the server holds a newer measurement for that key. The
+// status alone leaves the operator guessing: which keys, and whether this
+// machine's clock explains it. So the report names the rows (source, date,
+// model and the timestamp that was sent) and, per row, says what the clock
+// measurement from the response that classified it supports. An in-sync clock
+// rules out a large clock fault; it does not say what did write the newer row,
+// and the report does not pretend to.
+//
+// The row values are aggregate identifiers, not conversation content, and the
+// rejected-rows report above already prints the same three fields to this same
+// log with the same 10-row cap. They are still sanitized: a model name comes
+// from a local session file and could otherwise forge log lines.
 func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot) {
 	counts := map[string]int{}
 	// Status is a server-supplied string (an unrecognized future value is kept
@@ -468,9 +490,251 @@ func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot
 	}
 	fmt.Fprintf(stderr, "TokenBoard upload: %d snapshot(s) not written by the server: %s; they stay pending\n",
 		len(withheld), strings.Join(parts, ", "))
-	if counts["stale"] > 0 {
-		fmt.Fprintf(stderr, "TokenBoard upload: the server holds newer measurements for these rows — check this machine's clock and timezone settings\n")
+	if counts["stale"] == 0 {
+		return
 	}
+	reportStaleRows(stderr, withheld)
+	reportStaleCause(stderr, withheld, countStaleRows(withheld))
+}
+
+// reportStaleRows names the withheld rows that came back stale, bounded so the
+// sync log stays readable.
+func reportStaleRows(stderr io.Writer, withheld []upload.WithheldSnapshot) {
+	named := 0
+	for _, row := range withheld {
+		if sanitizeOutcomeStatus(row.Status) != "stale" {
+			continue
+		}
+		if named == maxReportedStaleRows {
+			break
+		}
+		named++
+		fmt.Fprintf(stderr, "TokenBoard upload: stale row %s %s %s collectedAt=%s\n",
+			sanitizeLogValue(string(row.Snapshot.Source)),
+			sanitizeLogValue(row.Snapshot.UsageDate),
+			sanitizeLogValue(row.Snapshot.Model),
+			sanitizeLogValue(row.Snapshot.CollectedAt))
+	}
+	if total := countStaleRows(withheld); total > named {
+		fmt.Fprintf(stderr, "TokenBoard upload: %d more stale row(s) not listed\n", total-named)
+	}
+}
+
+func countStaleRows(withheld []upload.WithheldSnapshot) int {
+	total := 0
+	for _, row := range withheld {
+		if sanitizeOutcomeStatus(row.Status) == "stale" {
+			total++
+		}
+	}
+	return total
+}
+
+// staleDeviceAttribution is the one thing a stale verdict pins down about the
+// writer. The server keys rows by (user, device, source, date, model) and the
+// device id comes from the upload token's own row, so a different device id
+// means a different key and cannot have written this row — but a rotated token
+// keeps the device id with a new hash, and a copied token shares it.
+const staleDeviceAttribution = "the newer row came from another upload bound to this same device id: another installation or a rotated token on this device, or a copy of this token on another machine"
+
+// reportStaleCause says what each stale row's clock measurement supports. Rows
+// are grouped by the verdict of the reading the response that classified them
+// carried: a run can upload several batches minutes apart, and borrowing one
+// batch's reading for another batch's rows would state a fact nobody measured.
+// Each group prints once, with its own row count and the range of the numbers
+// its rows actually measured. totalStale is the number of stale rows in the
+// run, so the in-band line can say which rows the capped listing covers.
+func reportStaleCause(stderr io.Writer, withheld []upload.WithheldSnapshot, totalStale int) {
+	type groupKey struct {
+		known   bool
+		verdict upload.ClockVerdict
+	}
+	groups := map[groupKey]*staleCauseGroup{}
+	for _, row := range withheld {
+		if sanitizeOutcomeStatus(row.Status) != "stale" {
+			continue
+		}
+		key := groupKey{known: row.Clock.Known, verdict: row.Clock.Verdict()}
+		group := groups[key]
+		if group == nil {
+			group = &staleCauseGroup{}
+			groups[key] = group
+		}
+		group.record(row.Clock)
+	}
+	datesTail := ". The usage dates the rows cover are listed above"
+	if listed := min(totalStale, maxReportedStaleRows); listed < totalStale {
+		datesTail = fmt.Sprintf(". The usage dates the rows cover are listed above for %d of %d stale rows", listed, totalStale)
+	}
+	// Most actionable first: a slow clock is the one direction that produces a
+	// stale verdict, then the provably-fast case (a clock fault, but not one
+	// that can cause this), then the unmeasurable band, then readings that
+	// could not be made at all.
+	for _, key := range []groupKey{
+		{known: true, verdict: upload.ClockLocalBehind},
+		{known: true, verdict: upload.ClockLocalAhead},
+		{known: true, verdict: upload.ClockInBand},
+		{known: false, verdict: upload.ClockInBand},
+	} {
+		group := groups[key]
+		if group == nil {
+			continue
+		}
+		fmt.Fprintln(stderr, staleCauseLine(key.known, key.verdict, group, datesTail))
+	}
+}
+
+// staleCauseGroup collects the stale rows of one verdict, keeping the range of
+// the numbers the line will print. A run can upload several batches minutes
+// apart, so the readings inside a verdict need not be equal; printing one
+// row's skew and resolution as the whole group's would state a threshold the
+// slower rows did not measure.
+type staleCauseGroup struct {
+	count   int
+	skewMin time.Duration
+	skewMax time.Duration
+	resMin  time.Duration
+	resMax  time.Duration
+}
+
+func (g *staleCauseGroup) record(clock upload.ServerClock) {
+	g.count++
+	if !clock.Known {
+		return
+	}
+	skew := clock.Local.Sub(clock.Server)
+	resolution := clock.Resolution()
+	if g.count == 1 {
+		g.skewMin, g.skewMax = skew, skew
+		g.resMin, g.resMax = resolution, resolution
+		return
+	}
+	if skew < g.skewMin {
+		g.skewMin = skew
+	}
+	if skew > g.skewMax {
+		g.skewMax = skew
+	}
+	if resolution < g.resMin {
+		g.resMin = resolution
+	}
+	if resolution > g.resMax {
+		g.resMax = resolution
+	}
+}
+
+// staleCauseLine is one verdict group's sentence. datesTail describes what the
+// capped row listing above covers; only the in-band branch points at it.
+func staleCauseLine(known bool, verdict upload.ClockVerdict, group *staleCauseGroup, datesTail string) string {
+	prefix := fmt.Sprintf("TokenBoard upload: %d stale row(s): ", group.count)
+	if !known {
+		// Scoped to the rows' own responses: another batch in the same run
+		// may have carried a usable Date header, so the line must not claim
+		// the whole run lacked one.
+		return prefix + "the server holds a newer collectedAt than the rows just sent and the responses that reported these rows carried no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings; " + staleDeviceAttribution
+	}
+	skewText := signedSecondsSpan(group.skewMin, group.skewMax)
+	resolutionText := durationSpan(group.resMin, group.resMax)
+	switch verdict {
+	case upload.ClockLocalBehind:
+		// The reading's error is one-signed (it can only inflate the skew
+		// toward "ahead"), so a reading this far behind proves the fault with
+		// no latency allowance — and a stale verdict is exactly what a clock
+		// running behind produces. The reading's latency adds to the true
+		// offset rather than shaving it, so |skew| is the fault's floor, and
+		// the magnitudes differ per row (different batches, different links):
+		// print both as lower bounds / ranges so no row overstates what it
+		// measured.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock reads at least about %s behind the server's — check this machine's clock and timezone settings; %s",
+			prefix, durationSpan(-group.skewMax, -group.skewMin), staleDeviceAttribution)
+	case upload.ClockLocalAhead:
+		// A fast clock is a real clock fault, but it cannot produce a stale
+		// verdict: the server clamps a future collectedAt to its own receipt
+		// time. The advice must not send the operator to fix the clock as if
+		// that explained the stuck rows.
+		//
+		// The threshold proves the true offset exceeds the base band, not the
+		// (wider) resolution, so name the band.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock runs ahead of the server's by more than the measurement band (skew %s, resolution %s) — a fast clock cannot cause this verdict, because the server clamps a future collectedAt to its own receipt time; %s",
+			prefix, skewText, resolutionText, staleDeviceAttribution)
+	default:
+		// The skew stays inside what the Date header's truncation and the
+		// measured round trip can manufacture. That excludes a clock fault
+		// larger than the resolution — but a smaller difference cannot be
+		// measured here and cannot be excluded as the thing that decided a
+		// close race, so the message must claim only the exclusion the
+		// measurement supports. When the rows' resolutions differ, the claim
+		// stays per-row; a single resolution is stated once for the group.
+		claim := "a clock fault larger than the resolution is excluded"
+		if resolutionText != durationSpanSingle(group.resMin) {
+			claim = "a clock fault larger than each row's resolution is excluded"
+		}
+		return fmt.Sprintf("%sthe server holds a newer collectedAt for these rows than the one just sent, and this machine's clock is within the measured resolution of the server's (skew %s, resolution %s) — %s, but a smaller difference cannot be measured here and can still decide a close race; %s%s",
+			prefix, skewText, resolutionText, claim, staleDeviceAttribution, datesTail)
+	}
+}
+
+// durationSpan prints one duration when the two endpoints round to the same
+// value, and "low to high" when they differ.
+func durationSpan(min, max time.Duration) string {
+	low := durationText(min)
+	high := durationText(max)
+	if low == high {
+		return low
+	}
+	return low + " to " + high
+}
+
+// durationText formats a duration with one decimal for the log line, so a
+// group's range reads with the same precision at both ends.
+func durationText(value time.Duration) string {
+	return fmt.Sprintf("%.1fs", value.Round(100*time.Millisecond).Seconds())
+}
+
+func durationSpanSingle(value time.Duration) string {
+	return durationText(value)
+}
+
+func signedSecondsSpan(min, max time.Duration) string {
+	low := fmt.Sprintf("%+.2fs", min.Seconds())
+	high := fmt.Sprintf("%+.2fs", max.Seconds())
+	if low == high {
+		return low
+	}
+	return low + " to " + high
+}
+
+// maxLoggedValueRunes is the contract's own model-name bound
+// (contract.MaxUsageModelNameLength, 160 UTF-16 units). Values that fit it are
+// printed whole; the ellipsis budget belongs only to values that exceed it, so
+// a legal 160-rune name is never marked as cut.
+const maxLoggedValueRunes = 160
+
+// sanitizeLogValue neutralizes a value that reaches the log from a local file or
+// from the server. Line-breaking and escape-introducing characters are replaced
+// because they would forge lines in the sync log: unicode.IsControl covers C0,
+// DEL and the C1 block (NEL U+0085, CSI U+009B, ...), and U+2028/U+2029 are the
+// Unicode line and paragraph separators some viewers break on. Everything
+// printable is kept verbatim, because the value is the row's identity — model
+// names legitimately carry brackets, slashes, colons, dots and non-ASCII
+// letters, and mangling them defeats the point of naming the row. The
+// replacement is one rune for one rune, so a value's length is unchanged by
+// the cleaning and can be checked before anything is cut.
+func sanitizeLogValue(value string) string {
+	cleaned := make([]rune, 0, len(value))
+	for _, character := range value {
+		if unicode.IsControl(character) || character == '\u2028' || character == '\u2029' {
+			cleaned = append(cleaned, '_')
+			continue
+		}
+		cleaned = append(cleaned, character)
+	}
+	if len(cleaned) <= maxLoggedValueRunes {
+		return string(cleaned)
+	}
+	// Over the bound: cut with room for the visible ellipsis so the printed
+	// value still totals maxLoggedValueRunes.
+	return string(cleaned[:maxLoggedValueRunes-3]) + "..."
 }
 
 // sanitizeOutcomeStatus mirrors the TS collector's filter: an outcome status is a
