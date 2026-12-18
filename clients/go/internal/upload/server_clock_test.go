@@ -49,7 +49,7 @@ func TestUploadCapturesServerClockForWithheldRows(t *testing.T) {
 	if len(result.Withheld) != 1 || result.Withheld[0].Status != "stale" {
 		t.Fatalf("expected one withheld stale row, got %+v", result.Withheld)
 	}
-	clock := result.ServerClock
+	clock := result.Withheld[0].Clock
 	if !clock.Known {
 		t.Fatal("server clock not captured from the response Date header")
 	}
@@ -93,8 +93,11 @@ func TestUploadIgnoresMalformedServerDate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ServerClock.Known {
-		t.Fatalf("a malformed Date header was accepted as a clock reading: %+v", result.ServerClock)
+	if len(result.Withheld) != 1 {
+		t.Fatalf("expected one withheld row, got %+v", result.Withheld)
+	}
+	if result.Withheld[0].Clock.Known {
+		t.Fatalf("a malformed Date header was accepted as a clock reading: %+v", result.Withheld[0].Clock)
 	}
 }
 
@@ -120,7 +123,10 @@ func TestUploadWithoutServerDateLeavesClockUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ServerClock.Known {
-		t.Fatalf("a missing Date header was accepted as a clock reading: %+v", result.ServerClock)
+	if len(result.Withheld) != 1 {
+		t.Fatalf("expected one withheld row, got %+v", result.Withheld)
+	}
+	if result.Withheld[0].Clock.Known {
+		t.Fatalf("a missing Date header was accepted as a clock reading: %+v", result.Withheld[0].Clock)
 	}
 }

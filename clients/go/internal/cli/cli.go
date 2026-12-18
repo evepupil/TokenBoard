@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
@@ -415,13 +416,14 @@ func syncLocked(
 	// row says it is already there: it stays pending like a blocked row. `stale`
 	// means the server already holds a row for that key stamped with a newer
 	// collectedAt than the one just sent, which a correct clock neither causes
-	// nor rules out — so the report names the stuck keys and pairs them with the
-	// server's own clock, turning "some newer row exists" into a claim about this
-	// machine that the operator can act on. Stale rows are named individually
-	// with the same three fields the rejected-rows report above already prints to
-	// this log; the values are sanitized because they come from local files.
+	// nor rules out — so the report names the stuck keys and pairs each with the
+	// clock reading from the batch response that classified it, turning "some
+	// newer row exists" into a claim about this machine that the operator can
+	// act on. Stale rows are named individually with the same three fields the
+	// rejected-rows report above already prints to this log; the values are
+	// sanitized because they come from local files.
 	if len(result.Withheld) > 0 {
-		reportWithheldOutcomes(stderr, result.Withheld, result.ServerClock)
+		reportWithheldOutcomes(stderr, result.Withheld)
 	}
 	payloadFields := map[string]any{
 		"upserted": result.Upserted,
@@ -460,16 +462,16 @@ const maxReportedStaleRows = 10
 // A `stale` row means the server holds a newer measurement for that key. The
 // status alone leaves the operator guessing: which keys, and whether this
 // machine's clock explains it. So the report names the rows (source, date,
-// model and the timestamp that was sent) and, when the server's own clock is
-// known, says whether the local clock agrees with it. An in-sync clock rules
-// the clock out; it does not say what did write the newer row, and the report
-// does not pretend to.
+// model and the timestamp that was sent) and, per row, says what the clock
+// measurement from the response that classified it supports. An in-sync clock
+// rules out a large clock fault; it does not say what did write the newer row,
+// and the report does not pretend to.
 //
 // The row values are aggregate identifiers, not conversation content, and the
 // rejected-rows report above already prints the same three fields to this same
 // log with the same 10-row cap. They are still sanitized: a model name comes
 // from a local session file and could otherwise forge log lines.
-func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot, clock upload.ServerClock) {
+func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot) {
 	counts := map[string]int{}
 	// Status is a server-supplied string (an unrecognized future value is kept
 	// verbatim), so strip anything that could forge log lines before it reaches
@@ -492,7 +494,7 @@ func reportWithheldOutcomes(stderr io.Writer, withheld []upload.WithheldSnapshot
 		return
 	}
 	reportStaleRows(stderr, withheld)
-	reportStaleCause(stderr, clock)
+	reportStaleCause(stderr, withheld)
 }
 
 // reportStaleRows names the withheld rows that came back stale, bounded so the
@@ -528,50 +530,90 @@ func countStaleRows(withheld []upload.WithheldSnapshot) int {
 	return total
 }
 
-// reportStaleCause says what the clock measurement supports. Without the
-// server's own time there is nothing to compare, so the clock stays the
-// suspect; with it, the skew decides — and only the clock, never the identity
-// of whatever wrote the newer row.
-func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
+// staleDeviceAttribution is the one thing a stale verdict pins down about the
+// writer. The server keys rows by (user, device, source, date, model) and the
+// device id comes from the upload token's own row, so a different device id
+// means a different key and cannot have written this row — but a rotated token
+// keeps the device id with a new hash, and a copied token shares it.
+const staleDeviceAttribution = "the newer row came from another upload bound to this same device id: another installation or a rotated token on this device, or a copy of this token on another machine"
+
+// reportStaleCause says what each stale row's clock measurement supports. Rows
+// are grouped by the verdict of the reading the response that classified them
+// carried: a run can upload several batches minutes apart, and borrowing one
+// batch's reading for another batch's rows would state a fact nobody measured.
+// Each group prints once, with its own row count.
+func reportStaleCause(stderr io.Writer, withheld []upload.WithheldSnapshot) {
+	type groupKey struct {
+		known   bool
+		verdict upload.ClockVerdict
+	}
+	type staleGroup struct {
+		clock upload.ServerClock
+		count int
+	}
+	groups := map[groupKey]*staleGroup{}
+	for _, row := range withheld {
+		if sanitizeOutcomeStatus(row.Status) != "stale" {
+			continue
+		}
+		key := groupKey{known: row.Clock.Known, verdict: row.Clock.Verdict()}
+		group := groups[key]
+		if group == nil {
+			group = &staleGroup{clock: row.Clock}
+			groups[key] = group
+		}
+		group.count++
+	}
+	// Most actionable first: a slow clock is the one direction that produces a
+	// stale verdict, then the provably-fast case (a clock fault, but not one
+	// that can cause this), then the unmeasurable band, then readings that
+	// could not be made at all.
+	for _, key := range []groupKey{
+		{known: true, verdict: upload.ClockLocalBehind},
+		{known: true, verdict: upload.ClockLocalAhead},
+		{known: true, verdict: upload.ClockInBand},
+		{known: false, verdict: upload.ClockInBand},
+	} {
+		group := groups[key]
+		if group == nil {
+			continue
+		}
+		fmt.Fprintln(stderr, staleCauseLine(group.clock, group.count))
+	}
+}
+
+// staleCauseLine is one verdict group's sentence.
+func staleCauseLine(clock upload.ServerClock, count int) string {
+	prefix := fmt.Sprintf("TokenBoard upload: %d stale row(s): ", count)
 	if !clock.Known {
-		fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt than the rows just sent; this run saw no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings")
-		return
+		return prefix + "the server holds a newer collectedAt than the rows just sent and this run saw no usable server Date header, so the clock could not be checked — check this machine's clock and timezone settings; " + staleDeviceAttribution
 	}
 	skew := clock.Local.Sub(clock.Server)
-	// 2s, not 1s: `Date` is second-granular and the pair carries one-way network
-	// latency, so a reading inside that band cannot distinguish a sub-second
-	// clock fault from an in-sync clock.
-	if skew > 2*time.Second || skew < -2*time.Second {
-		// Direction is the actionable half. The measurement's bias is
-		// one-directional — `Date` is floored to the second and the pair carries
-		// one-way latency, both pushing the reading positive — and the ±2s band
-		// absorbs it: a negative ("behind") reading understates the fault, and
-		// "ahead of" is claimed only outside the band, where the bias can no
-		// longer manufacture it. A stale verdict means the timestamp this
-		// machine sent looked OLD to the server, so a clock running behind is
-		// the matching fault; a fast clock produces the opposite verdict,
-		// because the server clamps a future collectedAt down to its own
-		// receipt time.
-		reading := "ahead of"
-		if skew < 0 {
-			reading = "behind"
-		}
-		fmt.Fprintf(stderr, "TokenBoard upload: the server holds a newer collectedAt than the rows just sent and the local clock reads about %s %s the server's — check this machine's clock and timezone settings\n",
-			skew.Abs().Round(time.Millisecond), reading)
-		return
+	switch clock.Verdict() {
+	case upload.ClockLocalBehind:
+		// The reading's error is one-signed (it can only inflate the skew
+		// toward "ahead"), so a reading this far behind proves the fault with
+		// no latency allowance — and a stale verdict is exactly what a clock
+		// running behind produces.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock reads about %s behind the server's — check this machine's clock and timezone settings; %s",
+			prefix, skew.Abs().Round(100*time.Millisecond), staleDeviceAttribution)
+	case upload.ClockLocalAhead:
+		// A fast clock is a real clock fault, but it cannot produce a stale
+		// verdict: the server clamps a future collectedAt to its own receipt
+		// time. The advice must not send the operator to fix the clock as if
+		// that explained the stuck rows.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt than the rows just sent and this machine's clock runs ahead of the server's by more than the measurement resolution (skew %+.2fs, resolution %.1fs) — a fast clock cannot cause this verdict, because the server clamps a future collectedAt to its own receipt time; %s",
+			prefix, skew.Seconds(), clock.Resolution().Seconds(), staleDeviceAttribution)
+	default:
+		// The skew stays inside what the Date header's truncation and the
+		// measured round trip can manufacture. That excludes a clock fault
+		// larger than the resolution — but a smaller difference cannot be
+		// measured here and cannot be excluded as the thing that decided a
+		// close race, so the message must claim only the exclusion the
+		// measurement supports.
+		return fmt.Sprintf("%sthe server holds a newer collectedAt for these rows than the one just sent, and this machine's clock is within the measured resolution of the server's (skew %+.2fs, resolution %.1fs) — a clock fault larger than the resolution is excluded, but a smaller difference cannot be measured here and can still decide a close race; %s. The usage dates the rows cover are listed above",
+			prefix, skew.Seconds(), clock.Resolution().Seconds(), staleDeviceAttribution)
 	}
-	// An in-sync clock rules out a clock fault LARGER than the band, but the
-	// band is ~2s wide (second-granular Date plus one-way latency): a sub-2s
-	// difference cannot be measured here and cannot be excluded as the thing
-	// that decided a close race, so the message must claim only the exclusion
-	// the measurement actually supports.
-	//
-	// What the verdict does pin down is the writer's device, because the server
-	// keys rows by (user, device, source, date, model) and the device id comes
-	// from the upload token's own row. A different device id means a different
-	// key, so it cannot have written this row. The newer row therefore came
-	// from another upload bound to THIS device id.
-	fmt.Fprintln(stderr, "TokenBoard upload: the server holds a newer collectedAt for these rows than the one just sent, and no clock fault larger than about 2s is excluded — smaller differences cannot be measured here and can still decide a close race; the newer row came from another upload bound to this same device id: another installation or a rotated token on this device, or a copy of this token on another machine. The usage dates the rows cover are listed above")
 }
 
 // maxLoggedValueRunes is the contract's own model-name bound
@@ -581,16 +623,19 @@ func reportStaleCause(stderr io.Writer, clock upload.ServerClock) {
 const maxLoggedValueRunes = 160
 
 // sanitizeLogValue neutralizes a value that reaches the log from a local file or
-// from the server. Only control characters are replaced: they would forge lines
-// in the sync log. Everything printable is kept verbatim, because the value is
-// the row's identity — model names legitimately carry brackets, slashes, colons,
-// dots and non-ASCII letters, and mangling them defeats the point of naming the
-// row. The replacement is one rune for one rune, so a value's length is
-// unchanged by the cleaning and can be checked before anything is cut.
+// from the server. Line-breaking and escape-introducing characters are replaced
+// because they would forge lines in the sync log: unicode.IsControl covers C0,
+// DEL and the C1 block (NEL U+0085, CSI U+009B, ...), and U+2028/U+2029 are the
+// Unicode line and paragraph separators some viewers break on. Everything
+// printable is kept verbatim, because the value is the row's identity — model
+// names legitimately carry brackets, slashes, colons, dots and non-ASCII
+// letters, and mangling them defeats the point of naming the row. The
+// replacement is one rune for one rune, so a value's length is unchanged by
+// the cleaning and can be checked before anything is cut.
 func sanitizeLogValue(value string) string {
 	cleaned := make([]rune, 0, len(value))
 	for _, character := range value {
-		if character < 0x20 || character == 0x7f {
+		if unicode.IsControl(character) || character == '\u2028' || character == '\u2029' {
 			cleaned = append(cleaned, '_')
 			continue
 		}

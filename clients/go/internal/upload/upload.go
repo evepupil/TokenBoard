@@ -78,13 +78,80 @@ type ExistingSnapshotHash struct {
 }
 
 // ServerClock is the server's own time at the moment it answered, paired with
-// the local time at that same moment. It exists solely to explain a `stale`
-// verdict: without the server's time there is no way to tell a clock fault from
-// a measurement the server already holds from another run.
+// the local time at that same moment, plus how long the exchange took. It
+// exists solely to explain a `stale` verdict: without the server's time there
+// is no way to tell a clock fault from a measurement the server already holds
+// from another run.
+//
+// The pairing's error is one-signed. `Date` is truncated to the whole second,
+// and the local sample is taken only after the response has travelled the
+// return path, so the measured local-minus-server skew is inflated, never
+// deflated. Verdict carries that asymmetry: a "behind" reading proves a fault
+// without any latency allowance, while "ahead" is claimed only once the skew
+// exceeds everything the exchange itself can add.
 type ServerClock struct {
 	Server time.Time
 	Local  time.Time
-	Known  bool
+	// RoundTrip is the measured exchange duration on the local clock, from
+	// just before the request was sent to response-header arrival. It bounds
+	// the one-way latency the reading is inflated by.
+	RoundTrip time.Duration
+	Known     bool
+}
+
+// ClockVerdict classifies a ServerClock pairing for the stale report.
+type ClockVerdict int
+
+const (
+	// ClockInBand: the skew is inside what the Date header's truncation and
+	// the exchange itself can manufacture; the pairing excludes no fault
+	// smaller than Resolution(). A zero or Unknown clock reads in-band: there
+	// is nothing to measure.
+	ClockInBand ClockVerdict = iota
+	// ClockLocalBehind: this machine's clock reads behind the server's by more
+	// than the band. This is the one direction that yields a stale verdict — a
+	// collectedAt stamped behind the true time looks old to the server — and
+	// because the reading's error only inflates the skew, a negative reading
+	// can only understate the fault, never invent one.
+	ClockLocalBehind
+	// ClockLocalAhead: this machine's clock reads ahead of the server's even
+	// after allowing for the measured round trip and the Date truncation. A
+	// fast clock cannot produce a stale verdict — the server clamps a future
+	// collectedAt down to its own receipt time — so this direction discredits
+	// the clock as the explanation.
+	ClockLocalAhead
+)
+
+const (
+	// clockBand is the base resolution of the pairing, wider than the Date
+	// header's own second because one-way latency also sits between the two
+	// samples.
+	clockBand = 2 * time.Second
+	// clockDateFloor is the worst-case amount the Date header's truncation can
+	// inflate the measured skew.
+	clockDateFloor = time.Second
+)
+
+// Verdict classifies the skew between the paired readings.
+func (c ServerClock) Verdict() ClockVerdict {
+	skew := c.Local.Sub(c.Server)
+	if skew < -clockBand {
+		return ClockLocalBehind
+	}
+	// The reading's error is positive, so a slow response inflates the skew
+	// toward "ahead"; require the skew to exceed the band plus every source of
+	// that error before blaming a fast local clock.
+	if skew > clockBand+clockDateFloor+c.RoundTrip {
+		return ClockLocalAhead
+	}
+	return ClockInBand
+}
+
+// Resolution is the size of clock fault the pairing can exclude: the base
+// band, the Date header's second of truncation, and the measured round trip,
+// which bounds the response-path latency that inflates the reading.
+func (c ServerClock) Resolution() time.Duration {
+	return clockBand + clockDateFloor + c.RoundTrip
 }
 
 // clockFromResponse reads the server's Date header and pairs it with the local
@@ -94,8 +161,10 @@ type ServerClock struct {
 //
 // The local sample must come from header arrival, not from after the body has
 // been read: a body that takes seconds to arrive would otherwise look like a
-// local clock running seconds ahead of the server's.
-func clockFromResponse(response *http.Response, arrivedAt time.Time) ServerClock {
+// local clock running seconds ahead of the server's. sentAt is sampled just
+// before the request is sent; arrivedAt - sentAt is the RoundTrip that bounds
+// the one-way latency inflating the reading.
+func clockFromResponse(response *http.Response, sentAt, arrivedAt time.Time) ServerClock {
 	if response == nil {
 		return ServerClock{}
 	}
@@ -107,16 +176,17 @@ func clockFromResponse(response *http.Response, arrivedAt time.Time) ServerClock
 	if err != nil {
 		return ServerClock{}
 	}
-	return ServerClock{Server: server, Local: arrivedAt, Known: true}
+	roundTrip := arrivedAt.Sub(sentAt)
+	if roundTrip < 0 {
+		roundTrip = 0
+	}
+	return ServerClock{Server: server, Local: arrivedAt, RoundTrip: roundTrip, Known: true}
 }
 
 // Result reports what one UploadSnapshots call did.
 type Result struct {
 	Upserted int
 	Skipped  int
-	// ServerClock is set when the ingest response carried a usable Date header.
-	// It is diagnostic only: no upload or acknowledgement decision reads it.
-	ServerClock ServerClock
 	// RejectedUsageDates counts snapshots dropped before upload because their
 	// usageDate falls outside the server's accepted window.
 	RejectedUsageDates int
@@ -146,6 +216,10 @@ type Result struct {
 type WithheldSnapshot struct {
 	Snapshot contract.Snapshot
 	Status   string
+	// Clock is the server-time measurement from the response that reported
+	// this row. Each batch carries its own reading: batches can be seconds or
+	// minutes apart and must not borrow one another's clock.
+	Clock ServerClock
 }
 
 // RejectedSnapshot is one snapshot the upload path dropped because the server
@@ -296,7 +370,7 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{Upserted: batch.upserted, Withheld: batch.withheld, ServerClock: batch.clock}, nil
+		return Result{Upserted: batch.upserted, Withheld: batch.withheld}, nil
 	}
 
 	// The server rejects a whole batch when any snapshot's usageDate falls outside
@@ -359,13 +433,6 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 		}
 		result.Upserted += batchResult.upserted
 		result.Skipped += batchResult.same
-		// The clock that explains the withheld rows is the one from the batch
-		// that reported them. A batch that wrote everything it was sent carries
-		// no verdict to explain, and its reading may predate the batch that
-		// does.
-		if len(withheldRows) > 0 && batchResult.clock.Known && !result.ServerClock.Known {
-			result.ServerClock = batchResult.clock
-		}
 		for _, row := range blockedRows {
 			blocked[row.Snapshot] = true
 			result.Blocked = append(result.Blocked, row)
@@ -383,9 +450,6 @@ func UploadSnapshots(ctx context.Context, config Config, snapshots []contract.Sn
 		}
 		result.Upserted += batch.upserted
 		result.Withheld = append(result.Withheld, batch.withheld...)
-		if !result.ServerClock.Known && batch.clock.Known {
-			result.ServerClock = batch.clock
-		}
 	}
 	// Every uploadable row reached the server or already sat there — except the
 	// ones the server named as rejected (blocked) and the ones it reported but did
@@ -452,9 +516,6 @@ type batchOutcome struct {
 	upserted int
 	same     int
 	withheld []WithheldSnapshot
-	// clock is the server's time from this batch's response, when it carried a
-	// usable Date header. Diagnostic only.
-	clock ServerClock
 }
 
 type filterResult struct {
@@ -573,7 +634,7 @@ func uploadBatch(
 		if err != nil {
 			return batchOutcome{}, err
 		}
-		return batchOutcome{upserted: response.upserted, same: same, clock: response.clock}, nil
+		return batchOutcome{upserted: response.upserted, same: same}, nil
 	}
 	// The outcomes array names every row this batch did not write, so every posted
 	// row is accounted for exactly once. Enforcing that closes the one path where a
@@ -599,9 +660,9 @@ func uploadBatch(
 		if deliveredOutcomeStatuses[outcome.Status] {
 			continue
 		}
-		withheld = append(withheld, WithheldSnapshot{Snapshot: snapshots[outcome.Index], Status: outcome.Status})
+		withheld = append(withheld, WithheldSnapshot{Snapshot: snapshots[outcome.Index], Status: outcome.Status, Clock: response.clock})
 	}
-	return batchOutcome{upserted: response.upserted, same: same, withheld: withheld, clock: response.clock}, nil
+	return batchOutcome{upserted: response.upserted, same: same, withheld: withheld}, nil
 }
 
 // validateCountsWithoutOutcomes checks counts from a response that named no rows.
@@ -908,6 +969,9 @@ func postWithRetries(ctx context.Context, config Config, url string, body []byte
 	// report wins) and carried out on the final failure so the CLI can persist it.
 	var resumeAfter time.Duration
 	for attempt := 0; attempt < transientFetchAttempts; attempt++ {
+		// sentAt pairs with arrivedAt below: the span is the measured round
+		// trip that bounds the one-way latency inflating the clock reading.
+		sentAt := time.Now()
 		response, cancel, err := postOnce(ctx, config, url, body, client)
 		if err != nil {
 			lastErr = err
@@ -933,7 +997,7 @@ func postWithRetries(ctx context.Context, config Config, url string, body []byte
 			sleepWithContext(ctx, retryDelay(response, attempt, config.RetryDelayMs))
 			continue
 		}
-		parsed, err := consumeParsed(response, cancel, parse, arrivedAt)
+		parsed, err := consumeParsed(response, cancel, parse, sentAt, arrivedAt)
 		if err != nil {
 			// A body read the deadline cut short is a timeout — a transport
 			// failure the TS side retries, not a contract breakage. It is
@@ -970,14 +1034,15 @@ func postWithRetries(ctx context.Context, config Config, url string, body []byte
 // deadline. cancel must only fire after the body is fully consumed: a cancel
 // before the read would surface large or slow responses as spurious
 // canceled-read parse failures instead of timeouts.
-func consumeParsed(response *http.Response, cancel context.CancelFunc, parse responseParser, arrivedAt time.Time) (parsedResponse, error) {
+func consumeParsed(response *http.Response, cancel context.CancelFunc, parse responseParser, sentAt, arrivedAt time.Time) (parsedResponse, error) {
 	defer cancel()
 	parsed, err := parse(response)
 	// The Date header is the server's own clock at the moment it answered, and
 	// `arrivedAt` is the local clock at the moment its headers arrived. Pairing
 	// them is what lets the CLI tell a clock fault from a measurement the
-	// server already holds.
-	parsed.clock = clockFromResponse(response, arrivedAt)
+	// server already holds; sentAt makes the exchange duration measurable so
+	// the verdict can allow for the latency inflating the reading.
+	parsed.clock = clockFromResponse(response, sentAt, arrivedAt)
 	drainAndClose(response)
 	return parsed, err
 }

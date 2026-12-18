@@ -17,7 +17,7 @@ func TestReportWithheldOutcomesSanitizesStatuses(t *testing.T) {
 	reportWithheldOutcomes(&buffer, []upload.WithheldSnapshot{
 		{Status: "st\nale"},
 		{Status: strings.Repeat("z", 40)},
-	}, upload.ServerClock{})
+	})
 
 	out := buffer.String()
 	if got := strings.Count(out, "\n"); got != 1 {
@@ -39,13 +39,13 @@ func TestReportWithheldOutcomesSanitizesStatuses(t *testing.T) {
 // `st_ale` (a sanitized unrecognized value) must not stand in for it.
 func TestReportWithheldOutcomesWarnsOnlyForStale(t *testing.T) {
 	var plain bytes.Buffer
-	reportWithheldOutcomes(&plain, []upload.WithheldSnapshot{{Status: "quarantined"}}, upload.ServerClock{})
+	reportWithheldOutcomes(&plain, []upload.WithheldSnapshot{{Status: "quarantined"}})
 	if strings.Contains(plain.String(), "check this machine") {
 		t.Fatalf("non-stale status raised the clock warning:\n%s", plain.String())
 	}
 
 	var stale bytes.Buffer
-	reportWithheldOutcomes(&stale, []upload.WithheldSnapshot{{Status: "stale"}}, upload.ServerClock{})
+	reportWithheldOutcomes(&stale, []upload.WithheldSnapshot{{Status: "stale"}})
 	if !strings.Contains(stale.String(), "check this machine") {
 		t.Fatalf("stale status did not raise the clock warning:\n%s", stale.String())
 	}
