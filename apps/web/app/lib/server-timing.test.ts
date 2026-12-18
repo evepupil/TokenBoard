@@ -37,7 +37,7 @@ describe('server timing', () => {
     expect(response.headers.get('Server-Timing')).toMatch(/^usage;dur=\d+\.\d$/)
   })
 
-  test('uses monotonic elapsed time and only fixed stage labels', async () => {
+  test('uses monotonic elapsed time', async () => {
     const clock = vi.spyOn(performance, 'now').mockReturnValueOnce(10).mockReturnValueOnce(22.34)
     try {
       const app = new Hono()

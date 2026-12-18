@@ -78,6 +78,17 @@ describe('leaderboard page route', () => {
     expect(response.headers.get('Cache-Control')).toBe('no-store')
   })
 
+  test('reports all stage timings alongside the no-store page', async () => {
+    mockedGetOptionalUser.mockResolvedValue(null)
+
+    const response = (await route[0](context('') as never, async () => undefined)) as Response
+
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
+    expect(response.headers.get('Server-Timing')).toMatch(
+      /^auth;dur=\d+\.\d, timezone;dur=\d+\.\d, leaderboard;dur=\d+\.\d$/
+    )
+  })
+
   // The panel marks the viewer's own row, and the id that decides it comes from the session
   // this route already read. The fragment that replaces the panel reads the same session the
   // same way; its test asserts the other half of that contract.
@@ -125,8 +136,13 @@ function context(cookie: string, rateLimitCount = 1) {
       query: (name: string) => new URL(request.url).searchParams.get(name),
       header: (name: string) => (name === 'cookie' ? cookie : undefined)
     },
-    header: (name: string, value: string) => {
-      headers.set(name, value)
+    header: (name: string, value: string, options?: { append?: boolean }) => {
+      // Mirrors Hono: an append joins with the existing values, anything else replaces.
+      if (options?.append && headers.has(name)) {
+        headers.set(name, `${headers.get(name)}, ${value}`)
+      } else {
+        headers.set(name, value)
+      }
     },
     render: async (body: unknown) => new Response(String(body), { status: 200, headers })
   }

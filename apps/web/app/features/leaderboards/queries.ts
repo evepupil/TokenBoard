@@ -89,7 +89,8 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
             SELECT user_id FROM profiles
             WHERE is_public = 1 AND participates_in_leaderboards = 1
           )
-        ),        user_primary_model AS (
+        ),
+        user_primary_model AS (
           SELECT user_id, model
           FROM (
             SELECT
