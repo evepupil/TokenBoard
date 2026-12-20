@@ -273,8 +273,10 @@ describe('ingest idempotency', () => {
 
   // The unpriced marker travels with the measurement, and it is part of the snapshot hash:
   // uploading it flips the stored row (and its summary aggregate) to the marker, and a later
-  // re-price without the marker is a *different* measurement that clears both again. Without
-  // the marker in the hash, the repriced row would be skipped as identical and stay flagged.
+  // re-price is a *different* measurement that clears both again. The second upload keeps
+  // costUsd and every counter identical and removes only the marker, so only a hash that
+  // covers `unpriced` lets it through — otherwise the row is skipped as identical and stays
+  // flagged.
   test('an unpriced upload stores the marker, and a repricing clears it', async () => {
     const { db, path } = createDb(tempDirs)
 
@@ -282,10 +284,14 @@ describe('ingest idempotency', () => {
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('1')
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('1')
 
+    await upsertUsageSnapshots(db, [makeRecord({ costUsd: 0 })])
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('0')
+
+    // A priced re-upload is likewise a new measurement and writes the cost.
     await upsertUsageSnapshots(db, [makeRecord({ costUsd: 0.12 })])
     expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.12')
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
-    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('0')
   })
 
   // The summary flag is the OR over the contributing device rows: one unpriced device makes
@@ -310,9 +316,10 @@ describe('ingest idempotency', () => {
   })
 
   // A token-less codex session report preserves the stored row's usage, and the unpriced
-  // marker is part of that usage: the report knows nothing about pricing (its own cost is
-  // the fallback zero), so letting its `unpriced` through would mark a priced row as
-  // unknown while keeping the priced cost — a state the upload schema itself forbids.
+  // marker is part of that usage: the report carries no usage to price, so its own marker
+  // (or the absence of one) describes nothing about this row. Both directions are pinned:
+  // an incoming marker must not flag a stored priced row, and an incoming clean report must
+  // not unflag a stored unpriced one.
   test('a token-less codex session report preserves the stored unpriced marker', async () => {
     const { db, path } = createDb(tempDirs)
 
@@ -333,6 +340,27 @@ describe('ingest idempotency', () => {
     expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.12')
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('0')
+
+    // The other direction on a fresh key: a stored unpriced row survives a clean session
+    // report. Without the CASE arm, `excluded.unpriced` (0) would clear the marker here.
+    await upsertUsageSnapshots(db, [
+      makeRecord({ source: 'codex', model: 'glm_for_coding', costUsd: 0, unpriced: true })
+    ])
+    await upsertUsageSnapshots(db, [
+      makeRecord({
+        source: 'codex',
+        model: 'glm_for_coding',
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        costUsd: 0
+      })
+    ])
+
+    expect(scalarText(path, "SELECT cost_usd FROM daily_usage WHERE model = 'glm_for_coding'")).toBe('0')
+    expect(scalarText(path, "SELECT unpriced FROM daily_usage WHERE model = 'glm_for_coding'")).toBe('1')
   })
 
   // A zero-session codex report that also carries the marker is rejected by the same WHERE
