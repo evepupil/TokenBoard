@@ -158,7 +158,7 @@ export function formatWeComDailyReport(report: DailyTokenReport) {
     `> 总消耗：<font color="info">${formatInteger(report.totalTokens)} token</font>`,
     `> 去缓存读：<font color="info">${formatInteger(report.totalTokensWithoutCacheRead)} token</font>`,
     `> 缓存率：<font color="comment">${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}</font>`,
-    `> 费用：<font color="warning">${escapeWeComMarkdownText(formatCostWithAvailability(report.costUsd, report.sourceSplit))}</font> / 会话：${formatInteger(report.sessionCount)}`,
+    `> 费用：<font color="warning">${escapeWeComMarkdownText(formatCostWithAvailability(report.costUsd, report.sourceSplit, report.unpriced))}</font> / 会话：${formatInteger(report.sessionCount)}`,
     '',
     '**主要来源**',
     ...formatWeComSourceSplit(report),
@@ -181,7 +181,7 @@ export function formatDingTalkDailyReport(report: DailyTokenReport) {
     `**总消耗**：${formatInteger(report.totalTokens)} token  `,
     `**去缓存读**：${formatInteger(report.totalTokensWithoutCacheRead)} token  `,
     `**缓存率**：${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}  `,
-    `**费用**：${formatCostWithAvailability(report.costUsd, report.sourceSplit)} / 会话：${formatInteger(report.sessionCount)}`,
+    `**费用**：${formatCostWithAvailability(report.costUsd, report.sourceSplit, report.unpriced)} / 会话：${formatInteger(report.sessionCount)}`,
     '',
     '**主要来源**',
     ...formatDingTalkSourceSplit(report),
@@ -202,7 +202,7 @@ export function formatFeishuDailyReport(report: DailyTokenReport) {
     `> **总消耗**：${formatInteger(report.totalTokens)} token`,
     `> **去缓存读**：${formatInteger(report.totalTokensWithoutCacheRead)} token`,
     `> **缓存率**：${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}`,
-    `> **费用**：${escapeFeishuMarkdownText(formatCostWithAvailability(report.costUsd, report.sourceSplit))} / 会话：${formatInteger(report.sessionCount)}`,
+    `> **费用**：${escapeFeishuMarkdownText(formatCostWithAvailability(report.costUsd, report.sourceSplit, report.unpriced))} / 会话：${formatInteger(report.sessionCount)}`,
     '',
     '**主要来源**',
     ...formatFeishuSourceSplit(report),
@@ -220,7 +220,7 @@ export function formatDailyReport(report: DailyTokenReport) {
     `日期：${report.reportDate}`,
     '',
     `${report.displayName} 在 ${report.reportDate} 共消耗 ${formatInteger(report.totalTokens)} token，去掉缓存读后为 ${formatInteger(report.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(report)}${formatCacheHitSuffix(report)}。`,
-    `预估费用 ${formatCostWithAvailability(report.costUsd, report.sourceSplit)}，共完成 ${formatInteger(report.sessionCount)} 个会话。`,
+    `预估费用 ${formatCostWithAvailability(report.costUsd, report.sourceSplit, report.unpriced)}，共完成 ${formatInteger(report.sessionCount)} 个会话。`,
     '',
     '主要来源',
     ...formatSourceSplit(report),
@@ -356,6 +356,13 @@ function formatTopModels(report: DailyTokenReport) {
 }
 
 function formatModelCost(item: DailyTokenReport['topModels'][number], report: DailyTokenReport) {
+  // A fully unpriced model shows the marker; one that also carries a priced part keeps the
+  // number with the incomplete-cost notice, same as the report page.
+  if (item.unpriced) {
+    return item.costUsd > 0
+      ? formatModelCostWithAvailability(item.costUsd, item.sourceSplit, report.sourceSplit, true)
+      : '未定价'
+  }
   return formatModelCostWithAvailability(item.costUsd, item.sourceSplit, report.sourceSplit)
 }
 

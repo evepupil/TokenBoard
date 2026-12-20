@@ -4,7 +4,11 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
-import { prepareSummaryRefresh, prepareUserTotalFromSummaryRefresh, listSummaryKeysNeedingRefresh } from './repository/refresh'
+import {
+  prepareSummaryRefresh,
+  prepareUserTotalFromSummaryRefresh,
+  listSummaryKeysNeedingRefresh
+} from './repository/refresh'
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../db/migrations')
 
@@ -59,10 +63,7 @@ describe('aggregate upsert value guards', () => {
   // The summary upsert derives its values from daily_usage, so an "unchanged" row needs a
   // matching device row: total_tokens 160 = 100 input + 60 output, without-cache-read 110,
   // cost 1.25, session_count 2 — the same tuple insertSummaryRow stores.
-  function insertUsageRow(
-    path: string,
-    overrides: { totalTokens?: number; costUsd?: number; unpriced?: number } = {}
-  ) {
+  function insertUsageRow(path: string, overrides: { totalTokens?: number; costUsd?: number; unpriced?: number } = {}) {
     const totalTokens = overrides.totalTokens ?? 160
     const costUsd = overrides.costUsd ?? 1.25
     const unpriced = overrides.unpriced ?? 0
