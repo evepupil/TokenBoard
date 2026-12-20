@@ -144,10 +144,12 @@ type Snapshot struct {
 	CostUSD       float64    `json:"costUsd"`
 	SessionCount  int64      `json:"sessionCount"`
 	Correction    Correction `json:"correction,omitempty"`
-	// Unpriced marks a costUsd of zero that stands for "no price was found
-	// for this model", not a free model. True-only on the wire: omitempty
-	// keeps it absent for priced and free snapshots alike, so their hash
-	// payload is unchanged from before the field existed.
+	// Unpriced marks a row whose usage includes tokens the pricing tables
+	// could not price; CostUSD then covers only the priced part (possibly
+	// nothing), so a zero is an unknown fallback rather than a free price.
+	// True-only on the wire: omitempty keeps it absent for priced and free
+	// snapshots alike, so their hash payload is unchanged from before the
+	// field existed.
 	Unpriced    bool   `json:"unpriced,omitempty"`
 	CollectedAt string `json:"collectedAt"`
 }

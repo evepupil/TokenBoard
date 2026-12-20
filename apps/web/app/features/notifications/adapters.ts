@@ -57,7 +57,7 @@ export type DailyTokenReport = {
     cacheReadRate?: number
     costUsd: number
     sourceSplit?: Array<{ source: string }>
-    /** True when the pricing tables had no row for this model; costUsd is a fallback zero. */
+    /** True when the pricing tables had no row for this model; costUsd is the priced part (possibly zero). */
     unpriced?: boolean
   }>
 }

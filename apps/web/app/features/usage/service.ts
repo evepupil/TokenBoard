@@ -144,16 +144,16 @@ export function usageDetailsToCsv(details: UsageDetails) {
     'total_tokens',
     'cost_usd',
     'cost_available',
+    'unpriced',
     'session_count'
   ]
 
   const rows = details.modelRows.map((row) => {
-    // An unpriced row exports with `cost_available` false so a spreadsheet reader cannot
-    // mistake its zero for a price. A row that also carries a priced part (a merged hook
-    // share) keeps that number — it is real, just incomplete — while a fully unpriced row
-    // stays blank. A free model (a real $0 price row) keeps cost_available true.
+    // `cost_available` is the source-level answer, exactly as on every other surface; the
+    // `unpriced` column is the model-level one. A fully unpriced row's cost cell stays blank
+    // because its zero is not a price, while a row that also carries a priced part (a merged
+    // hook share) keeps that number — it is real, just incomplete.
     const sourceUnavailable = isCostUnavailableSource(row.source)
-    const costAvailable = !sourceUnavailable && !row.unpriced
     const costCell = sourceUnavailable || (row.unpriced && row.costUsd === 0) ? '' : row.costUsd
     return [
       row.usageDate,
@@ -167,7 +167,8 @@ export function usageDetailsToCsv(details: UsageDetails) {
       row.totalTokensWithoutCacheRead,
       row.totalTokens,
       costCell,
-      costAvailable,
+      !sourceUnavailable,
+      row.unpriced,
       row.sessionCount
     ]
   })

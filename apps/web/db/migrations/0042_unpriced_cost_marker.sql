@@ -10,10 +10,12 @@
 --
 -- Existing rows default to 0, which reads as "this row's cost is a price" —
 -- the only honest backfill, because which historical zeros were unpriced is
--- unknowable now. History self-corrects through the client's next upload:
--- the marker is part of the snapshot hash, so a re-scan of an unpriced day
--- produces a different hash and rewrites the row (the accepted re-price
--- semantics of the native-client design, D7 §9.4.1).
+-- unknowable now. Rows the client re-scans and re-derives self-correct through
+-- its next upload: the marker is part of the snapshot hash, so a re-derived
+-- unpriced day produces a different hash and rewrites the row (the accepted
+-- re-price semantics of the native-client design, D7 §9.4.1). Rows the client
+-- only carries in its hook cursor cache are re-uploaded unchanged and keep the
+-- old accounting until a full re-scan.
 --
 -- Expand-contract: the previous Worker never names the column, so it keeps
 -- running unchanged against this schema (the default fills its INSERTs); the
