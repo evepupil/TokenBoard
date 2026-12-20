@@ -270,6 +270,94 @@ describe('ingest idempotency', () => {
     expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.12')
     expect(scalarText(path, 'SELECT session_count FROM daily_usage')).toBe('2')
   })
+
+  // The unpriced marker travels with the measurement, and it is part of the snapshot hash:
+  // uploading it flips the stored row (and its summary aggregate) to the marker, and a later
+  // re-price without the marker is a *different* measurement that clears both again. Without
+  // the marker in the hash, the repriced row would be skipped as identical and stay flagged.
+  test('an unpriced upload stores the marker, and a repricing clears it', async () => {
+    const { db, path } = createDb(tempDirs)
+
+    await upsertUsageSnapshots(db, [makeRecord({ costUsd: 0, unpriced: true })])
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('1')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('1')
+
+    await upsertUsageSnapshots(db, [makeRecord({ costUsd: 0.12 })])
+    expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.12')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('0')
+  })
+
+  // The summary flag is the OR over the contributing device rows: one unpriced device makes
+  // the shared (user, date, source, model) aggregate's cost incomplete, while the priced
+  // device keeps its own cost figure untouched.
+  test('one unpriced device flags the shared summary row', async () => {
+    const { db, path } = createDb(tempDirs)
+
+    await upsertUsageSnapshots(db, [makeRecord({ deviceId: 'dev_a', costUsd: 0.12 })])
+    await upsertUsageSnapshots(db, [
+      makeRecord({ deviceId: 'dev_b', costUsd: 0, unpriced: true, totalTokens: 50, inputTokens: 30 })
+    ])
+
+    expect(scalar(path, 'SELECT COUNT(*) FROM daily_usage')).toBe(2)
+    expect(scalarText(path, "SELECT unpriced FROM daily_usage WHERE device_id = 'dev_a'")).toBe('0')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('1')
+
+    // The priced device clearing its own marker would drop the aggregate only if the other
+    // row also cleared; here dev_a re-prices but dev_b stays unpriced, so the flag must hold.
+    await upsertUsageSnapshots(db, [makeRecord({ deviceId: 'dev_a', costUsd: 0.14 })])
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('1')
+  })
+
+  // A token-less codex session report preserves the stored row's usage, and the unpriced
+  // marker is part of that usage: the report knows nothing about pricing (its own cost is
+  // the fallback zero), so letting its `unpriced` through would mark a priced row as
+  // unknown while keeping the priced cost — a state the upload schema itself forbids.
+  test('a token-less codex session report preserves the stored unpriced marker', async () => {
+    const { db, path } = createDb(tempDirs)
+
+    await upsertUsageSnapshots(db, [makeRecord({ source: 'codex', costUsd: 0.12 })])
+    await upsertUsageSnapshots(db, [
+      makeRecord({
+        source: 'codex',
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        costUsd: 0,
+        unpriced: true
+      })
+    ])
+
+    expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.12')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage_summary')).toBe('0')
+  })
+
+  // A zero-session codex report that also carries the marker is rejected by the same WHERE
+  // arm as any other token-less codex report, so the stored marker survives even a
+  // malformed attempt to flip it.
+  test('a zero-session codex report cannot flip the stored unpriced marker', async () => {
+    const { db, path } = createDb(tempDirs)
+
+    await upsertUsageSnapshots(db, [makeRecord({ source: 'codex', costUsd: 0.12 })])
+    await upsertUsageSnapshots(db, [
+      makeRecord({
+        source: 'codex',
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        costUsd: 0,
+        unpriced: true,
+        sessionCount: 0
+      })
+    ])
+
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
+  })
 })
 
 function makeRecord(overrides: Partial<IngestRecord> = {}): IngestRecord {

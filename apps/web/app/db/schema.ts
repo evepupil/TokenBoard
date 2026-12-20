@@ -44,6 +44,9 @@ export const dailyUsage = sqliteTable(
     totalTokens: integer('total_tokens').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
     sessionCount: integer('session_count').notNull().default(0),
+    // Migration 0042: 1 marks a cost_usd of 0 that stands for "no price was
+    // found for this model", not a free model.
+    unpriced: integer('unpriced').notNull().default(0),
     snapshotHash: text('snapshot_hash'),
     syncedAt: text('synced_at').notNull()
   },
@@ -81,6 +84,9 @@ export const dailyUsageSummary = sqliteTable(
     totalTokensWithoutCacheRead: integer('total_tokens_without_cache_read').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
     sessionCount: integer('session_count').notNull().default(0),
+    // Migration 0042: the OR over the contributing device rows' unpriced
+    // markers — one unpriced device makes this aggregate's cost incomplete.
+    unpriced: integer('unpriced').notNull().default(0),
     updatedAt: text('updated_at').notNull()
   },
   (table) => [
