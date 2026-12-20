@@ -447,9 +447,6 @@ func writeClaude(home string) (string, error) {
 	return home, writeJSONL(filepath.Join(home, "projects", "enc-proj", "session-1.jsonl"), []any{
 		entry("a1", "u1", "claude-sonnet-5", 1000, 200, 3000, 50),
 		entry("a2", "a1", "claude-sonnet-5", 10, 0, 500, 20),
-		// A proxy model no pricing table lists: the preview must say its cost is unknown
-		// rather than report the fallback zero as a free price (the unpriced marker).
-		entry("a3", "a2", "glm_for_coding", 400, 0, 0, 40),
 	})
 }
 

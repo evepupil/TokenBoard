@@ -127,45 +127,6 @@ describe('public card svg renderer', () => {
     expect(svg).toContain('* 部分来源费用不可用')
   })
 
-  // An unpriced model makes a cost a lower bound even though every source reports cost.
-  // The card marks the metric and adds its own footnote, which is the only way a README
-  // reader can tell the figure is partial.
-  test('marks cost metrics when unpriced models are present', () => {
-    const svg = renderUsageCardSvg(
-      {
-        ...input,
-        totalUnpriced: true,
-        monthUnpriced: false,
-        todayUnpriced: false
-      },
-      {
-        metrics: ['totalCost', 'monthCost']
-      }
-    )
-
-    expect(svg).toContain('总额度*')
-    expect(svg).not.toContain('本月额度*')
-    expect(svg).toContain('含未定价模型')
-    expect(svg).toContain('* 部分模型未定价')
-    expect(svg).not.toContain('* 部分来源费用不可用')
-  })
-
-  test('joins both incompleteness notes when a source and a model lack cost', () => {
-    const svg = renderUsageCardSvg(
-      {
-        ...input,
-        totalCostAvailable: false,
-        totalUnpriced: true
-      },
-      {
-        metrics: ['totalCost'],
-        language: 'en'
-      }
-    )
-
-    expect(svg).toContain('* Some sources report no cost · * Some models have no price')
-  })
-
   test('does not add unavailable-cost notes when no cost metric is visible', () => {
     const svg = renderUsageCardSvg(
       {

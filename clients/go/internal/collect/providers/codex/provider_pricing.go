@@ -350,13 +350,6 @@ func (r *Rules) SplitMixedContextPricingSnapshots(
 		}
 		if hasExisting {
 			result[existingIndex].CostUSD = contextCost
-			if contextCost != 0 {
-				// This pass computed the row's finite cost from its request tokens, so the
-				// whole row is priced and the "some usage has no price" marker no longer
-				// describes it. (The protocol does allow a marked row to carry a partial
-				// cost; the marker is cleared here because the cost is now complete.)
-				result[existingIndex].Unpriced = false
-			}
 		} else {
 			contextSnapshot.CostUSD = contextCost
 			result = append(result, *contextSnapshot)
