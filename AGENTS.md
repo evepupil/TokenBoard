@@ -609,6 +609,14 @@ skills/tokenboard/
   （本地私有目标，gitignored；存在时优先）→ 用 `wrangler.production.example.jsonc` 生成
   `wrangler.production.ci.jsonc`。`wrangler.jsonc` 是公共域名生产配置，不由 deploy 脚本使用；
   切换环境靠配置，不要手改 `wrangler.jsonc`。
+- **上游自动发布不带迁移**（2026-12-20 事故记录）：上游 `evepupil/TokenBoard` 合 master 后由
+  Workers Builds 直接发布 Worker，**不执行** `deploy.mjs` 的迁移与 schema 门禁。带
+  `apps/web/db/migrations/` 新文件的变更，合入 code 之前必须先在承载 chaosyn 的 Cloudflare 账号
+  应用迁移（`apps/web` 下 `pnpm exec wrangler d1 migrations apply DB --remote --config
+  wrangler.jsonc`，该配置的 database id 属于上游账号，本机 whoami 账号无权代跑）；否则引用新列的
+  读路径会在切版瞬间 500——PR #87 的 `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert
+  见 #88（squash 5652f79f）。私人目标（`wrangler.production.jsonc` → tokenboard.431695.xyz）走
+  `pnpm run deploy`，迁移、门禁、发布是完整的，可以先用它验证「迁移与代码兼容」。
 
 ## 交流约定
 
