@@ -144,8 +144,10 @@ export function usageDetailsToCsv(details: UsageDetails) {
     'total_tokens',
     'cost_usd',
     'cost_available',
-    'unpriced',
-    'session_count'
+    'session_count',
+    // Appended after the existing columns: a positional consumer of the old export keeps
+    // every column it knew, and the marker is opt-in by header name.
+    'unpriced'
   ]
 
   const rows = details.modelRows.map((row) => {
@@ -168,8 +170,8 @@ export function usageDetailsToCsv(details: UsageDetails) {
       row.totalTokens,
       costCell,
       !sourceUnavailable,
-      row.unpriced,
-      row.sessionCount
+      row.sessionCount,
+      row.unpriced
     ]
   })
 
