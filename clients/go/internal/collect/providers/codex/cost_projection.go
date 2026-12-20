@@ -71,7 +71,9 @@ func projectDailyCostEntries(snapshots []contract.Snapshot, entries []int) (map[
 		snapshot := snapshots[index]
 		snapshot.CostUSD = costFromUnits(units)
 		projected[index] = snapshot
-		if snapshot.TotalTokens > 0 {
+		// An unpriced row's zero is unknown, not a price: taking a share of the day would
+		// both fabricate its cost and shrink the priced models' real shares.
+		if snapshot.TotalTokens > 0 && !snapshot.Unpriced {
 			weighted = append(weighted, index)
 		}
 	}
