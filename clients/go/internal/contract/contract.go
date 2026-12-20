@@ -144,7 +144,12 @@ type Snapshot struct {
 	CostUSD       float64    `json:"costUsd"`
 	SessionCount  int64      `json:"sessionCount"`
 	Correction    Correction `json:"correction,omitempty"`
-	CollectedAt   string     `json:"collectedAt"`
+	// Unpriced marks a costUsd of zero that stands for "no price was found
+	// for this model", not a free model. True-only on the wire: omitempty
+	// keeps it absent for priced and free snapshots alike, so their hash
+	// payload is unchanged from before the field existed.
+	Unpriced    bool   `json:"unpriced,omitempty"`
+	CollectedAt string `json:"collectedAt"`
 }
 
 // allSources is the ordered source list, matching usage-core's usageSources.
@@ -217,6 +222,9 @@ func (s Snapshot) HashPayload() string {
 	if s.Correction != "" {
 		b.WriteString(`,"correction":`)
 		b.WriteString(QuoteJSONString(string(s.Correction)))
+	}
+	if s.Unpriced {
+		b.WriteString(`,"unpriced":true`)
 	}
 	b.WriteString("}")
 	return b.String()
@@ -522,6 +530,17 @@ func (s Snapshot) Validate() error {
 	}
 	if msg, blocked := costUnavailableSources[s.Source]; blocked && s.CostUSD > 0 {
 		return errors.New(msg)
+	}
+	// The unpriced marker names a fallback zero cost. It is only meaningful
+	// where a cost could have been computed: a cost-unavailable source has no
+	// cost at all, and a non-zero cost contradicts "no price was found".
+	if s.Unpriced {
+		if _, blocked := costUnavailableSources[s.Source]; blocked {
+			return errors.New("unpriced is only valid for sources that report a cost")
+		}
+		if s.CostUSD != 0 {
+			return errors.New("unpriced requires costUsd to be 0")
+		}
 	}
 	// An explicitly empty correction is not the same as absent: Zod's
 	// z.literal rejects "".
