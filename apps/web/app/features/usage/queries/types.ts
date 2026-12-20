@@ -96,7 +96,7 @@ export type UsageDetailsModelRow = {
   cacheReadRate: number
   costUsd: number
   sessionCount: number
-  /** True when the pricing tables had no row for this model; costUsd is a fallback zero. */
+  /** True when the pricing tables had no row for this model; costUsd is the priced part (possibly zero). */
   unpriced: boolean
 }
 

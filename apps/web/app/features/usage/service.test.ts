@@ -154,8 +154,8 @@ describe('usageDetailsToCsv', () => {
 
     expect(csv).toBe(
       [
-        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,session_count',
-        '2026-04-29,claude-code,"claude, ""sonnet""",1,2,3,4,0.4,6,10,0.25,true,1'
+        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,unpriced,session_count',
+        '2026-04-29,claude-code,"claude, ""sonnet""",1,2,3,4,0.4,6,10,0.25,true,false,1'
       ].join('\n')
     )
   })
@@ -235,13 +235,13 @@ describe('usageDetailsToCsv', () => {
 
     expect(csv).toBe(
       [
-        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,session_count',
-        '2026-04-29,antigravity-ide,gemini-3.5-flash,1,2,3,4,0.4,6,10,,false,1'
+        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,unpriced,session_count',
+        '2026-04-29,antigravity-ide,gemini-3.5-flash,1,2,3,4,0.4,6,10,,false,false,1'
       ].join('\n')
     )
   })
-  // A merged share with a priced part keeps that number in the export while the flag still
-  // says the cost is incomplete; the value is real, just not the whole story.
+  // A merged share with a priced part keeps that number in the export while the `unpriced`
+  // column says the cost is incomplete; the value is real, just not the whole story.
   test('keeps the priced part of a partially unpriced row and flags it', () => {
     const csv = usageDetailsToCsv({
       summary: {
@@ -275,14 +275,15 @@ describe('usageDetailsToCsv', () => {
 
     expect(csv).toBe(
       [
-        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,session_count',
-        '2026-04-29,claude-code,glm_for_coding,1,2,3,4,0.4,6,10,5,false,1'
+        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,unpriced,session_count',
+        '2026-04-29,claude-code,glm_for_coding,1,2,3,4,0.4,6,10,5,true,true,1'
       ].join('\n')
     )
   })
 
-  // An unpriced model's costUsd is a fallback zero, not a price: the export blanks the cell
-  // and flags the row unavailable so a spreadsheet cannot read $0.00 as "free".
+  // An unpriced model's zero is not a price: the export blanks the cost cell and sets the
+  // `unpriced` column, so a spreadsheet cannot read $0.00 as "free". `cost_available` stays
+  // the source-level answer, exactly as on the other surfaces.
   test('exports an unpriced model as blank cost with an availability flag', () => {
     const csv = usageDetailsToCsv({
       summary: {
@@ -316,8 +317,8 @@ describe('usageDetailsToCsv', () => {
 
     expect(csv).toBe(
       [
-        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,session_count',
-        '2026-04-29,claude-code,glm_for_coding,1,2,3,4,0.4,6,10,,false,1'
+        'date,source,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,cache_read_rate,total_tokens_without_cache_read,total_tokens,cost_usd,cost_available,unpriced,session_count',
+        '2026-04-29,claude-code,glm_for_coding,1,2,3,4,0.4,6,10,,true,true,1'
       ].join('\n')
     )
   })

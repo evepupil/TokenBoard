@@ -2434,3 +2434,33 @@ func TestApplyToContractKeepsTheMarkerWhenThePassDidNotReprice(t *testing.T) {
 		t.Fatalf("an unmatched row must keep the marker and its cost: %+v", result)
 	}
 }
+
+// The repriced arm itself: a row this pass matches and rewrites is fully priced, so its
+// marker must not survive ApplyToContract. This drives the matched branch (which arms
+// ApplyToContract) instead of setting the flag by hand.
+func TestApplyToContractClearsTheMarkerForARowThePassRepriced(t *testing.T) {
+	marked := contract.Snapshot{
+		Source:       contract.SourceCodex,
+		UsageDate:    "2026-05-01",
+		Timezone:     "UTC",
+		Model:        "gpt-5.6",
+		InputTokens:  10,
+		TotalTokens:  10,
+		CostUSD:      0,
+		Unpriced:     true,
+		SessionCount: 1,
+		CollectedAt:  "2026-05-01T10:00:00.000Z",
+	}
+	matched, err := ApplyCodexContextPricingCosts(
+		[]CostSnapshot{CostSnapshotFromContract(marked)},
+		[]CodexContextPricingCost{{UsageDate: "2026-05-01", Model: "gpt-5.6-sol", CostUSD: 1}},
+		func(string) {},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := matched[0].ApplyToContract(marked)
+	if result.Unpriced || result.CostUSD != 1 {
+		t.Fatalf("a repriced row must lose the marker: %+v", result)
+	}
+}

@@ -323,8 +323,8 @@ describe('getPublicTotals split card model breakdowns', () => {
 })
 
 // The card's windows must each report the marker from their own scope: a day with one
-// unpriced model makes that day's (and the month's and the total's) cost a lower bound, the
-// per-model entry reports costAvailable false, and the availability flags follow.
+// unpriced model makes that day's (and the month's and the total's) cost a lower bound,
+// while `costAvailable` stays the source-level answer — the marker is an independent flag.
 describe('getPublicTotals unpriced marker', () => {
   const tempDirs: string[] = []
   afterEach(() => {
