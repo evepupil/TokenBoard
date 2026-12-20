@@ -33,21 +33,18 @@ import (
 // Snapshot is the cursor-carried projection of a usage snapshot: everything
 // except collectedAt, plus the pending-correction marker.
 type Snapshot struct {
-	Source              string  `json:"source"`
-	UsageDate           string  `json:"usageDate"`
-	Timezone            string  `json:"timezone"`
-	Model               string  `json:"model"`
-	InputTokens         float64 `json:"inputTokens"`
-	OutputTokens        float64 `json:"outputTokens"`
-	CacheCreationTokens float64 `json:"cacheCreationTokens"`
-	CacheReadTokens     float64 `json:"cacheReadTokens"`
-	TotalTokens         float64 `json:"totalTokens"`
-	CostUSD             float64 `json:"costUsd"`
-	SessionCount        float64 `json:"sessionCount"`
-	// Unpriced rides the cursor with the snapshot: a cached share that could not be priced
-	// must keep saying so, or the merged cost silently claims a completeness it lost.
-	Unpriced                   bool `json:"unpriced,omitempty"`
-	CodexContextPricingPending bool `json:"codexContextPricingPending,omitempty"`
+	Source                     string  `json:"source"`
+	UsageDate                  string  `json:"usageDate"`
+	Timezone                   string  `json:"timezone"`
+	Model                      string  `json:"model"`
+	InputTokens                float64 `json:"inputTokens"`
+	OutputTokens               float64 `json:"outputTokens"`
+	CacheCreationTokens        float64 `json:"cacheCreationTokens"`
+	CacheReadTokens            float64 `json:"cacheReadTokens"`
+	TotalTokens                float64 `json:"totalTokens"`
+	CostUSD                    float64 `json:"costUsd"`
+	SessionCount               float64 `json:"sessionCount"`
+	CodexContextPricingPending bool    `json:"codexContextPricingPending,omitempty"`
 }
 
 // Entry is one tracked session file, or one synthetic key for the Antigravity
@@ -449,12 +446,10 @@ func parseSnapshots(raw json.RawMessage) ([]Snapshot, error) {
 				return nil, fmt.Errorf("snapshots[%d].%s is required", index, required)
 			}
 		}
-		for _, trueOnly := range []string{"codexContextPricingPending", "unpriced"} {
-			if value, ok := fields[trueOnly]; ok {
-				var marker bool
-				if err := json.Unmarshal(value, &marker); err != nil || !marker {
-					return nil, fmt.Errorf("snapshots[%d].%s must be true when present", index, trueOnly)
-				}
+		if value, ok := fields["codexContextPricingPending"]; ok {
+			var pending bool
+			if err := json.Unmarshal(value, &pending); err != nil || !pending {
+				return nil, fmt.Errorf("snapshots[%d].codexContextPricingPending must be true when present", index)
 			}
 		}
 		var snapshot Snapshot

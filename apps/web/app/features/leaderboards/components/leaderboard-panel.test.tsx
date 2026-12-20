@@ -13,7 +13,6 @@ function entry(overrides: Partial<LeaderboardEntry> = {}): LeaderboardEntry {
     cacheReadRate: 23456 / 123456,
     costUsd: 42.31,
     costAvailable: true,
-    unpriced: false,
     primaryModel: null,
     sourceBreakdown: [],
     isCurrentViewer: false,
@@ -64,43 +63,6 @@ describe('LeaderboardPanel', () => {
     expect(html).toContain('data-leaderboard-empty="true"')
     expect(html).toContain('border-dashed')
     expect(html).not.toContain('colspan="4"')
-  })
-
-  // A row whose window contains unpriced models shows its priced cost with a marker, not
-  // "unavailable": the figure is real, just a lower bound. The footnote explains the marker
-  // only when a visible row carries it.
-  test('marks a cost entry that contains unpriced models', async () => {
-    const html = await renderToString(
-      <LeaderboardPanel
-        entries={[entry({ unpriced: true })]}
-        period="daily"
-        metric="cost"
-        rangeLabel="2026-04-29"
-        timezone="UTC"
-        timezoneLabel="UTC+0"
-        limit={50}
-      />
-    )
-
-    expect(html).toContain('$42.31*')
-    expect(html).toContain('带 * 的费用条目还包含未定价模型，其费用未计入。')
-  })
-
-  test('omits the unpriced footnote when no visible row carries the marker', async () => {
-    const html = await renderToString(
-      <LeaderboardPanel
-        entries={[entry()]}
-        period="daily"
-        metric="cost"
-        rangeLabel="2026-04-29"
-        timezone="UTC"
-        timezoneLabel="UTC+0"
-        limit={50}
-      />
-    )
-
-    expect(html).not.toContain('带 * 的费用条目')
-    expect(html).not.toContain('$42.31*')
   })
 
   // The board asks for a fixed number of rows; when it gets exactly that many there may be more

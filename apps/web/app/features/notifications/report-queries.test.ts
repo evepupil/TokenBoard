@@ -41,7 +41,6 @@ describe('notification report queries', () => {
       cacheHitRate: 290 / 1940,
       cacheReadRate: 290 / 2350,
       costUsd: 3.15,
-      unpriced: false,
       sessionCount: 8,
       sourceSplit: [
         {
@@ -82,7 +81,6 @@ describe('notification report queries', () => {
           cacheHitRate: 140 / 1140,
           cacheReadRate: 140 / 1300,
           costUsd: 1.25,
-          unpriced: false,
           sourceSplit: [{ source: 'antigravity-cli' }, { source: 'codex' }]
         },
         {
@@ -94,7 +92,6 @@ describe('notification report queries', () => {
           cacheHitRate: 50 / 450,
           cacheReadRate: 50 / 600,
           costUsd: 1.25,
-          unpriced: false,
           sourceSplit: [{ source: 'claude-code' }]
         },
         {
@@ -106,65 +103,10 @@ describe('notification report queries', () => {
           cacheHitRate: 100 / 350,
           cacheReadRate: 100 / 450,
           costUsd: 0.65,
-          unpriced: false,
           sourceSplit: [{ source: 'codex' }]
         }
       ]
     })
-  })
-
-  // A day whose models could not all be priced: the report must carry the marker on both
-  // the totals (so the page can explain why the cost is a lower bound) and the model row
-  // itself (so its $0.00 cannot read as a free model).
-  test('marks an unpriced model on the report totals and its model row', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-report-query-unpriced-'))
-    tempDirs.push(tempDir)
-    const dbPath = join(tempDir, 'tokenboard.db')
-    createSummarySchema(dbPath)
-    const db = createSqliteD1(dbPath)
-
-    await db
-      .prepare(
-        `
-          INSERT INTO daily_usage_summary (
-            user_id, usage_date, source, model, timezone, input_tokens, output_tokens,
-            cache_creation_tokens, cache_read_tokens, total_tokens, total_tokens_without_cache_read,
-            cost_usd, session_count, unpriced, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-      )
-      .bind(
-        'user_1',
-        '2026-06-02',
-        'claude-code',
-        'glm_for_coding',
-        'UTC',
-        500,
-        100,
-        0,
-        0,
-        600,
-        600,
-        0,
-        1,
-        1,
-        '2026-06-02T10:00:00.000Z'
-      )
-      .run()
-
-    const report = await getDailyTokenReport({
-      db,
-      userId: 'user_1',
-      displayName: 'Example',
-      reportDate: '2026-06-02',
-      timezone: 'UTC',
-      dashboardUrl: 'https://tokenboard.example/dashboard',
-      summaryStrict: true
-    })
-
-    expect(report.unpriced).toBe(true)
-    expect(report.costUsd).toBe(0)
-    expect(report.topModels).toMatchObject([{ model: 'glm_for_coding', costUsd: 0, unpriced: true }])
   })
 })
 
@@ -186,7 +128,6 @@ function createSummarySchema(dbPath: string) {
       total_tokens_without_cache_read INTEGER NOT NULL DEFAULT 0,
       cost_usd REAL NOT NULL DEFAULT 0,
       session_count INTEGER NOT NULL DEFAULT 0,
-      unpriced INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (user_id, usage_date, source, model)
     );

@@ -8,7 +8,7 @@ import {
 import { LinkButton } from '../../../components/ui/button'
 import { formatHitRatePercent, formatPercentRate } from '../../../lib/usage-metrics'
 import type { DashboardSummary } from '../service'
-import { formatCostIncompleteNotice, formatSource } from '../source-format'
+import { formatCostUnavailableNotice, formatSource } from '../source-format'
 import { UsageMetricCard, UsageMetricGrid } from './usage-metric-card'
 import { formatUsageMetricInteger, formatUsageMetricUsdWithCostAvailability } from './usage-metric-format'
 
@@ -30,14 +30,7 @@ export function DashboardPreview(props: {
     (best, item) => (item.totalTokens > (best?.totalTokens ?? -1) ? item : best),
     props.summary.dailyTrend[0]
   )
-  // The source-level notice names the month's unavailable sources, which is the right window
-  // for the month card but not for today's: a source used earlier this month may not appear
-  // in today's rows. When today's cost is source-available, only the unpriced notice applies.
-  const todayCostNotice = formatCostIncompleteNotice(
-    props.summary.todayCostAvailable ? [] : props.summary.sourceSplit,
-    props.summary.todayUnpriced
-  )
-  const monthCostNotice = formatCostIncompleteNotice(props.summary.sourceSplit, props.summary.monthUnpriced)
+  const costUnavailableNotice = formatCostUnavailableNotice(props.summary.sourceSplit)
   const trendTotalTokens = props.summary.dailyTrend.reduce((total, item) => total + item.totalTokens, 0)
   const trendTotalTokensWithoutCacheRead = props.summary.dailyTrend.reduce(
     (total, item) => total + item.totalTokensWithoutCacheRead,
@@ -95,8 +88,8 @@ export function DashboardPreview(props: {
             label="今日费用"
             value={formatUsageMetricUsdWithCostAvailability(
               props.summary.todayCostUsd,
-              props.summary.todayCostAvailable && !props.summary.todayUnpriced,
-              todayCostNotice
+              props.summary.todayCostAvailable,
+              costUnavailableNotice
             )}
           />
           <UsageMetricCard label="本月 tokens" value={formatUsageMetricInteger(props.summary.monthTokens)} />
@@ -112,8 +105,8 @@ export function DashboardPreview(props: {
             label="本月费用"
             value={formatUsageMetricUsdWithCostAvailability(
               props.summary.monthCostUsd,
-              props.summary.monthCostAvailable && !props.summary.monthUnpriced,
-              monthCostNotice
+              props.summary.monthCostAvailable,
+              costUnavailableNotice
             )}
           />
         </UsageMetricGrid>

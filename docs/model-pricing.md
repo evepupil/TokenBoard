@@ -38,18 +38,6 @@ keeps provider-specific tiers, including OpenAI's 272,000-token long-context tie
 flattening it into an incorrect 128k or 200k threshold. Antigravity sources remain cost-unavailable;
 their `costUsd: 0` value is not a free-price entry.
 
-A model the catalogue does not list is a second, different unknown: the collector marks the
-snapshot `unpriced: true` and prices it at `costUsd: 0` unless the report itself states a partial
-cost (which is kept), and the ingest stores that marker per device row and as the OR over the
-deduped rows in `daily_usage_summary`. The marker means "`costUsd`
-covers only the priced part (possibly nothing)", so a non-zero cost may accompany it — a hook run
-that merges a cached share priced under an older catalogue with a fresh priced share reports both.
-Every surface keeps that distinction: model rows show `未定价` for a fully unpriced row (or the
-priced figure with `部分用量未计入` when both parts exist), aggregates keep their priced figure and
-add a notice that unpriced usage is not included, the CSV blanks the cost of a fully unpriced row
-and sets its appended `unpriced` column (`cost_available` stays source-level), and the public card
-marks the metric and adds its own footnote. A `$0` price row (a genuinely free model) carries no marker and still reads as `$0.00`.
-
 ## Worker service
 
 The production Wrangler configuration enables the sync job every 24 hours. The existing 15-minute

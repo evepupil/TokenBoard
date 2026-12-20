@@ -15,21 +15,6 @@
     "hashPayload": "{\"source\":\"grok-build\",\"usageDate\":\"2026-05-09\",\"timezone\":\"Asia/Shanghai\",\"model\":\"gpt-5\",\"inputTokens\":10,\"outputTokens\":2,\"cacheCreationTokens\":0,\"cacheReadTokens\":5,\"totalTokens\":17,\"costUsd\":0,\"sessionCount\":1}"
   },
   {
-    "name": "unpriced",
-    "key": "codex\u00002026-05-09\u0000gpt-5",
-    "hashPayload": "{\"source\":\"codex\",\"usageDate\":\"2026-05-09\",\"timezone\":\"Asia/Shanghai\",\"model\":\"gpt-5\",\"inputTokens\":10,\"outputTokens\":2,\"cacheCreationTokens\":0,\"cacheReadTokens\":5,\"totalTokens\":17,\"costUsd\":0,\"sessionCount\":1,\"unpriced\":true}"
-  },
-  {
-    "name": "unpriced-with-cost",
-    "key": "codex\u00002026-05-09\u0000gpt-5",
-    "hashPayload": "{\"source\":\"codex\",\"usageDate\":\"2026-05-09\",\"timezone\":\"Asia/Shanghai\",\"model\":\"gpt-5\",\"inputTokens\":10,\"outputTokens\":2,\"cacheCreationTokens\":0,\"cacheReadTokens\":5,\"totalTokens\":17,\"costUsd\":0.01,\"sessionCount\":1,\"unpriced\":true}"
-  },
-  {
-    "name": "unpriced-with-correction",
-    "key": "codex\u00002026-05-09\u0000gpt-5",
-    "hashPayload": "{\"source\":\"codex\",\"usageDate\":\"2026-05-09\",\"timezone\":\"Asia/Shanghai\",\"model\":\"gpt-5\",\"inputTokens\":10,\"outputTokens\":2,\"cacheCreationTokens\":0,\"cacheReadTokens\":5,\"totalTokens\":17,\"costUsd\":0,\"sessionCount\":1,\"correction\":\"codex-context-pricing\",\"unpriced\":true}"
-  },
-  {
     "name": "all-zero",
     "key": "codex\u00002026-05-09\u0000gpt-5",
     "hashPayload": "{\"source\":\"codex\",\"usageDate\":\"2026-05-09\",\"timezone\":\"Asia/Shanghai\",\"model\":\"gpt-5\",\"inputTokens\":0,\"outputTokens\":0,\"cacheCreationTokens\":0,\"cacheReadTokens\":0,\"totalTokens\":0,\"costUsd\":0,\"sessionCount\":0}"

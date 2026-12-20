@@ -135,20 +135,6 @@ export const usageSnapshotSchema = z
     totalTokens: z.number().int().nonnegative().max(maxSnapshotTokens),
     costUsd: z.number().nonnegative().max(maxSnapshotCostUsd),
     sessionCount: z.number().int().nonnegative().max(maxSnapshotTokens),
-    /**
-     * True-only marker: some of this row's usage has no price (the pricing tables had no
-     * entry for the model), so `costUsd` covers only the priced part — it is a lower bound,
-     * and a zero may be an unknown fallback rather than a free price. Distinguishes an
-     * unpriced model from a model the tables list for free; every reader that shows a cost
-     * must not present the fallback zero as `$0.00`.
-     *
-     * A non-zero cost may accompany the marker: a client that merges a priced share with an
-     * unpriced one (the hook path folds cached and fresh snapshots for the same day/model)
-     * reports the priced part and still flags it. Sources whose cost is unavailable for
-     * every snapshot cannot carry the marker — their cost's meaning is already governed by
-     * the source, and marking it would be redundant.
-     */
-    unpriced: z.literal(true).optional(),
     correction: z.literal('codex-context-pricing').optional(),
     collectedAt: z.string().datetime()
   })
@@ -167,16 +153,6 @@ export const usageSnapshotSchema = z
         path: ['costUsd'],
         message: costUnavailableMessages[snapshot.source as (typeof costUnavailableSources)[number]]
       })
-    }
-
-    if (snapshot.unpriced === true) {
-      if (isCostUnavailableSource(snapshot.source)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['unpriced'],
-          message: 'unpriced is only valid for sources that report a cost'
-        })
-      }
     }
   })
 
@@ -211,7 +187,6 @@ export function snapshotHashPayload(snapshot: UsageSnapshot) {
     totalTokens: snapshot.totalTokens,
     costUsd: snapshot.costUsd,
     sessionCount: snapshot.sessionCount,
-    correction: snapshot.correction,
-    unpriced: snapshot.unpriced
+    correction: snapshot.correction
   })
 }

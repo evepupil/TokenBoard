@@ -5,14 +5,7 @@ import { formatPercentRate } from '../../../lib/usage-metrics'
 import type { UserDevice } from '../../device/service'
 import type { UsageDetails } from '../queries'
 import type { UsageDetailsFilters } from '../service'
-import { formatUsd } from '../../../lib/money'
-import {
-  formatCostUnavailableSourceName,
-  formatCostWithAvailability,
-  hasUnavailableCostSource,
-  unpricedCostMarker,
-  unpricedPartialCostLabel
-} from '../source-format'
+import { formatCostUnavailableSourceName, formatCostWithAvailability, hasUnavailableCostSource } from '../source-format'
 import { UsageMetricCard, UsageMetricGrid } from './usage-metric-card'
 import { UsageDetailsFiltersForm } from './usage-details-filters'
 import { formatInteger, formatPercent, formatSource } from './usage-details-format'
@@ -57,11 +50,7 @@ export function UsageDetailsPanel(props: {
               ? `范围费用(不含 ${formatCostUnavailableSourceName(props.details.modelRows)})`
               : '范围费用'
           }
-          value={formatUsageMetricUsdWithAvailability(
-            props.details.summary.costUsd,
-            props.details.modelRows,
-            props.details.summary.unpriced
-          )}
+          value={formatUsageMetricUsdWithAvailability(props.details.summary.costUsd, props.details.modelRows)}
         />
         <UsageMetricCard label="Sessions" value={formatUsageMetricInteger(props.details.summary.sessionCount)} />
         <UsageMetricCard label="活跃天数" value={formatUsageMetricInteger(props.details.summary.activeDays)} />
@@ -192,9 +181,7 @@ function DailySummaryRowHeader(props: { row: UsageDetails['dailyRows'][number]; 
       </span>
       <MobileValue label="不含缓存读">{formatInteger(props.row.totalTokensWithoutCacheRead)}</MobileValue>
       <MobileValue label="缓存率">{formatPercentRate(props.row.cacheReadRate)}</MobileValue>
-      <MobileValue label="费用">
-        {formatCostWithAvailability(props.row.costUsd, props.row.sourceSplit, props.row.unpriced)}
-      </MobileValue>
+      <MobileValue label="费用">{formatCostWithAvailability(props.row.costUsd, props.row.sourceSplit)}</MobileValue>
       <MobileValue label="Sessions">{formatInteger(props.row.sessionCount)}</MobileValue>
       <div class="grid gap-1 md:block">
         <span class="font-mono text-xs font-bold uppercase tracking-wide text-[var(--app-muted)] md:hidden">来源</span>
@@ -303,11 +290,7 @@ function DailyModelRowsBody(props: { rows: UsageDetails['dailyRows'][number]['mo
             {formatInteger(modelRow.totalTokens)}
           </TableCell>
           <TableCell class="text-right font-mono tabular-nums">
-            {modelRow.unpriced
-              ? modelRow.costUsd > 0
-                ? `${formatUsd(modelRow.costUsd)} (${unpricedPartialCostLabel})`
-                : unpricedCostMarker
-              : formatCostWithAvailability(modelRow.costUsd, [modelRow])}
+            {formatCostWithAvailability(modelRow.costUsd, [modelRow])}
           </TableCell>
         </TableRow>
       ))}

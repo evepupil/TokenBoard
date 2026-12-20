@@ -18,11 +18,6 @@ export type LeaderboardEntry = {
   cacheReadRate: number
   costUsd: number
   costAvailable: boolean
-  /**
-   * True when the ranked window contains usage from models with no price. `costUsd` is
-   * then the priced part only, so the figure is a lower bound rather than the full spend.
-   */
-  unpriced: boolean
   /** The model with the most total tokens in the ranked window, or `null` when there is none. */
   primaryModel: string | null
   /** Every source the user ranked with, ordered by share, the largest first. */
@@ -53,7 +48,6 @@ type LeaderboardRow = {
   totalTokensWithoutCacheRead: number
   costUsd: number
   costAvailable: number
-  unpriced: number
   isCurrentViewer: number
   primaryModel: string | null
   sourceTokens: string | null
@@ -138,7 +132,6 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
             WHEN effective_daily_usage_summary.source IN (${costUnavailableSourcesSql}) THEN 0
             ELSE 1
           END), 1) as costAvailable,
-          COALESCE(MAX(effective_daily_usage_summary.unpriced), 0) as unpriced,
           CASE WHEN profiles.user_id = ? THEN 1 ELSE 0 END as isCurrentViewer,
           user_primary_model.model as primaryModel,
           user_source_tokens.sourceTokens as sourceTokens
@@ -169,7 +162,6 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
       cacheReadRate: cacheReadRateFromTotals({ totalTokens, totalTokensWithoutCacheRead }),
       costUsd: Number(row.costUsd),
       costAvailable: Number(row.costAvailable) !== 0,
-      unpriced: Number(row.unpriced ?? 0) !== 0,
       primaryModel: row.primaryModel ?? null,
       sourceBreakdown: sourceBreakdownFromJson(row.sourceTokens, totalTokens),
       isCurrentViewer: Number(row.isCurrentViewer) !== 0
