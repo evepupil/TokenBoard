@@ -135,6 +135,15 @@ export const usageSnapshotSchema = z
     totalTokens: z.number().int().nonnegative().max(maxSnapshotTokens),
     costUsd: z.number().nonnegative().max(maxSnapshotCostUsd),
     sessionCount: z.number().int().nonnegative().max(maxSnapshotTokens),
+    /**
+     * True-only marker: the collector could not price this model, so `costUsd: 0` is an
+     * unknown fallback rather than a price. Distinguishes an unpriced model from a model
+     * the pricing tables list for free; every reader that shows a cost must not present
+     * the fallback zero as `$0.00`. The marker requires a zero cost and a source that can
+     * report one — a priced row claiming it, or a cost-unavailable source setting it,
+     * would make the flag meaningless.
+     */
+    unpriced: z.literal(true).optional(),
     correction: z.literal('codex-context-pricing').optional(),
     collectedAt: z.string().datetime()
   })
@@ -153,6 +162,22 @@ export const usageSnapshotSchema = z
         path: ['costUsd'],
         message: costUnavailableMessages[snapshot.source as (typeof costUnavailableSources)[number]]
       })
+    }
+
+    if (snapshot.unpriced === true) {
+      if (isCostUnavailableSource(snapshot.source)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['unpriced'],
+          message: 'unpriced is only valid for sources that report a cost'
+        })
+      } else if (snapshot.costUsd !== 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['unpriced'],
+          message: 'unpriced requires costUsd to be 0'
+        })
+      }
     }
   })
 
@@ -187,6 +212,7 @@ export function snapshotHashPayload(snapshot: UsageSnapshot) {
     totalTokens: snapshot.totalTokens,
     costUsd: snapshot.costUsd,
     sessionCount: snapshot.sessionCount,
-    correction: snapshot.correction
+    correction: snapshot.correction,
+    unpriced: snapshot.unpriced
   })
 }
