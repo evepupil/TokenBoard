@@ -9,6 +9,7 @@ import { runDailyUsageSelfHeal, dailySelfHealStateId } from '../ingest/repositor
 import { usageSummaryBackfillStateId } from '../ingest/repository/types'
 import { getUsageSummary } from './queries/summary'
 import { getUsageDetails } from './queries/details'
+import { getDailyUsageTrend } from './queries/trend'
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../db/migrations')
 
@@ -113,6 +114,26 @@ describe('summary cache parity', () => {
     expect(fallback.todayCostAvailable).toBe(false)
   })
 
+  // The unpriced marker is a business value in the summary, so both modes must derive it
+  // identically: the cache stores the OR over the device rows, the computed path aggregates
+  // the same way. A mirror that only carried cost would silently claim a complete cost.
+  test('both modes agree on the unpriced marker', async () => {
+    const { db } = createDb(tempDirs)
+    await refreshSummary(db, [
+      row({ model: 'claude-sonnet-4-5', totalTokens: 100, costUsd: 1.5 }),
+      row({ model: 'glm_for_coding', totalTokens: 40, costUsd: 0, unpriced: true, inputTokens: 40, outputTokens: 0 })
+    ])
+
+    const fallback = await getUsageSummary(db, summaryInput())
+    const strict = await getUsageSummary(db, { ...summaryInput(), summaryStrict: true })
+
+    expect(strict).toEqual(fallback)
+    expect(fallback.todayUnpriced).toBe(true)
+    expect(fallback.monthUnpriced).toBe(true)
+    // The priced source still reports cost; the marker is not source availability.
+    expect(fallback.todayCostAvailable).toBe(true)
+  })
+
   // Rows the cache has not written yet are served from the computed path even in the default
   // mode. With no summary rows at all, the default path is entirely computed and must still
   // match what the cache would have produced.
@@ -158,6 +179,48 @@ describe('summary cache parity', () => {
     expect(details.summary.sessionCount).toBe(3)
     // Both fixture rows fall on the same day, so the range has a single active day.
     expect(details.summary.activeDays).toBe(1)
+  })
+
+  // The details page and the trend are read straight from daily_usage (never the summary
+  // table), so their `unpriced` comes from a MAX over the device rows. This runs that SQL
+  // against the real schema: one unpriced device among two rows must mark the model row,
+  // the day, the range summary and the trend point alike.
+  test('details and trend aggregate the marker from the device rows', async () => {
+    const { db } = createDb(tempDirs)
+    await refreshSummary(db, [
+      row({ deviceId: 'dev_a', model: 'claude-sonnet-4-5', totalTokens: 100, costUsd: 1.5 }),
+      row({
+        deviceId: 'dev_b',
+        model: 'glm_for_coding',
+        totalTokens: 40,
+        inputTokens: 40,
+        outputTokens: 0,
+        costUsd: 0,
+        unpriced: true
+      })
+    ])
+
+    const details = await getUsageDetails(db, {
+      userId: 'seed-user',
+      startDate: '2026-04-01',
+      endDate: today,
+      source: 'all',
+      deviceId: 'all'
+    })
+    const unpricedModel = details.modelRows.find((modelRow) => modelRow.model === 'glm_for_coding')
+    if (!unpricedModel) throw new Error('details lost the unpriced model row')
+    expect(unpricedModel.unpriced).toBe(true)
+    expect(unpricedModel.costUsd).toBe(0)
+    expect(details.modelRows.find((modelRow) => modelRow.model === 'claude-sonnet-4-5')?.unpriced).toBe(false)
+    expect(details.dailyRows.find((day) => day.usageDate === today)?.unpriced).toBe(true)
+    expect(details.summary.unpriced).toBe(true)
+
+    const trend = await getDailyUsageTrend(db, {
+      userId: 'seed-user',
+      startDate: today,
+      endDate: today
+    })
+    expect(trend[0]?.unpriced).toBe(true)
   })
 })
 

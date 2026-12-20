@@ -358,6 +358,10 @@ type CostSnapshot struct {
 	OutputTokens        *float64
 	CacheReadTokens     *float64
 	CacheCreationTokens *float64
+	// repriced marks a row this pass actually rewrote. ApplyToContract only resolves the
+	// unpriced marker for those rows: an unmatched row keeps its pre-existing cost (which
+	// may be a merged partial cost on a marked row) and is not priced after all.
+	repriced bool
 }
 
 // CostSnapshotFromContract adapts a normalized usage snapshot. Every token
@@ -383,9 +387,15 @@ func CostSnapshotFromContract(snapshot contract.Snapshot) CostSnapshot {
 	}
 }
 
-// ApplyToContract writes the matcher's cost back onto a normalized snapshot.
+// ApplyToContract writes the matcher's cost back onto a normalized snapshot. A row this
+// pass repriced with a non-zero cost is fully priced, so its "no price" marker no longer
+// holds; an untouched row keeps both its cost and its marker (the protocol allows a marked
+// row to carry a priced part).
 func (s CostSnapshot) ApplyToContract(snapshot contract.Snapshot) contract.Snapshot {
 	snapshot.CostUSD = s.CostUSD
+	if s.repriced && s.CostUSD != 0 {
+		snapshot.Unpriced = false
+	}
 	return snapshot
 }
 
@@ -712,6 +722,7 @@ func (r *Rules) ApplyCodexContextPricingCosts(
 				"Codex context pricing produced an invalid cost for %s/%s", snapshot.UsageDate, snapshot.Model)
 		}
 		out[index].CostUSD = cost
+		out[index].repriced = true
 	}
 	return out, nil
 }

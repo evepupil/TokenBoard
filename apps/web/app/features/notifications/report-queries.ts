@@ -10,6 +10,7 @@ type ReportTotalsRow = {
   cacheReadTokens: number | null
   costUsd: number | null
   sessionCount: number | null
+  unpriced: number | null
   sourceSplit: unknown
   topModels: unknown
 }
@@ -43,6 +44,7 @@ export async function getDailyTokenReport(input: {
       totalTokensWithoutCacheRead: Number(totals?.totalTokensWithoutCacheRead ?? 0)
     }),
     costUsd: Number(totals?.costUsd ?? 0),
+    unpriced: Number(totals?.unpriced ?? 0) !== 0,
     sessionCount: Number(totals?.sessionCount ?? 0),
     sourceSplit: sourceSplit.map((row) => ({
       source: row.source,
@@ -74,7 +76,8 @@ export async function getDailyTokenReport(input: {
         totalTokensWithoutCacheRead: row.totalTokensWithoutCacheRead
       }),
       costUsd: row.costUsd,
-      sourceSplit: row.sourceSplit
+      sourceSplit: row.sourceSplit,
+      unpriced: row.unpriced
     }))
   }
 }
@@ -102,7 +105,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
               WHEN source IN (${costUnavailableSourcesSql}) THEN 0
               ELSE cost_usd
             END), 0) as cost_usd,
-            COALESCE(SUM(session_count), 0) as session_count
+            COALESCE(SUM(session_count), 0) as session_count,
+            COALESCE(MAX(unpriced), 0) as unpriced
           FROM effective_daily_usage_summary
           GROUP BY source, model
         ),
@@ -124,6 +128,7 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
             model_totals.input_tokens,
             model_totals.cache_read_tokens,
             model_totals.cost_usd,
+            model_totals.unpriced,
             (
               SELECT json_group_array(json_object('source', ordered_model_sources.source))
               FROM (
@@ -140,7 +145,8 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
               COALESCE(SUM(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read,
               COALESCE(SUM(input_tokens), 0) as input_tokens,
               COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
-              COALESCE(SUM(cost_usd), 0) as cost_usd
+              COALESCE(SUM(cost_usd), 0) as cost_usd,
+              COALESCE(MAX(unpriced), 0) as unpriced
             FROM aggregate_usage
             GROUP BY model
           ) AS model_totals
@@ -152,6 +158,7 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
           COALESCE(SUM(aggregate_usage.cache_read_tokens), 0) as cacheReadTokens,
           COALESCE(SUM(aggregate_usage.cost_usd), 0) as costUsd,
           COALESCE(SUM(aggregate_usage.session_count), 0) as sessionCount,
+          COALESCE(MAX(aggregate_usage.unpriced), 0) as unpriced,
           (
             SELECT COALESCE(json_group_array(json_object(
               'source', ordered_sources.source,
@@ -179,6 +186,7 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
               'inputTokens', ordered_models.input_tokens,
               'cacheReadTokens', ordered_models.cache_read_tokens,
               'costUsd', ordered_models.cost_usd,
+              'unpriced', ordered_models.unpriced,
               'sourceSplit', json(ordered_models.source_split)
             )), '[]')
             FROM (
@@ -189,6 +197,7 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
                 input_tokens,
                 cache_read_tokens,
                 cost_usd,
+                unpriced,
                 source_split
               FROM model_usage
               ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC
@@ -244,7 +253,8 @@ function parseTopModelItem(value: unknown, column: string) {
     inputTokens: reportOptionalNumber(item.inputTokens, column),
     cacheReadTokens: reportOptionalNumber(item.cacheReadTokens, column),
     costUsd: reportNumber(item.costUsd, column),
-    sourceSplit: reportModelSourceSplit(item.sourceSplit, column)
+    sourceSplit: reportModelSourceSplit(item.sourceSplit, column),
+    unpriced: item.unpriced === 1 || item.unpriced === true
   }
 }
 
