@@ -350,6 +350,11 @@ func (r *Rules) SplitMixedContextPricingSnapshots(
 		}
 		if hasExisting {
 			result[existingIndex].CostUSD = contextCost
+			if contextCost != 0 {
+				// A priced rewrite resolves the row's "no price" state; keeping the marker
+				// beside a cost would make the snapshot contradict its own upload schema.
+				result[existingIndex].Unpriced = false
+			}
 		} else {
 			contextSnapshot.CostUSD = contextCost
 			result = append(result, *contextSnapshot)

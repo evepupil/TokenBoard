@@ -560,6 +560,7 @@ func cursorSnapshotsOf(snapshots []contract.Snapshot) []Snapshot {
 			CacheReadTokens:     float64(snapshot.CacheRead),
 			TotalTokens:         float64(snapshot.TotalTokens),
 			CostUSD:             snapshot.CostUSD,
+			Unpriced:            snapshot.Unpriced,
 			SessionCount:        float64(snapshot.SessionCount),
 		})
 	}
@@ -582,6 +583,7 @@ func SnapshotsOf(snapshots []Snapshot, collectedAt string) []contract.Snapshot {
 			CacheRead:     int64(snapshot.CacheReadTokens),
 			TotalTokens:   int64(snapshot.TotalTokens),
 			CostUSD:       snapshot.CostUSD,
+			Unpriced:      snapshot.Unpriced,
 			SessionCount:  int64(snapshot.SessionCount),
 			CollectedAt:   collectedAt,
 		})

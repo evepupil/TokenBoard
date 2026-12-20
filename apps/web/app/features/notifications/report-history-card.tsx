@@ -153,7 +153,7 @@ function HistoryDetails(props: { item: DailyReportHistoryItem }) {
           title="主要模型"
           items={props.item.topModels.map(
             (model) =>
-              `${model.model}: ${formatInteger(model.totalTokensWithoutCacheRead)} / ${formatInteger(model.totalTokens)} tokens, ${model.unpriced ? '未定价' : formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit)}`
+              `${model.model}: ${formatInteger(model.totalTokensWithoutCacheRead)} / ${formatInteger(model.totalTokens)} tokens, ${model.unpriced ? (model.costUsd > 0 ? formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit, true) : '未定价') : formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit)}`
           )}
         />
       </div>

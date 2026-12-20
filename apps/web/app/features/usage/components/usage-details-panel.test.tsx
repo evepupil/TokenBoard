@@ -428,3 +428,60 @@ describe('UsageDetailsPanel unpriced cost', () => {
     expect(html).not.toContain('未定价')
   })
 })
+
+// A merged hook share can carry a priced part and unpriced usage in one row. The cell keeps
+// the priced figure and names what is missing instead of hiding the number.
+describe('UsageDetailsPanel partially unpriced cost', () => {
+  test('keeps the priced part with a partial-notice suffix', async () => {
+    const modelRow = {
+      usageDate: '2026-05-25',
+      source: 'claude-code' as const,
+      model: 'glm_for_coding',
+      inputTokens: 100,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 100,
+      totalTokensWithoutCacheRead: 100,
+      cacheReadRate: 0,
+      costUsd: 5,
+      sessionCount: 1,
+      unpriced: true
+    }
+    const html = await renderToString(
+      <UsageDetailsPanel
+        devices={[]}
+        filters={{ source: 'all', startDate: '2026-05-25', endDate: '2026-05-25', deviceId: 'all', modelQuery: '' }}
+        details={{
+          summary: {
+            totalTokens: 100,
+            totalTokensWithoutCacheRead: 100,
+            cacheReadRate: 0,
+            costUsd: 5,
+            sessionCount: 1,
+            activeDays: 1,
+            unpriced: true
+          },
+          dailyRows: [
+            {
+              usageDate: '2026-05-25',
+              totalTokens: 100,
+              totalTokensWithoutCacheRead: 100,
+              cacheReadRate: 0,
+              costUsd: 5,
+              sessionCount: 1,
+              unpriced: true,
+              sourceSplit: [
+                { source: 'claude-code', totalTokens: 100, totalTokensWithoutCacheRead: 100, cacheReadRate: 0 }
+              ],
+              modelRows: [modelRow]
+            }
+          ],
+          modelRows: [modelRow]
+        }}
+      />
+    )
+
+    expect(html).toContain('$5.00 (部分用量未计入)')
+  })
+})

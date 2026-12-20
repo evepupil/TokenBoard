@@ -468,3 +468,132 @@ func TestNormalizeDoesNotCrashOnSessionRowsWithEmptyModelBreakdowns(t *testing.T
 		t.Errorf("snapshot = %+v", snapshots[0])
 	}
 }
+
+// A breakdown that carries an explicit zero cost is a free model, not a missing one: the
+// report states the price. It must keep its zero instead of being handed a share of the
+// day's other models' cost, which is what the pro-rata fallback did to every zero the
+// report contained.
+func TestNormalizeKeepsAnExplicitZeroCostBreakdownAsFree(t *testing.T) {
+	input := jsonInput(t, `{
+		"type": "daily",
+		"data": [{
+			"date": "2026-04-28",
+			"totalTokens": 300,
+			"totalCost": 1.5,
+			"modelBreakdowns": [
+				{"modelName": "claude-sonnet-4-5", "inputTokens": 100, "totalTokens": 100, "cost": 1.5},
+				{"modelName": "free-local-model", "inputTokens": 200, "totalTokens": 200, "cost": 0}
+			]
+		}]
+	}`)
+	snapshots, err := NormalizeCcusageDailyJSON(input, NormalizeOptions{
+		Source: contract.SourceClaudeCode, Timezone: "Asia/Shanghai", CollectedAt: normalizeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("snapshots = %+v", snapshots)
+	}
+	if snapshots[0].Model != "claude-sonnet-4-5" || snapshots[0].CostUSD != 1.5 || snapshots[0].Unpriced {
+		t.Errorf("priced snapshot = %+v", snapshots[0])
+	}
+	if snapshots[1].Model != "free-local-model" || snapshots[1].CostUSD != 0 || snapshots[1].Unpriced {
+		t.Errorf("free snapshot must keep its zero cost and carry no marker: %+v", snapshots[1])
+	}
+}
+
+// missingPricing on a breakdown means the pricing tables had no row for the model. That row
+// is unknown-zero, not free and not an allocated share of its neighbours' cost.
+func TestNormalizeMarksMissingPricingBreakdownsUnpriced(t *testing.T) {
+	input := jsonInput(t, `{
+		"type": "daily",
+		"data": [{
+			"date": "2026-04-28",
+			"totalTokens": 300,
+			"totalCost": 1.5,
+			"modelBreakdowns": [
+				{"modelName": "claude-sonnet-4-5", "inputTokens": 100, "totalTokens": 100, "cost": 1.5},
+				{"modelName": "glm_for_coding", "inputTokens": 200, "totalTokens": 200, "cost": 0, "missingPricing": true}
+			]
+		}]
+	}`)
+	snapshots, err := NormalizeCcusageDailyJSON(input, NormalizeOptions{
+		Source: contract.SourceClaudeCode, Timezone: "Asia/Shanghai", CollectedAt: normalizeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("snapshots = %+v", snapshots)
+	}
+	if snapshots[0].Model != "claude-sonnet-4-5" || snapshots[0].CostUSD != 1.5 || snapshots[0].Unpriced {
+		t.Errorf("priced snapshot = %+v", snapshots[0])
+	}
+	unpriced := snapshots[1]
+	if unpriced.Model != "glm_for_coding" || unpriced.CostUSD != 0 || !unpriced.Unpriced {
+		t.Errorf("unpriced snapshot = %+v", unpriced)
+	}
+	if err := unpriced.Validate(); err != nil {
+		t.Errorf("unpriced snapshot must validate: %v", err)
+	}
+}
+
+// The Codex report carries no per-model cost, so the day's cost is allocated by token share.
+// An unpriced model must not join that allocation: its share is unknown, and giving it one
+// both fabricates a cost and dilutes the priced models. The denominator therefore counts only
+// the models the day can price, keeping the day's total cost intact.
+func TestNormalizeAllocatesOnlyAcrossPricedModels(t *testing.T) {
+	input := jsonInput(t, `{
+		"type": "daily",
+		"data": [{
+			"date": "2026-04-28",
+			"totalTokens": 200,
+			"costUSD": 3,
+			"models": {
+				"gpt-5": {"inputTokens": 100, "totalTokens": 100},
+				"custom-unpriced": {"inputTokens": 100, "totalTokens": 100, "missingPricing": true}
+			}
+		}]
+	}`)
+	snapshots, err := NormalizeCcusageDailyJSON(input, NormalizeOptions{
+		Source: contract.SourceCodex, Timezone: "Asia/Shanghai", CollectedAt: normalizeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("snapshots = %+v", snapshots)
+	}
+	if snapshots[0].Model != "gpt-5" || snapshots[0].CostUSD != 3 || snapshots[0].Unpriced {
+		t.Errorf("priced snapshot must keep the whole day cost: %+v", snapshots[0])
+	}
+	if snapshots[1].Model != "custom-unpriced" || snapshots[1].CostUSD != 0 || !snapshots[1].Unpriced {
+		t.Errorf("unpriced snapshot = %+v", snapshots[1])
+	}
+}
+
+// A day where every model is unpriced allocates nothing; the guard must not divide by a
+// zeroed denominator or hand out NaN.
+func TestNormalizeAllUnpricedDayKeepsZeroCosts(t *testing.T) {
+	input := jsonInput(t, `{
+		"type": "daily",
+		"data": [{
+			"date": "2026-04-28",
+			"totalTokens": 100,
+			"costUSD": 0,
+			"models": {
+				"custom-unpriced": {"inputTokens": 100, "totalTokens": 100, "missingPricing": true}
+			}
+		}]
+	}`)
+	snapshots, err := NormalizeCcusageDailyJSON(input, NormalizeOptions{
+		Source: contract.SourceCodex, Timezone: "Asia/Shanghai", CollectedAt: normalizeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].CostUSD != 0 || !snapshots[0].Unpriced {
+		t.Fatalf("snapshots = %+v", snapshots)
+	}
+}

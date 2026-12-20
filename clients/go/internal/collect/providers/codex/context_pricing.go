@@ -383,9 +383,14 @@ func CostSnapshotFromContract(snapshot contract.Snapshot) CostSnapshot {
 	}
 }
 
-// ApplyToContract writes the matcher's cost back onto a normalized snapshot.
+// ApplyToContract writes the matcher's cost back onto a normalized snapshot. A non-zero
+// cost resolves an unpriced row: the request tokens were priced, so the "no price" marker
+// must not outlive it (the upload schema rejects a marked row that carries a cost).
 func (s CostSnapshot) ApplyToContract(snapshot contract.Snapshot) contract.Snapshot {
 	snapshot.CostUSD = s.CostUSD
+	if s.CostUSD != 0 {
+		snapshot.Unpriced = false
+	}
 	return snapshot
 }
 

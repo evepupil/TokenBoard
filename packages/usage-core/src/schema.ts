@@ -136,12 +136,17 @@ export const usageSnapshotSchema = z
     costUsd: z.number().nonnegative().max(maxSnapshotCostUsd),
     sessionCount: z.number().int().nonnegative().max(maxSnapshotTokens),
     /**
-     * True-only marker: the collector could not price this model, so `costUsd: 0` is an
-     * unknown fallback rather than a price. Distinguishes an unpriced model from a model
-     * the pricing tables list for free; every reader that shows a cost must not present
-     * the fallback zero as `$0.00`. The marker requires a zero cost and a source that can
-     * report one — a priced row claiming it, or a cost-unavailable source setting it,
-     * would make the flag meaningless.
+     * True-only marker: some of this row's usage has no price (the pricing tables had no
+     * entry for the model), so `costUsd` covers only the priced part — it is a lower bound,
+     * and a zero may be an unknown fallback rather than a free price. Distinguishes an
+     * unpriced model from a model the tables list for free; every reader that shows a cost
+     * must not present the fallback zero as `$0.00`.
+     *
+     * A non-zero cost may accompany the marker: a client that merges a priced share with an
+     * unpriced one (the hook path folds cached and fresh snapshots for the same day/model)
+     * reports the priced part and still flags it. Sources whose cost is unavailable for
+     * every snapshot cannot carry the marker — their cost's meaning is already governed by
+     * the source, and marking it would be redundant.
      */
     unpriced: z.literal(true).optional(),
     correction: z.literal('codex-context-pricing').optional(),
@@ -170,12 +175,6 @@ export const usageSnapshotSchema = z
           code: z.ZodIssueCode.custom,
           path: ['unpriced'],
           message: 'unpriced is only valid for sources that report a cost'
-        })
-      } else if (snapshot.costUsd !== 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['unpriced'],
-          message: 'unpriced requires costUsd to be 0'
         })
       }
     }
