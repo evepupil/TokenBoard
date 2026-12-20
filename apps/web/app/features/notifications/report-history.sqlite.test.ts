@@ -81,7 +81,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -145,7 +146,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -178,7 +180,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -207,7 +210,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -237,7 +241,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -305,7 +310,8 @@ describe('daily report history sqlite contract', () => {
       totalTokens: 1500,
       totalTokensWithoutCacheRead: 1400,
       cacheReadRate: 100 / 1500,
-      costUsd: 1.23
+      costUsd: 1.23,
+      unpriced: false
     })
   })
 })

@@ -113,6 +113,26 @@ describe('summary cache parity', () => {
     expect(fallback.todayCostAvailable).toBe(false)
   })
 
+  // The unpriced marker is a business value in the summary, so both modes must derive it
+  // identically: the cache stores the OR over the device rows, the computed path aggregates
+  // the same way. A mirror that only carried cost would silently claim a complete cost.
+  test('both modes agree on the unpriced marker', async () => {
+    const { db } = createDb(tempDirs)
+    await refreshSummary(db, [
+      row({ model: 'claude-sonnet-4-5', totalTokens: 100, costUsd: 1.5 }),
+      row({ model: 'glm_for_coding', totalTokens: 40, costUsd: 0, unpriced: true, inputTokens: 40, outputTokens: 0 })
+    ])
+
+    const fallback = await getUsageSummary(db, summaryInput())
+    const strict = await getUsageSummary(db, { ...summaryInput(), summaryStrict: true })
+
+    expect(strict).toEqual(fallback)
+    expect(fallback.todayUnpriced).toBe(true)
+    expect(fallback.monthUnpriced).toBe(true)
+    // The priced source still reports cost; the marker is not source availability.
+    expect(fallback.todayCostAvailable).toBe(true)
+  })
+
   // Rows the cache has not written yet are served from the computed path even in the default
   // mode. With no summary rows at all, the default path is entirely computed and must still
   // match what the cache would have produced.

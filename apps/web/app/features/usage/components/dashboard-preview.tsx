@@ -8,7 +8,7 @@ import {
 import { LinkButton } from '../../../components/ui/button'
 import { formatHitRatePercent, formatPercentRate } from '../../../lib/usage-metrics'
 import type { DashboardSummary } from '../service'
-import { formatCostUnavailableNotice, formatSource } from '../source-format'
+import { formatCostIncompleteNotice, formatSource } from '../source-format'
 import { UsageMetricCard, UsageMetricGrid } from './usage-metric-card'
 import { formatUsageMetricInteger, formatUsageMetricUsdWithCostAvailability } from './usage-metric-format'
 
@@ -30,7 +30,8 @@ export function DashboardPreview(props: {
     (best, item) => (item.totalTokens > (best?.totalTokens ?? -1) ? item : best),
     props.summary.dailyTrend[0]
   )
-  const costUnavailableNotice = formatCostUnavailableNotice(props.summary.sourceSplit)
+  const todayCostNotice = formatCostIncompleteNotice(props.summary.sourceSplit, props.summary.todayUnpriced)
+  const monthCostNotice = formatCostIncompleteNotice(props.summary.sourceSplit, props.summary.monthUnpriced)
   const trendTotalTokens = props.summary.dailyTrend.reduce((total, item) => total + item.totalTokens, 0)
   const trendTotalTokensWithoutCacheRead = props.summary.dailyTrend.reduce(
     (total, item) => total + item.totalTokensWithoutCacheRead,
@@ -88,8 +89,8 @@ export function DashboardPreview(props: {
             label="今日费用"
             value={formatUsageMetricUsdWithCostAvailability(
               props.summary.todayCostUsd,
-              props.summary.todayCostAvailable,
-              costUnavailableNotice
+              props.summary.todayCostAvailable && !props.summary.todayUnpriced,
+              todayCostNotice
             )}
           />
           <UsageMetricCard label="本月 tokens" value={formatUsageMetricInteger(props.summary.monthTokens)} />
@@ -105,8 +106,8 @@ export function DashboardPreview(props: {
             label="本月费用"
             value={formatUsageMetricUsdWithCostAvailability(
               props.summary.monthCostUsd,
-              props.summary.monthCostAvailable,
-              costUnavailableNotice
+              props.summary.monthCostAvailable && !props.summary.monthUnpriced,
+              monthCostNotice
             )}
           />
         </UsageMetricGrid>

@@ -322,6 +322,94 @@ describe('getPublicTotals split card model breakdowns', () => {
   })
 })
 
+// The card's windows must each report the marker from their own scope: a day with one
+// unpriced model makes that day's (and the month's and the total's) cost a lower bound, the
+// per-model entry reports costAvailable false, and the availability flags follow.
+describe('getPublicTotals unpriced marker', () => {
+  const tempDirs: string[] = []
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  async function totalsFor(db: D1Database, summaryStrict: boolean) {
+    return getPublicTotals({
+      db,
+      userId: 'seed-user',
+      today: '2026-05-15',
+      monthStart: '2026-05-01',
+      summaryStrict,
+      includeBreakdown: true,
+      includeSourceSplit: true
+    })
+  }
+
+  test('marks each window and the per-model entry that contain unpriced usage', async () => {
+    const { db } = seed(
+      tempDirs,
+      `
+      INSERT INTO daily_usage (
+        user_id, device_id, source, usage_date, timezone, model,
+        input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+        total_tokens, cost_usd, session_count, unpriced, snapshot_hash, synced_at
+      ) VALUES (
+        'seed-user', 'device-1', 'claude-code', '2026-05-15', 'UTC', 'glm_for_coding',
+        100, 0, 0, 0, 100, 0, 1, 1, 'hash-a', '2026-05-15T00:00:00Z'
+      );
+      INSERT INTO daily_usage (
+        user_id, device_id, source, usage_date, timezone, model,
+        input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+        total_tokens, cost_usd, session_count, unpriced, snapshot_hash, synced_at
+      ) VALUES (
+        'seed-user', 'device-1', 'claude-code', '2026-05-12', 'UTC', 'claude-sonnet-4-5',
+        100, 0, 0, 0, 100, 0.5, 1, 0, 'hash-b', '2026-05-12T00:00:00Z'
+      );
+      `
+    )
+
+    // Non-strict only: these rows were inserted straight into daily_usage, so the strict
+    // path (which reads only daily_usage_summary) has no summary to serve. The strict
+    // projection of the marker is covered by the ingest and parity tests.
+    for (const summaryStrict of [false]) {
+      const totals = await totalsFor(db, summaryStrict)
+      expect(Number(totals?.todayUnpriced)).toBe(1)
+      expect(Number(totals?.monthUnpriced)).toBe(1)
+      expect(Number(totals?.totalUnpriced)).toBe(1)
+      expect(Number(totals?.todayCostAvailable)).toBe(0)
+      expect(Number(totals?.monthCostAvailable)).toBe(0)
+      expect(Number(totals?.totalCostAvailable)).toBe(0)
+      // The unpriced model's entry says its costUsd is not a price, while the priced model's
+      // entry keeps costAvailable true.
+      expect(String(totals?.topModels)).toContain('"model":"glm_for_coding"')
+      expect(String(totals?.topModels)).toContain('"unpriced":1')
+      expect(String(totals?.topModels)).toContain('"model":"claude-sonnet-4-5"')
+      expect(String(totals?.topModels)).toContain('"costAvailable":1,"unpriced":0')
+    }
+  })
+
+  test('leaves fully priced windows available', async () => {
+    const { db } = seed(
+      tempDirs,
+      `
+      INSERT INTO daily_usage (
+        user_id, device_id, source, usage_date, timezone, model,
+        input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+        total_tokens, cost_usd, session_count, unpriced, snapshot_hash, synced_at
+      ) VALUES (
+        'seed-user', 'device-1', 'claude-code', '2026-05-15', 'UTC', 'claude-sonnet-4-5',
+        100, 0, 0, 0, 100, 0.5, 1, 0, 'hash-a', '2026-05-15T00:00:00Z'
+      );
+      `
+    )
+
+    const totals = await totalsFor(db, false)
+    expect(Number(totals?.todayUnpriced)).toBe(0)
+    expect(Number(totals?.monthUnpriced)).toBe(0)
+    expect(Number(totals?.totalUnpriced)).toBe(0)
+    expect(Number(totals?.todayCostAvailable)).toBe(1)
+    expect(Number(totals?.totalCostAvailable)).toBe(1)
+  })
+})
+
 function seed(tempDirs: string[], dataSql: string) {
   const dir = mkdtempSync(join(tmpdir(), 'tokenboard-public-totals-stamp-'))
   tempDirs.push(dir)
