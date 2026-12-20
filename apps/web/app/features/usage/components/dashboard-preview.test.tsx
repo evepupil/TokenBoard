@@ -407,4 +407,48 @@ describe('DashboardPreview collector timezone warning', () => {
     // The month window has no unpriced usage, so its card keeps the plain figure.
     expect(html.split('本月费用')[1] ?? '').not.toContain('含未定价模型')
   })
+
+  // The month's source split is the only split in the payload. Today's card must not borrow
+  // a previous day's unavailable source for its own notice: with today's cost source-
+  // available, only the unpriced notice applies, while the month card keeps the source note.
+  test('does not attribute a month-level unavailable source to today', async () => {
+    const summary = {
+      todayTokens: 100,
+      todayTokensWithoutCacheRead: 100,
+      todayCacheReadRate: 0,
+      todayCacheHitRate: 0,
+      todayCostUsd: 1.5,
+      todayCostAvailable: true,
+      todayUnpriced: true,
+      monthTokens: 100,
+      monthTokensWithoutCacheRead: 100,
+      monthCacheReadRate: 0,
+      monthCacheHitRate: 0,
+      monthCostUsd: 0,
+      monthCostAvailable: false,
+      monthUnpriced: false,
+      lastSyncedAt: null,
+      deviceCount: 1,
+      sourceSplit: [
+        {
+          source: 'antigravity' as const,
+          totalTokens: 100,
+          totalTokensWithoutCacheRead: 100,
+          cacheReadRate: 0,
+          cacheHitRate: 0
+        }
+      ],
+      mismatchedUsageTimezones: [],
+      dailyTrend: []
+    }
+    const html = await renderToString(<DashboardPreview summary={summary} />)
+    // The label appears on the card and in its sr-only value, so take the first and last
+    // occurrences as the window boundaries rather than splitting.
+    const todaySection = html.slice(0, html.indexOf('本月费用'))
+    const monthSection = html.slice(html.lastIndexOf('本月费用'))
+
+    expect(todaySection).toContain('含未定价模型，未计入费用')
+    expect(todaySection).not.toContain('Antigravity 费用不可用')
+    expect(monthSection).toContain('Antigravity 费用不可用')
+  })
 })
