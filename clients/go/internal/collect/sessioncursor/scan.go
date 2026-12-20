@@ -622,6 +622,9 @@ func mergeCursorSnapshots(snapshots []Snapshot) []Snapshot {
 		current.CacheReadTokens += snapshot.CacheReadTokens
 		current.TotalTokens += snapshot.TotalTokens
 		current.CostUSD += snapshot.CostUSD
+		// The marker is the OR of the parts, matching MergeSnapshots: a cached share that
+		// could not be priced keeps the folded cost a lower bound.
+		current.Unpriced = current.Unpriced || snapshot.Unpriced
 		if snapshot.SessionCount > current.SessionCount {
 			current.SessionCount = snapshot.SessionCount
 		}
