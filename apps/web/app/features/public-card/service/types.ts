@@ -46,7 +46,7 @@ export type PublicUsageProfile = {
     cacheReadRate: number
     costUsd: number
     costAvailable: boolean
-    /** True when the pricing tables had no row for this model; costUsd is a fallback zero. */
+    /** True when the pricing tables had no row for this model; costUsd is the priced part (possibly zero). */
     unpriced: boolean
   }>
 }
