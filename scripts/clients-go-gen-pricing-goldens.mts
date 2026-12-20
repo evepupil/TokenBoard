@@ -10,15 +10,21 @@
 // Go client parses the same response and must reproduce the same map
 // (clients/go/internal/pricing).
 //
-// Regenerate after any intentional change to catalogue parsing, the collapse of
-// ambiguous model ids, the official anchor, or the case-variant aliases:
+// Regenerate after any intentional change to catalogue parsing, the canonical
+// row an id is priced from, or the case-variant aliases:
 //
 //   node_modules/.bin/tsx scripts/clients-go-gen-pricing-goldens.mts \
 //     > clients/go/internal/pricing/goldens/ccusage-overrides.json
 //
 // Never hand-edit the output: the whole point is that the builder defines the
 // expected values.
-import { createCcusagePricingOverrides, validateModelPricingResponse } from './lib/ccusage-pricing-overrides.mts'
+import { readFileSync } from 'node:fs'
+
+import {
+  createCcusagePricingOverrides,
+  type ModelsDevCatalogRules,
+  validateModelPricingResponse
+} from './lib/ccusage-pricing-overrides.mts'
 
 type Row = Record<string, unknown>
 
@@ -49,14 +55,14 @@ const tiers = (...values: Array<[number, number, number, number?, number?]>) => 
 // deliberately small: the fixture is a contract, not a catalogue dump.
 const models: Row[] = [
   // 1. Two spellings of one id, disagreeing only on a $0 placeholder. The
-  //    priced row wins and the alias has to reach the other spelling.
+  //    priced row wins, the alias has to reach the other spelling, and the id
+  //    is a tier variant of an authored model, so it is exact-only.
   row('zai', 'glm-5.3-flash', 0.15, 0.5, { cacheReadCostPerMillion: 0.03 }),
   row('amd', 'GLM-5.3-Flash', 0, 0),
 
-  // 2. Unresolved base id: the reseller rows disagree, so the id is dropped and
-  //    only the folding key `xiaomi/mimo-v2.6-flash-uncensored` can price a
-  //    plain `mimo-v2.6-flash` day. The official row anchors it, and the anchor
-  //    has to be aliased to the catalogue's other spelling.
+  // 2. Disagreeing rows for one id: the authoring provider's row prices it, so
+  //    the bare id has an exact key of its own and the variant key
+  //    `xiaomi/mimo-v2.6-flash-uncensored` cannot answer for it.
   row('xiaomi', 'mimo-v2.6-flash', 0.14, 0.28),
   row('reseller-a', 'mimo-v2.6-flash', 0.12, 0.25),
   row('reseller-b', 'MiMo-V2.6-Flash', 0.2, 0.4),
@@ -94,37 +100,35 @@ const models: Row[] = [
     pricing: { ...tiers([200_000, 2, 6, 0.3]), fastMultiplier: 2 }
   }),
 
-  // 9. Every row free: the agreeing group is emitted at zero.
+  // 9. Every row free: no row carries a price, so the group is emitted as a $0
+  //    key. Upstream would drop the id, but here the key is also what keeps a
+  //    priced variant key from answering for it.
   row('local', 'free-model', 0, 0),
   row('local-2', 'free-model', 0, 0),
 
   // 10. Non-ASCII id, reached through a provider prefix.
   row('local', 'módel/中文-模型', 0.3, 0.9),
 
-  // 11. Two official vendors disagree, listed in the opposite of provider order.
-  //     The anchor must pick the alphabetically first official provider, so the
-  //     catalogue's row order cannot decide what every collector bills.
+  // 11. Two authoring vendors disagree, listed in the opposite of provider
+  //     order. The trust ranking must pick the alphabetically first provider, so
+  //     the catalogue's row order cannot decide what every collector bills.
   row('zhipuai', 'glm-9-flash', 0.12, 0.42),
   row('zai', 'glm-9-flash', 0.15, 0.5),
   row('vendor', 'vendor/glm-9-flash-uncensored', 5, 10),
 
-  // 12. Rows agreeing on price but disagreeing on context window. The collapse
-  //     keeps one representative and its window becomes maxInputTokens, so the
-  //     pick has to be the alphabetically first provider rather than whichever
-  //     row the catalogue listed first.
+  // 12. Rows agreeing on price but disagreeing on context window. The selection
+  //     keeps one row and its window becomes maxInputTokens, so the pick has
+  //     to be the alphabetically first provider rather than whichever row the
+  //     catalogue listed first.
   row('zeta', 'order-model', 1, 2, { contextWindow: 128_000 }),
   row('alpha', 'order-model', 1, 2, { contextWindow: 400_000 }),
 
-  // 13. A base id reachable only through a *stacked* variant suffix. The TS fold
-  //     used a single non-global replace, so it stopped at `…-abliterated` while
-  //     the Go port stripped both suffixes and anchored the base. Nothing in the
-  //     live catalogue is shaped this way, which is exactly why the golden has to
-  //     carry it: a fixture built only from real rows cannot catch a divergence
-  //     the real rows never produce.
-  //
-  //     The base's rows disagree so the collapse drops it, which is what makes the
-  //     anchor the only thing that could emit `stacked-base` — and the official row
-  //     is what lets it.
+  // 13. A base id carried by rows that disagree, plus a *stacked* variant
+  //     suffix. The trust ranking picks the authoring row for the base, so the
+  //     variant key is not what prices it — nothing has to fold the suffix.
+  //     Nothing in the live catalogue is shaped this way, which is exactly why
+  //     the golden has to carry it: a fixture built only from real rows cannot
+  //     catch a divergence the real rows never produce.
   row('xiaomi', 'stacked-base', 0.4, 1.1),
   row('vendor-y', 'stacked-base', 0.9, 2.2),
   row('vendor', 'vendor/stacked-base-abliterated-uncensored', 3, 7),
@@ -137,7 +141,57 @@ const models: Row[] = [
   //     could not move the golden.
   row('legacy', 'legacy-tier-model', 0.2, 0.6, {
     pricing: { context_over_200k: { input: 0.4, output: 1.2 } }
-  })
+  }),
+
+  // 15. An unversioned id: priced exactly, and reported exact-only so a router
+  //     tier that merely contains the name is not billed from it.
+  row('morph', 'auto', 0.85, 1.55),
+
+  // 16-20. The comparator's rungs, one group each. Every pair agrees on the
+  //       rungs above the one under test, and the row that should win is listed
+  //       second and sorts later by provider, so the alphabetical tie-break
+  //       picks the other one: drop or reorder a rung and a group flips.
+
+  // 16. A long-context tier outranks a provider that sorts first.
+  row('aaa-reseller', 'tier-rung-model-2', 1, 2),
+  row('zzz-reseller', 'tier-rung-model-2', 3, 4, { pricing: tiers([200_000, 5, 6]) }),
+
+  // 17. An explicit cache read outranks its absence.
+  row('aaa-reseller', 'read-rung-model-2', 1, 2),
+  row('zzz-reseller', 'read-rung-model-2', 3, 4, { cacheReadCostPerMillion: 0.3 }),
+
+  // 18. Cache read is asked before cache write: a row with only a read beats a
+  //     row with only a write, and a row with both beats a read-only row.
+  row('aaa-reseller', 'read-before-write-model-2', 1, 2, { cacheWriteCostPerMillion: 0.5 }),
+  row('zzz-reseller', 'read-before-write-model-2', 3, 4, { cacheReadCostPerMillion: 0.4 }),
+  row('aaa-reseller', 'write-rung-model-2', 1, 2, { cacheReadCostPerMillion: 0.1 }),
+  row('zzz-reseller', 'write-rung-model-2', 3, 4, {
+    cacheReadCostPerMillion: 0.4,
+    cacheWriteCostPerMillion: 0.5
+  }),
+
+  // 19. A published context window outranks none.
+  row('aaa-reseller', 'window-rung-model-2', 1, 2, { contextWindow: 0 }),
+  row('zzz-reseller', 'window-rung-model-2', 3, 4, { contextWindow: 128_000 }),
+
+  // 20. Trust outranks every bonus: the platform row wins without any, and the
+  //     owner row wins over a platform that carries a tier.
+  row('aaa-reseller', 'trust-rung-model-2', 1, 2, {
+    cacheReadCostPerMillion: 0.1,
+    cacheWriteCostPerMillion: 0.2,
+    contextWindow: 128_000,
+    pricing: tiers([200_000, 2, 3])
+  }),
+  row('azure', 'trust-rung-model-2', 3, 4),
+  row('azure', 'owner-rung-model-2', 1, 2, { pricing: tiers([200_000, 2, 3]) }),
+  row('openai', 'owner-rung-model-2', 3, 4),
+
+  // 21. Two spellings of one id from one provider: every rung above the model
+  //     id ties, so the lexically smaller id prices the group. The alias
+  //     mechanism copies the winner's price to the other spelling, so both
+  //     keys show it - which is what makes the tie-break observable here.
+  row('reseller', 'spell-model.2', 1, 2),
+  row('reseller', 'spell-model-2', 3, 4)
 ]
 
 const response = { models, nextCursor: null }
@@ -159,7 +213,17 @@ const fallback = {
     }
   }
 }
-const overrides = createCcusagePricingOverrides(parsed, fallback)
+// The trust ranking reads the same artifact the Go client embeds with its
+// frozen corpus, so both sides classify an id exact-only from one list. The
+// golden carries the lists it was built with, and the Go test asserts the
+// embedded artifact still equals them.
+const rules = JSON.parse(
+  readFileSync(
+    new URL('../clients/go/internal/nativepricing/data/models-dev-catalog-rules.json', import.meta.url),
+    'utf8'
+  )
+) as ModelsDevCatalogRules
+const { overrides, exactOnlyModelIds } = createCcusagePricingOverrides(parsed, fallback, rules)
 
 // Sort every object's keys by code point so the committed file is byte-stable
 // regardless of merge order or the machine's locale/ICU data.
@@ -176,4 +240,16 @@ const sortedJson = (value: unknown) =>
     2
   )
 
-process.stdout.write(`${sortedJson({ catalogue: response, fallback, overrides })}\n`)
+process.stdout.write(
+  `${sortedJson({
+    catalogue: response,
+    fallback,
+    rules: {
+      owners: [...rules.owners].sort(),
+      platforms: [...rules.platforms].sort(),
+      authoredModelIds: [...rules.authoredModelIds].sort()
+    },
+    overrides,
+    exactOnly: exactOnlyModelIds
+  })}\n`
+)

@@ -31,6 +31,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 )
 
 // diagnosticLog records the stderr lines a load or prepare emits, mirroring the
@@ -46,6 +48,27 @@ func (log *diagnosticLog) text() string      { return strings.Join(log.lines, "\
 // Go is untyped integer division and folds to 0, so every per-token expectation
 // goes through this helper.
 func perMillion(value float64) float64 { return value / 1_000_000 }
+
+// catalogueOverrides builds the catalogue override layer and fails the test on
+// a rules artifact error, so each test reads the override block directly.
+func catalogueOverrides(t *testing.T, models []Model) map[string]any {
+	t.Helper()
+	built, err := CreateCcusagePricingOverrides(models)
+	if err != nil {
+		t.Fatalf("CreateCcusagePricingOverrides: %v", err)
+	}
+	return built.Overrides
+}
+
+// embeddedRules loads the rules artifact the selection ranks rows with.
+func embeddedRules(t *testing.T) nativepricing.CatalogRules {
+	t.Helper()
+	rules, err := nativepricing.LoadEmbeddedCatalogRules()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedCatalogRules: %v", err)
+	}
+	return rules
+}
 
 func mustTime(t *testing.T, value string) time.Time {
 	t.Helper()
@@ -942,7 +965,7 @@ func TestTrimsBlankStateAndConfigDirectoryEnvironmentValues(t *testing.T) {
 	}
 }
 
-func TestDoesNotMergePricesFromDifferentProvidersForSameModelID(t *testing.T) {
+func TestPricesAnIDFromItsMostTrustedProviderRow(t *testing.T) {
 	shared := func(provider string, inputCostPerMillion float64) Model {
 		model := testModel("provider-collision", nil)
 		model.Provider = provider
@@ -954,18 +977,19 @@ func TestDoesNotMergePricesFromDifferentProvidersForSameModelID(t *testing.T) {
 		}}}
 		return model
 	}
-	overrides := CreateCcusagePricingOverrides([]Model{
-		shared("openai", 1),
+	overrides := catalogueOverrides(t, []Model{
+		shared("reseller", 0.5),
 		shared("azure", 99),
+		shared("openai", 1),
 		testModel("provider-unique", func(model *Model) {
 			model.Provider = "openai"
 			model.InputCostPerMillion = 7
 		}),
 	})
 
-	if _, ok := overrides["provider-collision"]; ok {
-		t.Fatalf("provider-collision should not be priced from disagreeing provider rows")
-	}
+	// Rows disagree; the authoring provider outranks the platform, which
+	// outranks the reseller.
+	requireNumber(t, overrideOf(t, overrides, "provider-collision"), "inputCostPerToken", perMillion(1))
 	requireNumber(t, overrideOf(t, overrides, "provider-unique"), "inputCostPerToken", perMillion(7))
 
 	sharedRow := func(provider string, inputCostPerMillion float64) map[string]any {
@@ -984,27 +1008,27 @@ func TestDoesNotMergePricesFromDifferentProvidersForSameModelID(t *testing.T) {
 		StateDir: t.TempDir(),
 		Fetcher: func(*http.Request) (*http.Response, error) {
 			return jsonResponse(t, cataloguePage([]map[string]any{
-				sharedRow("openai", 1),
+				sharedRow("reseller", 0.5),
 				sharedRow("azure", 99),
+				sharedRow("openai", 1),
 				modelRow("provider-unique", nil),
 			}, nil), nil), nil
 		},
 	})
-	if result.CoveredModelIDs["provider-collision"] {
-		t.Fatalf("coveredModelIds contains provider-collision")
+	if !result.CoveredModelIDs["provider-collision"] {
+		t.Fatalf("coveredModelIds does not contain provider-collision")
 	}
-	// TS also asserts no context pricing rule covers provider-collision. That
-	// decision belongs to the rule builder, which sees the same catalogue this
-	// layer hands it; the ambiguity filter is what removes the row.
+	requireNumber(t, overrideOf(t, result.MergedPricingOverrides, "provider-collision"), "inputCostPerToken", perMillion(1))
 }
 
-// ccusage resolves an override key against the observed model name by folding
-// provider prefixes and variant suffixes, so `xiaomi/mimo-v2.6-flash-uncensored`
-// can price a plain `mimo-v2.6-flash` day. When the base id is unresolved (its
-// reseller rows disagree) that folding key is the only one left and it wins —
-// one machine billed 3.6x the official rate this way. An exact key beats a
-// folding one, so the official vendor row anchors the base id.
-func TestAnchorsBaseModelToOfficialPriceWhenOnlyAVariantKeyWouldPriceIt(t *testing.T) {
+// Every priceable catalogue id gets an exact override key of its own, chosen
+// from the provider rows that publish it, so a variant key from the same
+// catalogue can never answer for the base id: ccusage's fuzzy scan matches an
+// override key against an observed model name by containment, and before this
+// rule an id whose rows disagreed had no key at all — one machine billed
+// mimo-v2.6-flash at 3.6x its official rate this way and deepseek-v4.1-flash
+// at a reseller's -uncensored variant rate.
+func TestPricesTheBaseModelFromItsAuthoringRowNotTheVariantKey(t *testing.T) {
 	base := func(provider string, inputCostPerMillion float64) Model {
 		return testModel("mimo-v2.6-flash", func(model *Model) {
 			model.Provider = provider
@@ -1018,24 +1042,24 @@ func TestAnchorsBaseModelToOfficialPriceWhenOnlyAVariantKeyWouldPriceIt(t *testi
 		model.OutputCostPerMillion = 1.5
 	})
 
-	// The bare id stays unresolved on its own: the two rows disagree.
-	if selected := selectUnambiguousDynamicPricingModels([]Model{
+	selected := selectCanonicalDynamicPricingModels([]Model{
 		base("xiaomi", 0.14),
 		base("reseller-a", 0.12),
-	}); len(selected) != 0 {
-		t.Fatalf("selectUnambiguousDynamicPricingModels returned %d rows, want 0", len(selected))
+	}, embeddedRules(t))
+	if len(selected) != 1 || selected[0].Provider != "xiaomi" {
+		t.Fatalf("selected = %+v, want the xiaomi row", selected)
 	}
 
-	overrides := CreateCcusagePricingOverrides([]Model{base("xiaomi", 0.14), base("reseller-a", 0.12), variant})
+	overrides := catalogueOverrides(t, []Model{base("xiaomi", 0.14), base("reseller-a", 0.12), variant})
 
 	requireNumber(t, overrideOf(t, overrides, "mimo-v2.6-flash"), "inputCostPerToken", perMillion(0.14))
 	overrideOf(t, overrides, "xiaomi/mimo-v2.6-flash-uncensored")
 }
 
-// Without an official row there is nothing to anchor to. Falling back to a
-// reseller row would re-introduce the ambiguity the unresolved id was dropped
-// for, and would launder an arbitrary reseller price into an authoritative one.
-func TestLeavesVariantOnlyModelAloneWhenNoOfficialBaseRowExists(t *testing.T) {
+// Without a row from an authoring provider the ranking falls back the way
+// upstream's compaction does: the alphabetically first provider wins, not
+// whichever row the catalogue listed first.
+func TestPricesADisagreeingIDFromTheAlphabeticallyFirstResellerWhenNoTrustedRowExists(t *testing.T) {
 	base := func(provider string, inputCostPerMillion float64) Model {
 		return testModel("deepseek-v4.1-flash", func(model *Model) {
 			model.Provider = provider
@@ -1049,34 +1073,9 @@ func TestLeavesVariantOnlyModelAloneWhenNoOfficialBaseRowExists(t *testing.T) {
 		model.OutputCostPerMillion = 1.32
 	})
 
-	overrides := CreateCcusagePricingOverrides([]Model{base("reseller-a", 0.03), base("reseller-b", 0.672), variant})
+	overrides := catalogueOverrides(t, []Model{base("reseller-b", 0.672), base("reseller-a", 0.03), variant})
 
-	if _, ok := overrides["deepseek-v4.1-flash"]; ok {
-		t.Fatalf("deepseek-v4.1-flash should not be anchored without an official row")
-	}
-}
-
-func TestFoldToBaseModelIDStripsOnlyTheObservedFolding(t *testing.T) {
-	cases := map[string]string{
-		"mimo-v2.6-flash":                        "mimo-v2.6-flash",
-		"xiaomi/mimo-v2.6-flash":                 "mimo-v2.6-flash",
-		"xiaomi/mimo-v2.6-flash-uncensored":      "mimo-v2.6-flash",
-		"z-ai/glm-5.3-flash-abliterated":         "glm-5.3-flash",
-		"xiaomi/mimo-v2.6-flash-uncensored:free": "mimo-v2.6-flash",
-		// -free and :tag are not folding suffixes on their own: the base keeps them.
-		"deepseek-v4.1-flash-free": "deepseek-v4.1-flash-free",
-		"kimi-k3:fast":             "kimi-k3",
-		// Both suffixes are stripped once each, in a fixed order, so a stacked id folds to
-		// the same base the TS implementation produces. The TS side used a single
-		// non-global replace, which left this side anchoring a base it never saw.
-		"foo-uncensored-abliterated":          "foo-uncensored",
-		"provider/foo-abliterated-uncensored": "foo",
-	}
-	for input, want := range cases {
-		if got := foldToBaseModelID(input); got != want {
-			t.Errorf("foldToBaseModelID(%q) = %q, want %q", input, got, want)
-		}
-	}
+	requireNumber(t, overrideOf(t, overrides, "deepseek-v4.1-flash"), "inputCostPerToken", perMillion(0.03))
 }
 
 func TestTreatsBundledConfigAsBaselineSoDynamicPricesOverrideIt(t *testing.T) {
@@ -1226,6 +1225,59 @@ func TestPreservesBundledLongContextFieldsWhenStaticFallbackWritesMergedConfig(t
 	requireNumber(t, grok, "cacheReadInputTokenCostAbove200kTokens", perMillion(0.6))
 }
 
+// The non-representable verdict is a property of the row that prices the id, not
+// of every row that shares its spelling. Scanning all rows lets a losing reseller
+// variant with a 272k tier strip the bundled layer's long-context keys for an
+// owner row that publishes a representable 200k tier — the model then loses
+// prices the catalogue never asked it to lose.
+func TestNonRepresentableContextPricingFollowsTheSelectedRow(t *testing.T) {
+	rules := embeddedRules(t)
+	overrides := map[string]any{"grok-4.5": map[string]any{"inputCostPerToken": 2e-6}}
+	ownerRow := func(tierSize float64) Model {
+		return Model{
+			Provider:             "xai",
+			ModelID:              "grok-4.5",
+			InputCostPerMillion:  2,
+			OutputCostPerMillion: 6,
+			Pricing: map[string]any{"tiers": []any{map[string]any{
+				"tier":   map[string]any{"type": "context", "size": tierSize},
+				"input":  4,
+				"output": 12,
+			}}},
+		}
+	}
+	resellerRow := func(tierSize float64) Model {
+		return Model{
+			Provider:             "openrouter",
+			ModelID:              "grok-4.5",
+			InputCostPerMillion:  3,
+			OutputCostPerMillion: 9,
+			Pricing: map[string]any{"tiers": []any{map[string]any{
+				"tier":   map[string]any{"type": "context", "size": tierSize},
+				"input":  6,
+				"output": 18,
+			}}},
+		}
+	}
+
+	// The owner row outranks the reseller row, and its 200k tier is
+	// representable, so the bundled long-context keys must survive. The
+	// winning row comes first in both cases: a selection that took the last
+	// row instead of the ranked one would pick the reseller row here and
+	// mark the id.
+	if got := nonRepresentableContextPricingModelIDs(
+		[]Model{ownerRow(200_000), resellerRow(272_000)}, overrides, rules); got["grok-4.5"] {
+		t.Fatalf("a losing reseller row marked the id non-representable: %v", got)
+	}
+
+	// The same pair, inverted: the winning row is the one that cannot be
+	// represented, so the id is marked.
+	if got := nonRepresentableContextPricingModelIDs(
+		[]Model{ownerRow(272_000), resellerRow(200_000)}, overrides, rules); !got["grok-4.5"] {
+		t.Fatalf("the selected owner row was not marked non-representable: %v", got)
+	}
+}
+
 // The agreement check compares only positive-priced rows, so the representative
 // must come from that same group. When an official vendor row is a $0
 // placeholder and a reseller row carries the real price, picking the
@@ -1247,14 +1299,14 @@ func TestZeroPricedOfficialRowDoesNotRepresentAPricedGroup(t *testing.T) {
 		}),
 	}
 
-	selected := selectUnambiguousDynamicPricingModels(models)
+	selected := selectCanonicalDynamicPricingModels(models, embeddedRules(t))
 	if len(selected) != 1 {
-		t.Fatalf("selectUnambiguousDynamicPricingModels returned %d rows, want 1", len(selected))
+		t.Fatalf("selectCanonicalDynamicPricingModels returned %d rows, want 1", len(selected))
 	}
 	if selected[0].Provider != "reseller" {
-		t.Fatalf("collapsed representative provider = %q, want %q", selected[0].Provider, "reseller")
+		t.Fatalf("selected provider = %q, want %q", selected[0].Provider, "reseller")
 	}
-	overrides := CreateCcusagePricingOverrides(models)
+	overrides := catalogueOverrides(t, models)
 	requireNumber(t, overrideOf(t, overrides, "step-5-preview"), "inputCostPerToken", perMillion(1))
 }
 
@@ -1274,9 +1326,9 @@ func TestOfficialVendorRowStillRepresentsAnAgreeingGroup(t *testing.T) {
 			model.OutputCostPerMillion = 8
 		}),
 	}
-	selected := selectUnambiguousDynamicPricingModels(models)
+	selected := selectCanonicalDynamicPricingModels(models, embeddedRules(t))
 	if len(selected) != 1 || selected[0].Provider != "openai" {
-		t.Fatalf("collapsed representative = %+v, want the openai row", selected)
+		t.Fatalf("selected = %+v, want the openai row", selected)
 	}
 }
 
@@ -1297,7 +1349,7 @@ func TestEmitsOverrideUnderEveryCatalogueSpellingOfAModelID(t *testing.T) {
 		}),
 	}
 
-	overrides := CreateCcusagePricingOverrides(models)
+	overrides := catalogueOverrides(t, models)
 	lower := overrideOf(t, overrides, "glm-5.3-flash")
 	requireNumber(t, lower, "inputCostPerToken", perMillion(0.15))
 	if got := overrides["GLM-5.3-Flash"]; !reflect.DeepEqual(got, lower) {
@@ -1307,7 +1359,7 @@ func TestEmitsOverrideUnderEveryCatalogueSpellingOfAModelID(t *testing.T) {
 
 // The alias set is the catalogue's own spellings, never a generated variant.
 func TestDoesNotInventACatalogueSpelling(t *testing.T) {
-	overrides := CreateCcusagePricingOverrides([]Model{
+	overrides := catalogueOverrides(t, []Model{
 		testModel("gpt-6", func(model *Model) {
 			model.Provider = "openai"
 			model.InputCostPerMillion = 1
@@ -1323,9 +1375,9 @@ func TestDoesNotInventACatalogueSpelling(t *testing.T) {
 	}
 }
 
-// An anchored base id is emitted under the catalogue's first spelling of that
-// id; the other published spellings have to follow it.
-func TestAliasesAnAnchoredBaseIDToTheOtherCatalogueSpellings(t *testing.T) {
+// A canonical base id is emitted under the winning row's spelling; the other
+// published spellings of the same catalogue id have to follow it.
+func TestAliasesACanonicalBaseIDToTheOtherCatalogueSpellings(t *testing.T) {
 	models := []Model{
 		testModel("mimo-v2.6-flash", func(model *Model) {
 			model.Provider = "xiaomi"
@@ -1349,7 +1401,7 @@ func TestAliasesAnAnchoredBaseIDToTheOtherCatalogueSpellings(t *testing.T) {
 		}),
 	}
 
-	overrides := CreateCcusagePricingOverrides(models)
+	overrides := catalogueOverrides(t, models)
 	base := overrideOf(t, overrides, "mimo-v2.6-flash")
 	requireNumber(t, base, "inputCostPerToken", perMillion(0.14))
 	if got := overrides["MiMo-V2.6-Flash"]; !reflect.DeepEqual(got, base) {
@@ -1357,11 +1409,154 @@ func TestAliasesAnAnchoredBaseIDToTheOtherCatalogueSpellings(t *testing.T) {
 	}
 }
 
-// Two official vendors price one id differently (international and domestic
-// endpoints). The anchor must not let arrival order decide the price: that
+// Two authoring vendors price one id differently (international and domestic
+// endpoints). The ranking must not let arrival order decide the price: that
 // order comes from the server's ORDER BY, and a change there would silently
 // move what every collector bills.
-func TestAnchorPicksTheAlphabeticallyFirstOfficialProvider(t *testing.T) {
+// Each rung of the upstream comparator (compact.ts
+// compareModelsDevPricingCandidates) is pinned by its own pair of rows that
+// agree on every earlier rung, with the rung-favoured row second in provider
+// order so the alphabetical tie-break would pick the other one: drop or reorder
+// any rung and one of these pairs flips.
+func TestCanonicalRowComparatorRanksEachRungInOrder(t *testing.T) {
+	rules := nativepricing.NewCatalogRules([]string{"openai"}, []string{"azure"}, nil)
+	row := func(provider string, mutate func(*Model)) Model {
+		model := Model{
+			Provider:             provider,
+			ModelID:              "rung-model-1",
+			InputCostPerMillion:  1,
+			OutputCostPerMillion: 2,
+		}
+		if mutate != nil {
+			mutate(&model)
+		}
+		return model
+	}
+	withTier := func(model *Model) {
+		model.Pricing = map[string]any{"tiers": []any{map[string]any{
+			"tier":   map[string]any{"type": "context", "size": 200_000},
+			"input":  5,
+			"output": 6,
+		}}}
+	}
+	withCacheRead := func(rate float64) func(*Model) {
+		return func(model *Model) {
+			value := rate
+			model.CacheReadCostPerMillion = &value
+		}
+	}
+	withCacheWrite := func(rate float64) func(*Model) {
+		return func(model *Model) {
+			value := rate
+			model.CacheWriteCostPerMillion = &value
+		}
+	}
+
+	cases := []struct {
+		name    string
+		rows    []Model
+		known   string
+		knownID string
+	}{
+		{
+			name: "long-context tier beats cache read and provider order",
+			rows: []Model{
+				row("aaa-reseller", withCacheRead(0.1)),
+				row("zzz-reseller", withTier),
+			},
+			known: "zzz-reseller",
+		},
+		{
+			name: "explicit cache read beats absence",
+			rows: []Model{
+				row("aaa-reseller", nil),
+				row("zzz-reseller", withCacheRead(0.1)),
+			},
+			known: "zzz-reseller",
+		},
+		{
+			name: "explicit cache write breaks a cache-read tie",
+			rows: []Model{
+				row("aaa-reseller", withCacheRead(0.1)),
+				row("zzz-reseller", func(model *Model) {
+					withCacheRead(0.2)(model)
+					withCacheWrite(0.3)(model)
+				}),
+			},
+			known: "zzz-reseller",
+		},
+		{
+			name: "cache read is asked before cache write",
+			rows: []Model{
+				row("aaa-reseller", withCacheWrite(0.3)),
+				row("zzz-reseller", withCacheRead(0.1)),
+			},
+			known: "zzz-reseller",
+		},
+		{
+			name: "context window beats provider order",
+			rows: []Model{
+				row("aaa-reseller", func(model *Model) { model.ContextWindow = 0 }),
+				row("zzz-reseller", func(model *Model) { model.ContextWindow = 128_000 }),
+			},
+			known: "zzz-reseller",
+		},
+		{
+			name: "provider order settles a tie",
+			rows: []Model{
+				row("zzz-reseller", nil),
+				row("aaa-reseller", nil),
+			},
+			known: "aaa-reseller",
+		},
+		{
+			name: "platform trust beats a reseller with every bonus",
+			rows: []Model{
+				row("aaa-reseller", func(model *Model) {
+					withTier(model)
+					withCacheRead(0.1)(model)
+					withCacheWrite(0.2)(model)
+					model.ContextWindow = 128_000
+				}),
+				row("azure", nil),
+			},
+			known: "azure",
+		},
+		{
+			name: "owner trust beats a platform with a tier",
+			rows: []Model{
+				row("azure", withTier),
+				row("openai", nil),
+			},
+			known: "openai",
+		},
+		{
+			name: "model id settles a provider tie",
+			rows: []Model{
+				{Provider: "reseller", ModelID: "rung.5-model", InputCostPerMillion: 1, OutputCostPerMillion: 2},
+				{Provider: "reseller", ModelID: "rung-5-model", InputCostPerMillion: 1, OutputCostPerMillion: 2},
+			},
+			known:   "reseller",
+			knownID: "rung-5-model",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			winner, ok := pickCanonicalDynamicPricingRow(tc.rows, rules)
+			if !ok {
+				t.Fatalf("no row selected")
+			}
+			if winner.Provider != tc.known {
+				t.Fatalf("winner = %q, want %q", winner.Provider, tc.known)
+			}
+			if tc.knownID != "" && winner.ModelID != tc.knownID {
+				t.Fatalf("winner model id = %q, want %q", winner.ModelID, tc.knownID)
+			}
+		})
+	}
+}
+
+func TestCanonicalSelectionPicksTheAlphabeticallyFirstTrustedProvider(t *testing.T) {
 	models := []Model{
 		testModel("glm-9-flash", func(model *Model) {
 			model.Provider = "zhipuai"
@@ -1380,13 +1575,13 @@ func TestAnchorPicksTheAlphabeticallyFirstOfficialProvider(t *testing.T) {
 		}),
 	}
 
-	overrides := CreateCcusagePricingOverrides(models)
+	overrides := catalogueOverrides(t, models)
 	requireNumber(t, overrideOf(t, overrides, "glm-9-flash"), "inputCostPerToken", perMillion(0.15))
 }
 
 // The pick must not depend on arrival order: reversing the input rows has to
-// yield the same anchor, or a server-side ORDER BY change would move prices.
-func TestAnchorPickIsIndependentOfRowOrder(t *testing.T) {
+// yield the same overrides, or a server-side ORDER BY change would move prices.
+func TestCanonicalPickIsIndependentOfRowOrder(t *testing.T) {
 	rows := []Model{
 		testModel("glm-9-flash", func(model *Model) {
 			model.Provider = "zhipuai"
@@ -1406,17 +1601,24 @@ func TestAnchorPickIsIndependentOfRowOrder(t *testing.T) {
 	}
 	reversed := []Model{rows[2], rows[1], rows[0]}
 
-	forward := CreateCcusagePricingOverrides(rows)
-	backward := CreateCcusagePricingOverrides(reversed)
-	if got, want := reflect.DeepEqual(forward, backward), true; got != want {
-		t.Fatalf("override set depends on row order: %v vs %v", forward["glm-9-flash"], backward["glm-9-flash"])
+	builtForward, err := CreateCcusagePricingOverrides(rows)
+	if err != nil {
+		t.Fatalf("CreateCcusagePricingOverrides(rows): %v", err)
+	}
+	builtBackward, err := CreateCcusagePricingOverrides(reversed)
+	if err != nil {
+		t.Fatalf("CreateCcusagePricingOverrides(reversed): %v", err)
+	}
+	if !reflect.DeepEqual(builtForward, builtBackward) {
+		t.Fatalf("override set depends on row order: %v vs %v",
+			builtForward.Overrides["glm-9-flash"], builtBackward.Overrides["glm-9-flash"])
 	}
 }
 
 // Rows that agree on price can still disagree on context window, and the
-// representative carries its own into maxInputTokens. The pick must not depend
+// winning row carries its own into maxInputTokens. The pick must not depend
 // on arrival order, which comes from the catalogue's ORDER BY.
-func TestCollapsedRepresentativeIsIndependentOfRowOrder(t *testing.T) {
+func TestCanonicalRepresentativeIsIndependentOfRowOrder(t *testing.T) {
 	rows := []Model{
 		testModel("gpt-9-chat", func(model *Model) {
 			model.Provider = "zeta"
@@ -1430,12 +1632,44 @@ func TestCollapsedRepresentativeIsIndependentOfRowOrder(t *testing.T) {
 		}),
 	}
 
-	forward := CreateCcusagePricingOverrides(rows)
-	backward := CreateCcusagePricingOverrides([]Model{rows[1], rows[0]})
+	forward := catalogueOverrides(t, rows)
+	backward := catalogueOverrides(t, []Model{rows[1], rows[0]})
 	if !reflect.DeepEqual(forward, backward) {
 		t.Fatalf("override depends on row order: forward=%v backward=%v", forward["gpt-9-chat"], backward["gpt-9-chat"])
 	}
 	requireNumber(t, overrideOf(t, forward, "gpt-9-chat"), "maxInputTokens", 400_000)
+}
+
+// An id the catalogue only ever prices at $0 is free, and the override layer
+// still gives it an exact key of its own at $0. Dropping it — which is what
+// skipping unpriceable rows alone would do — leaves the id without a key, so a
+// priced variant key from the same catalogue fuzzy-matches its name and bills a
+// free model. The rows are still never a candidate for an id that has a priced
+// row: see TestZeroPricedOfficialRowDoesNotRepresentAPricedGroup.
+func TestEmitsAZeroOverrideForAModelTheCatalogueOnlyPricesAtZero(t *testing.T) {
+	zeroRow := func(provider string) Model {
+		return testModel("free-model", func(model *Model) {
+			model.Provider = provider
+			model.InputCostPerMillion = 0
+			model.OutputCostPerMillion = 0
+		})
+	}
+	variant := testModel("vendor/free-model-pro", func(model *Model) {
+		model.Provider = "vendor"
+		model.InputCostPerMillion = 9
+		model.OutputCostPerMillion = 19
+	})
+
+	built, err := CreateCcusagePricingOverrides([]Model{zeroRow("local"), zeroRow("local-2"), variant})
+	if err != nil {
+		t.Fatalf("CreateCcusagePricingOverrides: %v", err)
+	}
+	free := overrideOf(t, built.Overrides, "free-model")
+	requireNumber(t, free, "inputCostPerToken", 0)
+	requireNumber(t, free, "outputCostPerToken", 0)
+	if !built.ExactOnlyModelIDs["free-model"] {
+		t.Fatalf("free-model exact-only = %v, want true", built.ExactOnlyModelIDs["free-model"])
+	}
 }
 
 // TestPrepareExposesTheMergedOverrideBlock pins the difference between the two
@@ -1461,6 +1695,9 @@ func TestPrepareExposesTheMergedOverrideBlock(t *testing.T) {
 		}
 		if !reflect.DeepEqual(prepared.MergedPricingOverrides, prepared.Overrides) {
 			t.Fatalf("MergedPricingOverrides and Overrides differ without an explicit config")
+		}
+		if len(prepared.CatalogueExactOnlyModelIDs) != 0 {
+			t.Fatalf("CatalogueExactOnlyModelIDs carries catalogue ids on the static fallback: %v", prepared.CatalogueExactOnlyModelIDs)
 		}
 	})
 
@@ -1496,7 +1733,10 @@ func TestPrepareExposesTheMergedOverrideBlock(t *testing.T) {
 			StateDir:       t.TempDir(),
 			ExplicitConfig: path,
 			Fetcher: func(*http.Request) (*http.Response, error) {
-				return jsonResponse(t, cataloguePage([]map[string]any{modelRow("gpt-6-astra", nil)}, nil), nil), nil
+				return jsonResponse(t, cataloguePage([]map[string]any{
+					modelRow("gpt-6-astra", nil),
+					modelRow("router-auto", nil),
+				}, nil), nil), nil
 			},
 		})
 		if _, present := prepared.MergedPricingOverrides["gpt-6-astra"]; !present {
@@ -1507,6 +1747,17 @@ func TestPrepareExposesTheMergedOverrideBlock(t *testing.T) {
 		}
 		if _, present := prepared.Overrides["claude-merged-only"]; present {
 			t.Fatal("Overrides must not grow the explicit entries")
+		}
+		// router-auto has no version digit, so the catalogue marks it exact-only.
+		// The set names keys of the merged layer and nothing else: a consumer
+		// pairing it with MergedPricingOverrides must find every id there.
+		if !prepared.CatalogueExactOnlyModelIDs["router-auto"] {
+			t.Fatalf("CatalogueExactOnlyModelIDs = %v, want router-auto", prepared.CatalogueExactOnlyModelIDs)
+		}
+		for modelID := range prepared.CatalogueExactOnlyModelIDs {
+			if _, present := prepared.MergedPricingOverrides[modelID]; !present {
+				t.Fatalf("CatalogueExactOnlyModelIDs names %q, which is not in MergedPricingOverrides", modelID)
+			}
 		}
 	})
 
@@ -1528,6 +1779,13 @@ func TestPrepareExposesTheMergedOverrideBlock(t *testing.T) {
 		})
 		if _, present := prepared.MergedPricingOverrides["claude-merged-only"]; !present {
 			t.Fatal("the write-failure fallback must still expose the explicit overrides in MergedPricingOverrides")
+		}
+		// The catalogue layer never reached disk, so ccusage reads the explicit
+		// file alone. The exact-only set belongs to the catalogue keys, and an
+		// in-process pricer must not gate names the catalogue does not price
+		// here - so the set stays empty on this path.
+		if len(prepared.CatalogueExactOnlyModelIDs) != 0 {
+			t.Fatalf("CatalogueExactOnlyModelIDs carries catalogue ids on the write-failure fallback: %v", prepared.CatalogueExactOnlyModelIDs)
 		}
 	})
 }

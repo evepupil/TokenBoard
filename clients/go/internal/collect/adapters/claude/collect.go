@@ -58,6 +58,10 @@ type Options struct {
 	// Overrides is the provider's pricing.Prepare output for the DAILY report
 	// scope; nil means none.
 	Overrides map[string]any
+	// ExactOnlyOverrides is pricing.PreparedConfig.CatalogueExactOnlyModelIDs:
+	// the catalogue-derived override keys that answer exact lookups only. The
+	// set does not vary by report scope, so the session chain reads it too.
+	ExactOnlyOverrides map[string]bool
 	// Mode is ccusage's --mode for the DAILY report scope. The zero value is
 	// ModeAuto, the ccusage default (types.rs:65).
 	Mode CostMode
@@ -171,7 +175,7 @@ func Collect(ctx context.Context, opts Options) (dailyJSON, sessionsJSON []byte,
 	// are separate ccusage invocations, so each gets the scope resolved for its
 	// own report: a config that overrides `claude session` pricing must not
 	// reprice the daily chain with it, and vice versa.
-	cost, err := NewCostFunc(opts.Overrides, opts.Mode)
+	cost, err := NewCostFunc(opts.Overrides, opts.ExactOnlyOverrides, opts.Mode)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -184,7 +188,7 @@ func Collect(ctx context.Context, opts Options) (dailyJSON, sessionsJSON []byte,
 		if sessionOverrides == nil {
 			sessionOverrides = opts.Overrides
 		}
-		sessionCost, err = NewCostFunc(sessionOverrides, opts.SessionMode)
+		sessionCost, err = NewCostFunc(sessionOverrides, opts.ExactOnlyOverrides, opts.SessionMode)
 		if err != nil {
 			return nil, nil, err
 		}

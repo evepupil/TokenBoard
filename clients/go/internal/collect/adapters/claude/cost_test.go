@@ -28,7 +28,7 @@ const (
 
 func testCostFunc(t *testing.T, overrides map[string]any, mode CostMode) CostFunc {
 	t.Helper()
-	cost, err := NewCostFunc(overrides, mode)
+	cost, err := NewCostFunc(overrides, nil, mode)
 	if err != nil {
 		t.Fatalf("NewCostFunc: %v", err)
 	}
@@ -181,8 +181,40 @@ func TestCostFuncAppliesOverridesAndModes(t *testing.T) {
 
 	if _, err := NewCostFunc(map[string]any{
 		"broken": map[string]any{"inputCostPerToken": "not-a-number"},
-	}, nativepricing.ModeAuto); err == nil {
+	}, nil, nativepricing.ModeAuto); err == nil {
 		t.Fatal("NewCostFunc must surface a strict override validation error")
+	}
+}
+
+// TestCostFuncHonoursCatalogueExactOnlyKeys pins the adapter pass-through: a
+// catalogue key marked exact-only still answers its exact id, but the fuzzy
+// fallback that would otherwise let "group/<key>-suffix" pick it up stays
+// closed. Dropping exactOnlyModelIDs in NewCostFunc re-opens the hijack that
+// billed deepseek-v4.1-flash at a reseller variant's rate.
+func TestCostFuncHonoursCatalogueExactOnlyKeys(t *testing.T) {
+	at := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	usage := Usage{Input: 1_000_000}
+	overrides := map[string]any{
+		"auto": map[string]any{"inputCostPerToken": 1e-6, "outputCostPerToken": 2e-6},
+	}
+
+	plain := testCostFunc(t, overrides, nativepricing.ModeCalculate)
+	cost, missing := plain("group/auto-dfmodel", usage, at)
+	if missing || cost <= 0 {
+		t.Fatalf("plain override should fuzzy-answer group/auto-dfmodel, got cost=%v missing=%v", cost, missing)
+	}
+
+	gated, err := NewCostFunc(overrides, map[string]bool{"auto": true}, nativepricing.ModeCalculate)
+	if err != nil {
+		t.Fatalf("NewCostFunc: %v", err)
+	}
+	if cost, missing := gated("group/auto-dfmodel", usage, at); !missing || cost != 0 {
+		t.Fatalf("exact-only key must not fuzzy-answer group/auto-dfmodel, got cost=%v missing=%v", cost, missing)
+	}
+	cost, missing = gated("auto", usage, at)
+	requireCost(t, "exact-only key still answers its exact id", cost, 1)
+	if missing {
+		t.Fatal("exact lookup of an exact-only key must not report missing pricing")
 	}
 }
 

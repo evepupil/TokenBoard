@@ -47,7 +47,7 @@ func nativeExpectedSnapshots(t *testing.T, codexHome string, collectedAt string)
 		t.Fatal(err)
 	}
 	if len(scope.Overrides) > 0 {
-		corpus, err = corpus.WithOverrides(scope.Overrides)
+		corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
 		if err != nil {
 			t.Fatalf("apply overrides: %v", err)
 		}

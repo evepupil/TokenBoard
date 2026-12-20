@@ -157,7 +157,17 @@ func (c Corpus) findEntry(model string, which stage, fuzzy bool) (CorpusModel, b
 	}
 	// Only the models.dev table carries an exact-only index: ccusage fills that
 	// index from the models.dev load path alone, so the primary table's step is
-	// always a miss and is not reproduced here.
+	// always a miss and is not reproduced here - except for the catalogue-stamped
+	// rows, which the override layer inserts into the primary table and which
+	// get the same answer-the-respelling treatment their models.dev siblings
+	// receive below. Without it the gate would unprice separator respellings the
+	// fuzzy scan answered before (a key published as `minimax-m2.5-free` no
+	// longer answers `minimax-m2-5-free`).
+	if which == primaryStage {
+		if id, ok := c.overrideExactOnlyIDSpelledBy(model); ok {
+			return c.Models[id], true
+		}
+	}
 	if which == modelsDevStage {
 		// A separator spelling of an exact-only id names that entry, so it is
 		// answered from it rather than gated into a miss below. Answering is all
@@ -242,13 +252,50 @@ func (c Corpus) exactOnlyIDSpelledBy(model string) (string, bool) {
 	return id, id != ""
 }
 
+// overrideExactOnlyIDSpelledBy is the catalogue layer's counterpart of
+// exactOnlyIDSpelledBy: the stamped key a separator respelling names. The
+// stamped rows sit in the primary table (that is where ccusage's apply_override
+// inserts), so the models.dev index cannot answer for them and the scan has to
+// run over CorpusModel.ExactOnlyOverride instead.
+//
+// Several stamped keys can share one spelling, and that is not an ambiguity:
+// the catalogue id IS the normalized spelling, so they are spellings of one id
+// and the alias mechanism gives every spelling of an id the same override. The
+// answer is therefore the lexicographically smallest key, which is also
+// ccusage's own tie-break for equal-length candidates (fuzzyMatch picks the
+// smaller key on a length tie).
+func (c Corpus) overrideExactOnlyIDSpelledBy(model string) (string, bool) {
+	spelling := normalizePricingKey(model)
+	id := ""
+	for candidate, pricing := range c.Models {
+		if !pricing.ExactOnlyOverride || normalizePricingKey(candidate) != spelling {
+			continue
+		}
+		if id == "" || candidate < id {
+			id = candidate
+		}
+	}
+	return id, id != ""
+}
+
 // fuzzyMatch mirrors the scan find_entry_with_fallback runs once the exact
 // lookups miss: every candidate key in the stage's table that shares a
 // price-key boundary with the request, longest first.
+//
+// The winner is not simply the longest match. ccusage 20.1.3 (pricing/resolve.rs,
+// the `fuzzy` helper) drops candidates whose last segment is longer than the
+// request's when some candidate's last segment equals it: a bare "DeepSeek-R1"
+// names the "deepinfra/deepseek-ai/DeepSeek-R1" row, not the longer
+// "huihui-ai/DeepSeek-R1-Distill-Llama-70B-abliterated" key that merely
+// contains the name.
 func (c Corpus) fuzzyMatch(model string, which stage) (CorpusModel, bool) {
 	normalized := normalizePricingKey(model)
+	segment := lastSegment(normalized)
 	best := ""
 	var bestPricing CorpusModel
+	bestNotLonger := ""
+	var bestNotLongerPricing CorpusModel
+	equalSegmentSeen := false
 	for candidate, pricing := range c.Models {
 		if !which.holds(pricing) {
 			continue
@@ -257,7 +304,20 @@ func (c Corpus) fuzzyMatch(model string, which stage) (CorpusModel, bool) {
 		// table has none - only the models.dev load path fills that index - so
 		// filtering on CorpusModel.ExactOnly there would make gpt-5.6-luna
 		// unreachable and change its rate.
-		if which == modelsDevStage && pricing.ExactOnly {
+		//
+		// Catalogue override rows marked exact-only are gated the same way: the
+		// override channel has no exact-only flag (ccusage inserts every
+		// override into the primary table, where every key is a fuzzy
+		// candidate), so the builder hands the ids over beside the map.
+		//
+		// The gate is not a blanket refusal. Upstream v20.1.3 lets an exact-only
+		// key answer a name it still names - one that adds only a price-neutral
+		// suffix, such as a release date, a reasoning-effort level or a
+		// "[1m]" block (keys.rs names_pricing_key, resolve.rs:942). Without
+		// that escape a dated or effort-level spelling of a stamped id would
+		// lose the price it had before the gate existed.
+		exactOnly := (which == modelsDevStage && pricing.ExactOnly) || pricing.ExactOnlyOverride
+		if exactOnly && !namesPricingKey(candidate, model, normalized) {
 			continue
 		}
 		if !pricingKeyMatches(candidate, model, normalized) {
@@ -268,14 +328,40 @@ func (c Corpus) fuzzyMatch(model string, which stage) (CorpusModel, bool) {
 		// the longest key wins; on a length tie the comparator reduces to
 		// right.cmp(left), which inverts the order, so the lexicographically
 		// smaller key is the maximum. Iterating a map makes both explicit here.
-		if best == "" || len(candidate) > len(best) || (len(candidate) == len(best) && candidate < best) {
+		if best == "" || betterRank(candidate, best) {
 			best, bestPricing = candidate, pricing
 		}
+		rowSegment := lastSegment(candidate)
+		if len(rowSegment) <= len(segment) {
+			if bestNotLonger == "" || betterRank(candidate, bestNotLonger) {
+				bestNotLonger, bestNotLongerPricing = candidate, pricing
+			}
+			if normalizePricingKey(rowSegment) == segment {
+				equalSegmentSeen = true
+			}
+		}
+	}
+	if equalSegmentSeen && bestNotLonger != "" {
+		return bestNotLongerPricing, true
 	}
 	if best == "" {
 		return CorpusModel{}, false
 	}
 	return bestPricing, true
+}
+
+// betterRank is the rank ccusage compares by: the longer key, then the
+// lexicographically smaller one.
+func betterRank(candidate, best string) bool {
+	return len(candidate) > len(best) || (len(candidate) == len(best) && candidate < best)
+}
+
+// lastSegment mirrors ccusage's last_segment: the part after the last '/'.
+func lastSegment(key string) string {
+	if index := strings.LastIndexByte(key, '/'); index >= 0 {
+		return key[index+1:]
+	}
+	return key
 }
 
 // pricingKeyMatches mirrors pricing_key_matches (pricing.rs:2667): two model ids
@@ -360,6 +446,15 @@ func suffixStartsNumericModelVersion(key, suffix string) bool {
 		return false
 	}
 	if digits != modelDateSuffixDigits {
+		// A four-digit year followed by -MM-DD is the same release date
+		// written out, which upstream v20.1.3 reads (date_suffix_end accepts
+		// both forms), so it names the dated model rather than a newer
+		// version of it.
+		if digits == 4 {
+			if _, ok := dateSuffixEnd(rest[:digits], rest[digits:]); ok {
+				return false
+			}
+		}
 		return true
 	}
 	// Exactly eight digits: a date only when the run ends the value or a

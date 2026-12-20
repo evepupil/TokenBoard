@@ -145,6 +145,15 @@ func assertCostsEqual(t *testing.T, got, want []CodexContextPricingCost) {
 	}
 }
 
+func mustBuildCodexContextPricingRules(t *testing.T, models []pricing.Model, baseRules []CodexContextPricingRule, stderr func(string), excludedModelIDs map[string]bool) []CodexContextPricingRule {
+	t.Helper()
+	rules, err := BuildCodexContextPricingRules(models, baseRules, stderr, excludedModelIDs)
+	if err != nil {
+		t.Fatalf("BuildCodexContextPricingRules: %v", err)
+	}
+	return rules
+}
+
 func TestRejectsAnUnboundedFullHistoryScanBeforeOpeningFiles(t *testing.T) {
 	filePaths := make([]string, MaxCodexContextPricingFiles+1)
 	for index := range filePaths {
@@ -290,7 +299,7 @@ func TestAppliesTheFastAndPriorityMultiplierAndNormalizesDatedModelIDs(t *testin
 }
 
 func TestInjectsADynamic272kRuleWithoutMappingItToCcusage200kPricing(t *testing.T) {
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{{
 			ModelID:                  "gpt-6-astra",
 			InputCostPerMillion:      5,
@@ -308,8 +317,7 @@ func TestInjectsADynamic272kRuleWithoutMappingItToCcusage200kPricing(t *testing.
 				"priority_multiplier": float64(3),
 			},
 		}},
-		nil, nil, nil,
-	)
+		nil, nil, nil)
 
 	err := WithCodexContextPricingRules(rules, func(scoped *Rules) error {
 		cost := scoped.PriceCodexRequest(PriceRequestInput{
@@ -340,7 +348,7 @@ func TestRemovesAStaleStaticRuleWhenALaterContextTierChangesTheEffectiveRates(t 
 		Standard:    PricingRates{Input: 1, Output: 2, CacheRead: 3, CacheCreation: 4},
 		LongContext: PricingRates{Input: 5, Output: 6, CacheRead: 7, CacheCreation: 8},
 	}}
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{{
 			ModelID:                  "gpt-6-multi-tier",
 			InputCostPerMillion:      5,
@@ -368,8 +376,7 @@ func TestRemovesAStaleStaticRuleWhenALaterContextTierChangesTheEffectiveRates(t 
 		}},
 		baseRules,
 		func(line string) { diagnostics = append(diagnostics, line) },
-		nil,
-	)
+		nil)
 
 	want := []CodexContextPricingRule{{
 		ModelIDs:    []string{"gpt-6-stable"},
@@ -403,7 +410,7 @@ func TestRemovesAStaleStaticRuleWhenALaterContextTierChangesTheEffectiveRates(t 
 }
 
 func TestResolvesDatedDynamicAliasesAgainstTheSuppliedBaseRules(t *testing.T) {
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{{
 			ModelID:              "gpt-6-astra-20260901",
 			InputCostPerMillion:  5,
@@ -439,7 +446,7 @@ func TestResolvesDatedDynamicAliasesAgainstTheSuppliedBaseRules(t *testing.T) {
 }
 
 func TestSplitsASharedStaticRuleBeforeApplyingDifferentDynamicModelPrices(t *testing.T) {
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{
 			{
 				ModelID:                  "gpt-5.6-sol",
@@ -470,8 +477,7 @@ func TestSplitsASharedStaticRuleBeforeApplyingDifferentDynamicModelPrices(t *tes
 				},
 			},
 		},
-		nil, nil, nil,
-	)
+		nil, nil, nil)
 
 	relevantRules := []CodexContextPricingRule{}
 	for _, rule := range rules {
@@ -518,7 +524,7 @@ func findRuleContaining(rules []CodexContextPricingRule, modelID string) *CodexC
 }
 
 func TestExcludesADatedExplicitOverrideFromTheCorrespondingContextRule(t *testing.T) {
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{{
 			ModelID:                  "gpt-5.6-sol-20260901",
 			InputCostPerMillion:      11,
@@ -534,8 +540,7 @@ func TestExcludesADatedExplicitOverrideFromTheCorrespondingContextRule(t *testin
 			},
 		}},
 		nil, nil,
-		map[string]bool{"gpt-5.6-sol-20260901": true},
-	)
+		map[string]bool{"gpt-5.6-sol-20260901": true})
 
 	for _, rule := range rules {
 		for _, modelID := range rule.ModelIDs {
@@ -546,47 +551,48 @@ func TestExcludesADatedExplicitOverrideFromTheCorrespondingContextRule(t *testin
 	}
 }
 
-func TestSkipsADynamicModelWhoseIDIsPublishedByMultipleProviders(t *testing.T) {
-	rules := BuildCodexContextPricingRules(
-		[]pricing.Model{
-			{
-				Provider:             "openai",
-				ModelID:              "provider-collision",
-				InputCostPerMillion:  1,
-				OutputCostPerMillion: 2,
-				Pricing: map[string]any{
-					"tiers": []any{map[string]any{
-						"tier":   map[string]any{"type": "context", "size": float64(200_000)},
-						"input":  float64(3),
-						"output": float64(4),
-					}},
-				},
+// A model id published by several providers is priced from its canonical row
+// instead of being dropped. The catalogue layer and this request-level rule
+// have to bill the same row, and the dropped id is exactly what let a variant
+// key answer for the base id.
+func TestPricesADynamicModelPublishedByMultipleProvidersFromItsCanonicalRow(t *testing.T) {
+	row := func(provider string, inputCostPerMillion float64) pricing.Model {
+		return pricing.Model{
+			Provider:                 provider,
+			ModelID:                  "provider-collision",
+			InputCostPerMillion:      inputCostPerMillion,
+			OutputCostPerMillion:     2,
+			CacheReadCostPerMillion:  floatPtr(0.5),
+			CacheWriteCostPerMillion: floatPtr(1),
+			Pricing: map[string]any{
+				"tiers": []any{map[string]any{
+					"tier":   map[string]any{"type": "context", "size": float64(200_000)},
+					"input":  inputCostPerMillion * 3,
+					"output": float64(6),
+				}},
 			},
-			{
-				Provider:             "azure",
-				ModelID:              "provider-collision",
-				InputCostPerMillion:  99,
-				OutputCostPerMillion: 98,
-				Pricing: map[string]any{
-					"tiers": []any{map[string]any{
-						"tier":   map[string]any{"type": "context", "size": float64(200_000)},
-						"input":  float64(97),
-						"output": float64(96),
-					}},
-				},
-			},
-		},
-		[]CodexContextPricingRule{},
-		nil, nil,
-	)
+		}
+	}
 
-	if len(rules) != 0 {
-		t.Fatalf("rules = %+v, want none", rules)
+	rules := mustBuildCodexContextPricingRules(t,
+		[]pricing.Model{row("azure", 99), row("openai", 1)},
+		[]CodexContextPricingRule{},
+		nil, nil)
+
+	rule := findRuleContaining(rules, "provider-collision")
+	if rule == nil {
+		t.Fatalf("missing provider-collision rule: %+v", rules)
+	}
+	if rule.Standard.Input != 1.0/1_000_000.0 {
+		t.Fatalf("standard input = %v, want %v", rule.Standard.Input, 1.0/1_000_000.0)
+	}
+	if rule.LongContext.Input != 3.0/1_000_000.0 {
+		t.Fatalf("long context input = %v, want %v", rule.LongContext.Input, 3.0/1_000_000.0)
 	}
 }
 
 func TestPreservesExistingStandardCachePricesWhenTheCatalogueOmitsThem(t *testing.T) {
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{{
 			ModelID:              "gpt-5.6-luna",
 			InputCostPerMillion:  7,
@@ -599,8 +605,7 @@ func TestPreservesExistingStandardCachePricesWhenTheCatalogueOmitsThem(t *testin
 				}},
 			},
 		}},
-		nil, nil, nil,
-	)
+		nil, nil, nil)
 	rule := findRuleContaining(rules, "gpt-5.6-luna")
 	if rule == nil {
 		t.Fatal("missing gpt-5.6-luna rule")
@@ -618,7 +623,7 @@ func TestPreservesExistingStandardCachePricesWhenTheCatalogueOmitsThem(t *testin
 
 func TestSkipsADynamicContextRuleWhenCachePricesAreIncompleteWithoutAStaticFallback(t *testing.T) {
 	diagnostics := []string{}
-	rules := BuildCodexContextPricingRules(
+	rules := mustBuildCodexContextPricingRules(t,
 		[]pricing.Model{{
 			Provider:             "openai",
 			ModelID:              "gpt-6-cache-unknown",
@@ -634,8 +639,7 @@ func TestSkipsADynamicContextRuleWhenCachePricesAreIncompleteWithoutAStaticFallb
 		}},
 		[]CodexContextPricingRule{},
 		func(line string) { diagnostics = append(diagnostics, line) },
-		nil,
-	)
+		nil)
 
 	if len(rules) != 0 {
 		t.Fatalf("rules = %+v, want none", rules)
@@ -689,7 +693,7 @@ func TestAggregatesDynamicContextRuleSkips(t *testing.T) {
 		}),
 	}
 	var diagnostics []string
-	rules := BuildCodexContextPricingRules(models, []CodexContextPricingRule{},
+	rules := mustBuildCodexContextPricingRules(t, models, []CodexContextPricingRule{},
 		func(line string) { diagnostics = append(diagnostics, line) }, nil)
 
 	if len(rules) != 0 {
@@ -705,7 +709,7 @@ func TestAggregatesDynamicContextRuleSkips(t *testing.T) {
 
 	// A model id carrying a newline must not split the line.
 	diagnostics = nil
-	BuildCodexContextPricingRules([]pricing.Model{pricedModel(func(model *pricing.Model) {
+	mustBuildCodexContextPricingRules(t, []pricing.Model{pricedModel(func(model *pricing.Model) {
 		model.ModelID = "gpt-6-multi\ntier"
 		model.Pricing = map[string]any{"tiers": []any{
 			map[string]any{"tier": map[string]any{"type": "context", "size": float64(272_000)}, "input": float64(1), "output": float64(2)},
@@ -718,7 +722,7 @@ func TestAggregatesDynamicContextRuleSkips(t *testing.T) {
 }
 
 func TestKeepsConcurrentDynamicPricingContextsIsolated(t *testing.T) {
-	makeRules := func(modelID string, input float64) []CodexContextPricingRule {
+	makeRules := func(modelID string, input float64) ([]CodexContextPricingRule, error) {
 		return BuildCodexContextPricingRules(
 			[]pricing.Model{{
 				ModelID:                  modelID,
@@ -744,7 +748,12 @@ func TestKeepsConcurrentDynamicPricingContextsIsolated(t *testing.T) {
 	waitGroup.Add(2)
 	go func() {
 		defer waitGroup.Done()
-		failures[0] = WithCodexContextPricingRules(makeRules("dynamic-a", 1), func(scoped *Rules) error {
+		rules, err := makeRules("dynamic-a", 1)
+		if err != nil {
+			failures[0] = err
+			return
+		}
+		failures[0] = WithCodexContextPricingRules(rules, func(scoped *Rules) error {
 			cost := scoped.PriceCodexRequest(PriceRequestInput{Model: "dynamic-a", InputTokens: 1})
 			if cost == nil {
 				return fmt.Errorf("dynamic-a was not priced")
@@ -755,7 +764,12 @@ func TestKeepsConcurrentDynamicPricingContextsIsolated(t *testing.T) {
 	}()
 	go func() {
 		defer waitGroup.Done()
-		failures[1] = WithCodexContextPricingRules(makeRules("dynamic-b", 2), func(scoped *Rules) error {
+		rules, err := makeRules("dynamic-b", 2)
+		if err != nil {
+			failures[1] = err
+			return
+		}
+		failures[1] = WithCodexContextPricingRules(rules, func(scoped *Rules) error {
 			cost := scoped.PriceCodexRequest(PriceRequestInput{Model: "dynamic-b", InputTokens: 1})
 			if cost == nil {
 				return fmt.Errorf("dynamic-b was not priced")
@@ -2283,161 +2297,6 @@ func pricedModel(overrides func(*pricing.Model)) pricing.Model {
 		overrides(&model)
 	}
 	return model
-}
-
-func TestDynamicPricingKeepsSingleRowsAndConflictingMultiProviderRowsAsBefore(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) { model.Provider = "openai"; model.ModelID = "solo-model" }),
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "a"
-			model.ModelID = "split-model"
-			model.InputCostPerMillion = 2
-		}),
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "b"
-			model.ModelID = "split-model"
-			model.InputCostPerMillion = 3
-		}),
-	}
-	selected := SelectUnambiguousDynamicPricingModels(models)
-	// The conflicting id drops out entirely (pre-existing behavior); only the
-	// solo row survives.
-	providers := []string{}
-	for _, model := range selected {
-		providers = append(providers, model.Provider)
-	}
-	if !reflect.DeepEqual(providers, []string{"openai"}) {
-		t.Fatalf("providers = %v, want [openai]", providers)
-	}
-}
-
-func TestDynamicPricingCollapsesMultiProviderRowsWhoseNonZeroPricesAllAgree(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) { model.Provider = "openai"; model.ModelID = "sol" }),
-		pricedModel(func(model *pricing.Model) { model.Provider = "reseller-a"; model.ModelID = "sol" }),
-		pricedModel(func(model *pricing.Model) { model.Provider = "reseller-b"; model.ModelID = "sol" }),
-	}
-	selected := SelectUnambiguousDynamicPricingModels(models)
-	if len(selected) != 1 {
-		t.Fatalf("selected = %+v, want one", selected)
-	}
-	if selected[0].Provider != "openai" || selected[0].InputCostPerMillion != 2 {
-		t.Fatalf("selected[0] = %+v", selected[0])
-	}
-}
-
-func TestDynamicPricingIgnoresFreeTierZeroRowsWhenAPositivePricedRowExists(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) { model.Provider = "vendor"; model.ModelID = "k3" }),
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "promo"
-			model.ModelID = "k3"
-			model.InputCostPerMillion = 0
-			model.OutputCostPerMillion = 0
-			model.CacheReadCostPerMillion = floatPtr(0)
-		}),
-	}
-	selected := SelectUnambiguousDynamicPricingModels(models)
-	if len(selected) != 1 || selected[0].Provider != "vendor" {
-		t.Fatalf("selected = %+v, want the vendor row", selected)
-	}
-}
-
-func TestDynamicPricingAZeroRowOnlyCollapsesWithAnotherZeroRow(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "promo-a"
-			model.ModelID = "free-tier"
-			model.InputCostPerMillion = 0
-			model.OutputCostPerMillion = 0
-			model.CacheReadCostPerMillion = floatPtr(0)
-		}),
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "promo-b"
-			model.ModelID = "free-tier"
-			model.InputCostPerMillion = 0
-			model.OutputCostPerMillion = 0
-			model.CacheReadCostPerMillion = floatPtr(0)
-		}),
-	}
-	selected := SelectUnambiguousDynamicPricingModels(models)
-	if len(selected) != 1 {
-		t.Fatalf("selected = %+v, want one", selected)
-	}
-}
-
-func TestDynamicPricingCachePricesMustAgreeTooNotJustInputOutput(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) { model.Provider = "a"; model.ModelID = "cached" }),
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "b"
-			model.ModelID = "cached"
-			model.CacheReadCostPerMillion = floatPtr(0.2)
-		}),
-	}
-	if selected := SelectUnambiguousDynamicPricingModels(models); len(selected) != 0 {
-		t.Fatalf("selected = %+v, want none", selected)
-	}
-}
-
-func TestDynamicPricingAZeroPricedOfficialRowMustNotRepresentAPositivePricedGroup(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) {
-			model.Provider = "openai"
-			model.ModelID = "placeholder"
-			model.InputCostPerMillion = 0
-			model.OutputCostPerMillion = 0
-			model.CacheReadCostPerMillion = floatPtr(0)
-		}),
-		pricedModel(func(model *pricing.Model) { model.Provider = "reseller"; model.ModelID = "placeholder" }),
-	}
-	selected := SelectUnambiguousDynamicPricingModels(models)
-	if len(selected) != 1 {
-		t.Fatalf("selected = %+v, want one", selected)
-	}
-	if selected[0].Provider != "reseller" || selected[0].InputCostPerMillion != 2 {
-		t.Fatalf("selected[0] = %+v", selected[0])
-	}
-}
-
-func TestDynamicPricingPrefersTheOfficialVendorRowAsTheCollapsedRepresentative(t *testing.T) {
-	models := []pricing.Model{
-		pricedModel(func(model *pricing.Model) { model.Provider = "zreseller"; model.ModelID = "gpt" }),
-		pricedModel(func(model *pricing.Model) { model.Provider = "openai"; model.ModelID = "gpt" }),
-	}
-	selected := SelectUnambiguousDynamicPricingModels(models)
-	if len(selected) != 1 || selected[0].Provider != "openai" {
-		t.Fatalf("selected = %+v, want the openai row", selected)
-	}
-}
-
-// Rows that agree on price can disagree on context window, and the
-// representative carries its own into the rule. The pick must not depend on
-// arrival order, which comes from the catalogue's ORDER BY.
-func TestDynamicPricingRepresentativeIsIndependentOfRowOrder(t *testing.T) {
-	zeta := pricedModel(func(model *pricing.Model) {
-		model.Provider = "zeta"
-		model.ModelID = "order-model"
-		model.ContextWindow = 128_000
-	})
-	alpha := pricedModel(func(model *pricing.Model) {
-		model.Provider = "alpha"
-		model.ModelID = "order-model"
-		model.ContextWindow = 400_000
-	})
-
-	forward := SelectUnambiguousDynamicPricingModels([]pricing.Model{zeta, alpha})
-	backward := SelectUnambiguousDynamicPricingModels([]pricing.Model{alpha, zeta})
-	if len(forward) != 1 || len(backward) != 1 {
-		t.Fatalf("selected %d/%d rows, want 1 each", len(forward), len(backward))
-	}
-	if forward[0].Provider != backward[0].Provider || forward[0].ContextWindow != backward[0].ContextWindow {
-		t.Fatalf("representative depends on row order: %s/%v vs %s/%v",
-			forward[0].Provider, forward[0].ContextWindow, backward[0].Provider, backward[0].ContextWindow)
-	}
-	if forward[0].Provider != "alpha" {
-		t.Fatalf("representative = %s, want the alphabetically first provider", forward[0].Provider)
-	}
 }
 
 // The static rates must be bit-identical to what the JS collector computes for the

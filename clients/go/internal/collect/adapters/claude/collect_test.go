@@ -305,6 +305,42 @@ func TestCollectPricesTheSessionChainFromItsOwnScope(t *testing.T) {
 	}
 }
 
+// The session chain is its own ccusage invocation, but the catalogue's
+// exact-only set is a property of the pricing layer both chains share: without
+// it the session scope's overrides would answer fuzzy lookups the daily scope
+// refuses (a router tier name containing `auto` billed at auto's rate).
+func TestCollectKeepsExactOnlyOverridesOnTheSessionChain(t *testing.T) {
+	run := func(model string) float64 {
+		t.Helper()
+		root := t.TempDir()
+		writeTranscript(t, root, "proj-a", "sess-a", collectNow,
+			collectLine("sess-a", "msg_a", "req-a", model, "2026-10-30T12:00:00.000Z", 1_000_000, 0, nil))
+		_, sessionsJSON, err := Collect(context.Background(), Options{
+			Timezone: "UTC", Roots: collectRoots(root), Now: collectNow,
+			SessionOverrides: map[string]any{
+				"auto": map[string]any{"inputCostPerToken": 1e-3},
+			},
+			ExactOnlyOverrides: map[string]bool{"auto": true},
+			HasSessionScope:    true,
+		})
+		if err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		sessions := reportRows(t, collectReport(t, sessionsJSON), "sessions")
+		if len(sessions) != 1 {
+			t.Fatalf("session rows = %d, want 1", len(sessions))
+		}
+		return numberField(t, sessions[0], "totalCost")
+	}
+
+	if got := run("group/auto-dfmodel"); got != 0 {
+		t.Fatalf("session cost for group/auto-dfmodel = %v; the exact-only session override answered a fuzzy lookup", got)
+	}
+	if got := run("auto"); got <= 0 {
+		t.Fatalf("session cost for auto = %v, want positive (the exact lookup is priced)", got)
+	}
+}
+
 func TestCollectRespectsSincePruningAndUntilFiltering(t *testing.T) {
 	root := t.TempDir()
 	// Three transcripts:
@@ -441,7 +477,7 @@ func TestStreamChainSkipsVanishedTranscripts(t *testing.T) {
 		collectLine("sess-a", "msg_a", "req_a", "claude-sonnet-4-5", "2026-10-30T12:00:00.000Z", 3, 4, nil))
 	gone := filepath.Join(root, "projects", "-Volumes-Work-orca-temp", "sess-b.jsonl")
 
-	cost, err := NewCostFunc(nil, nativepricing.ModeAuto)
+	cost, err := NewCostFunc(nil, nil, nativepricing.ModeAuto)
 	if err != nil {
 		t.Fatalf("NewCostFunc: %v", err)
 	}

@@ -6,8 +6,7 @@
 //   packages/collector/src/model-pricing.ts — the override builder, its
 //     helpers, and the response/catalogue validators;
 //   packages/collector/src/providers/codex-context-pricing.ts — the
-//     ambiguous-id collapse (selectUnambiguousDynamicPricingModels and its
-//     grouping helpers) and officialVendorProviderIds.
+//     per-id row selection and its grouping helpers.
 //
 // This module deliberately imports nothing from packages/collector: that
 // package is deprecated and is deleted with v0.7.0, while the golden must
@@ -35,7 +34,18 @@
 //     call site satisfies the wider signature. hasChangingLaterContextTier
 //     exists once (model-pricing spelling; the codex copy went with the rule
 //     builder).
-// No copied line was rewritten.
+//
+// 2026-12-19, the per-id row selection was rewritten and the official-vendor
+// anchor was deleted. The copy's agree-or-drop rule left a model id that
+// several providers price differently with no override key of its own, so a
+// longer catalogue key that merely contained it answered the lookup instead:
+// deepseek-v4.1-flash billed a reseller's -uncensored variant rate, and
+// mimo-v2.6-flash 3.6x its official rate. selectCanonicalDynamicPricingModels
+// now always gives a priced id one key, chosen by the trust ranking models.dev
+// generation uses upstream (nix/tools/models-dev-gen/compact.ts, v20.1.3). An
+// id with no key can no longer exist, which is what made the anchor and
+// foldToBaseModelId load-bearing; both went with it. See
+// docs/model-pricing.md "Catalogue row selection".
 
 // ---- from packages/collector/src/model-pricing.ts ----
 
@@ -70,139 +80,119 @@ export type CcusagePricingOverride = {
 
 type JsonRecord = Record<string, unknown>
 
+export type ModelsDevCatalogRules = {
+  owners: readonly string[]
+  platforms: readonly string[]
+  authoredModelIds: readonly string[]
+}
+
+type NormalizedCatalogRules = {
+  owners: Set<string>
+  platforms: Set<string>
+  authoredModelIds: Set<string>
+}
+
+const providerTrustOwner = 3
+const providerTrustPlatform = 2
+const providerTrustReseller = 1
+
+// Mirrors normalizeModelId: case and the '.'/'@' separators spell the same
+// catalogue id, '/' stays meaningful.
+export function normalizeCatalogModelId(modelId: string): string {
+  return modelId.toLowerCase().replace(/[.@]/g, '-')
+}
+
+function normalizeCatalogRules(rules: ModelsDevCatalogRules): NormalizedCatalogRules {
+  return {
+    owners: new Set(rules.owners.map((provider) => provider.trim().toLowerCase())),
+    platforms: new Set(rules.platforms.map((provider) => provider.trim().toLowerCase())),
+    authoredModelIds: new Set(rules.authoredModelIds.map((modelId) => normalizeCatalogModelId(modelId)))
+  }
+}
+
+// Mirrors modelsDevProviderTrust: a provider that authors models in the
+// models.dev lab catalog outranks the platform providers, and everything else
+// is a reseller.
+function modelsDevProviderTrust(provider: string | undefined, rules: NormalizedCatalogRules): number {
+  const key = (provider ?? '').trim().toLowerCase()
+  if (rules.owners.has(key)) return providerTrustOwner
+  if (rules.platforms.has(key)) return providerTrustPlatform
+  return providerTrustReseller
+}
+
+// Mirrors the exact-only verdict models.dev generation stamps on its embedded
+// entries: a tier variant of an authored model, or an id without a version
+// digit, is only priced when a session names it exactly.
+function isExactOnlyModelId(modelId: string, rules: NormalizedCatalogRules): boolean {
+  const trimmed = modelId.trim()
+  if (!/\d/.test(trimmed)) return true
+  return isTierVariantOfAuthoredModel(trimmed, rules)
+}
+
+function isTierVariantOfAuthoredModel(modelId: string, rules: NormalizedCatalogRules): boolean {
+  if (modelId.includes('/')) return false
+  const normalized = normalizeCatalogModelId(modelId)
+  for (const authored of rules.authoredModelIds) {
+    if (normalized.startsWith(`${authored}-`)) return true
+  }
+  return false
+}
+
 export function createCcusagePricingOverrides(
   models: readonly CollectorPricingModel[],
-  fallbackConfig?: JsonRecord
-): Record<string, CcusagePricingOverride> {
+  fallbackConfig: JsonRecord | undefined,
+  rules: ModelsDevCatalogRules
+): { overrides: Record<string, CcusagePricingOverride>; exactOnlyModelIds: string[] } {
+  const normalizedRules = normalizeCatalogRules(rules)
+  const selected = selectCanonicalDynamicPricingModels(models, normalizedRules)
   const dynamicOverrides: Record<string, CcusagePricingOverride> = {}
-  for (const model of selectUnambiguousDynamicPricingModels(models)) {
+  for (const model of selected) {
     const override = toCcusagePricingOverride(model)
     if (override) dynamicOverrides[model.modelId] = override
   }
-  for (const [modelId, override] of officialAnchorOverrides(models, dynamicOverrides)) {
-    dynamicOverrides[modelId] = override
-  }
   applyCaseVariantAliases(models, dynamicOverrides)
-  return mergePricingOverrides(
-    fallbackConfig ? readPricingOverrides(fallbackConfig) : {},
-    dynamicOverrides,
-    {},
-    nonRepresentableContextPricingModelIds(models, dynamicOverrides)
-  )
-}
-
-// ccusage matches an override key to the model name it sees in a session by folding provider
-// prefixes and variant suffixes, so a key like `xiaomi/mimo-v2.6-flash-uncensored` can price a
-// plain `mimo-v2.6-flash` day. When the base id is unresolved (its reseller rows disagree) that
-// folding key is the only one left and it wins — one machine billed 3.6x the official rate for
-// mimo-v2.6-flash this way. An exact key beats a folding one, so the official vendor row is
-// emitted as the base id's own key and restores the right rate.
-//
-// Only an official row is used. Falling back to a reseller row would re-introduce exactly the
-// ambiguity the unresolved id was dropped for, and turning that into an explicit anchor would
-// launder an arbitrary reseller price into an authoritative one.
-function officialAnchorOverrides(
-  models: readonly CollectorPricingModel[],
-  emitted: Readonly<Record<string, CcusagePricingOverride>>
-): Array<[string, CcusagePricingOverride]> {
-  const byBase = new Map<string, CollectorPricingModel[]>()
-  for (const model of models) {
-    const base = foldToBaseModelId(model.modelId)
-    if (base === model.modelId.trim().toLowerCase()) continue
-    const entries = byBase.get(base) ?? []
-    entries.push(model)
-    byBase.set(base, entries)
+  const exactOnlyModelIds = Object.keys(dynamicOverrides)
+    .filter((modelId) => isExactOnlyModelId(modelId, normalizedRules))
+    .sort()
+  return {
+    overrides: mergePricingOverrides(
+      fallbackConfig ? readPricingOverrides(fallbackConfig) : {},
+      dynamicOverrides,
+      {},
+      nonRepresentableContextPricingModelIds(selected, dynamicOverrides)
+    ),
+    exactOnlyModelIds
   }
-  if (byBase.size === 0) return []
-
-  const haveExact = new Set(Object.keys(emitted).map((key) => key.trim().toLowerCase()))
-  const byId = new Map<string, CollectorPricingModel[]>()
-  for (const model of models) {
-    const id = model.modelId.trim().toLowerCase()
-    if (!byBase.has(id) || haveExact.has(id)) continue
-    const entries = byId.get(id) ?? []
-    entries.push(model)
-    byId.set(id, entries)
-  }
-
-  const anchors: Array<[string, CcusagePricingOverride]> = []
-  for (const [, rows] of byId) {
-    const official = pickAnchorOfficialRow(rows)
-    if (!official) continue
-    const override = toCcusagePricingOverride(official)
-    if (override) anchors.push([rows[0]!.modelId, override])
-  }
-  return anchors
-}
-
-// Several official vendors can price one id differently — an international and
-// a domestic endpoint of the same vendor is the common case. Picking the first
-// match would make the anchor depend on the order rows arrive in, and that order
-// comes from the server's `ORDER BY provider, model_id`; a change there would
-// silently move what every collector bills. Sort first so the choice is a
-// property of this function, not of how the catalogue happened to be serialized.
-function pickAnchorOfficialRow(rows: readonly CollectorPricingModel[]): CollectorPricingModel | null {
-  const officials = rows
-    .filter((row) => officialVendorProviderIds.has(row.provider.trim().toLowerCase()) && priceRowIsPositive(row))
-    .sort((left, right) => compareProviderThenId(left, right))
-  return officials[0] ?? null
-}
-
-function compareProviderThenId(left: CollectorPricingModel, right: CollectorPricingModel) {
-  const leftProvider = left.provider.trim().toLowerCase()
-  const rightProvider = right.provider.trim().toLowerCase()
-  if (leftProvider !== rightProvider) return leftProvider < rightProvider ? -1 : 1
-  return left.modelId < right.modelId ? -1 : left.modelId > right.modelId ? 1 : 0
 }
 
 // ccusage matches an override key case-sensitively: a session model `GLM-5.3-Flash` is not priced
 // by a `glm-5.3-flash` key. The catalogue publishes both spellings for the same id, and the
-// collapse emits only the representative's, so the other spelling stays unpriced on machines whose
+// selection emits only the representative's, so the other spelling stays unpriced on machines whose
 // logs use it. Emit the same override under every spelling the catalogue publishes for that id.
 //
-// Aliases are only added for ids that already have an emitted override, so this cannot resurrect a
-// group the collapse dropped for disagreeing rows, and it never invents a spelling the catalogue
-// does not publish.
+// The spellings are grouped by the catalogue id (case and the '.'/'@' separators folded), so a
+// separator variant of the same id gets its own key too.
+//
+// Aliases are only added for ids that already have an emitted override, so this cannot resurrect an
+// id no priced row carried, and it never invents a spelling the catalogue does not publish.
 function applyCaseVariantAliases(
   models: readonly CollectorPricingModel[],
   overrides: Record<string, CcusagePricingOverride>
 ): void {
   const spellings = new Map<string, Set<string>>()
   for (const model of models) {
-    const key = model.modelId.trim().toLowerCase()
+    const key = normalizeCatalogModelId(model.modelId.trim())
     const set = spellings.get(key) ?? new Set<string>()
     set.add(model.modelId)
     spellings.set(key, set)
   }
   for (const [key, override] of Object.entries(overrides)) {
-    const set = spellings.get(key.trim().toLowerCase())
+    const set = spellings.get(normalizeCatalogModelId(key.trim()))
     if (!set) continue
     for (const spelling of set) {
       if (!Object.hasOwn(overrides, spelling)) overrides[spelling] = override
     }
   }
-}
-
-// The bases ccusage may fold a key onto: drop `:tag` segments, drop the provider prefix, then
-// drop fine-tune variant suffixes. Kept deliberately narrow — only the folding cases observed
-// on real data — because over-folding would anchor ids ccusage never conflates.
-//
-// Both suffixes are tried and each is stripped once, matching the Go port: a catalogue id
-// ending `-abliterated-uncensored` folds to the same base on both sides. (A single non-global
-// replace would leave the Go side anchoring a base the TS side never sees.)
-const variantSuffixes = ['-uncensored', '-abliterated'] as const
-
-export function foldToBaseModelId(modelId: string): string {
-  const withoutTags = modelId
-    .trim()
-    .toLowerCase()
-    .replace(/:[^:/]*/g, '')
-  const segments = withoutTags.split('/')
-  let base = segments[segments.length - 1] ?? withoutTags
-  for (const suffix of variantSuffixes) {
-    if (base.endsWith(suffix)) base = base.slice(0, -suffix.length)
-  }
-  return base
 }
 
 export function toCcusagePricingOverride(model: CollectorPricingModel): CcusagePricingOverride | null {
@@ -287,19 +277,27 @@ const longContextOverrideKeys = [
   'outputCostPerTokenAbove200kTokens'
 ] as const
 
+// The verdict reads the row the override's price comes from, not every row that
+// shares its spelling: a losing provider variant's 272k tier must not strip the
+// bundled layer's long-context keys for a winner that publishes a representable
+// 200k tier.
 function nonRepresentableContextPricingModelIds(
-  models: readonly CollectorPricingModel[],
+  selected: readonly CollectorPricingModel[],
   overrides: Record<string, unknown>
 ) {
-  return new Set(
-    models
-      .filter((model) => Object.prototype.hasOwnProperty.call(overrides, model.modelId))
-      .filter((model) => {
-        const tiers = readContextTiers(model.pricing)
-        return tiers.length > 0 && (tiers[0]?.threshold !== 200_000 || hasChangingLaterContextTier(tiers))
-      })
-      .map((model) => model.modelId)
-  )
+  const selectedTiers = new Map<string, ReturnType<typeof readContextTiers>>()
+  for (const model of selected) {
+    selectedTiers.set(normalizeCatalogModelId(model.modelId.trim()), readContextTiers(model.pricing))
+  }
+  const result = new Set<string>()
+  for (const modelId of Object.keys(overrides)) {
+    const tiers = selectedTiers.get(normalizeCatalogModelId(modelId.trim()))
+    if (!tiers) continue
+    if (tiers.length > 0 && (tiers[0]?.threshold !== 200_000 || hasChangingLaterContextTier(tiers))) {
+      result.add(modelId)
+    }
+  }
+  return result
 }
 
 function readPricingOverrides(config: JsonRecord) {
@@ -535,27 +533,7 @@ function isFiniteNonNegative(value: unknown): value is number {
   return finiteNonNegative(value) !== null
 }
 
-// ---- from packages/collector/src/providers/codex-context-pricing.ts ----
-
-export function selectUnambiguousDynamicPricingModels<T extends CollectorPricingModelLike>(models: readonly T[]) {
-  const byModelId = new Map<string, T[]>()
-  for (const model of models) {
-    const key = model.modelId.trim().toLowerCase()
-    const entries = byModelId.get(key) ?? []
-    entries.push(model)
-    byModelId.set(key, entries)
-  }
-  const collapsed = new Map<string, T>()
-  for (const [key, entries] of byModelId) {
-    if (entries.length === 1) {
-      collapsed.set(key, entries[0])
-      continue
-    }
-    if (!dynamicPriceRowsAgree(entries)) continue
-    collapsed.set(key, pickCollapsedRepresentative(dynamicPriceAgreementGroup(entries)))
-  }
-  return models.filter((model) => collapsed.get(model.modelId.trim().toLowerCase()) === model)
-}
+// ---- the canonical catalogue selection ----
 
 type CollectorPricingModelLike = {
   modelId: string
@@ -564,85 +542,95 @@ type CollectorPricingModelLike = {
   outputCostPerMillion: number
   cacheReadCostPerMillion: number | null
   cacheWriteCostPerMillion: number | null
+  contextWindow?: number
   pricing: Readonly<Record<string, unknown>>
 }
 
-/** Rows agree when their priced signature is identical; all-zero rows compare only with all-zero rows. */
-function dynamicPriceRowsAgree(entries: readonly CollectorPricingModelLike[]) {
-  const group = dynamicPriceAgreementGroup(entries)
-  const signature = priceRowSignature(group[0])
-  return group.every((entry) => priceRowSignature(entry) === signature)
+/**
+ * Ports the models.dev row compaction upstream generation applies to its embedded snapshot
+ * (ccusage nix/tools/models-dev-gen/gen.ts + compact.ts, v20.1.3): every model id the
+ * catalogue can price gets exactly one row, chosen from the provider rows that publish it.
+ *
+ * A model id carried by rows whose prices disagree is still priced: the trust ranking prefers
+ * the provider that authored the model over a platform over a reseller, then the row that
+ * carries more pricing metadata, then the alphabetically first provider. The agree-or-drop rule
+ * this replaces left such an id without a key of its own, so a longer provider-scoped or
+ * fine-tune variant key from the same catalogue answered the lookup instead.
+ */
+export function selectCanonicalDynamicPricingModels<T extends CollectorPricingModelLike>(
+  models: readonly T[],
+  rules: NormalizedCatalogRules
+): T[] {
+  const groups = new Map<string, T[]>()
+  for (const model of models) {
+    const key = normalizeCatalogModelId(model.modelId.trim())
+    const entries = groups.get(key) ?? []
+    entries.push(model)
+    groups.set(key, entries)
+  }
+  const selected: T[] = []
+  for (const entries of groups.values()) {
+    const winner = pickCanonicalDynamicPricingRow(entries, rules)
+    if (winner) selected.push(winner)
+  }
+  return selected
+}
+
+/** Rows without a real price are skipped: a $0 row is a subscription placeholder, not a price. */
+function pickCanonicalDynamicPricingRow<T extends CollectorPricingModelLike>(
+  entries: readonly T[],
+  rules: NormalizedCatalogRules
+): T | null {
+  let best: T | null = null
+  for (const entry of entries) {
+    if (!priceRowIsPositive(entry)) continue
+    if (best === null || dynamicPricingRowOutranks(entry, best, rules)) best = entry
+  }
+  if (best !== null) return best
+  // Every row says $0, so the catalogue calls this id free. Upstream leaves such
+  // an id out of its models.dev overlay; here the override key is also what keeps
+  // a priced variant key from answering for it, so emit the free row instead of
+  // dropping the id.
+  for (const entry of entries) {
+    if (best === null || dynamicPricingRowOutranks(entry, best, rules)) best = entry
+  }
+  return best
 }
 
 /**
- * The rows the agreement check and the representative choice both see. When any row carries a
- * real price, zero rows drop out of the group entirely — including an official vendor's $0
- * placeholder row, which would otherwise win the representative pick and silently price the
- * model as free. Only when the whole group is zero-priced do zero rows compare with each other.
+ * Mirrors compareModelsDevPricingCandidates: trust, then a long-context tier, then explicit cache
+ * rates, then a context limit, then the alphabetically first provider and model id.
  */
-function dynamicPriceAgreementGroup<T extends CollectorPricingModelLike>(entries: readonly T[]): readonly T[] {
-  const priced = entries.filter((entry) => priceRowIsPositive(entry))
-  return priced.length > 0 ? priced : entries
+function dynamicPricingRowOutranks<T extends CollectorPricingModelLike>(
+  left: T,
+  right: T,
+  rules: NormalizedCatalogRules
+): boolean {
+  const leftTrust = modelsDevProviderTrust(left.provider, rules)
+  const rightTrust = modelsDevProviderTrust(right.provider, rules)
+  if (leftTrust !== rightTrust) return leftTrust > rightTrust
+  const leftTier = hasLongContextTier(left)
+  const rightTier = hasLongContextTier(right)
+  if (leftTier !== rightTier) return leftTier
+  const leftCacheRead = left.cacheReadCostPerMillion !== null
+  const rightCacheRead = right.cacheReadCostPerMillion !== null
+  if (leftCacheRead !== rightCacheRead) return leftCacheRead
+  const leftCacheWrite = left.cacheWriteCostPerMillion !== null
+  const rightCacheWrite = right.cacheWriteCostPerMillion !== null
+  if (leftCacheWrite !== rightCacheWrite) return leftCacheWrite
+  const leftLimit = (left.contextWindow ?? 0) > 0
+  const rightLimit = (right.contextWindow ?? 0) > 0
+  if (leftLimit !== rightLimit) return leftLimit
+  const leftProvider = (left.provider ?? '').trim().toLowerCase()
+  const rightProvider = (right.provider ?? '').trim().toLowerCase()
+  if (leftProvider !== rightProvider) return leftProvider < rightProvider
+  return left.modelId < right.modelId
 }
 
-function priceRowIsPositive(entry: CollectorPricingModelLike) {
+function hasLongContextTier(entry: CollectorPricingModelLike): boolean {
+  return readContextTiers(entry.pricing).length > 0
+}
+
+function priceRowIsPositive(entry: CollectorPricingModelLike): boolean {
   return entry.inputCostPerMillion > 0 || entry.outputCostPerMillion > 0
-}
-
-function priceRowSignature(entry: CollectorPricingModelLike) {
-  // `pricing` is compared with its keys sorted, matching the Go port's json.Marshal.
-  // JSON.stringify preserves insertion order, so two rows carrying the same object in a
-  // different key order would look different here and identical there — the two clients
-  // would then disagree about whether an id is ambiguous. The catalogue is serialized by
-  // one process today so the orders happen to match, but nothing in the contract says so.
-  return JSON.stringify([
-    entry.inputCostPerMillion,
-    entry.outputCostPerMillion,
-    entry.cacheReadCostPerMillion,
-    entry.cacheWriteCostPerMillion,
-    sortJsonKeys(entry.pricing ?? null)
-  ])
-}
-
-/** Recursively rebuilds a JSON value with object keys in code-point order. */
-function sortJsonKeys(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return value
-  if (Array.isArray(value)) return value.map(sortJsonKeys)
-  const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
-    left < right ? -1 : left > right ? 1 : 0
-  )
-  return Object.fromEntries(entries.map(([key, entry]) => [key, sortJsonKeys(entry)]))
-}
-
-export const officialVendorProviderIds = new Set([
-  'openai',
-  'anthropic',
-  'google',
-  'deepseek',
-  'moonshotai',
-  'zhipuai',
-  'zai',
-  'xiaomi',
-  'alibaba',
-  'xai',
-  'minimax',
-  'nvidia',
-  'longcat'
-])
-
-// Rows that agree on price can still disagree on context window, and the
-// representative carries its own into maxInputTokens. Picking the first match
-// would make that value depend on the order rows arrive in — and that order is
-// the catalogue's `ORDER BY`, not a property of this code. Prefer an official
-// vendor, then the alphabetically first provider, so the choice is reproducible.
-function pickCollapsedRepresentative<T extends CollectorPricingModelLike>(entries: readonly T[]): T {
-  return [...entries].sort((left, right) => {
-    const leftOfficial = officialVendorProviderIds.has((left.provider ?? '').trim().toLowerCase())
-    const rightOfficial = officialVendorProviderIds.has((right.provider ?? '').trim().toLowerCase())
-    if (leftOfficial !== rightOfficial) return leftOfficial ? -1 : 1
-    const leftProvider = (left.provider ?? '').trim().toLowerCase()
-    const rightProvider = (right.provider ?? '').trim().toLowerCase()
-    if (leftProvider !== rightProvider) return leftProvider < rightProvider ? -1 : 1
-    return left.modelId < right.modelId ? -1 : left.modelId > right.modelId ? 1 : 0
-  })[0]!
 }

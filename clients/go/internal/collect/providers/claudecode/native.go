@@ -245,18 +245,19 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 
 	if hookMode {
 		return nativeCollectHook(ctx, nativeHookInput{
-			env:              env,
-			stderr:           stderr,
-			timezone:         timezone,
-			collectedAt:      collectedAt,
-			stateDir:         stateDir,
-			homeDir:          input.options.HomeDir,
-			roots:            roots,
-			overrides:        scope.Overrides,
-			mode:             mode,
-			sessionOverrides: sessionScope.Overrides,
-			sessionMode:      sessionMode,
-			covered:          covered,
+			env:                env,
+			stderr:             stderr,
+			timezone:           timezone,
+			collectedAt:        collectedAt,
+			stateDir:           stateDir,
+			homeDir:            input.options.HomeDir,
+			roots:              roots,
+			overrides:          scope.Overrides,
+			exactOnlyOverrides: prepared.CatalogueExactOnlyModelIDs,
+			mode:               mode,
+			sessionOverrides:   sessionScope.Overrides,
+			sessionMode:        sessionMode,
+			covered:            covered,
 		})
 	}
 
@@ -266,16 +267,17 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 	// lower bound); no rule is duplicated here.
 	sinceBound, untilBound := resolveWindowEnv(input.options.Since, input.options.Until, env)
 	dailyJSON, sessionsJSON, err := claude.Collect(ctx, claude.Options{
-		Timezone:         timezone,
-		Since:            sinceBound,
-		Until:            untilBound,
-		Roots:            roots,
-		Overrides:        scope.Overrides,
-		Mode:             mode,
-		SessionOverrides: sessionScope.Overrides,
-		SessionMode:      sessionMode,
-		HasSessionScope:  true,
-		Stderr:           stderr,
+		Timezone:           timezone,
+		Since:              sinceBound,
+		Until:              untilBound,
+		Roots:              roots,
+		Overrides:          scope.Overrides,
+		ExactOnlyOverrides: prepared.CatalogueExactOnlyModelIDs,
+		Mode:               mode,
+		SessionOverrides:   sessionScope.Overrides,
+		SessionMode:        sessionMode,
+		HasSessionScope:    true,
+		Stderr:             stderr,
 	})
 	if err != nil {
 		return nil, err
@@ -379,7 +381,10 @@ type nativeHookInput struct {
 	homeDir   string
 	roots     claude.Roots
 	overrides map[string]any
-	mode      nativepricing.CostMode
+	// exactOnlyOverrides is pricing.PreparedConfig.CatalogueExactOnlyModelIDs;
+	// it does not vary by report scope, so both chains read it.
+	exactOnlyOverrides map[string]bool
+	mode               nativepricing.CostMode
 	// sessionOverrides and sessionMode are the `claude session` scope; a hook
 	// recompute prices the session report from it, exactly as the full run
 	// does.
@@ -464,16 +469,17 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 	}
 	if recompute {
 		dailyJSON, sessionsJSON, err := claude.Collect(ctx, claude.Options{
-			Timezone:         input.timezone,
-			Since:            since,
-			Until:            until,
-			Roots:            input.roots,
-			Overrides:        input.overrides,
-			Mode:             input.mode,
-			SessionOverrides: input.sessionOverrides,
-			SessionMode:      input.sessionMode,
-			HasSessionScope:  true,
-			Stderr:           input.stderr,
+			Timezone:           input.timezone,
+			Since:              since,
+			Until:              until,
+			Roots:              input.roots,
+			Overrides:          input.overrides,
+			ExactOnlyOverrides: input.exactOnlyOverrides,
+			Mode:               input.mode,
+			SessionOverrides:   input.sessionOverrides,
+			SessionMode:        input.sessionMode,
+			HasSessionScope:    true,
+			Stderr:             input.stderr,
 		})
 		if err != nil {
 			return nil, err

@@ -36,20 +36,24 @@ type CostFunc func(model string, u Usage, at time.Time) (cost float64, missing b
 // NewCostFunc loads the embedded pricing corpus, applies the server's
 // camelCase overrides, and returns a cost function pinned to mode.
 //
+// exactOnlyModelIDs names the override keys the catalogue layer marked
+// exact-only (pricing.PreparedConfig.CatalogueExactOnlyModelIDs); those rows
+// answer exact lookups only, mirroring upstream's models.dev exact_only rows.
+//
 // The mode is an argument because ccusage's `--mode` is per invocation
 // (calculate_cost_for_usage_at, cost.rs:31-45) and the function has no other
 // seam to reach it; Task 5 passes Options.Mode here. The brief's signature
 // omitted it, which would have made all three modes unreachable.
 //
-// The error comes from WithOverrides' strict validation: a malformed rate must
-// fail the collection rather than price a model from a half-applied override,
-// which is what ccusage's serde would have done with the same config.
-func NewCostFunc(overrides map[string]any, mode CostMode) (CostFunc, error) {
+// The error comes from WithCatalogueOverrides' strict validation: a malformed
+// rate must fail the collection rather than price a model from a half-applied
+// override, which is what ccusage's serde would have done with the same config.
+func NewCostFunc(overrides map[string]any, exactOnlyModelIDs map[string]bool, mode CostMode) (CostFunc, error) {
 	corpus, err := nativepricing.LoadEmbeddedCorpus()
 	if err != nil {
 		return nil, err
 	}
-	corpus, err = corpus.WithOverrides(overrides)
+	corpus, err = corpus.WithCatalogueOverrides(overrides, exactOnlyModelIDs)
 	if err != nil {
 		return nil, err
 	}
