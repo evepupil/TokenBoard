@@ -41,7 +41,10 @@ const cases = [
   // established correction bytes and appends the newer field.
   { name: 'unpriced', snapshot: { ...base, costUsd: 0, unpriced: true } },
   { name: 'unpriced-with-cost', snapshot: { ...base, unpriced: true } },
-  { name: 'unpriced-with-correction', snapshot: { ...base, costUsd: 0, unpriced: true, correction: 'codex-context-pricing' } },
+  {
+    name: 'unpriced-with-correction',
+    snapshot: { ...base, costUsd: 0, unpriced: true, correction: 'codex-context-pricing' }
+  },
   {
     name: 'all-zero',
     snapshot: {
