@@ -397,6 +397,7 @@ func cursorSnapshotOf(snapshot contract.Snapshot) Snapshot {
 		CacheReadTokens:     float64(snapshot.CacheRead),
 		TotalTokens:         float64(snapshot.TotalTokens),
 		CostUSD:             snapshot.CostUSD,
+		Unpriced:            snapshot.Unpriced,
 		SessionCount:        float64(snapshot.SessionCount),
 	}
 }

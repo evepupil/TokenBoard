@@ -138,22 +138,23 @@ func NormalizeCcusageDailyJSON(input any, options NormalizeOptions) ([]contract.
 			return nil, err
 		}
 		modelRows := extractModelRows(row)
-		// Unpriced models are unknown-zero, not free and not an allocated share of the
-		// day's cost: outside their own zero cost they must not enter the pro-rata
-		// denominator, or a priced sibling would lose part of the day's cost to them.
+		// A marked row with no stated cost is unknown-zero: it must not take an allocated
+		// share of the day, and its tokens must stay out of the pro-rata denominator, or a
+		// priced sibling would lose part of the day's cost to it. A marked row that still
+		// states a cost keeps that cost (see readCostUsd) and is not an "unallocated" row.
 		unpricedTokens := 0.0
 		for _, model := range modelRows {
-			if readMissingPricing(model.metrics) {
+			if !readMissingPricing(model.metrics) {
+				continue
+			}
+			if _, hasStatedCost := readPresentNumber(model.metrics, costKeys); !hasStatedCost {
 				unpricedTokens += readTotalTokens(model.metrics, options.Source)
 			}
 		}
 		for _, model := range modelRows {
 			totalTokens := readTotalTokens(model.metrics, options.Source)
 			unpriced := readMissingPricing(model.metrics)
-			costUsd := 0.0
-			if !unpriced {
-				costUsd = readCostUsd(model.metrics, model.parent, model.isParent, options.Source, unpricedTokens)
-			}
+			costUsd := readCostUsd(model.metrics, model.parent, model.isParent, options.Source, unpricedTokens, unpriced)
 			inputTokens := readNumber(model.metrics, inputTokenKeys)
 			outputTokens := readNumber(model.metrics, outputTokenKeys)
 			cacheCreation := readNumber(model.metrics, cacheCreationTokenKeys)
@@ -488,12 +489,19 @@ func readNumber(row *orderedRecord, keys []string) float64 {
 // answer even when it is zero — that zero is a free price, and replacing it with a pro-rata
 // share of the day invented cost the report never stated. Only a row with no cost field at
 // all (the Codex report's model map) falls back to its parent day's total, allocated by
-// token share; excludedTokens keeps that denominator to the models the day can price.
-func readCostUsd(row, parent *orderedRecord, isParent bool, source contract.Source, excludedTokens float64) float64 {
+// token share; excludedTokens keeps that denominator to the models the day can price, and
+// a marked row with no stated cost takes no share at all.
+func readCostUsd(
+	row, parent *orderedRecord,
+	isParent bool,
+	source contract.Source,
+	excludedTokens float64,
+	unpriced bool,
+) float64 {
 	if directCost, ok := readPresentNumber(row, costKeys); ok {
 		return directCost
 	}
-	if isParent {
+	if isParent || unpriced {
 		return 0
 	}
 	parentCost := readNumber(parent, costKeys)

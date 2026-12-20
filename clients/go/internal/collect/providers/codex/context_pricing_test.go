@@ -2386,6 +2386,9 @@ func TestApplyToContractResolvesTheUnpricedMarkerWithANonZeroCost(t *testing.T) 
 	}
 	priced := CostSnapshotFromContract(unpriced)
 	priced.CostUSD = 1.25
+	// ApplyToContract only clears the marker for a row this pass actually rewrote; the
+	// pass sets the flag itself, and this unit case stands in for that rewrite.
+	priced.repriced = true
 	resolved := priced.ApplyToContract(unpriced)
 	if resolved.Unpriced {
 		t.Fatalf("non-zero correction must clear the marker: %+v", resolved)
@@ -2399,5 +2402,35 @@ func TestApplyToContractResolvesTheUnpricedMarkerWithANonZeroCost(t *testing.T) 
 	kept := keepZero.ApplyToContract(unpriced)
 	if !kept.Unpriced || kept.CostUSD != 0 {
 		t.Fatalf("zero correction must leave the marker: %+v", kept)
+	}
+}
+
+// ApplyToContract runs for every row of the split, matched or not: an unmatched row keeps
+// its pre-existing cost (which may be a merged partial cost on a marked row), so clearing
+// the marker on "cost is non-zero" would silently declare an unpriced row priced.
+func TestApplyToContractKeepsTheMarkerWhenThePassDidNotReprice(t *testing.T) {
+	marked := contract.Snapshot{
+		Source:       contract.SourceCodex,
+		UsageDate:    "2026-05-09",
+		Timezone:     "UTC",
+		Model:        "gpt-5.6-luna",
+		InputTokens:  10,
+		TotalTokens:  10,
+		CostUSD:      2,
+		Unpriced:     true,
+		SessionCount: 1,
+		CollectedAt:  "2026-05-09T10:00:00.000Z",
+	}
+	matched, err := ApplyCodexContextPricingCosts(
+		[]CostSnapshot{CostSnapshotFromContract(marked)},
+		nil,
+		func(string) {},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := matched[0].ApplyToContract(marked)
+	if !result.Unpriced || result.CostUSD != 2 {
+		t.Fatalf("an unmatched row must keep the marker and its cost: %+v", result)
 	}
 }

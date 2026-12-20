@@ -1,9 +1,5 @@
 import { formatUsd } from '../../../lib/money'
-import {
-  formatCostIncompleteNotice,
-  hasUnavailableCostSource,
-  type SourceSplitItem
-} from '../source-format'
+import { formatCostIncompleteNotice, hasUnavailableCostSource, type SourceSplitItem } from '../source-format'
 
 const compactThreshold = 1_000_000
 const defaultCostUnavailableNotice = 'Antigravity 费用不可用'
