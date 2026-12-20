@@ -95,7 +95,9 @@ export function formatCostIncompleteNotice(sourceSplit: SourceSplitItem[], unpri
 
 export function formatCostWithAvailability(costUsd: number, sourceSplit: SourceSplitItem[], unpriced = false) {
   const formatted = formatUsd(costUsd)
-  const label = [formatUnavailableCostLabel(sourceSplit), unpriced ? unpricedCostNotice : ''].filter(Boolean).join(' · ')
+  const label = [formatUnavailableCostLabel(sourceSplit), unpriced ? unpricedCostNotice : '']
+    .filter(Boolean)
+    .join(' · ')
   return label ? `${formatted} (${label})` : formatted
 }
 
