@@ -48,3 +48,26 @@ func TestMergeSnapshotsOrsTheUnpricedMarker(t *testing.T) {
 		t.Fatalf("fully priced merge must not carry the marker: %+v", priced[0])
 	}
 }
+
+// Every cursor projection writes the same snapshot fields: the hook flow converts
+// pending entries back to cached snapshots and folds prior/fresh cursor rows by key,
+// so a marker lost in any one of these seams is silently forgotten on the next merge.
+func TestCursorProjectionsCarryTheUnpricedMarker(t *testing.T) {
+	snapshot := mergeRow("gpt-5", 0, true)
+
+	if !cursorSnapshotOf(snapshot).Unpriced {
+		t.Fatalf("cursorSnapshotOf dropped the marker")
+	}
+	roundTripped := SnapshotsOf(cursorSnapshotsOf([]contract.Snapshot{snapshot}), "2026-05-09T10:00:00.000Z")
+	if len(roundTripped) != 1 || !roundTripped[0].Unpriced {
+		t.Fatalf("cursorSnapshotsOf/SnapshotsOf dropped the marker: %+v", roundTripped)
+	}
+
+	merged := mergeCursorSnapshots([]Snapshot{
+		{Source: "claude-code", UsageDate: "2026-05-09", Timezone: "UTC", Model: "gpt-5", InputTokens: 10, TotalTokens: 10, CostUSD: 1, SessionCount: 1},
+		{Source: "claude-code", UsageDate: "2026-05-09", Timezone: "UTC", Model: "gpt-5", InputTokens: 10, TotalTokens: 10, CostUSD: 0, Unpriced: true, SessionCount: 1},
+	})
+	if len(merged) != 1 || !merged[0].Unpriced || merged[0].CostUSD != 1 {
+		t.Fatalf("mergeCursorSnapshots must OR the marker and keep the priced part: %+v", merged)
+	}
+}

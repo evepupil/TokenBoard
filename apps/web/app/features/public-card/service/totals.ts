@@ -126,16 +126,9 @@ export async function getPublicTotals(input: {
           COALESCE(total(month_usage.total_tokens), 0) as monthTokens,
           COALESCE(total(month_usage.total_tokens_without_cache_read), 0) as monthTokensWithoutCacheRead,
           COALESCE(SUM(${billableCostSql({ sourceColumn: 'month_usage.source', costColumn: 'month_usage.cost_usd' })}), 0) as monthCostUsd
-          , CASE WHEN EXISTS (SELECT 1 FROM total_source_usage WHERE source IN (${costUnavailableSourcesSql}))
-                OR EXISTS (SELECT 1 FROM effective_daily_usage_summary AS unpriced_rows
-                  WHERE unpriced_rows.user_id = params.user_id AND unpriced_rows.unpriced = 1)
-              THEN 0 ELSE 1 END as totalCostAvailable
-          , CASE WHEN EXISTS (SELECT 1 FROM today_source_usage WHERE source IN (${costUnavailableSourcesSql}))
-                OR EXISTS (SELECT 1 FROM month_usage WHERE month_usage.usage_date = params.today AND month_usage.unpriced = 1)
-              THEN 0 ELSE 1 END as todayCostAvailable
-          , CASE WHEN EXISTS (SELECT 1 FROM month_source_usage WHERE source IN (${costUnavailableSourcesSql}))
-                OR EXISTS (SELECT 1 FROM month_usage WHERE month_usage.unpriced = 1)
-              THEN 0 ELSE 1 END as monthCostAvailable
+          , CASE WHEN EXISTS (SELECT 1 FROM total_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as totalCostAvailable
+          , CASE WHEN EXISTS (SELECT 1 FROM today_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as todayCostAvailable
+          , CASE WHEN EXISTS (SELECT 1 FROM month_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as monthCostAvailable
           , CASE WHEN EXISTS (SELECT 1 FROM effective_daily_usage_summary AS unpriced_rows
                 WHERE unpriced_rows.user_id = params.user_id AND unpriced_rows.unpriced = 1)
               THEN 1 ELSE 0 END as totalUnpriced
@@ -182,7 +175,7 @@ function modelBreakdownCte() {
             COALESCE(SUM(${billableCostSql()}), 0) as cost_usd,
             MAX(unpriced) as unpriced,
             MIN(CASE
-              WHEN source IN (${costUnavailableSourcesSql}) OR unpriced = 1 THEN 0
+              WHEN source IN (${costUnavailableSourcesSql}) THEN 0
               ELSE 1
             END) as cost_available
           FROM month_usage

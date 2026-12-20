@@ -374,15 +374,18 @@ describe('getPublicTotals unpriced marker', () => {
       expect(Number(totals?.todayUnpriced)).toBe(1)
       expect(Number(totals?.monthUnpriced)).toBe(1)
       expect(Number(totals?.totalUnpriced)).toBe(1)
-      expect(Number(totals?.todayCostAvailable)).toBe(0)
-      expect(Number(totals?.monthCostAvailable)).toBe(0)
-      expect(Number(totals?.totalCostAvailable)).toBe(0)
+      // costAvailable stays the source-level answer: an unpriced model is a separate
+      // reason the figure is incomplete, and folding it in here would make the card call
+      // a claude-code-only account "费用不可用 (Antigravity)". The marker is the flag.
+      expect(Number(totals?.todayCostAvailable)).toBe(1)
+      expect(Number(totals?.monthCostAvailable)).toBe(1)
+      expect(Number(totals?.totalCostAvailable)).toBe(1)
       // The unpriced model's entry says its costUsd is not a price, while the priced model's
       // entry keeps costAvailable true.
       expect(String(totals?.topModels)).toContain('"model":"glm_for_coding"')
-      expect(String(totals?.topModels)).toContain('"unpriced":1')
+      expect(String(totals?.topModels)).toContain('"costAvailable":1,"unpriced":1')
       expect(String(totals?.topModels)).toContain('"model":"claude-sonnet-4-5"')
-      expect(String(totals?.topModels)).toContain('"costAvailable":1,"unpriced":0')
+      expect(String(totals?.topModels)).toContain('"unpriced":0')
     }
   })
 

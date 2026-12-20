@@ -597,3 +597,71 @@ func TestNormalizeAllUnpricedDayKeepsZeroCosts(t *testing.T) {
 		t.Fatalf("snapshots = %+v", snapshots)
 	}
 }
+
+// A breakdown can state a cost and still be marked missingPricing: the breakdown sums the
+// model's entries, one of which carried a reported cost while another missed the tables.
+// The stated cost is the priced part and must survive; only a row with no stated cost is a
+// fallback zero.
+func TestNormalizeKeepsAStatedCostOnAMissingPricingRow(t *testing.T) {
+	input := jsonInput(t, `{
+		"type": "daily",
+		"data": [{
+			"date": "2026-04-28",
+			"totalTokens": 300,
+			"totalCost": 1.5,
+			"modelBreakdowns": [
+				{"modelName": "claude-sonnet-4-5", "inputTokens": 100, "totalTokens": 100, "cost": 1.5},
+				{"modelName": "glm_for_coding", "inputTokens": 200, "totalTokens": 200, "cost": 0.25, "missingPricing": true}
+			]
+		}]
+	}`)
+	snapshots, err := NormalizeCcusageDailyJSON(input, NormalizeOptions{
+		Source: contract.SourceClaudeCode, Timezone: "Asia/Shanghai", CollectedAt: normalizeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("snapshots = %+v", snapshots)
+	}
+	partial := snapshots[1]
+	if partial.Model != "glm_for_coding" || partial.CostUSD != 0.25 || !partial.Unpriced {
+		t.Fatalf("stated cost on a marked row must survive: %+v", partial)
+	}
+	if err := partial.Validate(); err != nil {
+		t.Fatalf("partial snapshot must validate: %v", err)
+	}
+}
+
+// The allocation denominator is the parent day's tokens minus the unpriced rows'. When the
+// unpriced rows account for all of the parent total (an inconsistent but possible report),
+// the guard must return zero rather than divide by zero.
+func TestNormalizeAllocationGuardWhenUnpricedTokensCoverTheParent(t *testing.T) {
+	input := jsonInput(t, `{
+		"type": "daily",
+		"data": [{
+			"date": "2026-04-28",
+			"totalTokens": 100,
+			"costUSD": 3,
+			"models": {
+				"gpt-5": {"inputTokens": 100, "totalTokens": 100},
+				"custom-unpriced": {"inputTokens": 100, "totalTokens": 100, "missingPricing": true}
+			}
+		}]
+	}`)
+	snapshots, err := NormalizeCcusageDailyJSON(input, NormalizeOptions{
+		Source: contract.SourceCodex, Timezone: "Asia/Shanghai", CollectedAt: normalizeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("snapshots = %+v", snapshots)
+	}
+	if snapshots[0].Model != "gpt-5" || snapshots[0].CostUSD != 0 {
+		t.Errorf("no allocatable denominator must yield zero, not NaN/Inf: %+v", snapshots[0])
+	}
+	if snapshots[1].CostUSD != 0 || !snapshots[1].Unpriced {
+		t.Errorf("unpriced row = %+v", snapshots[1])
+	}
+}
