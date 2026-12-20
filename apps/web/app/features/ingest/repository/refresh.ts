@@ -81,6 +81,7 @@ function summaryRefreshCheckSql(keys: UsageSummaryKey[]) {
         COALESCE(SUM(daily_usage.total_tokens), 0) as total_tokens,
         COALESCE(SUM(daily_usage.total_tokens - daily_usage.cache_read_tokens), 0) as total_tokens_without_cache_read,
         COALESCE(SUM(${billableCostSql({ sourceColumn: 'daily_usage.source', costColumn: 'daily_usage.cost_usd' })}), 0) as cost_usd,
+        COALESCE(MAX(daily_usage.unpriced), 0) as unpriced,
         COALESCE(SUM(daily_usage.session_count), 0) as session_count
       FROM requested_keys
       JOIN daily_usage
@@ -119,6 +120,7 @@ function summaryRefreshCheckSql(keys: UsageSummaryKey[]) {
       OR daily_usage_summary.total_tokens <> expected_summary.total_tokens
       OR daily_usage_summary.total_tokens_without_cache_read <> expected_summary.total_tokens_without_cache_read
       OR daily_usage_summary.cost_usd <> expected_summary.cost_usd
+      OR daily_usage_summary.unpriced <> expected_summary.unpriced
       OR daily_usage_summary.session_count <> expected_summary.session_count
   `
 }
@@ -178,6 +180,7 @@ const refreshSummarySql = `
     total_tokens,
     total_tokens_without_cache_read,
     cost_usd,
+    unpriced,
     session_count,
     updated_at
   )
@@ -214,6 +217,7 @@ const refreshSummarySql = `
     COALESCE(SUM(total_tokens), 0),
     COALESCE(SUM(total_tokens - cache_read_tokens), 0),
     COALESCE(SUM(${billableCostSql()}), 0),
+    COALESCE(MAX(unpriced), 0),
     COALESCE(SUM(session_count), 0),
     ?
   FROM deduped_usage
@@ -227,6 +231,7 @@ const refreshSummarySql = `
     total_tokens = excluded.total_tokens,
     total_tokens_without_cache_read = excluded.total_tokens_without_cache_read,
     cost_usd = excluded.cost_usd,
+    unpriced = excluded.unpriced,
     session_count = excluded.session_count,
     updated_at = excluded.updated_at
   WHERE daily_usage_summary.timezone <> excluded.timezone
@@ -237,6 +242,7 @@ const refreshSummarySql = `
     OR daily_usage_summary.total_tokens <> excluded.total_tokens
     OR daily_usage_summary.total_tokens_without_cache_read <> excluded.total_tokens_without_cache_read
     OR daily_usage_summary.cost_usd <> excluded.cost_usd
+    OR daily_usage_summary.unpriced <> excluded.unpriced
     OR daily_usage_summary.session_count <> excluded.session_count
 `
 

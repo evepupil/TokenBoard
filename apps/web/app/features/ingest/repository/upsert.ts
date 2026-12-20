@@ -149,6 +149,7 @@ function totalsDeltaStatements(db: D1Database, keys: UsageSummaryKey[], stamp: s
 
 async function prepareUsageUpsert(db: D1Database, record: IngestRecord, hash: string) {
   const correctionFlag = record.correction ? 1 : 0
+  const unpricedFlag = record.unpriced ? 1 : 0
   return db.prepare(upsertUsageSql).bind(
     record.userId,
     record.deviceId,
@@ -162,14 +163,15 @@ async function prepareUsageUpsert(db: D1Database, record: IngestRecord, hash: st
     record.cacheReadTokens,
     record.totalTokens,
     record.costUsd,
+    unpricedFlag,
     record.sessionCount,
     hash,
     // This column is the last-writer-wins freshness marker for the snapshot;
     // server receipt time is tracked separately by the device heartbeat rows.
     record.collectedAt,
-    // One correction-flag bind per `?` that guards a correction exemption: six in the
-    // token/cost CASE arms, and one in the WHERE clause.
-    ...Array.from({ length: 7 }, () => correctionFlag)
+    // One correction-flag bind per `?` that guards a correction exemption: seven in the
+    // token/cost/unpriced CASE arms, and one in the WHERE clause.
+    ...Array.from({ length: 8 }, () => correctionFlag)
   )
 }
 
@@ -208,6 +210,12 @@ const preserveCodexSessionOnlySql = `
  * change reaches history through the client's next upload, and the diff is tracked in
  * `docs/research/2026-11-13-s5-migration-diff-ledger.md` rather than blocked here.
  *
+ * The same replacement rule covers `unpriced`: it is part of the measurement (and of the
+ * snapshot hash), so a repriced re-upload both writes the new cost and clears the marker.
+ * The codex session-only preservation arm keeps the stored marker for the same reason it
+ * keeps the stored cost — a token-less report knows nothing about pricing, and its
+ * incoming `unpriced` describes a cost of zero that the preserved row does not carry.
+ *
  * Not every branch below keeps `snapshot_hash` equal to the stored row, and it is worth being
  * precise about that: `preserveCodexSessionOnlySql` deliberately keeps the stored tokens AND cost
  * while the statement still writes the incoming hash — that is its whole purpose (a token-less
@@ -230,11 +238,12 @@ const upsertUsageSql = `
     cache_read_tokens,
     total_tokens,
     cost_usd,
+    unpriced,
     session_count,
     snapshot_hash,
     synced_at
   )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(user_id, device_id, source, usage_date, model) DO UPDATE SET
     timezone = excluded.timezone,
     input_tokens = CASE WHEN ${preserveCodexSessionOnlySql} THEN daily_usage.input_tokens ELSE excluded.input_tokens END,
@@ -245,6 +254,10 @@ const upsertUsageSql = `
     cost_usd = CASE
       WHEN ${preserveCodexSessionOnlySql} THEN daily_usage.cost_usd
       ELSE excluded.cost_usd
+    END,
+    unpriced = CASE
+      WHEN ${preserveCodexSessionOnlySql} THEN daily_usage.unpriced
+      ELSE excluded.unpriced
     END,
     session_count = excluded.session_count,
     snapshot_hash = excluded.snapshot_hash,
