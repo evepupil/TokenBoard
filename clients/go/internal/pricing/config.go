@@ -11,10 +11,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/renameatomic"
 )
 
@@ -82,6 +82,19 @@ type PreparedConfig struct {
 	// effective options from it, so an in-process pricer sees exactly the
 	// layers a ccusage invocation would apply.
 	ccusageConfig map[string]any
+	// CatalogueExactOnlyModelIDs names the catalogue-derived override keys
+	// that answer exact lookups only (see CatalogueOverrides). It is empty
+	// whenever the catalogue layer is not what the run prices from: the static
+	// fallback loads no catalogue, and the config-write failure path points
+	// ccusage at the explicit file, whose keys the set must not gate. The
+	// bundled static layer keeps ccusage's own primary-table behaviour either
+	// way - it is never marked exact-only.
+	//
+	// The set names keys of the merged override block, so a consumer that
+	// pairs it with MergedPricingOverrides finds every id there. It marks ids
+	// by name, so a key the user's own explicit config happens to spell is
+	// gated as well - the same verdict upstream's override resolution reaches.
+	CatalogueExactOnlyModelIDs map[string]bool
 }
 
 // Prepare ports prepareDynamicCcusageConfig. The returned path is always a
@@ -112,13 +125,26 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 	}
 
 	var overrides map[string]any
+	var catalogueExactOnlyModelIDs map[string]bool
+	// The non-representable verdict only ever acts on the dynamic layer: it
+	// drops the long-context keys a bundled row carries when the dynamic row
+	// that replaces it cannot express its tiers. The static fallback's dynamic
+	// layer is the bundled layer itself, so the same keys come back from the
+	// same record and there is nothing to decide.
+	var nonRepresentable map[string]bool
 	if catalogue.Source == "static" {
 		overrides = readPricingOverrides(staticConfig)
 	} else {
-		overrides = createCcusagePricingOverrides(catalogue.Models)
+		rules, err := nativepricing.LoadEmbeddedCatalogRules()
+		if err != nil {
+			return PreparedConfig{}, fmt.Errorf("read models.dev catalog rules: %w", err)
+		}
+		built := buildCcusagePricingOverrides(catalogue.Models, rules)
+		overrides = built.Overrides
+		catalogueExactOnlyModelIDs = built.ExactOnlyModelIDs
+		nonRepresentable = nonRepresentableContextPricingModelIDs(catalogue.Models, overrides, rules)
 	}
-	merged, err := mergeCcusageConfig(staticConfig, overrides, explicitConfig,
-		nonRepresentableContextPricingModelIDs(catalogue.Models, overrides))
+	merged, err := mergeCcusageConfig(staticConfig, overrides, explicitConfig, nonRepresentable)
 	if err != nil {
 		return PreparedConfig{}, err
 	}
@@ -228,14 +254,15 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 	}
 	stderr(fmt.Sprintf("TokenBoard model pricing: prepared ccusage config at %s", configPath))
 	return PreparedConfig{
-		ConfigPath:               configPath,
-		Catalogue:                catalogue,
-		Overrides:                overrides,
-		MergedPricingOverrides:   mergedOverrides,
-		CoveredModelIDs:          covered,
-		ExplicitOverrideModelIDs: explicitOverrideModelIDs(explicitOverrides),
-		ContextPricingModels:     catalogue.Models,
-		ccusageConfig:            merged,
+		ConfigPath:                 configPath,
+		Catalogue:                  catalogue,
+		Overrides:                  overrides,
+		MergedPricingOverrides:     mergedOverrides,
+		CoveredModelIDs:            covered,
+		ExplicitOverrideModelIDs:   explicitOverrideModelIDs(explicitOverrides),
+		ContextPricingModels:       catalogue.Models,
+		CatalogueExactOnlyModelIDs: catalogueExactOnlyModelIDs,
+		ccusageConfig:              merged,
 	}, nil
 }
 
@@ -467,53 +494,89 @@ func mergePricingOverrides(
 	return result
 }
 
-// nonRepresentableContextPricingModelIDs: models whose published tiers cannot
-// be expressed by ccusage's single 200k threshold.
-func nonRepresentableContextPricingModelIDs(models []Model, overrides map[string]any) map[string]bool {
+// nonRepresentableContextPricingModelIDs: override keys whose priced row cannot
+// be expressed by ccusage's single 200k threshold. The verdict reads the row
+// selectCanonicalDynamicPricingModels picked for the id - the row the override's
+// price comes from - so a losing provider variant's tiers cannot strip the
+// bundled layer's long-context keys for a winner that does represent them.
+func nonRepresentableContextPricingModelIDs(models []Model, overrides map[string]any, rules nativepricing.CatalogRules) map[string]bool {
+	selectedTiers := map[string][]contextTier{}
+	for _, model := range selectCanonicalDynamicPricingModels(models, rules) {
+		selectedTiers[nativepricing.CatalogModelID(strings.TrimSpace(model.ModelID))] = readContextTiers(model.Pricing)
+	}
 	result := map[string]bool{}
-	for _, model := range models {
-		if _, ok := overrides[model.ModelID]; !ok {
+	for modelID := range overrides {
+		tiers, ok := selectedTiers[nativepricing.CatalogModelID(strings.TrimSpace(modelID))]
+		if !ok {
 			continue
 		}
-		tiers := readContextTiers(model.Pricing)
 		if len(tiers) > 0 && (tiers[0].threshold != 200_000 || hasChangingLaterContextTier(tiers)) {
-			result[model.ModelID] = true
+			result[modelID] = true
 		}
 	}
 	return result
 }
 
+// CatalogueOverrides is the pricing layer a models.dev catalogue yields: the
+// ccusage-shaped override entries plus the ids that only answer exact lookups.
+type CatalogueOverrides struct {
+	// Overrides is the override block, keyed by every spelling the catalogue
+	// publishes for a canonical id.
+	Overrides map[string]any
+	// ExactOnlyModelIDs names the override keys that must not answer other
+	// model names through the fuzzy scan. The override channel has no
+	// exact-only flag of its own (ccusage's apply_override always inserts into
+	// the primary table, where every key is a fuzzy candidate), so the client
+	// carries the set beside the map and the corpus keeps those names out of
+	// the scan.
+	ExactOnlyModelIDs map[string]bool
+}
+
 // CreateCcusagePricingOverrides is the exported override builder (tests and
-// the Codex provider use it directly).
-func CreateCcusagePricingOverrides(models []Model) map[string]any {
+// the Codex rules builder use it directly).
+func CreateCcusagePricingOverrides(models []Model) (CatalogueOverrides, error) {
 	return createCcusagePricingOverrides(models)
 }
 
-func createCcusagePricingOverrides(models []Model) map[string]any {
+func createCcusagePricingOverrides(models []Model) (CatalogueOverrides, error) {
+	rules, err := nativepricing.LoadEmbeddedCatalogRules()
+	if err != nil {
+		return CatalogueOverrides{}, fmt.Errorf("read models.dev catalog rules: %w", err)
+	}
+	return buildCcusagePricingOverrides(models, rules), nil
+}
+
+// buildCcusagePricingOverrides ranks the rows with rules the caller already
+// loaded, so Prepare can rank the non-representable verdict with the same value
+// instead of parsing the artifact twice.
+func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRules) CatalogueOverrides {
 	overrides := map[string]any{}
-	for _, model := range selectUnambiguousDynamicPricingModels(models) {
+	for _, model := range selectCanonicalDynamicPricingModels(models, rules) {
 		override := toCcusagePricingOverride(model)
 		if override != nil {
 			overrides[model.ModelID] = override
 		}
 	}
-	for modelID, override := range officialAnchorOverrides(models, overrides) {
-		overrides[modelID] = override
-	}
 	applyCaseVariantAliases(models, overrides)
-	return overrides
+	exactOnly := map[string]bool{}
+	for modelID := range overrides {
+		if rules.IsExactOnlyModelID(modelID) {
+			exactOnly[modelID] = true
+		}
+	}
+	return CatalogueOverrides{Overrides: overrides, ExactOnlyModelIDs: exactOnly}
 }
 
 // applyCaseVariantAliases ports applyCaseVariantAliases: ccusage matches an
 // override key case-sensitively, and the catalogue publishes several spellings
 // of the same id, so every published spelling gets the collapsed price. Only
-// ids that already have an emitted override are aliased — a group the collapse
-// dropped for disagreeing rows stays dropped, and no spelling the catalogue
-// never publishes is invented.
+// ids that already have an emitted override are aliased — an id no priced row
+// carried stays unpriced, and no spelling the catalogue never publishes is
+// invented.
 func applyCaseVariantAliases(models []Model, overrides map[string]any) {
 	spellings := map[string]map[string]bool{}
 	for _, model := range models {
-		key := strings.ToLower(strings.TrimSpace(model.ModelID))
+		key := nativepricing.CatalogModelID(strings.TrimSpace(model.ModelID))
 		set := spellings[key]
 		if set == nil {
 			set = map[string]bool{}
@@ -522,110 +585,12 @@ func applyCaseVariantAliases(models []Model, overrides map[string]any) {
 		set[model.ModelID] = true
 	}
 	for key, override := range overrides {
-		for spelling := range spellings[strings.ToLower(strings.TrimSpace(key))] {
+		for spelling := range spellings[nativepricing.CatalogModelID(strings.TrimSpace(key))] {
 			if _, exists := overrides[spelling]; !exists {
 				overrides[spelling] = override
 			}
 		}
 	}
-}
-
-// officialAnchorOverrides ports officialAnchorOverrides: ccusage matches an
-// override key to the observed model name by folding provider prefixes and
-// variant suffixes, so `xiaomi/mimo-v2.6-flash-uncensored` can price a plain
-// `mimo-v2.6-flash` day. When the base id is unresolved its reseller rows
-// disagree and that folding key is the only one left, so it wins — one machine
-// billed 3.6x the official rate for mimo-v2.6-flash this way. An exact key beats
-// a folding one, so the official vendor row is emitted as the base id's own key.
-//
-// Only an official row qualifies: falling back to a reseller row would
-// re-introduce the ambiguity the unresolved id was dropped for.
-func officialAnchorOverrides(models []Model, emitted map[string]any) map[string]any {
-	foldBases := map[string]bool{}
-	for _, model := range models {
-		if base := foldToBaseModelID(model.ModelID); base != strings.ToLower(strings.TrimSpace(model.ModelID)) {
-			foldBases[base] = true
-		}
-	}
-	if len(foldBases) == 0 {
-		return nil
-	}
-
-	haveExact := map[string]bool{}
-	for key := range emitted {
-		haveExact[strings.ToLower(strings.TrimSpace(key))] = true
-	}
-
-	rowsByID := map[string][]Model{}
-	order := []string{}
-	for _, model := range models {
-		id := strings.ToLower(strings.TrimSpace(model.ModelID))
-		if !foldBases[id] || haveExact[id] {
-			continue
-		}
-		if _, ok := rowsByID[id]; !ok {
-			order = append(order, id)
-		}
-		rowsByID[id] = append(rowsByID[id], model)
-	}
-
-	anchors := map[string]any{}
-	for _, id := range order {
-		rows := rowsByID[id]
-		official := pickAnchorOfficialRow(rows)
-		if official == nil {
-			continue
-		}
-		if override := toCcusagePricingOverride(*official); override != nil {
-			anchors[rows[0].ModelID] = override
-		}
-	}
-	return anchors
-}
-
-// pickAnchorOfficialRow ports pickAnchorOfficialRow: several official vendors
-// can price one id differently — an international and a domestic endpoint of
-// the same vendor is the common case. Taking the first match would make the
-// anchor depend on the order rows arrive in, and that order comes from the
-// server's ORDER BY; a change there would silently move what every collector
-// bills. Sort first so the choice is a property of this function.
-func pickAnchorOfficialRow(rows []Model) *Model {
-	officials := make([]*Model, 0, len(rows))
-	for index := range rows {
-		row := &rows[index]
-		if officialVendorProviderIDs[strings.ToLower(strings.TrimSpace(row.Provider))] && priceRowIsPositive(*row) {
-			officials = append(officials, row)
-		}
-	}
-	if len(officials) == 0 {
-		return nil
-	}
-	sort.SliceStable(officials, func(left, right int) bool {
-		leftProvider := strings.ToLower(strings.TrimSpace(officials[left].Provider))
-		rightProvider := strings.ToLower(strings.TrimSpace(officials[right].Provider))
-		if leftProvider != rightProvider {
-			return leftProvider < rightProvider
-		}
-		return officials[left].ModelID < officials[right].ModelID
-	})
-	return officials[0]
-}
-
-// foldToBaseModelID ports foldToBaseModelId: the bases ccusage may fold a key
-// onto — drop `:tag` segments, drop the provider prefix, then drop a fine-tune
-// variant suffix. Deliberately narrow: only the folding case observed on real
-// data, because over-folding would anchor ids ccusage never conflates.
-func foldToBaseModelID(modelID string) string {
-	trimmed := strings.ToLower(strings.TrimSpace(modelID))
-	segments := strings.Split(trimmed, "/")
-	base := segments[len(segments)-1]
-	if index := strings.Index(base, ":"); index >= 0 {
-		base = base[:index]
-	}
-	for _, suffix := range []string{"-uncensored", "-abliterated"} {
-		base = strings.TrimSuffix(base, suffix)
-	}
-	return base
 }
 
 // toCcusagePricingOverride converts a catalogue row to ccusage's per-token
@@ -847,138 +812,112 @@ func readMultiplier(pricing map[string]any) (float64, bool) {
 	return 0, false
 }
 
-// selectUnambiguousDynamicPricingModels ports
-// selectUnambiguousDynamicPricingModels: a model id carried by rows whose
-// prices disagree cannot be priced by one override, so it keeps the static
-// fallback. Rows that agree collapse to one representative, preferring an
-// official vendor row; all-zero rows only collapse with other all-zero rows.
-func selectUnambiguousDynamicPricingModels(models []Model) []Model {
-	byModelID := map[string][]Model{}
+// SelectCanonicalDynamicPricingModels is the exported entry the Codex rules
+// builder shares, so both layers price a catalogue id from the same provider
+// row.
+func SelectCanonicalDynamicPricingModels(models []Model) ([]Model, error) {
+	rules, err := nativepricing.LoadEmbeddedCatalogRules()
+	if err != nil {
+		return nil, fmt.Errorf("read models.dev catalog rules: %w", err)
+	}
+	return selectCanonicalDynamicPricingModels(models, rules), nil
+}
+
+// selectCanonicalDynamicPricingModels ports the models.dev row compaction that
+// upstream generation applies to its embedded snapshot (ccusage
+// nix/tools/models-dev-gen/gen.ts + compact.ts, v20.1.3): every model id the
+// catalogue can price gets exactly one row, chosen from the provider rows that
+// publish it.
+//
+// A model id carried by rows whose prices disagree is still priced: the trust
+// ranking prefers the provider that authored the model over a platform over a
+// reseller, then the row that carries more pricing metadata, then the
+// alphabetically first provider. The previous agree-or-drop rule left such an
+// id without a key of its own, so a longer provider-scoped or fine-tune variant
+// key from the same catalogue answered the lookup instead: deepseek-v4.1-flash
+// was billed at a reseller's -uncensored variant rate this way, and
+// mimo-v2.6-flash at 3.6x its official rate.
+func selectCanonicalDynamicPricingModels(models []Model, rules nativepricing.CatalogRules) []Model {
+	groups := map[string][]Model{}
 	order := []string{}
 	for _, model := range models {
-		key := strings.ToLower(strings.TrimSpace(model.ModelID))
-		if _, ok := byModelID[key]; !ok {
+		key := nativepricing.CatalogModelID(strings.TrimSpace(model.ModelID))
+		if _, ok := groups[key]; !ok {
 			order = append(order, key)
 		}
-		byModelID[key] = append(byModelID[key], model)
+		groups[key] = append(groups[key], model)
 	}
-	selected := map[string]int{}
+	selected := make([]Model, 0, len(order))
 	for _, key := range order {
-		entries := byModelID[key]
-		if len(entries) == 1 {
-			selected[key] = 0
-			continue
-		}
-		if !dynamicPriceRowsAgree(entries) {
-			continue
-		}
-		selected[key] = pickCollapsedRepresentative(dynamicPriceAgreementGroup(entries), entries)
-	}
-	result := []Model{}
-	for _, model := range models {
-		key := strings.ToLower(strings.TrimSpace(model.ModelID))
-		index, ok := selected[key]
-		if !ok {
-			continue
-		}
-		if sameModelIdentity(model, byModelID[key][index]) {
-			result = append(result, model)
+		if winner, ok := pickCanonicalDynamicPricingRow(groups[key], rules); ok {
+			selected = append(selected, winner)
 		}
 	}
-	return result
+	return selected
 }
 
-func sameModelIdentity(left, right Model) bool {
-	return left.Provider == right.Provider && left.ModelID == right.ModelID &&
-		left.InputCostPerMillion == right.InputCostPerMillion &&
-		left.OutputCostPerMillion == right.OutputCostPerMillion &&
-		sameOptional(left.CacheReadCostPerMillion, right.CacheReadCostPerMillion) &&
-		sameOptional(left.CacheWriteCostPerMillion, right.CacheWriteCostPerMillion)
-}
-
-func dynamicPriceRowsAgree(entries []Model) bool {
-	group := dynamicPriceAgreementGroup(entries)
-	signature := priceRowSignature(group[0])
-	for _, entry := range group[1:] {
-		if priceRowSignature(entry) != signature {
-			return false
+// pickCanonicalDynamicPricingRow mirrors upstream's candidate loop: rows
+// without a real price are skipped (a $0 row is a subscription placeholder,
+// not a price — upstream's isPriceableModelsDevCost), and the best remaining
+// row wins by the upstream comparator.
+func pickCanonicalDynamicPricingRow(rows []Model, rules nativepricing.CatalogRules) (Model, bool) {
+	best := -1
+	for index, row := range rows {
+		if !priceRowIsPositive(row) {
+			continue
+		}
+		if best < 0 || dynamicPricingRowOutranks(row, rows[best], rules) {
+			best = index
 		}
 	}
-	return true
-}
-
-// dynamicPriceAgreementGroup drops zero-priced rows when any row carries a real
-// price: an official vendor's $0 placeholder must never price a model as free.
-func dynamicPriceAgreementGroup(entries []Model) []Model {
-	priced := []Model{}
-	for _, entry := range entries {
-		if priceRowIsPositive(entry) {
-			priced = append(priced, entry)
+	if best < 0 {
+		// Every row says $0, so the catalogue calls this id free. Upstream
+		// leaves such an id out of its models.dev overlay; here the override key
+		// is also what keeps a priced variant key from answering for it, so emit
+		// the free row instead of dropping the id.
+		for index, row := range rows {
+			if best < 0 || dynamicPricingRowOutranks(row, rows[best], rules) {
+				best = index
+			}
 		}
 	}
-	if len(priced) > 0 {
-		return priced
+	if best < 0 {
+		return Model{}, false
 	}
-	return entries
+	return rows[best], true
+}
+
+// dynamicPricingRowOutranks mirrors compareModelsDevPricingCandidates
+// (compact.ts): trust, then a long-context tier, then explicit cache rates,
+// then a context limit, then the alphabetically first provider and model id.
+func dynamicPricingRowOutranks(left, right Model, rules nativepricing.CatalogRules) bool {
+	if leftTrust, rightTrust := rules.ProviderTrust(left.Provider), rules.ProviderTrust(right.Provider); leftTrust != rightTrust {
+		return leftTrust > rightTrust
+	}
+	if leftHas, rightHas := hasLongContextTier(left), hasLongContextTier(right); leftHas != rightHas {
+		return leftHas
+	}
+	if leftHas, rightHas := left.CacheReadCostPerMillion != nil, right.CacheReadCostPerMillion != nil; leftHas != rightHas {
+		return leftHas
+	}
+	if leftHas, rightHas := left.CacheWriteCostPerMillion != nil, right.CacheWriteCostPerMillion != nil; leftHas != rightHas {
+		return leftHas
+	}
+	if leftHas, rightHas := left.ContextWindow > 0, right.ContextWindow > 0; leftHas != rightHas {
+		return leftHas
+	}
+	if leftProvider, rightProvider := strings.ToLower(strings.TrimSpace(left.Provider)), strings.ToLower(strings.TrimSpace(right.Provider)); leftProvider != rightProvider {
+		return leftProvider < rightProvider
+	}
+	return left.ModelID < right.ModelID
+}
+
+func hasLongContextTier(model Model) bool {
+	return len(readContextTiers(model.Pricing)) > 0
 }
 
 func priceRowIsPositive(entry Model) bool {
 	return entry.InputCostPerMillion > 0 || entry.OutputCostPerMillion > 0
-}
-
-func priceRowSignature(entry Model) string {
-	pricing, _ := json.Marshal(entry.Pricing)
-	return fmt.Sprintf("%v|%v|%v|%v|%s",
-		entry.InputCostPerMillion, entry.OutputCostPerMillion,
-		optionalValue(entry.CacheReadCostPerMillion), optionalValue(entry.CacheWriteCostPerMillion),
-		pricing)
-}
-
-func optionalValue(value *float64) string {
-	if value == nil {
-		return "null"
-	}
-	return fmt.Sprintf("%v", *value)
-}
-
-var officialVendorProviderIDs = map[string]bool{
-	"openai": true, "anthropic": true, "google": true, "deepseek": true,
-	"moonshotai": true, "zhipuai": true, "zai": true, "xiaomi": true,
-	"alibaba": true, "xai": true, "minimax": true, "nvidia": true, "longcat": true,
-}
-
-// pickCollapsedRepresentative ports pickCollapsedRepresentative: prefer the
-// official vendor row, then the alphabetically first provider. It walks the
-// group the agreement check compared, never the full entry list — an official
-// vendor's $0 placeholder row lives outside that group and would otherwise win
-// the pick and silently price the model as free.
-//
-// The tie-break is explicit rather than "whatever came first": rows that agree
-// on price can disagree on context window, the representative carries its own
-// into maxInputTokens, and arrival order is the catalogue's ORDER BY.
-func pickCollapsedRepresentative(group []Model, entries []Model) int {
-	candidates := make([]Model, len(group))
-	copy(candidates, group)
-	sort.SliceStable(candidates, func(left, right int) bool {
-		leftOfficial := officialVendorProviderIDs[strings.ToLower(strings.TrimSpace(candidates[left].Provider))]
-		rightOfficial := officialVendorProviderIDs[strings.ToLower(strings.TrimSpace(candidates[right].Provider))]
-		if leftOfficial != rightOfficial {
-			return leftOfficial
-		}
-		leftProvider := strings.ToLower(strings.TrimSpace(candidates[left].Provider))
-		rightProvider := strings.ToLower(strings.TrimSpace(candidates[right].Provider))
-		if leftProvider != rightProvider {
-			return leftProvider < rightProvider
-		}
-		return candidates[left].ModelID < candidates[right].ModelID
-	})
-	chosen := candidates[0]
-	for index, entry := range entries {
-		if sameModelIdentity(entry, chosen) {
-			return index
-		}
-	}
-	return 0
 }
 
 func finiteNonNegative(value any) (float64, bool) {

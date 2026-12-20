@@ -2040,13 +2040,13 @@ var datedModelPattern = regexp.MustCompile(`^(.+)-(\d{4})(\d{2})(\d{2})$`)
 
 // BuildCodexContextPricingRules ports buildCodexContextPricingRules: the
 // static rules minus explicitly excluded models, plus one dynamic rule per
-// unambiguously priced catalogue model.
+// catalogue model that has a canonical provider row.
 func BuildCodexContextPricingRules(
 	models []pricing.Model,
 	baseRules []CodexContextPricingRule,
 	stderr func(string),
 	excludedModelIDs map[string]bool,
-) []CodexContextPricingRule {
+) ([]CodexContextPricingRule, error) {
 	if baseRules == nil {
 		baseRules = CodexContextPricingRules
 	}
@@ -2107,7 +2107,16 @@ func BuildCodexContextPricingRules(
 		missing []string
 	}
 	var cacheSkipped []cacheSkip
-	for _, model := range SelectUnambiguousDynamicPricingModels(models) {
+	// The catalogue rows are picked by the shared canonical selection, so a
+	// model the server prices from several providers is priced from the same
+	// row the override layer bills from. The rules used to drop such an id
+	// instead, which left the request-level rule and the override layer
+	// disagreeing about the same model.
+	canonicalModels, err := pricing.SelectCanonicalDynamicPricingModels(models)
+	if err != nil {
+		return nil, err
+	}
+	for _, model := range canonicalModels {
 		normalizedModelID := normalizeModelIDWithBases(model.ModelID, baseModelBases)
 		if excluded[strings.ToLower(strings.TrimSpace(model.ModelID))] || excluded[normalizedModelID] {
 			continue
@@ -2201,7 +2210,7 @@ func BuildCodexContextPricingRules(
 	for _, rule := range rules {
 		out = append(out, *rule)
 	}
-	return out
+	return out, nil
 }
 
 // skipSummaryLine is the one-line form of a dynamic-context-rule skip:
@@ -2522,133 +2531,6 @@ func safePositiveInteger(value any) (float64, bool) {
 		return 0, false
 	}
 	return number, true
-}
-
-// SelectUnambiguousDynamicPricingModels ports
-// selectUnambiguousDynamicPricingModels. The catalogue is provider-scoped
-// while Codex records only carry a model id: rows for the same id whose prices
-// disagree cannot be told apart, so the id stays with the static fallback.
-func SelectUnambiguousDynamicPricingModels(models []pricing.Model) []pricing.Model {
-	byModelID := map[string][]int{}
-	order := []string{}
-	for index, model := range models {
-		key := strings.ToLower(strings.TrimSpace(model.ModelID))
-		if _, ok := byModelID[key]; !ok {
-			order = append(order, key)
-		}
-		byModelID[key] = append(byModelID[key], index)
-	}
-	collapsed := map[string]int{}
-	for _, key := range order {
-		entries := byModelID[key]
-		if len(entries) == 1 {
-			collapsed[key] = entries[0]
-			continue
-		}
-		if !dynamicPriceRowsAgree(models, entries) {
-			continue
-		}
-		collapsed[key] = pickCollapsedRepresentative(models, dynamicPriceAgreementGroup(models, entries))
-	}
-	out := []pricing.Model{}
-	for index, model := range models {
-		key := strings.ToLower(strings.TrimSpace(model.ModelID))
-		collapsedIndex, ok := collapsed[key]
-		if ok && collapsedIndex == index {
-			out = append(out, model)
-		}
-	}
-	return out
-}
-
-// dynamicPriceRowsAgree: rows agree when their priced signature is identical;
-// all-zero rows compare only with all-zero rows.
-func dynamicPriceRowsAgree(models []pricing.Model, entries []int) bool {
-	group := dynamicPriceAgreementGroup(models, entries)
-	signature := priceRowSignature(models[group[0]])
-	for _, index := range group {
-		if priceRowSignature(models[index]) != signature {
-			return false
-		}
-	}
-	return true
-}
-
-// dynamicPriceAgreementGroup returns the rows the agreement check and the
-// representative choice both see. When any row carries a real price, zero rows
-// drop out of the group entirely — including an official vendor's $0
-// placeholder row, which would otherwise win the representative pick and
-// silently price the model as free. Only when the whole group is zero-priced
-// do zero rows compare with each other.
-func dynamicPriceAgreementGroup(models []pricing.Model, entries []int) []int {
-	priced := []int{}
-	for _, index := range entries {
-		if priceRowIsPositive(models[index]) {
-			priced = append(priced, index)
-		}
-	}
-	if len(priced) > 0 {
-		return priced
-	}
-	return entries
-}
-
-func priceRowIsPositive(model pricing.Model) bool {
-	return model.InputCostPerMillion > 0 || model.OutputCostPerMillion > 0
-}
-
-func priceRowSignature(model pricing.Model) string {
-	payload := []any{
-		model.InputCostPerMillion,
-		model.OutputCostPerMillion,
-		floatPointerValue(model.CacheReadCostPerMillion),
-		floatPointerValue(model.CacheWriteCostPerMillion),
-		model.Pricing,
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return ""
-	}
-	return string(encoded)
-}
-
-func floatPointerValue(value *float64) any {
-	if value == nil {
-		return nil
-	}
-	return *value
-}
-
-var officialVendorProviderIDs = map[string]bool{
-	"openai": true, "anthropic": true, "google": true, "deepseek": true,
-	"moonshotai": true, "zhipuai": true, "zai": true, "xiaomi": true,
-	"alibaba": true, "xai": true, "minimax": true, "nvidia": true,
-	"longcat": true,
-}
-
-// pickCollapsedRepresentative prefers the official vendor row, then the
-// alphabetically first provider. Rows that agree on price can disagree on
-// context window, and the representative carries its own into the rule, so the
-// tie-break has to be explicit: arrival order is the catalogue's ORDER BY.
-func pickCollapsedRepresentative(models []pricing.Model, entries []int) int {
-	candidates := make([]int, len(entries))
-	copy(candidates, entries)
-	sort.SliceStable(candidates, func(left, right int) bool {
-		leftModel := models[candidates[left]]
-		rightModel := models[candidates[right]]
-		leftOfficial := officialVendorProviderIDs[strings.ToLower(strings.TrimSpace(leftModel.Provider))]
-		rightOfficial := officialVendorProviderIDs[strings.ToLower(strings.TrimSpace(rightModel.Provider))]
-		if leftOfficial != rightOfficial {
-			return leftOfficial
-		}
-		leftProvider := strings.ToLower(strings.TrimSpace(leftModel.Provider))
-		rightProvider := strings.ToLower(strings.TrimSpace(rightModel.Provider))
-		if leftProvider != rightProvider {
-			return leftProvider < rightProvider
-		}
-		return leftModel.ModelID < rightModel.ModelID
-	})
-	return candidates[0]
 }
 
 // CodexSessionFingerprintMemo memoizes fingerprint computation within a single

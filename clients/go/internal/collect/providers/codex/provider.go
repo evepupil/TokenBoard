@@ -124,10 +124,11 @@ func Collect(ctx context.Context, options Options) ([]contract.Snapshot, error) 
 		runner = options.Runner
 	}
 	// The rule set is derived from the same catalogue that priced the ccusage
-	// config: the static table widened by every unambiguously priced catalogue
-	// model, minus the models the user's own config overrides. TS scopes this
-	// through AsyncLocalStorage for the whole collect; here the run carries it
-	// explicitly. Using the static default instead would leave a model the
+	// config: the static table widened by every catalogue model that has a
+	// canonical provider row, minus the models the user's own config overrides.
+	// TS scopes this through AsyncLocalStorage for the whole collect; here the
+	// run carries it explicitly. Using the static default instead would leave a
+	// model the
 	// server newly prices un-repriced, which is exactly the divergence the
 	// catalogue exists to avoid.
 	//
@@ -136,12 +137,15 @@ func Collect(ctx context.Context, options Options) ([]contract.Snapshot, error) 
 	// catalogue prices, so widening the rules from the catalogue anyway would make
 	// the two halves of the run disagree. TS rebuilds its rules with an empty model
 	// list on the same branch.
-	rules := CompileRules(BuildCodexContextPricingRules(
+	rules, err := BuildCodexContextPricingRules(
 		prepared.ContextPricingModels,
 		CodexContextPricingRules,
 		pricingStderr,
 		prepared.ExplicitOverrideModelIDs,
-	))
+	)
+	if err != nil {
+		return nil, err
+	}
 	collection := providerRun{
 		ctx:         ctx,
 		runner:      runner,
@@ -151,7 +155,7 @@ func Collect(ctx context.Context, options Options) ([]contract.Snapshot, error) 
 		env:         commandEnv,
 		options:     options,
 		stderr:      stderr,
-		rules:       rules,
+		rules:       CompileRules(rules),
 	}
 
 	var snapshots []contract.Snapshot

@@ -144,6 +144,35 @@ func TestFind_allowsAnEightDigitDateSuffix(t *testing.T) {
 	}
 }
 
+// ccusage v20.1.3's date_suffix_end also reads the YYYY-MM-DD spelling of a
+// release date, so a dated request resolves to the model it dates even when
+// the key ends in a digit (where the 20.0.33 rule otherwise sees a version
+// continuation). A bare year is still a version, and so is a date glued to
+// more id text.
+func TestFind_allowsAMonthDayDateSuffix(t *testing.T) {
+	corpus := stagedCorpus(map[string]CorpusModel{"gpt-4.1": {Input: 1}}, nil)
+
+	for _, model := range []string{
+		"gpt-4.1-2025-04-14",
+		"gpt-4.1.2025-04-14",
+		"gpt-4.1-2025-04-14-high",
+	} {
+		if _, ok := corpus.Find(model); !ok {
+			t.Errorf("Find(%q) missed, want the gpt-4.1 entry", model)
+		}
+	}
+	for _, model := range []string{
+		"gpt-4.1-2025",
+		"gpt-4.1-2025-04",
+		"gpt-4.1-2025-04-14x",
+		"gpt-4.1-2025-4-14",
+	} {
+		if pricing, ok := corpus.Find(model); ok {
+			t.Errorf("Find(%q) = %v, want a miss", model, pricing.Input)
+		}
+	}
+}
+
 func TestFind_exactOnlyModelsAreNotPrefixMatched(t *testing.T) {
 	corpus := stagedCorpus(
 		map[string]CorpusModel{"claude-opus-5": {Input: 5e-6}},
@@ -371,5 +400,40 @@ func TestFind_followsTheEmptyNameRule(t *testing.T) {
 	trailing := stagedCorpus(map[string]CorpusModel{"gpt-5": {Input: 1}}, nil)
 	if _, ok := trailing.Find("gpt-5 "); !ok {
 		t.Error(`Find("gpt-5 ") missed, want the gpt-5 entry: a space is a boundary`)
+	}
+}
+
+// ccusage 20.1.3 changed which candidate wins when several match: when some
+// candidate's last segment equals the request's last segment, candidates whose
+// last segment is longer than the request's are out. Upstream's own case is a
+// catalogue holding "short/model-2.5" and "longer/catalog/model-2.5-extension"
+// for the request "model-2.5": the short key wins.
+func TestFind_prefersTheSameLastSegment(t *testing.T) {
+	corpus := stagedCorpus(map[string]CorpusModel{
+		"short/model-2.5":                    {Input: 3e-6, Output: 4e-6},
+		"longer/catalog/model-2.5-extension": {Input: 9e-6, Output: 10e-6},
+	}, nil)
+
+	// Upstream's own spellings for the same case
+	// (pricing/tests/fuzzy.rs same_last_segment_wins_over_a_longer_fuzzy_key).
+	for _, name := range []string{"model-2.5", "model-2-5", "short/model-2@5"} {
+		got := mustFind(t, corpus, name)
+		if got.Input != 3e-6 || got.Output != 4e-6 {
+			t.Fatalf("Find(%q) = %v/%v, want the same-last-segment key's 3e-6/4e-6", name, got.Input, got.Output)
+		}
+	}
+}
+
+// The refinement is what keeps a bare model id from being billed at a longer
+// sibling's rate: without it the longest key that merely contains the request
+// wins, and "DeepSeek-R1" is priced from a distill-abliterated variant.
+func TestFind_doesNotBillAModelIdFromALongerDistillVariant(t *testing.T) {
+	corpus := stagedCorpus(map[string]CorpusModel{
+		"huihui-ai/DeepSeek-R1-Distill-Llama-70B-abliterated": {Input: 7e-7, Output: 7e-7},
+		"deepinfra/deepseek-ai/DeepSeek-R1":                   {Input: 7e-7, Output: 2.4e-6},
+	}, nil)
+
+	if got := mustFind(t, corpus, "DeepSeek-R1"); got.Output != 2.4e-6 {
+		t.Fatalf("Find(DeepSeek-R1).Output = %v, want the DeepSeek-R1 row's 2.4e-6", got.Output)
 	}
 }

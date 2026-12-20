@@ -176,40 +176,127 @@ the incoming row (see `docs/research/2026-11-13-s5-migration-diff-ledger.md`).
 For Codex request-level repricing, models explicitly listed in the user's `pricingOverrides` are
 excluded from catalogue and static context rules so the explicit prices remain authoritative.
 
-The catalogue is provider-scoped while usage records carry only a model id. When several provider
-rows share one model id, they are kept only when every positive-priced row agrees exactly on
-input/output/cache prices (and pricing metadata); otherwise the id stays unresolved rather than
-guessing which row applies. Agreeing rows collapse to one representative — preferring the
-official vendor's row for its spec metadata — and zero-priced rows never join a group that has a
-real price, so an official vendor's $0 placeholder cannot silently price a model as free.
+### Catalogue row selection
 
-`ccusage` does not match an override key to a session's model name exactly: it folds a provider
-prefix and a fine-tune variant suffix first, so a `xiaomi/mimo-v2.6-flash-uncensored` key can price
-a plain `mimo-v2.6-flash` day. An unresolved id has no key of its own, so such a folding key is the
-only candidate left and it wins — one machine billed 3.6x the official rate for `mimo-v2.6-flash`
-this way while its reseller rows disagreed. Because an exact key beats a folding one, the official
-vendor row for a base id that a variant key could reach is emitted under the base id itself. Only an
-official row qualifies; anchoring from a reseller row would re-create the ambiguity the id was left
-unresolved for, and an id with no official row keeps whatever `ccusage` would have used.
+The catalogue is provider-scoped while usage records carry only a model id. Since 2026-12-19 every
+model id in the catalogue is priced from one of its provider rows, picked the way upstream ccusage
+compacts its models.dev snapshot (`nix/tools/models-dev-gen/compact.ts`). The ranking reads
+the rules artifact upstream ships — `internal/nativepricing/data/models-dev-catalog-rules.json`,
+with the `owners` and `platforms` provider lists and the authored model ids — and mirrors upstream's
+comparator:
 
-Several official vendors can price one id differently — `zai` and `zhipuai`, or `alibaba` and
-`alibaba-cn`, publish separate regional rates for the same model. The anchor picks the
-alphabetically first official provider (then model id) among its rows rather than the first match in
-arrival order. Arrival order comes from the public catalogue's `ORDER BY provider, model_id`, so
-letting it decide would make every collector's cost depend on a query in the web layer; the sort
-here keeps the choice a property of the collector contract, and CI's golden pins it on both sides.
-The collapse's representative pick follows the same rule for the same reason: rows that agree on
-price can still disagree on context window, and the representative's window becomes
-`maxInputTokens`.
+1. A row whose input and output are both zero never represents a group that has a priced row, so a
+   $0 placeholder (a token-plan or coding-plan row) cannot silently price a model as free. A group
+   whose rows are all zero is free: it keeps a $0 key of its own so no other key can answer for it.
+2. Among priced rows the winner is the highest-trust provider — an authoring owner over a platform
+   (`amazon-bedrock`, `azure`, `azure-cognitive-services`, `google-vertex`,
+   `google-vertex-anthropic`) over any reseller — then the row with a long-context tier, an explicit
+   cache-read price, an explicit cache-write price and a context limit, then the alphabetically
+   first provider and the smallest model id.
+
+The pick does not depend on the row order the public catalogue returns (`ORDER BY provider,
+model_id`) — a server-side ORDER BY change must not move what every collector bills — and the
+Codex request-level context rules are built from the same selection
+(`pricing.SelectCanonicalDynamicPricingModels`), so the override layer and the context rules bill
+one model from one row. CI's golden pins both.
+
+The comparator is byte-identical in ccusage 20.0.33 and 20.1.3, so the upstream version does not
+change it. The rules artifact does change with the version, and the collector ships the one that
+belongs to the release its corpus is pinned to: ccusage 20.0.33
+(`rust/crates/ccusage-core/src/models-dev-catalog-rules.json`, sha256 `467e09d8…`, 70 owners and 552
+authored ids), because the corpus, the rules and the frozen rate tables are one pinned upstream
+release, and 20.1.3 moved the artifact to a different crate
+(`ccusage-pricing-snapshots`), so taking the newer artifact alone would mix two releases in one
+snapshot. The fast and flex multipliers are not in that artifact — they live in two separate
+pinned assets (`data/fast-multipliers.json`, `data/flex-multipliers.json`) — so swapping the rules
+alone would change no multiplier. Measured against the 2026-12-19 catalogue, the 20.1.3 artifact (99 owners,
+700 authored ids) changes no override price and adds 44 exact-only stamps; with the escape
+described below in place, those 44 change 15 of 15,929 measured suffix spellings
+(`docs/research/2026-11-13-s5-migration-diff-ledger.md` §5.5).
+
+Before this rule the collector kept an id only when its positive-priced rows agreed exactly on
+price and otherwise dropped it, patching around the drop by anchoring the official vendor's row
+under the base id. The drop was the bug: `ccusage` matches an override key to a session model by
+price-key containment, not exactly, so an id with no key of its own was answered by a longer
+catalogue key that merely contained it. On the 2026-12-19 catalogue (9,795 rows, 4,038 published
+spellings of 3,685 ids) that is how `deepseek-v4.1-flash` was billed at a reseller's
+`deepseek/deepseek-v4.1-flash-1214-uncensored` rate ($0.12/$0.45, where `liquid`'s row says
+$0.0868/$0.21), how `group/auto-dfmodel` picked up the `auto` key, and how
+`xiaomi/mimo-v2.6-flash` was billed at its sibling's `-uncensored` rate ($0.5/$1.5) instead of its
+own $0.16/$0.32. Every catalogue id now has a key, so no foreign key can answer for it, and the
+anchor is gone with the drop it worked around.
+
+### Exact-only keys
+
+`ccusage`'s override channel has no exact-only flag: `apply_override` always inserts into the
+primary table, where every key is a fuzzy candidate. The catalogue layer stamps the keys upstream
+marks exact-only on its models.dev rows — an id that is a tier variant of an authored model
+(`<authored>-...`, such as `glm-5.3-flash` or `glm-4.7-flash-free`) or carries no digit at all,
+such as `auto` or `deepseek-flash` —
+and carries the stamped set beside the override map
+(`pricing.PreparedConfig.CatalogueExactOnlyModelIDs` →
+`nativepricing.Corpus.WithCatalogueOverrides` → `CorpusModel.ExactOnlyOverride`). A stamped key
+answers a lookup that names it — its published spelling, or a `.`/`@`/`-` respelling of it, the
+same way the embedded models.dev snapshot's own `exactOnly` rows answer a respelling — and is
+skipped by the fuzzy scan, so a router tier or fine-tune variant that merely contains the name is
+no longer billed from it. Several published spellings of one id do not make a respelling
+ambiguous: the catalogue id is the normalized spelling, so those keys are one id with one price,
+and the answer is the lexicographically smallest key, which is `ccusage`'s own tie-break for
+equal-length candidates. The gate is on the candidate side: it keeps a stamped key from
+answering other names, it does not stop other keys from answering a name that contains it.
+
+The gate is not a blanket refusal, though. Upstream v20.1.3 lets an exact-only key answer a name it
+still names — one that adds only a price-neutral suffix, because such a suffix names the same
+listing at the same rates: a release date (`-20260101`, `-2026-04-23`), a reasoning-effort level
+(`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-extra-low`, `-extra-high`), a snapshot word
+(`-latest`, `-default`), OpenRouter's `-beta`, a `[1m]` block, a deployment revision (`-v2:1`), or a
+family word such as claude's `thinking`. The collector ports that rule
+(`internal/nativepricing/keys.go`, from ccusage's `pricing/keys.rs` and `pricing/data.rs`) with
+upstream's vocabulary: `-thinking` names the same model for the claude, gemini, deepseek, glm, kimi
+and mistral vendor families and for the 23 Qwen prefixes upstream lists (such as `qwen3.5-plus`,
+`qwen3-vl-flash` or `qwen3.5-27b`), `reasoning`/`non-reasoning` for grok, and names a different model
+for every other family (`qwen-plus-thinking` is not neutral: Alibaba bills some Qwen thinking output
+separately). A suffix that is not
+price-neutral — `-uncensored`, `-coder`, `-preview` — names another model, so the gate keeps it out
+of the scan. On the 2026-12-19 catalogue the gate alone would change 13,799 of 15,929 measured
+suffix spellings of the 937 classified keys; with the escape, 3,729 change: 3,726 of them are
+spellings upstream v20.1.3 refuses as well (a suffix that is not price-neutral, a family word the
+vocabulary does not cover, or a family name whose spelling differs in case), and 3 more
+(`deepseek-flash-latest`, `deepseek/deepseek-flash-latest`, `qwen-max-latest`) are spellings
+upstream's escape accepts as well — there the gate only stops another key from preempting the
+stamped key. The escape also needs
+the date rule to agree with it: ccusage 20.0.33 read only the eight-digit date, so `-2026-04-23`
+after a key that ends in a digit was a version continuation and the escape's date branch could
+never fire; the `YYYY-MM-DD` form is a release date here too, as in upstream v20.1.3.
+
+Two deliberate deviations from upstream remain, both measured on the 2026-12-19 catalogue. Upstream
+treats exact-only spellings that share one identity as ambiguous and answers them with nothing; the
+collector answers with the lexicographically smallest of them, because the catalogue publishes
+several spellings of one id and those are one id with one price — 69 such groups exist and all 69
+carry a single rate, so the difference costs no price today. And matching stays case-sensitive
+while the exact-only classification folds case: 49 of the 937 classified keys are spelled with
+uppercase, and 64 of their lowercase spellings are unpriced, 13 of them because the gate now blocks
+the fold that used to answer them (8 at the same rate as the key they name, 5 at another row's
+rate). Upstream matches case-sensitively as well, so this is parity rather than drift.
+
+On the 2026-12-19 catalogue 937 keys are classified exact-only and the corpus stamps 885 of
+them. The 52 it does not stamp are keys the primary snapshot (LiteLLM + builtin) already prices:
+a primary entry is never filtered as a fuzzy candidate in `ccusage` — filtering `gpt-5.6-luna`
+would make it unreachable and change its rate — so overriding such a key keeps its dated
+spellings (`gpt-5.2-codex-20260101`) fuzzy-reachable. The classification marks ids by name, so a
+key the user's own `TOKENBOARD_CCUSAGE_CONFIG` spells is stamped as well; upstream's override
+resolution reaches the same verdict. The bundled static layer keeps ccusage's primary-table
+behaviour (`WithOverrides`), and the TypeScript mirror of the generator
+(`scripts/lib/ccusage-pricing-overrides.mts`) emits the same set, pinned by the golden.
 
 Matching is also case-sensitive: a session model `GLM-5.3-Flash` is not priced by a
-`glm-5.3-flash` key. The catalogue publishes several spellings of one id, and the collapse emits
-only the representative's spelling, so the collector repeats each override under every spelling the
-catalogue publishes for that id. Aliases are only added for ids that already have an emitted
-override, so the collapse's ambiguity decision stands and no spelling the catalogue does not
-publish is invented. On the 2026-10-27 catalogue this added 43 keys; over 2026-10-21..26 the
-Claude Code total moved from 6903.42 to 6885.12 — some sessions previously fell back to
-`ccusage`'s own table (a different price), others were unpriced at $0.
+`glm-5.3-flash` key. The catalogue publishes several spellings of one id (case and the `.`/`@`
+separators differ), and selection emits only the winning row's spelling, so the collector repeats
+each override under every spelling the catalogue publishes for that id. Aliases are only added for
+ids that already have an emitted override, so no spelling the catalogue does not publish is
+invented. On the 2026-10-27 catalogue this added 43 keys; over 2026-10-21..26 the Claude Code total
+moved from 6903.42 to 6885.12 — some sessions previously fell back to `ccusage`'s own table (a
+different price), others were unpriced at $0.
 
 The catalogue cache is `TOKENBOARD_STATE_DIR/model-pricing-cache.json`, is written atomically, and
 has a 24-hour TTL. A regular or manual sync refreshes an expired cache with ETag support. Hook mode
@@ -245,14 +332,48 @@ write plus a rename, and the mtime is otherwise useless as a "did the catalogue 
 `base-model-preview`, `base-model-mini`, `base-model-20250101`, `provider/base-model` or
 `base-model-x-y-z`, and a session named `base-model-extra` is priced by a plain `base` key.
 
-This means the config cannot express "this exact `-free` variant is free while its base id is
-paid": the free key also prices the base. On the 2026-10-27 catalogue 26 zero-priced variant keys
-fold onto a base id that has positive-priced rows, and five of them price a real model at $0
-(`inclusionai/ling-3.1-flash`, `liquid/lfm-2.5-2.6b`, `nvidia/nemotron-3.5-content-safety`,
-`nvidia/nemotron-3.5-super-vl`, `poolside/laguna-xs-2.1`). Dropping those keys is not a fix — the
-free variant itself then falls back to `ccusage`'s builtin price (2.8/M for `glm-4.7-flash-free`,
-which is not free) — and emitting a price for the base id would be inventing one the catalogue
-does not support. The condition is reported here rather than papered over.
+The collector's lookup rule is ccusage 20.0.33's (`pricing.rs`): one id contains the other at a
+price-key boundary, in both directions, with a release date allowed as the suffix (the eight-digit
+form, and — as upstream 20.1.3 reads it — the `YYYY-MM-DD` form as well, for every candidate and
+not only the gated ones). Upstream 20.1.3 rewrote that file into a `pricing/` module and tightened
+the rule to a price-neutral suffix, so 20.1.3 does not fold `base-model-extra` onto `base` the way
+20.0.33 does. The collector keeps the 20.0.33 fold for candidates that are not exact-only, and adds
+20.1.3's escape for the ones that are, so the two halves upstream changed together are not
+half-applied: the escape is what keeps a stamped key from losing the dated and effort-level
+spellings it used to answer. Adopting the whole
+20.1.3 resolver would move every folded spelling rather than only the stamped ones, and belongs
+with the corpus bump that would carry the matching upstream release. The same rewrite also changed
+which candidate wins when several match: 20.1.3 prefers a candidate whose last segment equals the
+request's last segment, even when a longer key also matches (upstream's own case is a catalogue
+holding `short/model-2.5` and `longer/catalog/model-2.5-extension` for the request `model-2.5`).
+That rule is ported (`internal/nativepricing/find.go`, upstream's `fuzzy` helper in
+`pricing/resolve.rs`): candidates whose last segment is longer than the request's drop out once a
+candidate with the request's own last segment is in the running, and the longest key among the
+survivors wins, with the lexicographically smallest key breaking a length tie. Measured against the
+2026-12-19 catalogue the rule moves 27 of 52,384 measured names (every corpus and catalogue
+spelling, each with ten price-neutral suffixes); for all 27 the port now lands on the row
+upstream's own candidate rule and ranking pick for the same name over the same corpus.
+
+The override layer cannot express "this exact `-free` variant is free while its base id is paid"
+on the config side — the free key would also price the base. Two rules of the catalogue layer now
+keep that fold from reaching a model the catalogue does price: every catalogue id has a key of its
+own and an exact key beats a folding one, and the keys upstream marks exact-only (unversioned ids
+and tier variants of an authored model, such as `glm-4.7-flash-free`) are skipped by the fuzzy
+scan as candidates. On the 2026-12-19 catalogue `deepseek-v4-flash:free` is billed at $0 (its own
+key) where it used to be billed at the base model's $0.15/$0.6, and `poolside/laguna-xs-2.1` at
+its own $0 instead of a folding key's price.
+
+Three gaps remain, reported here rather than papered over. A session model name the catalogue
+does not publish at all (a local alias) can still be answered by any folding key that fits its
+shape. A $0 key is only kept out of the fuzzy scan when its id is exact-only: 140 of the 255 $0
+keys are not (they carry a version digit), so a longer name that contains one is billed $0 — the
+direction is conservative, but `poolside/laguna-xs-2.1-coder` is priced at $0 by the
+`poolside/laguna-xs-2.1` key. And matching is case-sensitive, so on the 2026-12-19 catalogue 85
+names that are case or separator respellings the catalogue does not publish are unpriced —
+`tee/glm-5-3-flash` (published as `TEE/glm-5.3-flash`), `minimaxai/minimax-m2-5` (published as
+`MiniMaxAI/MiniMax-M2.5`) — where 29 of them used to be billed through a folding key that matched
+only part of the name. A respelling that differs only in `.`/`@` vs `-` is
+still answered by its own stamped key (`minimax-m2-5-free` from `minimax-m2.5-free`).
 
 The catalogue is intentionally not joined into historical usage aggregation. An ingested `costUsd`
 is the price that applied when the collector measured that day, not a live view of the catalogue, so

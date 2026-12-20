@@ -98,6 +98,18 @@ type CorpusModel struct {
 	// Find must implement it that way; filtering primary candidates by this
 	// flag would make gpt-5.6-luna unreachable and change its rate.
 	ExactOnly bool
+	// ExactOnlyOverride marks a row written by the catalogue override layer
+	// whose id may only answer an exact lookup. It is a separate flag from
+	// ExactOnly because the two protect different tables: ExactOnly is the
+	// snapshot's candidate filter for the models.dev stage, while this flag
+	// keeps catalogue rows (which ccusage's override channel always inserts
+	// into the primary table) out of the fuzzy scan. The bundled static layer
+	// never sets it, so its ccusage-v20.0.33 behaviour is untouched. The flag
+	// is only stamped when no primary snapshot entry already carries the key -
+	// a primary entry is never a filtered fuzzy candidate (see ExactOnly) - and
+	// a stamped row still answers separator respellings of its own id through
+	// findEntry's spelling step.
+	ExactOnlyOverride bool
 	// Source records which embedded snapshot provided this model. The finder
 	// uses it to implement ccusage's two-stage scan: a primary (SourceLiteLLM,
 	// SourceBuiltin) fuzzy match must win over any models.dev match, even a

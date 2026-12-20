@@ -126,3 +126,147 @@ ccusage kimi daily --json --timezone Asia/Shanghai
   `docs/research/2026-11-11-windows-linux-verification.md`（Linux 61 快照 1 条 `costUsd`，Windows 近期窗口 match）。
 - 本台账是**汇总**，不是逐行明细。需要某个具体行的解释时，回到 post-flip 报告给出的命令重跑
   `shadow` 并看 `differing[].fields`；台账的职责是证明「差异类型封闭且有归属」，不是替代原始输出。
+
+## 5. 2026-12-19：目录选行规则改写与 exact-only 标记（D7 补记）
+
+2026-12-19 起动态目录层不再「多 provider 报价不一致就丢弃」并用官方厂商锚打补丁，而是按
+upstream 的 compact 比较器为每个 id 选一行（两版逐字节相同），并把 unversioned / authored-tier-variant
+的键标成 exact-only（`docs/model-pricing.md`「Catalogue row selection」「Exact-only keys」）。
+机制是上一节同一条 D7：`snapshot_hash` 覆盖 `costUsd`，重传的行按新费率覆盖 D1；服务端不重算。
+受影响的是走动态目录定价的来源（claude-code、codex 与 ccusage 工具类来源的进程内计价）。
+
+### 5.1 测量口径
+
+- 目录：本机生产缓存 `~/.tokenboard/model-pricing-cache.json`，`fetchedAt` 2026-12-19T04:12:07Z，
+  来源 `https://tokenboard.chaosyn.com`，9,795 行 / 4,038 个去重拼写（大小写与 `.`/`@` 折叠后是
+  3,685 个归一 id）。
+- 旧策略：HEAD `312d3129`（v0.7.5）的 `pricing.CreateCcusagePricingOverrides`，在临时 worktree 里跑。
+- 新策略：本改动的 `pricing.CreateCcusagePricingOverrides`（含 `ExactOnlyModelIDs`）。
+- 两边都按运行时的方式套到内嵌语料上：旧 `corpus.WithOverrides(overrides)`，新
+  `corpus.WithCatalogueOverrides(overrides, exactOnly)`，再对每个 catalogue 拼写调
+  `corpus.Find(id)`，比较真正会生效的 input/output/cacheRead 费率（不是只比 override 文本）。
+- 「费率变化」= 两边都有价，且 input/output/cacheRead 任一不同；倍率统计只看旧 input > 0 的那些。
+
+### 5.2 结果
+
+| 指标 | 旧 | 新 |
+| --- | --- | --- |
+| override 键数 | 3,119 | 4,038（+919，删除 0，106 个同名键内容变化） |
+| 精确 id 有价（`Find(id)` 命中） | 3,978 | 4,038（+60，无丢失） |
+| 两边都有价且费率变化 | — | 670（87 个旧有键换了行；583 个旧无该拼写的键） |
+| 旧无价 → 新有价 | — | 60 |
+| 旧 $0 → 新有价 | — | 13 |
+| 有价 → 无价 | — | 0 |
+| 有价 → 免费（$0） | — | 4（`deepseek-v4-flash:free`、`ling-3.0-flash-free`、`poolside/laguna-xs-2.1`、`subquadratic/subq-savant-1.4`：目录里这些 id 的行全是 $0，按 §5.3 的 $0 行隔离归免费；旧策略下被基础键折叠按有价计） |
+| 分类为 exact-only 的键 | 0 | 937（实际盖章 885；52 个是 LiteLLM/builtin 主表已有键，不盖章） |
+
+670 个变化里，583 个 id 在旧策略下**没有自己的 override 键**（费率来自冻结表或别的键的模糊命中），
+87 个 id 旧键在、但选中的行变了（锚点/官方序 → trust 序）。657 个「旧 input > 0 且费率变化」的 id 上，
+input 倍率中位 ×1.000；≥2 倍 109 个，≤0.5 倍 100 个。旧 $0 的 13 个 id 不计入倍率（分母为 0）。
+
+937 个分类为 exact-only 的键里，52 个是 LiteLLM/builtin 主表本来就有的键，因此不盖章，实际盖章
+885 个：主表条目在 ccusage 里永不作模糊候选过滤（否则 `gpt-5.6-luna` 会失联并改价），
+`gpt-5.2-codex-20260101`、`gpt-5-codex-20251201` 这类带日期或后缀的拼写仍按最长匹配计价。
+
+### 5.3 典型差异（机制 → 数值）
+
+| id | 旧有效费率（input/output，$/M） | 新有效费率 | 机制 |
+| --- | --- | --- | --- |
+| `deepseek-v4.1-flash` | 0.12 / 0.45 | 0.0868 / 0.21 | 旧：被丢弃 → 模糊命中转售商 `-1214-uncensored` 变体；新：`liquid` 行（与 upstream v20.1.3 快照同选） |
+| `deepseek-v4.1-flash-fast` | 0.01 / 1.2 | 0.45 / 1.8 | 旧：模糊命中廉价键（×45） |
+| `deepseek-r1` | 0.03 / 0.13 | 1.35 / 5.4 | 旧：冻结表/模糊键；新：`concentrate`（两行里字典序在前） |
+| `openai/gpt-4o` | 0.15 / 0.6 | 2.5 / 10 | 旧：模糊命中别键；新：自己的键；12 个 provider 行里 10 行同价 2.5 / 10，比较器取其中一行 |
+| `openai/gpt-5.4-nano` | 2.5 / 15 | 0.2 / 1.25 | 旧：冻结表浅层命中；新：目录行（×0.08） |
+| `glm-4.7` | 0.6 / 2.2（`zai`） | 0.44819 / 2.09153（`zhipuai`） | 两者都是 owner；`zhipuai` 行带长上下文 tier，按 upstream 次序胜出 |
+| `longcat-2.0` | 0.3 / 1.2（`longcat` 锚点） | 0.7746 / 3.0984（`aihubmix`） | 旧官方厂商名单比 upstream 的 owner 名单宽；新与 upstream 快照一致 |
+| `xiaomi/mimo-v2.6-flash` | 0.5 / 1.5 | 0.16 / 0.32 | 旧：无自己的键 → 被兄弟键 `xiaomi/mimo-v2.6-flash-uncensored` 折叠命中（自身的行是 0.16 / 0.32）；新：自己的键 |
+| `deepseek-v4-flash:free` | 0.15 / 0.6 | 0 / 0 | 旧：免费变体被基础模型的键折叠计价；新：自己的 $0 键 |
+| `poolside/laguna-xs-2.1` | 0.06 / 0.12 | 0 / 0 | 目录只有 $0 行（nvidia、poolside 都明示 0），按免费计 |
+| `group/auto-dfmodel`（非目录名） | 0.85 / 1.55（`auto` 键模糊命中） | 未定价（exact-only 门） | 885 个盖章键不再参与模糊扫描 |
+
+`group/auto-dfmodel` 这类非目录名不落在 §5.1 的精确 id 统计里：exact-only 只影响模糊扫描，
+所以它改变的是「目录里不存在、原本被某个盖章键模糊命中」的请求名——现在未定价，
+落到 ccusage 自己的表（或 0）。
+
+盖章键仍应答自己 id 的分隔符异体拼写（`minimax-m2-5-free` 命中 `minimax-m2.5-free` 键），
+与内嵌 models.dev 快照的 exact-only 行同口径：3,685 个归一 id 里目录没有原样发布的拼写，
+新策略下 85 个未定价（旧策略 29 个是靠大小写或前缀巧合被别的键命中的，例如
+`tee/glm-5-3-flash` 命中的是去掉 `tee/` 的另一个键）；异体名步骤把未定价数从 107 个降到 85 个。
+同一 id 的多个目录拼写不算歧义（它们是同一个 id、同一价格，答案取字典序最小的键，与 ccusage
+对等长候选的 tie-break 一致），否则第三种分隔符拼写会丢掉自己的价。
+
+### 5.4 对账提示
+
+以后再看到 claude-code / codex / 工具源的历史行成本变化，先看该 `(date, model)` 的模型 id 是否在
+上表机制内：有旧键的看行是否换了（§5.2 的 87），没旧键的看是否曾被别的键模糊命中（§5.2 的 583），
+或从 $0 / 无价变成有价（13 + 60）；exact-only 请求名看是否落在 885 个盖章键上。两端都不在时再怀疑新缺陷。
+
+### 5.5 2026-12-20：exact-only 门的放行条件与上游版本口径
+
+初版实现把 exact-only 键在模糊扫描里无条件跳过，与 upstream v20.1.3 不符：v20.1.3 的
+`names_pricing_key`（`pricing/keys.rs:44`，过滤器在 `pricing/resolve.rs:942`）让 exact-only 键仍能
+应答「它自己的名字 + 价格中性后缀」的写法——日期、推理档位、`[1m]` 块、部署修订号、族词（如
+claude 的 `thinking`）。20.0.33 的 `pricing.rs` 没有这套机制（`suffix_allows_pricing_key_match`
+只判边界与版本号）。补上移植（`internal/nativepricing/keys.go`，词表取自 v20.1.3
+`pricing/data.rs:197`/`:211`）后重测：
+
+- 口径：2026-12-19 目录缓存（9,795 行），937 个分类为 exact-only 的 override 键 × 17 种后缀
+  （`-20260101`、`-2026-04-23`、`-high`/`-low`/`-xhigh`/`-medium`/`-extra-high`、`-latest`、
+  `-default`、`-beta`、`[1m]`、`-v2:1`、`-thinking`、`-uncensored`/`-coder`/`-preview`/`-pro`），
+  共 15,929 个名字；内嵌语料 3,423 行。对照「无门」（v0.7.5 语义）与「门+放行」（现行），
+  「改动」= 失去定价 + 被别的键改价：
+
+| 后缀类 | 总数 | 只有门（无放行）改动 | 门+放行改动 |
+| --- | --- | --- | --- |
+| 括号块 `[1m]` | 937 | 814 | 0 |
+| 日期 | 1,874 | 1,626 | 0 |
+| 推理档位 | 4,685 | 4,070 | 0 |
+| 修订号 `-v2:1` | 937 | 810 | 0 |
+| 快照词 / `-beta` | 2,811 | 2,433 | 3 |
+| 族词 `-thinking`（族内键） | 412 | 362 | 42 |
+| 族词 `-thinking`（族外键） | 525 | 446 | 446 |
+| 非中性后缀 | 3,748 | 3,238 | 3,238 |
+| 合计 | 15,929 | 13,799 | 3,729 |
+
+  放行规则恢复 10,070 个写法（13,799 的 73%）。剩下的 3,729 个里 3,726 个是 upstream v20.1.3 同样
+  不接受的写法：非中性后缀 3,238、词表不覆盖的族词 446、族名大小写对不上的族词 42（键写作
+  `GLM-5.3` 时族名 `glm-` 不匹配）；另 3 个快照词写法（`deepseek-flash-latest`、
+  `deepseek/deepseek-flash-latest`、`qwen-max-latest`）upstream 的放行同样认，只是门让它们不再被
+  别的键顶替。也就是说放行到位后，本客户端与 upstream v20.1.3 在这批写法上落点一致。
+
+  日期一类最初还有 19 个残留（11 个失去定价、8 个被别的键改价）：`-2026-04-23` 这种「年-月-日」
+  写法在 20.0.33 的候选资格规则里算版本延续（键以数字结尾时 `-2026` 是版本号），放行规则的日期
+  分支因此永远够不着它。补上 upstream v20.1.3 的 `date_suffix_end` 第二种写法（4 位年 + `-MM-DD`
+  也是发布日期）后归零；`-2026` 单独出现仍算版本。
+
+- rules 产物版本：内嵌 `models-dev-catalog-rules.json` 与 v20.0.33 字节一致（70 owners / 552
+  authored，sha256 `467e09d8…`），v20.1.3 的是 99 / 700 且在另一个 crate 路径。行选择比较器两版逐字节
+  相同，差异只在资产数据：换用 v20.1.3 产物时 override 键数不变（4,038）、费率 0 行不同、exact-only
+  分类 937 → 981（+44）。放行规则到位后，这 44 个 id 只在 15,929 个带后缀写法里造成 15 个差异
+  （12 个非中性、3 个族外词）；无放行时是 51 个（括号 3、日期 6、档位 15、族外 3、非中性 12、修订
+  3、快照词 9）。快速/弹性乘数不在这个产物里，而在另外两份固定资产（`data/fast-multipliers.json`、
+  `data/flex-multipliers.json`），所以单独换规则不改任何乘数。决定：不单独换产物——语料、规则、冻结表钉在同一个 upstream 版本
+  （20.0.33），换规则属于语料升级那个改动；偏差（44 个 id 未标、15 个写法）记在这里。
+
+- 20.1.3 的胜出规则已移植（2026-12-20）：上游 `fuzzy`（`pricing/resolve.rs:931`）先看有没有末段
+  等于请求末段（`last_segment`，两边都归一后比较）的候选；有的话胜出者只在「末段不比请求末段更长」
+  的候选里选，更长的末段被淘汰，否则在全部候选里选；同一档里最长键胜出、等长取字典序最小（与 20.0.33
+  相同）。上游自己的测试是目录里同时有
+  `short/model-2.5` 与 `longer/catalog/model-2.5-extension` 时请求 `model-2.5` 选短的，移植在
+  `internal/nativepricing/find.go` 的 `fuzzyMatch`。2026-12-19 语料 + 目录实测：52,384 个比较写法里
+  27 个因该规则改价，都不落在目录 4,038 个拼写内（`TEE/qwen3.8-27b-uncensored`、
+  `gpt-5.1-thinking`、`kimi-k3.1-pro-uncensored`、`ministral-3b`、`x-ai/grok-4` 这类 vendor 前缀或
+  后缀变体）；27 个都对照过 upstream 自己的候选规则 + 胜出规则在同一语料上的选择，落点一致（27/27）。
+  upstream 20.1.3 二进制自带 20.1.3 快照，用 4 个名字抽查：`TEE/qwen3.8-27b-uncensored`（总价 1.5）与
+  `kimi-k3.1-pro-uncensored`（15.1）与本端一致，`alibaba/deepseek-v4-flash`（1.5，本端 0.75）与
+  `ministral-3b`（0.08，本端 0.2）不同——行价随各自语料而不同，只作方向旁证。§5.5 放行测量表与 §5.2 的
+  D7 数字（670 改价、60 无价→有价、13 $0→有价）均不变。
+- 候选资格仍是 20.0.33 的双向折叠（20.1.3 收紧为 `names_same_model`：键须以价格中性后缀收尾或以请求
+  结尾），保留的偏差。全语料上两种资格规则可观察到的落点差异约 2 万个写法，大多是 20.1.3 不再接受
+  折叠的写法；不属于本次改动。
+
+- 两个有意偏差（复核上游行为后保留）：共享同一身份的 exact-only 拼写，上游按歧义返回 miss，本实现取
+  字典序最小的键（目录把同一 id 的多个拼写都发布出来，它们同 id 同价）——2026-12-19 目录 69 组，费率
+  全部相同；大小写：匹配保持大小写敏感而分类折叠大小写，49 个大写拼写键里有 64 个小写拼写未定价，
+  其中 13 个是门造成（8 个与原键同价、5 个此前由别的行折叠应答）。上游同样大小写敏感，属对齐而非漂移。
+

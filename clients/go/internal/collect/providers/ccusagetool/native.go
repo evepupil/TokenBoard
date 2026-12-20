@@ -335,7 +335,7 @@ func (runner *nativeToolRunner) pricingFor(call nativeToolCall) (nativeToolPrici
 		return nativeToolPricing{}, err
 	}
 	if len(scope.Overrides) > 0 {
-		corpus, err = corpus.WithOverrides(scope.Overrides)
+		corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, runner.prepared.CatalogueExactOnlyModelIDs)
 		if err != nil {
 			return nativeToolPricing{}, err
 		}

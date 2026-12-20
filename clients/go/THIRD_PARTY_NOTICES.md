@@ -17,6 +17,9 @@ respective license.
   - `clients/go/internal/nativepricing/data/flex-multipliers.json`
   - `clients/go/internal/nativepricing/corpus.go` (architecture and constants
     ported from `rust/crates/ccusage-core/src/pricing.rs` and `build.rs`)
+  - `clients/go/internal/nativepricing/keys.go` (the price-neutral suffix rule
+    ported from `rust/crates/ccusage-core/src/pricing/keys.rs` and
+    `pricing/data.rs` of ccusage v20.1.3, commit 862b4ba96)
 
 The client used to redistribute ccusage binaries inside its release archives.
 Since 2026-11-10 it does not: every source collects in process, and the

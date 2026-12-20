@@ -37,6 +37,27 @@ import (
 // that is not a whole non-negative count, would otherwise silently price a
 // model at the wrong rate; ccusage's serde would have refused the whole config.
 func (c Corpus) WithOverrides(overrides map[string]any) (Corpus, error) {
+	return c.withOverrides(overrides, nil)
+}
+
+// WithCatalogueOverrides applies the catalogue-derived override layer and the
+// ids that may only answer exact lookups.
+//
+// The override channel has no exact-only flag: ccusage's apply_override always
+// inserts into the primary table, where every key is a fuzzy candidate, so a
+// catalogue row could answer a name it does not name. The catalogue builder
+// classifies the ids models.dev generation marks exact-only (a tier variant of
+// an authored model, or an id without a version digit) and hands the set over
+// here, so those rows are kept out of the fuzzy scan - the same protection
+// ccusage gives the exact_only rows of its models.dev map. Two limits apply on
+// this side: a key the primary snapshot already prices is not stamped (see
+// applyOverride), and a stamped row still answers separator respellings of its
+// own id (see findEntry).
+func (c Corpus) WithCatalogueOverrides(overrides map[string]any, exactOnlyModelIDs map[string]bool) (Corpus, error) {
+	return c.withOverrides(overrides, exactOnlyModelIDs)
+}
+
+func (c Corpus) withOverrides(overrides map[string]any, exactOnlyModelIDs map[string]bool) (Corpus, error) {
 	models := make([]string, 0, len(overrides))
 	for model := range overrides {
 		models = append(models, model)
@@ -76,7 +97,7 @@ func (c Corpus) WithOverrides(overrides map[string]any) (Corpus, error) {
 		updated.Models = make(map[string]CorpusModel, len(parsed))
 	}
 	for _, model := range models {
-		updated.applyOverride(model, parsed[model])
+		updated.applyOverride(model, parsed[model], exactOnlyModelIDs[model])
 	}
 	return updated, nil
 }
@@ -178,7 +199,7 @@ func parseServerOverrides(raw []byte) (map[string]any, error) {
 		}
 		return overrideMap(inner, "defaults.pricingOverrides")
 	}
-	// Finally the bare map, which is what CreateCcusagePricingOverrides returns.
+	// Finally the bare map, the shape WithOverrides and WithCatalogueOverrides take.
 	return record, nil
 }
 
@@ -279,7 +300,11 @@ func (f *overrideFields) rateTarget(name string) **float64 {
 // applyOverride is the port of apply_override. It writes the rewritten entry
 // into c.Models and, when the override asks for one, the context window into
 // c.ContextLimits.
-func (c *Corpus) applyOverride(model string, fields overrideFields) {
+//
+// exactOnly marks an override row that may only answer an exact lookup. The
+// catalogue builder hands that verdict over; nothing else sets it, so the
+// bundled static layer keeps ccusage's primary-table behaviour.
+func (c *Corpus) applyOverride(model string, fields overrideFields, exactOnly bool) {
 	base, source := c.overrideBase(model)
 
 	newInput := base.Input
@@ -355,10 +380,19 @@ func (c *Corpus) applyOverride(model string, fields overrideFields) {
 	// The exact-only flag is a property of the NAME, not of the rates: ccusage's
 	// ExactOnlyKeys set is not touched by apply_override, so an overridden
 	// exact-only id keeps gating fuzzy lookups. Carry the merged entry's flag.
-	var exactOnly bool
-	if existing, ok := c.Models[model]; ok {
-		exactOnly = existing.ExactOnly
+	existing, hadExisting := c.Models[model]
+	var exactOnlyFlag bool
+	if hadExisting {
+		exactOnlyFlag = existing.ExactOnly
 	}
+
+	// A key the primary snapshot (LiteLLM + builtin) already prices is never
+	// filtered as a fuzzy candidate - ccusage's primary table has no exact-only
+	// index, and Corpus keeps that rule so gpt-5.6-luna stays reachable. The
+	// catalogue stamp therefore only lands on rows the override introduces or
+	// moves out of the models.dev table; overriding a primary key (gpt-5.2-codex,
+	// gpt-5-codex) keeps its dated spellings fuzzy-reachable.
+	hadPrimary := hadExisting && existing.Source != SourceModelsDev
 
 	c.Models[model] = CorpusModel{
 		Input:                newInput,
@@ -377,8 +411,13 @@ func (c *Corpus) applyOverride(model string, fields overrideFields) {
 		// that does not leaves the base's verdict in place.
 		CacheReadExplicit:   fields.cacheRead != nil || base.CacheReadExplicit,
 		CacheCreateExplicit: fields.cacheCreate != nil || base.CacheCreateExplicit,
-		ExactOnly:           exactOnly,
-		Source:              source,
+		ExactOnly:           exactOnlyFlag,
+		// The catalogue layer's exact-only verdict is sticky for the same
+		// reason as the snapshot flag: it is a property of the name. The primary
+		// carve-out above applies on every layer, so a key stays filtered only
+		// while no primary row carries it.
+		ExactOnlyOverride: exactOnly && !hadPrimary || base.ExactOnlyOverride,
+		Source:            source,
 	}
 
 	if fields.maxInputTokens != nil {
