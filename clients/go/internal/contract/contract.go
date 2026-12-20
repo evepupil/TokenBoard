@@ -531,15 +531,13 @@ func (s Snapshot) Validate() error {
 	if msg, blocked := costUnavailableSources[s.Source]; blocked && s.CostUSD > 0 {
 		return errors.New(msg)
 	}
-	// The unpriced marker names a fallback zero cost. It is only meaningful
-	// where a cost could have been computed: a cost-unavailable source has no
-	// cost at all, and a non-zero cost contradicts "no price was found".
+	// The unpriced marker says part of the row's usage has no price; the cost it keeps is
+	// the priced part (or a fallback zero), so a non-zero cost is legitimate. It is only
+	// rejected where no cost exists at all: a cost-unavailable source is governed by the
+	// source's own rule, and marking it would be redundant.
 	if s.Unpriced {
 		if _, blocked := costUnavailableSources[s.Source]; blocked {
 			return errors.New("unpriced is only valid for sources that report a cost")
-		}
-		if s.CostUSD != 0 {
-			return errors.New("unpriced requires costUsd to be 0")
 		}
 	}
 	// An explicitly empty correction is not the same as absent: Zod's

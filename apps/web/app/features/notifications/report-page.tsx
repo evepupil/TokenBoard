@@ -129,8 +129,13 @@ function formatReportCost(report: DailyReportHistoryItem) {
 function formatReportModelCost(model: DailyReportHistoryItem['topModels'][number], report: DailyReportHistoryItem) {
   if (report.detailsParseError) return '费用不可用（历史明细异常）'
   // An unpriced model shows the marker rather than its fallback zero, which would read
-  // as a free model. The report total carries the same caveat via its detail line.
-  if (model.unpriced) return '未定价'
+  // as a free model; a row that also carries a priced part keeps the number with the
+  // notice, exactly like an aggregate. The report total carries the same caveat.
+  if (model.unpriced) {
+    return model.costUsd > 0
+      ? formatModelCostWithAvailability(model.costUsd, model.sourceSplit, report.sourceSplit, true)
+      : '未定价'
+  }
   return formatModelCostWithAvailability(model.costUsd, model.sourceSplit, report.sourceSplit)
 }
 

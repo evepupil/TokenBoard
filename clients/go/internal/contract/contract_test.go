@@ -68,6 +68,9 @@ func goldenSnapshotByName(t *testing.T, name string) Snapshot {
 		base.CostUSD = 0
 		base.Unpriced = true
 		return base
+	case "unpriced-with-cost":
+		base.Unpriced = true
+		return base
 	case "unpriced-with-correction":
 		base.CostUSD = 0
 		base.Unpriced = true
@@ -225,11 +228,7 @@ func TestValidateFailClosedCases(t *testing.T) {
 			mutate:  func(s *Snapshot) { s.Correction = "codex-other" },
 			wantErr: "correction",
 		},
-		{
-			name:    "unpriced requires a zero cost",
-			mutate:  func(s *Snapshot) { s.Unpriced = true },
-			wantErr: "unpriced requires costUsd to be 0",
-		},
+
 		{
 			name: "unpriced is invalid on a cost-unavailable source",
 			mutate: func(s *Snapshot) {

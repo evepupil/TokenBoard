@@ -245,10 +245,10 @@ describe('usage snapshot schema', () => {
     expect(usageSnapshotSchema.parse({ ...baseSnapshot, costUsd: 0, unpriced: true }).unpriced).toBe(true)
   })
 
-  test('rejects an unpriced marker on a non-zero cost', () => {
-    expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, unpriced: true })).toThrow(
-      'unpriced requires costUsd to be 0'
-    )
+  // A merged row (cached unpriced usage plus fresh priced usage for the same day/model)
+  // carries the priced part and the marker together: the number is real, just a lower bound.
+  test('accepts an unpriced marker on a non-zero partial cost', () => {
+    expect(usageSnapshotSchema.parse({ ...baseSnapshot, unpriced: true }).unpriced).toBe(true)
   })
 
   test('rejects an unpriced marker from a source whose cost is unavailable', () => {

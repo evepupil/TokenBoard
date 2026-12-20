@@ -5,7 +5,14 @@ import { formatPercentRate } from '../../../lib/usage-metrics'
 import type { UserDevice } from '../../device/service'
 import type { UsageDetails } from '../queries'
 import type { UsageDetailsFilters } from '../service'
-import { formatCostUnavailableSourceName, formatCostWithAvailability, hasUnavailableCostSource, unpricedCostMarker } from '../source-format'
+import { formatUsd } from '../../../lib/money'
+import {
+  formatCostUnavailableSourceName,
+  formatCostWithAvailability,
+  hasUnavailableCostSource,
+  unpricedCostMarker,
+  unpricedPartialCostLabel
+} from '../source-format'
 import { UsageMetricCard, UsageMetricGrid } from './usage-metric-card'
 import { UsageDetailsFiltersForm } from './usage-details-filters'
 import { formatInteger, formatPercent, formatSource } from './usage-details-format'
@@ -296,7 +303,11 @@ function DailyModelRowsBody(props: { rows: UsageDetails['dailyRows'][number]['mo
             {formatInteger(modelRow.totalTokens)}
           </TableCell>
           <TableCell class="text-right font-mono tabular-nums">
-            {modelRow.unpriced ? unpricedCostMarker : formatCostWithAvailability(modelRow.costUsd, [modelRow])}
+            {modelRow.unpriced
+              ? modelRow.costUsd > 0
+                ? `${formatUsd(modelRow.costUsd)} (${unpricedPartialCostLabel})`
+                : unpricedCostMarker
+              : formatCostWithAvailability(modelRow.costUsd, [modelRow])}
           </TableCell>
         </TableRow>
       ))}

@@ -79,6 +79,12 @@ export const unpricedCostMarker = '未定价'
 export const unpricedCostNotice = '含未定价模型，未计入费用'
 
 /**
+ * A model cell whose row carries both a priced part and unpriced usage: the number is real
+ * but incomplete, so it keeps its figure and says what is missing.
+ */
+export const unpricedPartialCostLabel = '部分用量未计入'
+
+/**
  * One notice for an aggregate cost, joining the source-level and model-level reasons it
  * may be incomplete. Empty when the figure is complete. Uses the collective wording the
  * metric cards already show for unavailable sources; inline cells use the per-source form.
