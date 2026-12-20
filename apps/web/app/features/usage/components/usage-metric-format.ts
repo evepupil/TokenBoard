@@ -1,7 +1,6 @@
 import { formatUsd } from '../../../lib/money'
 import {
   formatCostIncompleteNotice,
-  formatCostUnavailableNotice,
   hasUnavailableCostSource,
   type SourceSplitItem
 } from '../source-format'
