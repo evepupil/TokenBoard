@@ -32,6 +32,11 @@ export type DailyTokenReport = {
   cacheHitRate?: number
   cacheReadRate?: number
   costUsd: number
+  /**
+   * True when the day's cost excludes usage from models with no price. Absent on reports
+   * stored before the marker existed; the reader treats an absent value as false.
+   */
+  unpriced?: boolean
   sessionCount: number
   sourceSplit: Array<{
     source: string
@@ -52,6 +57,8 @@ export type DailyTokenReport = {
     cacheReadRate?: number
     costUsd: number
     sourceSplit?: Array<{ source: string }>
+    /** True when the pricing tables had no row for this model; costUsd is a fallback zero. */
+    unpriced?: boolean
   }>
 }
 

@@ -20,6 +20,8 @@ export type LeaderboardPanelProps = {
 export function LeaderboardPanel(props: LeaderboardPanelProps) {
   const title = `${props.period === 'monthly' ? '每月' : '每日'}${metricTitle(props.metric)}排名`
   const truncated = props.entries.length >= props.limit
+  // The footnote names the marker only when some row actually carries it.
+  const hasUnpricedCost = props.entries.some((entry) => entry.costAvailable && entry.unpriced)
 
   return (
     <div data-leaderboard-panel="true">
@@ -32,6 +34,7 @@ export function LeaderboardPanel(props: LeaderboardPanelProps) {
           timezone={props.timezone}
           timezoneLabel={props.timezoneLabel}
           entryCount={props.entries.length}
+          hasUnpricedCost={hasUnpricedCost}
         />
         <LeaderboardPanelContent
           entries={props.entries}
@@ -52,6 +55,7 @@ function LeaderboardPanelHeader(props: {
   timezone: string
   timezoneLabel: string
   entryCount: number
+  hasUnpricedCost: boolean
 }) {
   return (
     <header class="space-y-6">
@@ -74,8 +78,9 @@ function LeaderboardPanelHeader(props: {
 
       <div class="flex flex-col justify-between gap-2 border-t border-[var(--app-border)] pt-3 text-xs text-[var(--app-muted)] sm:flex-row sm:items-center">
         <p class="max-w-3xl leading-5">
-          {costUnavailableSourceNames().join('、')} 费用不可用，费用列和费用排名不包含这些来源成本。主要模型和来源占比按
-          total token 计算。
+          {costUnavailableSourceNames().join('、')} 费用不可用，费用列和费用排名不包含这些来源成本。
+          {props.hasUnpricedCost ? '带 * 的费用条目还包含未定价模型，其费用未计入。' : ''}
+          主要模型和来源占比按 total token 计算。
         </p>
         <span class="shrink-0 font-mono text-[var(--app-subtle)]">INDEX · {props.entryCount} 名公开贡献者</span>
       </div>
@@ -408,7 +413,10 @@ function formatInteger(value: number) {
 }
 
 function formatLeaderboardCost(entry: LeaderboardEntry) {
-  return entry.costAvailable ? formatUsd(entry.costUsd) : '费用不可用'
+  if (!entry.costAvailable) return '费用不可用'
+  // The asterisk is the only hint inside a row that its cost is a lower bound; the
+  // header footnote explains it whenever any visible row carries one.
+  return entry.unpriced ? `${formatUsd(entry.costUsd)}*` : formatUsd(entry.costUsd)
 }
 
 function metricNumericValue(entry: LeaderboardEntry, metric: LeaderboardMetric) {

@@ -20,12 +20,14 @@ describe('getUsageSummary', () => {
                   todayCacheReadTokens: 80,
                   todayCostUsd: 0.42,
                   todayCostAvailable: 1,
+                  todayUnpriced: 1,
                   monthTokens: 1200,
                   monthTokensWithoutCacheRead: 900,
                   monthInputTokens: 300,
                   monthCacheReadTokens: 300,
                   monthCostUsd: 1.7,
                   monthCostAvailable: 0,
+                  monthUnpriced: 0,
                   lastSyncedAt: '2026-04-28T08:00:00.000Z',
                   deviceCount: 2,
                   sourceSplit: JSON.stringify([
@@ -68,12 +70,14 @@ describe('getUsageSummary', () => {
       todayCacheHitRate: 80 / 180,
       todayCostUsd: 0.42,
       todayCostAvailable: true,
+      todayUnpriced: true,
       monthTokens: 1200,
       monthTokensWithoutCacheRead: 900,
       monthCacheReadRate: 300 / 1200,
       monthCacheHitRate: 0.5,
       monthCostUsd: 1.7,
       monthCostAvailable: false,
+      monthUnpriced: false,
       lastSyncedAt: '2026-04-28T08:00:00.000Z',
       deviceCount: 2,
       sourceSplit: [
@@ -151,12 +155,14 @@ describe('getUsageSummary', () => {
       todayCacheHitRate: undefined,
       todayCostUsd: 0,
       todayCostAvailable: true,
+      todayUnpriced: false,
       monthTokens: 0,
       monthTokensWithoutCacheRead: 0,
       monthCacheReadRate: 0,
       monthCacheHitRate: undefined,
       monthCostUsd: 0,
       monthCostAvailable: true,
+      monthUnpriced: false,
       lastSyncedAt: null,
       deviceCount: 0,
       sourceSplit: []
@@ -186,14 +192,16 @@ describe('getDailyUsageTrend', () => {
                       totalTokens: 120,
                       totalTokensWithoutCacheRead: 100,
                       costUsd: 0.12,
-                      costAvailable: 1
+                      costAvailable: 1,
+                      unpriced: 0
                     },
                     {
                       usageDate: '2026-04-29',
                       totalTokens: 340,
                       totalTokensWithoutCacheRead: 240,
                       costUsd: 0.34,
-                      costAvailable: 0
+                      costAvailable: 0,
+                      unpriced: 1
                     }
                   ]
                 }
@@ -217,7 +225,8 @@ describe('getDailyUsageTrend', () => {
         totalTokensWithoutCacheRead: 100,
         cacheReadRate: 20 / 120,
         costUsd: 0.12,
-        costAvailable: true
+        costAvailable: true,
+        unpriced: false
       },
       {
         usageDate: '2026-04-28',
@@ -225,7 +234,8 @@ describe('getDailyUsageTrend', () => {
         totalTokensWithoutCacheRead: 0,
         cacheReadRate: 0,
         costUsd: 0,
-        costAvailable: true
+        costAvailable: true,
+        unpriced: false
       },
       {
         usageDate: '2026-04-29',
@@ -233,7 +243,8 @@ describe('getDailyUsageTrend', () => {
         totalTokensWithoutCacheRead: 240,
         cacheReadRate: 100 / 340,
         costUsd: 0.34,
-        costAvailable: false
+        costAvailable: false,
+        unpriced: true
       }
     ])
     expect(bindings[0]).toEqual(['user_1', '2026-04-27', '2026-04-29', 'user_1', '2026-04-27', '2026-04-29'])
@@ -272,7 +283,8 @@ describe('getUsageDetails', () => {
                         totalTokens: 340,
                         totalTokensWithoutCacheRead: 240,
                         costUsd: 0.34,
-                        sessionCount: 3
+                        sessionCount: 3,
+                        unpriced: 1
                       }
                     ]
                   }
@@ -286,7 +298,8 @@ describe('getUsageDetails', () => {
                       totalTokens: 120,
                       totalTokensWithoutCacheRead: 100,
                       costUsd: 0.12,
-                      sessionCount: 2
+                      sessionCount: 2,
+                      unpriced: 0
                     },
                     {
                       usageDate: '2026-04-29',
@@ -294,7 +307,8 @@ describe('getUsageDetails', () => {
                       totalTokens: 340,
                       totalTokensWithoutCacheRead: 240,
                       costUsd: 0.34,
-                      sessionCount: 3
+                      sessionCount: 3,
+                      unpriced: 1
                     }
                   ]
                 }
@@ -320,7 +334,8 @@ describe('getUsageDetails', () => {
       cacheReadRate: 120 / 460,
       costUsd: 0.46,
       sessionCount: 5,
-      activeDays: 2
+      activeDays: 2,
+      unpriced: true
     })
     expect(details.dailyRows).toEqual([
       {
@@ -330,6 +345,7 @@ describe('getUsageDetails', () => {
         cacheReadRate: 20 / 120,
         costUsd: 0.12,
         sessionCount: 2,
+        unpriced: false,
         sourceSplit: [
           { source: 'claude-code', totalTokens: 120, totalTokensWithoutCacheRead: 100, cacheReadRate: 20 / 120 }
         ],
@@ -342,6 +358,7 @@ describe('getUsageDetails', () => {
         cacheReadRate: 0,
         costUsd: 0,
         sessionCount: 0,
+        unpriced: false,
         sourceSplit: [],
         modelRows: []
       },
@@ -352,6 +369,7 @@ describe('getUsageDetails', () => {
         cacheReadRate: 100 / 340,
         costUsd: 0.34,
         sessionCount: 3,
+        unpriced: true,
         sourceSplit: [
           { source: 'claude-code', totalTokens: 340, totalTokensWithoutCacheRead: 240, cacheReadRate: 100 / 340 }
         ],
@@ -368,7 +386,8 @@ describe('getUsageDetails', () => {
             totalTokensWithoutCacheRead: 240,
             cacheReadRate: 100 / 340,
             costUsd: 0.34,
-            sessionCount: 3
+            sessionCount: 3,
+            unpriced: true
           }
         ]
       }
@@ -386,7 +405,8 @@ describe('getUsageDetails', () => {
         totalTokensWithoutCacheRead: 240,
         cacheReadRate: 100 / 340,
         costUsd: 0.34,
-        sessionCount: 3
+        sessionCount: 3,
+        unpriced: true
       }
     ])
     expect(bindings).toEqual([
@@ -434,7 +454,8 @@ describe('getUsageDetails', () => {
                         totalTokens,
                         totalTokensWithoutCacheRead: totalTokens,
                         costUsd,
-                        sessionCount: 1
+                        sessionCount: 1,
+                        unpriced: 0
                       }
                     ]
                   }
@@ -448,7 +469,8 @@ describe('getUsageDetails', () => {
                       totalTokens,
                       totalTokensWithoutCacheRead: totalTokens,
                       costUsd,
-                      sessionCount: 1
+                      sessionCount: 1,
+                      unpriced: 0
                     }
                   ]
                 }
@@ -473,7 +495,8 @@ describe('getUsageDetails', () => {
       cacheReadRate: 0,
       costUsd: 1,
       sessionCount: 1,
-      activeDays: 1
+      activeDays: 1,
+      unpriced: false
     })
     expect(details.modelRows[0]?.totalTokens).toBe(100)
     expect(sqlStatements[0]).toContain('deduped_daily_usage')

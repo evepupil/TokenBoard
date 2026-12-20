@@ -41,7 +41,8 @@ export async function getUsageDetails(db: D1Database, input: UsageDetailsInput):
           COALESCE(SUM(total_tokens), 0) as totalTokens,
           COALESCE(SUM(${tokensWithoutCacheReadSql()}), 0) as totalTokensWithoutCacheRead,
           COALESCE(SUM(${billableCostSql()}), 0) as costUsd,
-          COALESCE(SUM(session_count), 0) as sessionCount
+          COALESCE(SUM(session_count), 0) as sessionCount,
+          COALESCE(MAX(unpriced), 0) as unpriced
         FROM ${usageTable}
         WHERE user_id = ?
           AND usage_date >= ?
@@ -61,6 +62,7 @@ export async function getUsageDetails(db: D1Database, input: UsageDetailsInput):
       totalTokensWithoutCacheRead: number
       costUsd: number
       sessionCount: number
+      unpriced: number
     }>()
 
   const modelRowsResult = await db
@@ -82,7 +84,8 @@ export async function getUsageDetails(db: D1Database, input: UsageDetailsInput):
         totalTokensWithoutCacheRead: Number(row.totalTokensWithoutCacheRead)
       }),
       costUsd: Number(row.costUsd),
-      sessionCount: Number(row.sessionCount)
+      sessionCount: Number(row.sessionCount),
+      unpriced: Number(row.unpriced ?? 0) !== 0
     })),
     modelRows
   )
@@ -97,7 +100,8 @@ export async function getUsageDetails(db: D1Database, input: UsageDetailsInput):
       }),
       costUsd: roundMetric(dailyRows.reduce((total, row) => total + row.costUsd, 0)),
       sessionCount: dailyRows.reduce((total, row) => total + row.sessionCount, 0),
-      activeDays: dailyRows.filter((row) => row.totalTokens > 0).length
+      activeDays: dailyRows.filter((row) => row.totalTokens > 0).length,
+      unpriced: dailyRows.some((row) => row.unpriced) || modelRows.some((row) => row.unpriced)
     },
     dailyRows,
     modelRows
@@ -160,7 +164,8 @@ function modelRowsSql(usageWith: string, usageTable: string) {
       COALESCE(SUM(total_tokens), 0) as totalTokens,
       COALESCE(SUM(${tokensWithoutCacheReadSql()}), 0) as totalTokensWithoutCacheRead,
       COALESCE(SUM(${billableCostSql()}), 0) as costUsd,
-      COALESCE(SUM(session_count), 0) as sessionCount
+      COALESCE(SUM(session_count), 0) as sessionCount,
+      COALESCE(MAX(unpriced), 0) as unpriced
     FROM ${usageTable}
     WHERE user_id = ?
       AND usage_date >= ?
@@ -189,7 +194,8 @@ function normalizeModelRow(row: UsageDetailsModelRow): UsageDetailsModelRow {
       totalTokensWithoutCacheRead: Number(row.totalTokensWithoutCacheRead)
     }),
     costUsd: Number(row.costUsd),
-    sessionCount: Number(row.sessionCount)
+    sessionCount: Number(row.sessionCount),
+    unpriced: Number(row.unpriced ?? 0) !== 0
   }
 }
 
@@ -204,6 +210,7 @@ function buildDailyDetails(
     cacheReadRate: number
     costUsd: number
     sessionCount: number
+    unpriced: boolean
   }>,
   modelRows: UsageDetailsModelRow[]
 ) {
@@ -217,6 +224,7 @@ function buildDailyDetails(
       cacheReadRate: 0,
       costUsd: 0,
       sessionCount: 0,
+      unpriced: false,
       sourceSplit: [],
       modelRows: []
     })
@@ -234,6 +242,7 @@ function buildDailyDetails(
     })
     daily.costUsd = roundMetric(daily.costUsd + row.costUsd)
     daily.sessionCount += row.sessionCount
+    daily.unpriced = daily.unpriced || row.unpriced
     daily.sourceSplit.push({
       source: row.source,
       totalTokens: row.totalTokens,

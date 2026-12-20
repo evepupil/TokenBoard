@@ -22,10 +22,12 @@ describe('daily report history saving', () => {
     expect(bindings[0][1]).toBe('user_1')
     expect(bindings[0][2]).toBe('2026-04-29')
     expect(bindings[0][3]).toBe('2026-04-29T18:00')
-    expect(bindings[0][12]).toBe(JSON.stringify(sampleReport().sourceSplit))
-    expect(bindings[0][13]).toBe(JSON.stringify(sampleReport().topModels))
-    expect(bindings[0][14]).toBeNull()
-    expect(bindings[0][15]).toBe('2026-04-29T10:00:00.000Z')
+    // costUsd is index 10; the unpriced flag follows it, shifting the rest by one.
+    expect(bindings[0][11]).toBe(0)
+    expect(bindings[0][13]).toBe(JSON.stringify(sampleReport().sourceSplit))
+    expect(bindings[0][14]).toBe(JSON.stringify(sampleReport().topModels))
+    expect(bindings[0][15]).toBeNull()
+    expect(bindings[0][16]).toBe('2026-04-29T10:00:00.000Z')
   })
 
   test('returns the saved share id and report URL', async () => {

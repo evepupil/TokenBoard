@@ -12,6 +12,7 @@ function createDb(
       totalTokensWithoutCacheRead: 750,
       costUsd: 2.5,
       costAvailable: 1,
+      unpriced: 1,
       isCurrentViewer: 0,
       primaryModel: 'claude-opus-4',
       sourceTokens: '[{"source":"claude-code","totalTokens":1000}]'
@@ -63,6 +64,7 @@ describe('listLeaderboard', () => {
         cacheReadRate: 0.25,
         costUsd: 2.5,
         costAvailable: true,
+        unpriced: true,
         primaryModel: 'claude-opus-4',
         sourceBreakdown: [{ source: 'claude-code', share: 1 }],
         isCurrentViewer: false

@@ -148,7 +148,10 @@ export function usageDetailsToCsv(details: UsageDetails) {
   ]
 
   const rows = details.modelRows.map((row) => {
-    const costAvailable = !isCostUnavailableSource(row.source)
+    // An unpriced row exports like a cost-unavailable one: the cost cell stays empty and
+    // `cost_available` is false, so a spreadsheet reader cannot mistake the fallback zero
+    // for a price. A free model (a real $0 price row) keeps cost_available true.
+    const costAvailable = !isCostUnavailableSource(row.source) && !row.unpriced
     return [
       row.usageDate,
       row.source,
