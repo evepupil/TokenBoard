@@ -20,6 +20,10 @@ export type PublicUsageProfile = {
   totalCostAvailable: boolean
   todayCostAvailable: boolean
   monthCostAvailable: boolean
+  /** True when the window contains usage from models with no price; costUsd is priced-only. */
+  totalUnpriced: boolean
+  todayUnpriced: boolean
+  monthUnpriced: boolean
   /**
    * ISO instant of the freshest data behind the totals: either the cached rollup row's
    * own stamp, or the newest summary row that overrode it. Null when the account has no
@@ -42,6 +46,8 @@ export type PublicUsageProfile = {
     cacheReadRate: number
     costUsd: number
     costAvailable: boolean
+    /** True when the pricing tables had no row for this model; costUsd is a fallback zero. */
+    unpriced: boolean
   }>
 }
 
@@ -67,6 +73,9 @@ export type TotalsRow = {
   totalCostAvailable: number | null
   todayCostAvailable: number | null
   monthCostAvailable: number | null
+  totalUnpriced: number | null
+  todayUnpriced: number | null
+  monthUnpriced: number | null
   dataUpdatedAt: string | null
   sourceSplit: unknown
   topModels: unknown

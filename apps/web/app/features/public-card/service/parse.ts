@@ -31,7 +31,8 @@ export function parseTopModels(value: unknown) {
         totalTokensWithoutCacheRead
       }),
       costUsd: readNumber(row, 'topModels.costUsd'),
-      costAvailable: readBoolean(row, 'topModels.costAvailable')
+      costAvailable: readBoolean(row, 'topModels.costAvailable'),
+      unpriced: readBoolean(row, 'topModels.unpriced')
     }
   })
 }

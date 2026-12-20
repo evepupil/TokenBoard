@@ -65,19 +65,43 @@ export function formatUnavailableCostLabel(sourceSplit: SourceSplitItem[]) {
   return sources.every(isAntigravitySource) ? antigravityCollectiveLabel : mixedCollectiveLabel
 }
 
-export function formatCostWithAvailability(costUsd: number, sourceSplit: SourceSplitItem[]) {
+/**
+ * The marker a cost cell shows instead of a dollar figure when the model found no price.
+ * Distinct from `费用不可用`: the source can report cost, this particular model has none.
+ */
+export const unpricedCostMarker = '未定价'
+
+/**
+ * Notice for an aggregate whose cost figure excludes usage from models with no price.
+ * The figure stays useful (it is the priced part), so the notice explains the gap
+ * instead of replacing the number.
+ */
+export const unpricedCostNotice = '含未定价模型，未计入费用'
+
+/**
+ * One notice for an aggregate cost, joining the source-level and model-level reasons it
+ * may be incomplete. Empty when the figure is complete. Uses the collective wording the
+ * metric cards already show for unavailable sources; inline cells use the per-source form.
+ */
+export function formatCostIncompleteNotice(sourceSplit: SourceSplitItem[], unpriced = false) {
+  return [formatCostUnavailableNotice(sourceSplit), unpriced ? unpricedCostNotice : ''].filter(Boolean).join(' · ')
+}
+
+export function formatCostWithAvailability(costUsd: number, sourceSplit: SourceSplitItem[], unpriced = false) {
   const formatted = formatUsd(costUsd)
-  const label = formatUnavailableCostLabel(sourceSplit)
+  const label = [formatUnavailableCostLabel(sourceSplit), unpriced ? unpricedCostNotice : ''].filter(Boolean).join(' · ')
   return label ? `${formatted} (${label})` : formatted
 }
 
 export function formatModelCostWithAvailability(
   costUsd: number,
   modelSourceSplit: SourceSplitItem[] | undefined,
-  reportSourceSplit: SourceSplitItem[]
+  reportSourceSplit: SourceSplitItem[],
+  unpriced = false
 ) {
-  if (modelSourceSplit?.length) return formatCostWithAvailability(costUsd, modelSourceSplit)
+  if (modelSourceSplit?.length) return formatCostWithAvailability(costUsd, modelSourceSplit, unpriced)
   const formatted = formatUsd(costUsd)
+  if (unpriced) return `${formatted} (${unpricedCostNotice})`
   return hasUnavailableCostSource(reportSourceSplit) ? `${formatted} (费用可用性未知)` : formatted
 }
 
