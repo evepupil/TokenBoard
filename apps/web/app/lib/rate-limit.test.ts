@@ -588,6 +588,7 @@ describe('edge rate limiter', () => {
     // green while the policy silently changed backend. A change here is a decision, not a drift.
     expect([...edgeRateLimitedPolicyIds].sort()).toEqual(
       [
+        'health-read',
         'ingest-check-ip',
         'ingest-ip',
         'model-pricing-read',

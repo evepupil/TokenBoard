@@ -22,6 +22,7 @@ import { describe, expect, test, vi } from 'vitest'
 // serial-spawn cases; the five explicit 15s values below are raised to match,
 // while the six 30s in-process sqlite cases keep their budget.
 vi.setConfig({ testTimeout: 60_000 })
+import { workerSchemaSteps } from './app/db/worker-schema'
 import { runSqliteScript } from './app/test/sqlite-script'
 import { defaultCollectorRepoUrl } from './app/features/device/components/install-command-commands'
 
@@ -509,6 +510,58 @@ describe('Wrangler deploy config', () => {
     }
   }, 30_000)
 
+  // The worker-managed schema steps check the live database with `pragma_table_info` used as
+  // a table-valued function. The test suite runs on node:sqlite, which accepts that form, but
+  // only the remote D1 decides the deployment — so the gate runs there. This asserts the gate
+  // is not a no-op: with the columns present it passes, and after they are gone it fails.
+  test('the worker schema gate fails when a watched column is missing', () => {
+    const schemaCheck = readPackageFile('db/verify-worker-schema.sql')
+    const migrationsDir = resolve(packageDir, 'db/migrations')
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-worker-schema-gate-'))
+    const dbPath = join(tempDir, 'gate.db')
+
+    try {
+      for (const migration of readdirSync(migrationsDir)
+        .filter((name) => name.endsWith('.sql'))
+        .sort()) {
+        runSqlite(dbPath, readFileSync(join(migrationsDir, migration), 'utf8'))
+      }
+
+      const check = runSqlite(dbPath, schemaCheck, false)
+      expect(check.status).toBe(0)
+      expect(check.stderr).toBe('')
+
+      // Dropping a watched column has to make the gate fail, or the assertion proves nothing.
+      runSqlite(dbPath, 'ALTER TABLE daily_usage DROP COLUMN unpriced;')
+      const afterDrop = runSqlite(dbPath, schemaCheck, false)
+      expect(afterDrop.status).not.toBe(0)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  // The gate watches the tables the worker's probes watch. If a step is registered for a new
+  // migration and the gate is not extended with it, the deploy would not notice the column is
+  // missing — the registration gate in worker-schema.sqlite.test.ts would still be green.
+  test('the worker schema gate watches exactly the columns a worker-managed step probes', () => {
+    const schemaCheck = readPackageFile('db/verify-worker-schema.sql')
+    const targets = workerSchemaSteps.flatMap((step) => step.targets)
+    // Every `SELECT <column> FROM <table>` in the gate, and nothing else: a gate that
+    // watches a column the Worker does not care about would fail a deploy over a column
+    // nobody reads, and one that watches fewer would let a missing column through. The
+    // table name is followed by whitespace so the `pragma_table_info(...)` probes, whose
+    // table is a function call, are not counted as columns.
+    const watched = [...schemaCheck.matchAll(/SELECT (\w+) FROM (\w+)\s/g)].map(
+      (match) => `${match[1]} FROM ${match[2]}`
+    )
+
+    expect(targets.length).toBeGreaterThan(0)
+    expect(watched.sort()).toEqual(targets.map((target) => `${target.column} FROM ${target.table}`).sort())
+    for (const target of targets) {
+      expect(schemaCheck).toContain(`pragma_table_info('${target.table}')`)
+    }
+  })
+
   // AGENTS.md says the model-pricing deploy runs a foreign-key check after applying the
   // migrations. This asserts the deploy script actually schedules it, so the documented
   // contract cannot silently drift away from what deploy.mjs executes.
@@ -528,7 +581,7 @@ describe('Wrangler deploy config', () => {
   // The ordering test above anchors the foreign-key check relative to migrations and the live
   // deploy, but all the gates share one array literal: reordering inside it, or dropping
   // `verify-critical-schema.sql` / `verify-rate-limit-index.sql` / `verify-retention-index.sql` /
-  // `verify-public-card-index.sql`
+  // `verify-public-card-index.sql` / `verify-worker-schema.sql`
   // from it, moves no anchor and would leave that test green. Pin the array itself, in order, so
   // the deploy loop cannot drift from the gate set the rest of this file asserts the contents of.
   test('deploy runs every schema gate in the documented order', () => {
@@ -538,6 +591,7 @@ describe('Wrangler deploy config', () => {
       'db/verify-rate-limit-index.sql',
       'db/verify-retention-index.sql',
       'db/verify-public-card-index.sql',
+      'db/verify-worker-schema.sql',
       'db/verify-foreign-keys.sql'
     ]
     const positions = gates.map((gate) => deployScript.indexOf(`'${gate}'`))

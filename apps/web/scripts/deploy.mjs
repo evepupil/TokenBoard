@@ -39,6 +39,10 @@ for (const file of [
   'db/verify-rate-limit-index.sql',
   'db/verify-retention-index.sql',
   'db/verify-public-card-index.sql',
+  // The worker-managed schema steps check the live database with `pragma_table_info` as a
+  // table-valued function; only the remote D1 decides whether that form works, so it is
+  // checked here rather than on the node:sqlite engine the test suite uses.
+  'db/verify-worker-schema.sql',
   'db/verify-foreign-keys.sql'
 ]) {
   runPnpm(['exec', 'wrangler', 'd1', 'execute', 'DB', '--remote', '--file', file, '--yes', '--config', configPath])

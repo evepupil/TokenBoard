@@ -209,7 +209,7 @@ ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo�
 
 - **凭据不得进入第三方子进程环境**（Go `ccusage.ScrubCredentialEnv`；Go 客户端已不再 spawn ccusage，该函数现在只被 `selfupdate` 的探测与 dev-only 的 `cmd/parity` 使用）。`npx`/`pnpm dlx` 会下载执行第三方包，`TOKENBOARD_UPLOAD_TOKEN`/`TOKENBOARD_PAIRING_CODE`/`TOKENBOARD_RELEASE_BASE_URL`/`TOKENBOARD_REPO_URL`/`TOKENBOARD_ARCHIVE_URL` 不得出现在其 env 里；新增 provider 时不要绕过这个过滤。skill 侧的同一名单在 `skills/tokenboard/scripts/child-env.mjs`（`client-binary.mjs` 中除 `runSelfUpdate` 外每个含 spawn 的函数都用 `scrubbedChildEnv` 构造子进程环境；`runSelfUpdate` 运行的是已安装的可信客户端、必须携带 release feed 环境，测试按函数粒度钉住这份名单）；TS collector 的镜像已随包删除，现在是两处对照的契约，由 `skills/tokenboard/scripts/child-env.test.mjs` 与 Go 侧测试各自钉住，改动需同步。
 - **Codex 静态费率用运行时除法**：`internal/collect/providers/codex/context_pricing.go` 的 `codexDivisor` 是 `var` 而非 `const`——Go 对无类型常量表达式精确求值后舍入一次，JS 是 double 除法再舍入一次，`0.2/1e6` 一类字面量两边差 1 ULP，会让 `snapshotHash` 与 JS 侧分叉（退役前的 shadow 双跑即以此报 diff）。`TestStaticRatesMatchTheJavaScriptDoubles` 钉住位模式。
-- **公开端点 `/api/public/model-pricing` 有 IP 限流**（`publicModelPricingRead` 120/60s），**Worker Cache 命中不计费**（命中零 D1 读，限流在缓存查询之后、读 D1 之前执行；公开卡片同此放置）。Worker Cache 只存 200，所以带随机 `cursor` 的请求每次都直达 D1，不能撤掉这道闸。匿名成本上限（五个公开读策略 + `ingestIp`/`ingestCheckIp` 两个 IP 盾）由 Workers Rate Limiting binding（`wrangler*.jsonc` 的 `ratelimits`，计数按 Cloudflare location 近似）承载；token/用户级上限（`ingest`/`ingestCheck`/`notificationsForm`/`devicesForm`/`profileForm`/`publicCardPreview`，后者为用户级）与 15 分钟窗口策略保留 `api_rate_limits` D1 精确计数。`app/lib/rate-limit.ts` 的 `enforceRequestRateLimit` 是所有路由的唯一入口，按策略 id 选择后端；binding 缺失时回落 D1。新增/调整策略时同步改 `apps/web/scripts/check-production-config.mjs` 的期望集合（部署前 fail-fast）。
+- **公开端点 `/api/public/model-pricing` 有 IP 限流**（`publicModelPricingRead` 120/60s），**Worker Cache 命中不计费**（命中零 D1 读，限流在缓存查询之后、读 D1 之前执行；公开卡片同此放置）。Worker Cache 只存 200，所以带随机 `cursor` 的请求每次都直达 D1，不能撤掉这道闸。匿名成本上限（六个公开读策略——含 `/api/v1/health` 的 `health-read`——加 `ingestIp`/`ingestCheckIp` 两个 IP 盾）由 Workers Rate Limiting binding（`wrangler*.jsonc` 的 `ratelimits`，计数按 Cloudflare location 近似）承载；token/用户级上限（`ingest`/`ingestCheck`/`notificationsForm`/`devicesForm`/`profileForm`/`publicCardPreview`，后者为用户级）与 15 分钟窗口策略保留 `api_rate_limits` D1 精确计数。`app/lib/rate-limit.ts` 的 `enforceRequestRateLimit` 是所有路由的唯一入口，按策略 id 选择后端；binding 缺失时回落 D1，但 `edgeOnly` 策略（当前只有健康端点）例外——宁可不限，也不写成它所报告的那个库：`wrangler.jsonc`（chaosyn 的上游部署配置）不受 `check-production-config.mjs` 门禁，丢了 edge binding 时该路由等于没有上限。新增/调整策略时同步改 `apps/web/scripts/check-production-config.mjs` 的期望集合（部署前 fail-fast）。
 - **上传端点强制 https**，loopback（`localhost`/`127.0.0.1`/`::1`）例外（TS `endpoint.ts`，Go `cli/endpoint.go`）。上传请求一律 `redirect: 'manual'` / `CheckRedirect`（Go 同 host 异 port 会带 Authorization 转发）。
 - **上传前过滤 usageDate 越界行**（usage-core `uploadIsoDateIssue`，Go `contract.UploadIsoDateIssue`）。服务端对整批 fail-closed，一行坏日期会把同批最多 200 行全堵死并触发 24h 上传暂停。
 - **cursor 确认集 = 已送达行 ∪ 永久不可上传行**（TS `cli.ts` 的 `ackSnapshots`，Go `cli.go` 的 `acknowledgeUploadCursors`）。`invalid`/`before-history-window` 的日期永远不会变成可上传，确认掉以免每轮重扫并重复告警；`too-far-future` 必须保留 pending 以便时钟追上后重试。Codex 文件级确认无法辨识被丢行来自哪个文件，因此本轮出现 `too-far-future` 时跳过整文件确认、退回按组确认（组规则不会过度确认）。改 ack 逻辑只需 Go 侧自洽并跑 `clients/go` 的 ack 测试（TS 侧测试已随包删除，回滚树行为保持冻结）。
@@ -596,10 +596,16 @@ skills/tokenboard/
   不加额外保护层；前提是差异逐条进台账（见 `docs/research/2026-11-13-s5-migration-diff-ledger.md`）。
   改采集端计价时不要以为「不重算历史」会挡住这次覆盖。
 - 部署模型定价前，`deploy.mjs` 的实际顺序是：配置校验 → build → dry-run → **生产路由检查** →
-  按序应用全部待执行 migration（当前到 `0041`）→ 五项 schema 校验（`verify-critical-schema.sql`、
+  按序应用全部待执行 migration（当前到 `0043`）→ 六项 schema 校验（`verify-critical-schema.sql`、
   `verify-rate-limit-index.sql`、`verify-retention-index.sql`、`verify-public-card-index.sql`、
-  `verify-foreign-keys.sql`）→ 发布。
+  `verify-worker-schema.sql`、`verify-foreign-keys.sql`）→ 发布。
   每步 fail-fast（`spawnSync` 非零即 `process.exit`）。
+  `verify-worker-schema.sql` 在**真实 D1** 上跑 Worker 托管步骤的探针写法（`pragma_table_info`
+  作表值函数）并检查新列存在：本地 `node:sqlite` 接受这个写法，但只有远端引擎说了算；它不通过
+  就会在发布前停住，而不是等上线后让 Worker 永远探不到 schema（探针抛错 → `ready: null`）。
+  新增迁移时要同步扩这个文件（`deploy-config.test.ts` 会把门禁里的表名与探针的表名绑定，少一处
+  就红）。注意这道门禁只在**私人部署路径**（`pnpm run deploy`）上跑——上游 chaosyn 的 Workers
+  Builds 不执行 `deploy.mjs`，那边等价的是运行时的 `schema.ready`（探针失败即 `ready: null`）。
 - D1 对 LIKE/GLOB 模式串有 **50 字节上限**（超限报 `LIKE or GLOB pattern too complex`），而本地
   `node:sqlite` 测试引擎默认 50000 字节，测试不会暴露。守卫 SQL 必须用短模式或 `substr` 拆分；
   `rate-limit.test.ts`（守卫模式）与 `d1-pattern-limit.test.ts`（部署期 SQL 文件）是闸门。验证平台行为用
@@ -609,14 +615,48 @@ skills/tokenboard/
   （本地私有目标，gitignored；存在时优先）→ 用 `wrangler.production.example.jsonc` 生成
   `wrangler.production.ci.jsonc`。`wrangler.jsonc` 是公共域名生产配置，不由 deploy 脚本使用；
   切换环境靠配置，不要手改 `wrangler.jsonc`。
-- **上游自动发布不带迁移**（2026-12-20 事故记录）：上游 `evepupil/TokenBoard` 合 master 后由
-  Workers Builds 直接发布 Worker，**不执行** `deploy.mjs` 的迁移与 schema 门禁。带
-  `apps/web/db/migrations/` 新文件的变更，合入 code 之前必须先在承载 chaosyn 的 Cloudflare 账号
-  应用迁移（`apps/web` 下 `pnpm exec wrangler d1 migrations apply DB --remote --config
-  wrangler.jsonc`，该配置的 database id 属于上游账号，本机 whoami 账号无权代跑）；否则引用新列的
-  读路径会在切版瞬间 500——PR #87 的 `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert
-  见 #88（squash 5652f79f）。私人目标（`wrangler.production.jsonc` → tokenboard.431695.xyz）走
-  `pnpm run deploy`，迁移、门禁、发布是完整的，可以先用它验证「迁移与代码兼容」。
+- **上游自动发布不带迁移；只靠合 code 落地的迁移必须登记为 Worker 托管步骤**（2026-12-20 事故
+  记录）：上游 `evepupil/TokenBoard` 合 master 后由 Workers Builds 直接发布 Worker，**不执行**
+  `deploy.mjs` 的迁移与 schema 门禁；本机 whoami 账号也够不到上游 D1（`wrangler.jsonc` 的
+  database id 属于上游账号）。此类迁移除了照常写进 `apps/web/db/migrations/`，还要登记到
+  `apps/web/app/db/worker-schema.ts` 的 `workerSchemaSteps`（语句从同一份 `.sql` 文件按 `?raw`
+  导入；每步声明它加了哪些「表+列」，探针由这份声明生成，所以 Worker 问库的问题与部署门禁
+  查的东西不会各说各话）：Worker 在请求入口（每个 isolate 一次、成功即记忆
+  15 分钟，之后重新探一次）和每个定时 tick 里幂等应用缺失步骤（并发下 `duplicate column name`
+  视为已应用），应用失败不抛错、不挡其它路由；连续失败按 30s → 60s → … 指数退避（上限 15 分钟），
+  免得一个永远补不上的库把日志和写入请求打满。发版合并后 curl `/api/v1/health` 的
+  `schema: { ready, pending }` 就是服务端探针：`pending` 列出还没落的步骤 id，`ready: null`
+  表示探不到（无绑定或库不可用）。`ready: true` 的含义是「**该部署登记的步骤**对应的列都在库里」，
+  不是「库里与任意一份代码一致」——baseline 之前的迁移不在探针范围内；`ready: null` 时 `pending`
+  只列探得到缺失的那几步，不可当成完整清单。
+  注意健康端点本身也经过请求入口，所以它的探针跑之前缺失的步骤通常已经被补上——`pending`
+  非空意味着补列持续失败（库不可写、目标表不存在等），而不是「还没来得及补」。
+  **新迁移必须登记**：`workerSchemaBaseline` 之后的迁移要么进 `workerSchemaSteps`，要么进
+  `workerSchemaExemptions`（写明理由）；两者都没有的话 `worker-schema.sqlite.test.ts` 会失败。
+  这道门禁是这套机制的命门——PR #87 正是「迁移没登记就合进代码通道」造成的。
+  **已知的能力边界**：库被恢复到迁移前的快照、或列被误删时，Worker 能把 schema 补回来
+  （列以 `NOT NULL DEFAULT 0` 重建），但补不回数据。这些列存的是 `unpriced` 标记——一旦承载
+  标记的那版功能上线，被删列里的标记会全部归零，于是那些界面会把「费用是下界」显示成一个
+  精确值。健康端点探不到这一层（`schema.ready` 又变回真），所以它是已知的、明确接受的
+  数据层损失，不是可以靠本机制修掉的问题。
+  没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑六项门禁再发布，
+  可先在那里验证「迁移与代码兼容」）；不要把未登记的迁移合进不能执行迁移的管道——PR #87 的
+  `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert 见 #88（squash 5652f79f）。
+- **Worker 托管步骤与 wrangler 的迁移账本会分叉**：Worker 直接执行 DDL，不会往 wrangler 的
+  `d1_migrations` 表写行，所以「库上已有该列、账本上没这条迁移」是预期状态。代价是：再对同一个
+  库跑 `wrangler d1 migrations apply` 时，那条迁移会因为列已存在而报错。私人目标不受影响
+  （`deploy.mjs` 总是先经 wrangler 迁移再发布，Worker 随后探到列已在、不再重复执行）；只走代码
+  发布通道的库目前没有账号能跑 wrangler 迁移。SQLite 的 `ALTER TABLE … ADD COLUMN` 不支持
+  `IF NOT EXISTS`，所以幂等只能靠 Worker 侧的 probe 与 `duplicate column name` 容错，不能靠 SQL
+  本身。
+  **代价要写清楚**：被 Worker 改过的库（上游 chaosyn 的生产 D1 就是）从此**不能再用 wrangler 迁移**——
+  `wrangler d1 migrations apply` 会在那条迁移上因重复列报错并整批中止，之后的迁移也不会落地。
+  这就是「发布管道不带迁移」这个前提的价钱。
+  **万一私人部署真的卡在这条上**（`d1 migrations apply` 报 `duplicate column name`）：说明 Worker
+  已经先把这个库改了，而 wrangler 的账本里没有这一行。恢复办法是给 `d1_migrations` 补上那一行
+  （`INSERT INTO d1_migrations (name, applied_at) VALUES ('0042_unpriced_cost_marker.sql',
+  datetime('now'))`——`name` 必须是**带 `.sql` 后缀**的文件名，wrangler 按这个名字比对，填成不带
+  后缀的 id 它仍会当成未应用），让 wrangler 认为它已经应用过；不要去改或删已有的行。
 
 ## 交流约定
 

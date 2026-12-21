@@ -83,7 +83,11 @@ export const readRateLimitPolicies = {
   // on the site — and the 30-second cache hit cannot be decided until the viewer's session is
   // read (the viewer id is part of the key). The ceiling charges every request, hit or miss,
   // so an anonymous visitor cannot drive either path unbounded.
-  publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
+  publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 },
+  // Health answers with the live schema probe, which is two D1 reads per request, and the
+  // endpoint is anonymous. The ceiling sits far above any real monitoring rate; without it
+  // the probe would turn health checks into an unbounded read path.
+  healthRead: { id: 'health-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
 
 // A stored `reset_at` has to look like the `toISOString()` values this module writes; anything
@@ -149,6 +153,7 @@ export const edgeRateLimitedPolicyIds = new Set([
   readRateLimitPolicies.publicCardRead.id,
   readRateLimitPolicies.publicReportRead.id,
   readRateLimitPolicies.publicLeaderboardRead.id,
+  readRateLimitPolicies.healthRead.id,
   writeRateLimitPolicies.ingestIp.id,
   writeRateLimitPolicies.ingestCheckIp.id
 ])
@@ -303,12 +308,30 @@ export async function enforceRequestRateLimit(
     policy: RateLimitPolicy
     subject: RateLimitSubject
     now?: Date
+    /**
+     * Keeps the ceiling on the Workers Rate Limiting binding and skips the D1 counter
+     * fallback. The health endpoint uses it: the fallback writes to the very database the
+     * endpoint reports on, so a database that is down would turn the diagnostic into a 500
+     * — the one answer the endpoint exists to give — and a health check would become a
+     * write path. Without the binding the route is left uncapped instead: the private
+     * target's config is checked by check-production-config.mjs, but the tracked
+     * `wrangler.jsonc` that Workers Builds deploys is not, so an upstream config that lost
+     * the bindings would leave this route without a ceiling rather than with a writer.
+     */
+    edgeOnly?: boolean
   }
 ): Promise<RateLimitResult> {
   const now = input.now ?? new Date()
   const limiter = edgeRateLimiter(env, input.policy)
   if (!limiter) {
-    return enforceRateLimit(env.DB, { ...input, now })
+    if (input.edgeOnly) {
+      return {
+        limit: input.policy.maxRequests,
+        remaining: input.policy.maxRequests,
+        resetAt: new Date(now.getTime() + input.policy.windowSeconds * 1000).toISOString()
+      }
+    }
+    return enforceRateLimit(env.DB, { policy: input.policy, subject: input.subject, now })
   }
   validatePolicy(input.policy)
   const key = await rateLimitKey(input.policy.id, input.subject)
