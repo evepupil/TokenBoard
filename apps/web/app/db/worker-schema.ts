@@ -177,6 +177,16 @@ export function migrationNumber(file: string): number {
   return match ? Number(match[1]) : -1
 }
 
+// The character that closes the region opened by each quoting form SQLite accepts for
+// literals and identifiers. `[...]` has no escape; the other three escape their closer by
+// doubling it.
+const quoteClosers = new Map([
+  ["'", "'"],
+  ['"', '"'],
+  ['`', '`'],
+  ['[', ']']
+])
+
 export const workerSchemaSteps: WorkerSchemaStep[] = [
   {
     id: '0042_unpriced_cost_marker',
@@ -203,30 +213,32 @@ export type WorkerSchemaStatus = {
 
 /**
  * Removes the comments from a SQL file and keeps everything else byte for byte: line
- * comments, block comments, and the text inside string literals (a comment marker inside a
- * literal is data, not a comment). A comment becomes a newline so the statements around it
- * stay on separate lines.
+ * comments, block comments, and the text inside string literals or quoted identifiers (a
+ * comment marker inside one is data, not a comment). A comment becomes a newline so the
+ * statements around it stay on separate lines.
  */
 export function stripSqlComments(source: string): string {
   let out = ''
-  let quote: '"' | "'" | null = null
+  // The closing character of the region being copied, so a `'` inside `` `it's` `` is part of
+  // the name rather than the start of a literal.
+  let close: string | null = null
   for (let index = 0; index < source.length; index += 1) {
     const char = source[index]
-    if (quote) {
+    if (close) {
       out += char
-      if (char === quote) {
-        // SQLite escapes a quote inside a literal by doubling it.
-        if (source[index + 1] === quote) {
+      if (char === close) {
+        if (close !== ']' && source[index + 1] === close) {
           out += source[index + 1]
           index += 1
         } else {
-          quote = null
+          close = null
         }
       }
       continue
     }
-    if (char === "'" || char === '"') {
-      quote = char
+    const regionClose = quoteClosers.get(char)
+    if (regionClose !== undefined) {
+      close = regionClose
       out += char
       continue
     }
@@ -257,7 +269,7 @@ export function stripSqlComments(source: string): string {
 export function splitSqlStatements(source: string): string[] {
   const statements: string[] = []
   let current = ''
-  let quote: '"' | "'" | null = null
+  let close: string | null = null
   let word = ''
   // A trigger body holds statements of its own: the semicolons inside it do not end the
   // migration's statement, and wrangler lets SQLite parse the whole file as one script, so a
@@ -288,21 +300,22 @@ export function splitSqlStatements(source: string): string[] {
   const stripped = stripSqlComments(source)
   for (let index = 0; index < stripped.length; index += 1) {
     const char = stripped[index]
-    if (quote) {
+    if (close) {
       current += char
-      if (char === quote) {
-        if (stripped[index + 1] === quote) {
+      if (char === close) {
+        if (close !== ']' && stripped[index + 1] === close) {
           current += stripped[index + 1]
           index += 1
         } else {
-          quote = null
+          close = null
         }
       }
       continue
     }
-    if (char === "'" || char === '"') {
+    const regionClose = quoteClosers.get(char)
+    if (regionClose !== undefined) {
       flushWord()
-      quote = char
+      close = regionClose
       current += char
       continue
     }

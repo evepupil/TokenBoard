@@ -146,6 +146,18 @@ END;`
     expect(splitSqlStatements('BEGIN; SELECT 1; COMMIT;')).toEqual(['BEGIN', 'SELECT 1', 'COMMIT'])
   })
 
+  // Backtick and bracket identifiers are quotation too: a semicolon or an apostrophe inside
+  // one belongs to the name, and a comment after one is still a comment.
+  test('splitSqlStatements reads backtick and bracket identifiers as quoted names', () => {
+    expect(splitSqlStatements('CREATE TABLE x (`a;b` TEXT, [c;d] TEXT);\n-- ghost\nALTER TABLE t ADD c;')).toEqual([
+      'CREATE TABLE x (`a;b` TEXT, [c;d] TEXT)',
+      'ALTER TABLE t ADD c'
+    ])
+    expect(
+      splitSqlStatements("CREATE TABLE x (`it's` TEXT);\n-- ALTER TABLE t ADD ghost;\nALTER TABLE t ADD c;")
+    ).toEqual(["CREATE TABLE x (`it's` TEXT)", 'ALTER TABLE t ADD c'])
+  })
+
   // A name that starts with a keyword is not the keyword: `end2` is a column, and treating
   // it as an END would close the trigger body early.
   test('splitSqlStatements does not read a name as a keyword', () => {
@@ -247,6 +259,13 @@ END;`
     expect(addedColumns(`CREATE TABLE x ("it's" TEXT); ALTER TABLE t ADD COLUMN real_x INTEGER;`)).toEqual([
       { table: 't', column: 'real_x' }
     ])
+    // The same holds for the other identifier quoting forms: a commented-out ALTER after
+    // them is still a comment.
+    expect(
+      addedColumns(
+        "CREATE TABLE x (`it's` TEXT);\n-- ALTER TABLE t ADD COLUMN ghost INTEGER;\nALTER TABLE t ADD COLUMN real_x INTEGER;"
+      )
+    ).toEqual([{ table: 't', column: 'real_x' }])
   })
 
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table
