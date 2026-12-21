@@ -232,6 +232,14 @@ END;`
       { table: 't', column: 'real_x' }
     ])
     expect(addedColumns('/* ALTER TABLE t ADD COLUMN ghost INTEGER; */')).toEqual([])
+    // A quoted identifier is the same name as an unquoted one: SQLite stores it unquoted.
+    expect(addedColumns('ALTER TABLE "daily_usage" ADD COLUMN "unpriced" INTEGER;')).toEqual([
+      { table: 'daily_usage', column: 'unpriced' }
+    ])
+    // DDL text inside a string literal is data, not DDL.
+    expect(addedColumns("INSERT INTO x VALUES ('ALTER TABLE t ADD COLUMN ghost INTEGER');")).toEqual([])
+    // A schema-qualified table is the table it names.
+    expect(addedColumns('ALTER TABLE main.t ADD COLUMN c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
   })
 
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table

@@ -74,16 +74,66 @@ export function probeSql(targets: WorkerSchemaTarget[]): string {
 /**
  * The columns a migration file adds, read from its own `ALTER TABLE … ADD COLUMN`
  * statements. SQLite accepts both the long form (`ADD COLUMN <name>`) and the short one
- * (`ADD <name>`), and an identifier may be quoted or carry `$`; comments are stripped first so
- * an example inside a comment is not counted as a column.
+ * (`ADD <name>`), an identifier may be quoted (as `"name"`, `` `name` `` or `[name]`) or
+ * carry `$`, and the table may be written `schema.table`. Comments are stripped and string
+ * literals are masked first so DDL text quoted inside either is not counted as a column; the
+ * names come back without their quotes, the way `pragma_table_info` reports them.
  */
 export function addedColumns(migrationSql: string): { table: string; column: string }[] {
-  const identifier = '("[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z0-9_$]+)'
-  const pattern = new RegExp(`ALTER\\s+TABLE\\s+${identifier}\\s+ADD(?:\\s+COLUMN)?\\s+${identifier}`, 'gi')
-  return [...stripSqlComments(migrationSql).matchAll(pattern)].map((match) => ({
-    table: match[1],
-    column: match[2]
+  const identifier = '(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[[^\\]]+\\]|[A-Za-z0-9_$]+)'
+  const pattern = new RegExp(
+    `ALTER\\s+TABLE\\s+(?:${identifier}\\s*\\.\\s*)?(${identifier})\\s+ADD(?:\\s+COLUMN)?\\s+(${identifier})`,
+    'gi'
+  )
+  return [...maskSqlStringLiterals(stripSqlComments(migrationSql)).matchAll(pattern)].map((match) => ({
+    table: unquoteIdentifier(match[1]),
+    column: unquoteIdentifier(match[2])
   }))
+}
+
+/**
+ * Replaces every string literal with spaces, leaving the rest of the text in place so match
+ * offsets stay meaningful. A literal is data: an `ALTER TABLE` sample quoted in a default
+ * value or an INSERT is not DDL.
+ */
+function maskSqlStringLiterals(source: string): string {
+  let out = ''
+  for (let index = 0; index < source.length; index += 1) {
+    if (source[index] !== "'") {
+      out += source[index]
+      continue
+    }
+    out += ' '
+    index += 1
+    while (index < source.length) {
+      if (source[index] === "'") {
+        if (source[index + 1] === "'") {
+          out += '  '
+          index += 2
+          continue
+        }
+        break
+      }
+      out += ' '
+      index += 1
+    }
+    out += ' '
+  }
+  return out
+}
+
+/** Strips the quoting SQLite allows around an identifier: `"a"`, `` `a` `` or `[a]`. */
+function unquoteIdentifier(identifier: string): string {
+  if (identifier.startsWith('"') && identifier.endsWith('"')) {
+    return identifier.slice(1, -1).replaceAll('""', '"')
+  }
+  if (identifier.startsWith('`') && identifier.endsWith('`')) {
+    return identifier.slice(1, -1).replaceAll('``', '`')
+  }
+  if (identifier.startsWith('[') && identifier.endsWith(']')) {
+    return identifier.slice(1, -1)
+  }
+  return identifier
 }
 
 /** The number a migration file carries, used to order the chain and to place the baseline. */
