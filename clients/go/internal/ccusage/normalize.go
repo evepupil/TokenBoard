@@ -137,9 +137,24 @@ func NormalizeCcusageDailyJSON(input any, options NormalizeOptions) ([]contract.
 		if err != nil {
 			return nil, err
 		}
-		for _, model := range extractModelRows(row) {
+		modelRows := extractModelRows(row)
+		// A marked row with no stated cost is unknown-zero: it must not take an allocated
+		// share of the day, and its tokens must stay out of the pro-rata denominator, or a
+		// priced sibling would lose part of the day's cost to it. A marked row that still
+		// states a cost keeps that cost (see readCostUsd) and is not an "unallocated" row.
+		unpricedTokens := 0.0
+		for _, model := range modelRows {
+			if !readMissingPricing(model.metrics) {
+				continue
+			}
+			if _, hasStatedCost := readPresentNumber(model.metrics, costKeys); !hasStatedCost {
+				unpricedTokens += readTotalTokens(model.metrics, options.Source)
+			}
+		}
+		for _, model := range modelRows {
 			totalTokens := readTotalTokens(model.metrics, options.Source)
-			costUsd := readCostUsd(model.metrics, model.parent, model.isParent, options.Source)
+			unpriced := readMissingPricing(model.metrics)
+			costUsd := readCostUsd(model.metrics, model.parent, model.isParent, options.Source, unpricedTokens, unpriced)
 			inputTokens := readNumber(model.metrics, inputTokenKeys)
 			outputTokens := readNumber(model.metrics, outputTokenKeys)
 			cacheCreation := readNumber(model.metrics, cacheCreationTokenKeys)
@@ -159,6 +174,7 @@ func NormalizeCcusageDailyJSON(input any, options NormalizeOptions) ([]contract.
 				CacheRead:     int64(cacheRead),
 				TotalTokens:   int64(totalTokens),
 				CostUSD:       costUsd,
+				Unpriced:      unpriced,
 				SessionCount:  int64(sessionCount),
 				CollectedAt:   collectedAt,
 			}
@@ -469,21 +485,59 @@ func readNumber(row *orderedRecord, keys []string) float64 {
 	return 0
 }
 
-func readCostUsd(row, parent *orderedRecord, isParent bool, source contract.Source) float64 {
-	directCost := readNumber(row, []string{"costUsd", "costUSD", "totalCost", "cost"})
-	if directCost > 0 {
+// readCostUsd resolves one model row's cost. A cost field the row carries is the row's
+// answer even when it is zero — that zero is a free price, and replacing it with a pro-rata
+// share of the day invented cost the report never stated. Only a row with no cost field at
+// all (the Codex report's model map) falls back to its parent day's total, allocated by
+// token share; excludedTokens keeps that denominator to the models the day can price, and
+// a marked row with no stated cost takes no share at all.
+func readCostUsd(
+	row, parent *orderedRecord,
+	isParent bool,
+	source contract.Source,
+	excludedTokens float64,
+	unpriced bool,
+) float64 {
+	if directCost, ok := readPresentNumber(row, costKeys); ok {
 		return directCost
 	}
-	if isParent {
-		return directCost
+	if isParent || unpriced {
+		return 0
 	}
-	parentCost := readNumber(parent, []string{"costUsd", "costUSD", "totalCost", "cost"})
-	parentTokens := readTotalTokens(parent, source)
+	parentCost := readNumber(parent, costKeys)
+	parentTokens := readTotalTokens(parent, source) - excludedTokens
 	rowTokens := readTotalTokens(row, source)
 	if parentCost <= 0 || parentTokens <= 0 || rowTokens <= 0 {
 		return 0
 	}
 	return parentCost * (rowTokens / parentTokens)
+}
+
+var costKeys = []string{"costUsd", "costUSD", "totalCost", "cost"}
+
+// readNumberPresent reads the first key that is present as a finite JSON number, reporting
+// whether one was. Unlike readNumber it distinguishes an absent key from an explicit zero:
+// the zero is a stated cost, the absence is a gap for the caller's fallback to fill.
+func readPresentNumber(row *orderedRecord, keys []string) (float64, bool) {
+	for _, key := range keys {
+		if value, ok := row.Get(key); ok {
+			if number, ok := jsonNumber(value); ok {
+				return number, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// readMissingPricing reports the report's own pricing-miss marker for one model row. The
+// marker is true-only; anything else is "priced" so a malformed value cannot flag cost.
+func readMissingPricing(row *orderedRecord) bool {
+	value, ok := row.Get("missingPricing")
+	if !ok {
+		return false
+	}
+	flag, ok := value.(bool)
+	return ok && flag
 }
 
 func normalizeDate(value string) (string, error) {

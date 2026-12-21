@@ -250,7 +250,7 @@ export default createRoute(async (c) => {
                     </p>
                     <p>
                       对于 Antigravity、Grok Build、DeepSeek Harness 等不提供官方费用的来源，全站控制台、日报与 README
-                      卡片均显式标注「费用不可用」，绝不虚构估算成本。
+                      卡片均显式标注「费用不可用」，绝不虚构估算成本；模型未命中定价表时显示「未定价」或「含未定价模型」，也不把占位零当免费价。
                     </p>
                   </div>
                 </div>

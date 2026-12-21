@@ -16,12 +16,14 @@ type SummaryRow = {
   todayCacheReadTokens: number | null
   todayCostUsd: number | null
   todayCostAvailable: number | null
+  todayUnpriced: number | null
   monthTokens: number | null
   monthTokensWithoutCacheRead: number | null
   monthInputTokens: number | null
   monthCacheReadTokens: number | null
   monthCostUsd: number | null
   monthCostAvailable: number | null
+  monthUnpriced: number | null
   lastSyncedAt: string | null
   deviceCount: number | null
   sourceSplit: unknown
@@ -81,12 +83,14 @@ export async function getUsageSummary(db: D1Database, input: UsageSummaryInput):
           COALESCE(SUM(CASE WHEN month_usage.usage_date = params.today THEN month_usage.cache_read_tokens ELSE 0 END), 0) as todayCacheReadTokens,
           COALESCE(SUM(CASE WHEN month_usage.usage_date = params.today THEN ${billableCostSql({ sourceColumn: 'month_usage.source', costColumn: 'month_usage.cost_usd' })} ELSE 0 END), 0) as todayCostUsd,
           COALESCE(SUM(CASE WHEN month_usage.usage_date = params.today AND month_usage.source IN (${costUnavailableSourcesSql}) THEN 1 ELSE 0 END), 0) = 0 as todayCostAvailable,
+          COALESCE(MAX(CASE WHEN month_usage.usage_date = params.today THEN month_usage.unpriced ELSE 0 END), 0) = 1 as todayUnpriced,
           COALESCE(SUM(month_usage.total_tokens), 0) as monthTokens,
           COALESCE(SUM(month_usage.total_tokens_without_cache_read), 0) as monthTokensWithoutCacheRead,
           COALESCE(SUM(month_usage.input_tokens), 0) as monthInputTokens,
           COALESCE(SUM(month_usage.cache_read_tokens), 0) as monthCacheReadTokens,
           COALESCE(SUM(${billableCostSql({ sourceColumn: 'month_usage.source', costColumn: 'month_usage.cost_usd' })}), 0) as monthCostUsd,
           COALESCE(SUM(CASE WHEN month_usage.source IN (${costUnavailableSourcesSql}) THEN 1 ELSE 0 END), 0) = 0 as monthCostAvailable,
+          COALESCE(MAX(month_usage.unpriced), 0) = 1 as monthUnpriced,
           device_stats.lastSyncedAt as lastSyncedAt,
           COALESCE(device_stats.deviceCount, 0) as deviceCount,
           (
@@ -130,6 +134,7 @@ export async function getUsageSummary(db: D1Database, input: UsageSummaryInput):
     }),
     todayCostUsd: Number(summary?.todayCostUsd ?? 0),
     todayCostAvailable: Boolean(summary?.todayCostAvailable ?? 1),
+    todayUnpriced: Boolean(summary?.todayUnpriced ?? 0),
     monthTokens: Number(summary?.monthTokens ?? 0),
     monthTokensWithoutCacheRead: Number(summary?.monthTokensWithoutCacheRead ?? 0),
     monthCacheReadRate: cacheReadRateFromTotals({
@@ -142,6 +147,7 @@ export async function getUsageSummary(db: D1Database, input: UsageSummaryInput):
     }),
     monthCostUsd: Number(summary?.monthCostUsd ?? 0),
     monthCostAvailable: Boolean(summary?.monthCostAvailable ?? 1),
+    monthUnpriced: Boolean(summary?.monthUnpriced ?? 0),
     lastSyncedAt: summary?.lastSyncedAt ?? null,
     deviceCount: Number(summary?.deviceCount ?? 0),
     sourceSplit: sourceSplit.map((row) => ({

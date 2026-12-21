@@ -9,16 +9,22 @@ export type UsageCardInput = {
   totalCacheReadRate?: number
   totalCostUsd: number
   totalCostAvailable?: boolean
+  /** True when the all-time window contains unpriced models; the cost is priced-only. */
+  totalUnpriced?: boolean
   monthTokens: number
   monthTokensWithoutCacheRead?: number
   monthCacheReadRate?: number
   monthCostUsd: number
   monthCostAvailable?: boolean
+  /** True when the month window contains unpriced models; the cost is priced-only. */
+  monthUnpriced?: boolean
   todayTokens?: number
   todayTokensWithoutCacheRead?: number
   todayCacheReadRate?: number
   todayCostUsd?: number
   todayCostAvailable?: boolean
+  /** True when the today window contains unpriced models; the cost is priced-only. */
+  todayUnpriced?: boolean
   /**
    * Optional all-time per-model token breakdown used for the left half of the Model Unit Matrix.
    * Models whose share is smaller than 1 square are folded into "其他模型" / "Other".

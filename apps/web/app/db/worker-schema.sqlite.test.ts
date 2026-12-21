@@ -6,6 +6,8 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createSqliteD1, runSql } from '../test/sqlite-d1'
 import worker from '../server'
 import {
+  addedColumns,
+  asciiFold,
   ensureWorkerSchema,
   migrationNumber,
   probeWorkerSchema,
@@ -145,6 +147,18 @@ END;`
     expect(splitSqlStatements('BEGIN; SELECT 1; COMMIT;')).toEqual(['BEGIN', 'SELECT 1', 'COMMIT'])
   })
 
+  // Backtick and bracket identifiers are quotation too: a semicolon or an apostrophe inside
+  // one belongs to the name, and a comment after one is still a comment.
+  test('splitSqlStatements reads backtick and bracket identifiers as quoted names', () => {
+    expect(splitSqlStatements('CREATE TABLE x (`a;b` TEXT, [c;d] TEXT);\n-- ghost\nALTER TABLE t ADD c;')).toEqual([
+      'CREATE TABLE x (`a;b` TEXT, [c;d] TEXT)',
+      'ALTER TABLE t ADD c'
+    ])
+    expect(
+      splitSqlStatements("CREATE TABLE x (`it's` TEXT);\n-- ALTER TABLE t ADD ghost;\nALTER TABLE t ADD c;")
+    ).toEqual(["CREATE TABLE x (`it's` TEXT)", 'ALTER TABLE t ADD c'])
+  })
+
   // A name that starts with a keyword is not the keyword: `end2` is a column, and treating
   // it as an END would close the trigger body early.
   test('splitSqlStatements does not read a name as a keyword', () => {
@@ -212,15 +226,62 @@ END;`
   // every deployment that cannot run wrangler migrations. That is the same shape of outage
   // this mechanism exists to prevent, so the two lists have to be the same list.
   test('each step declares exactly the columns its migration adds', () => {
+    // SQLite resolves table names case-insensitively for ASCII (and `pragma_table_info`
+    // follows), so a migration that writes DAILY_USAGE names the same table; column names
+    // stay case-sensitive because the probe's `name = ...` match is exact, and non-ASCII
+    // letters are not folded at all (SQLite compares them byte for byte). NUL separates the
+    // parts so a name containing " ON " cannot be mistaken for the separator.
+    const key = (target: { table: string; column: string }) => `${target.column}\u0000${asciiFold(target.table)}`
     for (const step of workerSchemaSteps) {
       const file = readFileSync(join(migrationsDir, `${step.id}.sql`), 'utf8')
-      const added = [...file.matchAll(/ALTER TABLE\s+(\w+)\s+ADD COLUMN\s+(\w+)/gi)].map(
-        (match) => `${match[2]} ON ${match[1]}`
-      )
+      const added = addedColumns(file)
 
       expect(added.length).toBeGreaterThan(0)
-      expect(step.targets.map((target) => `${target.column} ON ${target.table}`).sort()).toEqual(added.sort())
+      expect(step.targets.map(key).sort()).toEqual(added.map(key).sort())
     }
+  })
+
+  // SQLite's identifier comparison folds A-Z only; a non-ASCII letter is compared byte for
+  // byte, so CAFÉ and café are different tables (JS toLowerCase would hide that).
+  test('the gate folds table names the way SQLite compares them', () => {
+    expect(asciiFold('DAILY_USAGE')).toBe('daily_usage')
+    expect(asciiFold('CAFÉ')).not.toBe(asciiFold('café'))
+  })
+
+  // SQLite writes the column in either form, and a commented-out example is not a column.
+  test('the migration reader accepts both ALTER forms and ignores comments', () => {
+    expect(addedColumns('ALTER TABLE t ADD COLUMN c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
+    expect(addedColumns('ALTER TABLE t ADD c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
+    expect(addedColumns('-- ALTER TABLE t ADD COLUMN ghost INTEGER;\nALTER TABLE t ADD real_x INTEGER;')).toEqual([
+      { table: 't', column: 'real_x' }
+    ])
+    expect(addedColumns('/* ALTER TABLE t ADD COLUMN ghost INTEGER; */')).toEqual([])
+    // A quoted identifier is the same name as an unquoted one: SQLite stores it unquoted.
+    expect(addedColumns('ALTER TABLE "daily_usage" ADD COLUMN "unpriced" INTEGER;')).toEqual([
+      { table: 'daily_usage', column: 'unpriced' }
+    ])
+    // DDL text inside a string literal is data, not DDL.
+    expect(addedColumns("INSERT INTO x VALUES ('ALTER TABLE t ADD COLUMN ghost INTEGER');")).toEqual([])
+    // A schema-qualified table is the table it names.
+    expect(addedColumns('ALTER TABLE main.t ADD COLUMN c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
+    // Only `main` is dropped: another schema stays in the name so the gate fails loudly
+    // rather than watching the main-schema table of the same name.
+    expect(addedColumns('ALTER TABLE temp.t ADD COLUMN c INTEGER;')).toEqual([{ table: 'temp.t', column: 'c' }])
+    // An apostrophe inside a quoted identifier is part of the name, not a literal opener.
+    expect(addedColumns(`CREATE TABLE x ("it's" TEXT); ALTER TABLE t ADD COLUMN real_x INTEGER;`)).toEqual([
+      { table: 't', column: 'real_x' }
+    ])
+    // The same holds for the other identifier quoting forms: a commented-out ALTER after
+    // them is still a comment.
+    expect(
+      addedColumns(
+        "CREATE TABLE x (`it's` TEXT);\n-- ALTER TABLE t ADD COLUMN ghost INTEGER;\nALTER TABLE t ADD COLUMN real_x INTEGER;"
+      )
+    ).toEqual([{ table: 't', column: 'real_x' }])
+    // SQLite's tokenizer treats any byte >= 0x80 as part of a bare identifier, so a
+    // non-ASCII name must not be truncated to its ASCII prefix.
+    expect(addedColumns('ALTER TABLE t ADD COLUMN café INTEGER;')).toEqual([{ table: 't', column: 'café' }])
+    expect(addedColumns('ALTER TABLE café ADD COLUMN c INTEGER;')).toEqual([{ table: 'café', column: 'c' }])
   })
 
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table

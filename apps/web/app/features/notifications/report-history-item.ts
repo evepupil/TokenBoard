@@ -33,6 +33,7 @@ export type DailyReportHistoryRow = {
   totalTokensWithoutCacheRead: number
   cacheReadRate: number
   costUsd: number
+  unpriced?: number | boolean | null
   sessionCount: number
   sourceSplit: string
   topModels: string
@@ -57,6 +58,7 @@ export function toDailyReportHistoryItem(row: DailyReportHistoryRow): DailyRepor
     totalTokensWithoutCacheRead: Number(row.totalTokensWithoutCacheRead),
     cacheReadRate: Number(row.cacheReadRate),
     costUsd: Number(row.costUsd),
+    unpriced: Boolean(Number(row.unpriced ?? 0)),
     sessionCount: Number(row.sessionCount),
     sourceSplit: details.sourceSplit,
     topModels: details.topModels,
