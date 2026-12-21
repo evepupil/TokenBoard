@@ -22,18 +22,19 @@ import {
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../db/migrations')
 
 // `createSqliteD1` persists to a file; every test gets its own database.
-function createDb(tempDirs: string[], options: { withoutUnpricedMigrations?: boolean } = {}) {
+// `withoutWorkerSteps` reproduces a deployment that stopped before any Worker-managed step:
+// the files the steps are registered from are skipped, so every probe starts pending. The
+// list is derived from workerSchemaSteps, so registering a new step cannot leave it
+// pre-applied by accident — the mistake that would make the probe-flip test pass vacuously.
+function createDb(tempDirs: string[], options: { withoutWorkerSteps?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tokenboard-worker-schema-'))
   tempDirs.push(dir)
   const path = join(dir, 'tokenboard.db')
+  const stepFiles = new Set(workerSchemaSteps.map((step) => `${step.id}.sql`))
   const files = readdirSync(migrationsDir)
     .filter((file) => file.endsWith('.sql'))
     .sort()
-    .filter(
-      (file) =>
-        !options.withoutUnpricedMigrations ||
-        (!file.startsWith('0042_unpriced_cost_marker') && !file.startsWith('0043_report_history_unpriced'))
-    )
+    .filter((file) => !options.withoutWorkerSteps || !stepFiles.has(file))
   runSql(path, files.map((file) => `.read ${join(migrationsDir, file)}`).join('\n'))
   runSql(
     path,
@@ -289,7 +290,7 @@ END;`
   // Applying a step's own statements must flip its probe from "pending" to "not pending".
   test('each step probe flips to applied once that step own statements are applied', async () => {
     for (const step of workerSchemaSteps) {
-      const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+      const { path, db } = createDb(tempDirs, { withoutWorkerSteps: true })
 
       await expect(probeWorkerSchema(db)).resolves.toMatchObject({ pending: expect.arrayContaining([step.id]) })
 
@@ -302,10 +303,10 @@ END;`
   })
 
   // A database migrated only through wrangler up to the last pre-feature migration is the
-  // upstream deployment's shape: the probe must name both steps as pending, and the ensure
-  // call must add the columns without touching existing rows.
+  // upstream deployment's shape: the probe must name every registered step as pending, and
+  // the ensure call must add the columns without touching existing rows.
   test('applies the missing columns on a database that stopped before them', async () => {
-    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { path, db } = createDb(tempDirs, { withoutWorkerSteps: true })
     runSql(
       path,
       `INSERT INTO daily_usage (
@@ -320,13 +321,15 @@ END;`
 
     await expect(probeWorkerSchema(db)).resolves.toEqual({
       ready: false,
-      pending: ['0042_unpriced_cost_marker', '0043_report_history_unpriced']
+      pending: ['0042_unpriced_cost_marker', '0043_report_history_unpriced', '0044_device_installations_client_metadata']
     })
 
     await expect(ensureWorkerSchema(db)).resolves.toEqual({ ready: true, pending: [] })
     expect(pragmaColumnNames(path, 'daily_usage')).toContain('unpriced')
     expect(pragmaColumnNames(path, 'daily_usage_summary')).toContain('unpriced')
     expect(pragmaColumnNames(path, 'daily_report_history')).toContain('unpriced')
+    expect(pragmaColumnNames(path, 'device_installations')).toContain('arch')
+    expect(pragmaColumnNames(path, 'device_installations')).toContain('client_type')
     // The existing row survives; the added column takes its default.
     expect(runSql(path, `SELECT total_tokens || ':' || unpriced FROM daily_usage;`).trim()).toBe('10:0')
     await expect(probeWorkerSchema(db)).resolves.toEqual({ ready: true, pending: [] })
@@ -354,7 +357,7 @@ END;`
   // was restored, or a column that was dropped behind the Worker's back, would otherwise
   // stay broken for the life of the isolate.
   test('re-checks the schema after the memo expires', async () => {
-    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { path, db } = createDb(tempDirs, { withoutWorkerSteps: true })
     resetWorkerSchemaStateForTests()
     vi.useFakeTimers({ toFake: ['Date'] })
 
@@ -383,7 +386,7 @@ END;`
   // longer than the one before, so the attempt rate stays bounded no matter how many
   // isolates are running.
   test('backs off further after each failed attempt', async () => {
-    const { db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { db } = createDb(tempDirs, { withoutWorkerSteps: true })
     let attempts = 0
     const failingDb = {
       prepare(sql: string) {
@@ -436,7 +439,7 @@ END;`
   // still get their chance to be applied, or a single flaky read would hold the whole
   // schema back for a backoff window.
   test('a probe failure on one step does not stop the later steps', async () => {
-    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { path, db } = createDb(tempDirs, { withoutWorkerSteps: true })
     const flakyDb = {
       prepare(sql: string) {
         if (/pragma_table_info\('daily_usage'\)/.test(sql)) {
@@ -469,7 +472,7 @@ END;`
   // name", which must not abort the remaining statements or the step — and must not be logged
   // as an error either, because it is the expected outcome of a race, not a failure.
   test('tolerates a column another writer added between probe and apply', async () => {
-    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { path, db } = createDb(tempDirs, { withoutWorkerSteps: true })
     // Pretend another isolate already added the first column of the 0042 step.
     runSql(path, `ALTER TABLE daily_usage ADD COLUMN unpriced INTEGER NOT NULL DEFAULT 0;`)
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -487,7 +490,7 @@ END;`
   // A statement that fails for any other reason is a real problem: it is logged so the
   // pending step is visible in the Worker logs, while the routes keep serving.
   test('logs a statement failure that is not a duplicate column', async () => {
-    const { db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { db } = createDb(tempDirs, { withoutWorkerSteps: true })
     const failingDb = {
       prepare(sql: string) {
         const prepared = db.prepare(sql)
@@ -509,7 +512,7 @@ END;`
     try {
       await expect(ensureWorkerSchema(failingDb)).resolves.toEqual({
         ready: false,
-        pending: ['0042_unpriced_cost_marker', '0043_report_history_unpriced']
+        pending: ['0042_unpriced_cost_marker', '0043_report_history_unpriced', '0044_device_installations_client_metadata']
       })
       const messages = consoleError.mock.calls.map((call) => String(call[0]))
       expect(messages.some((message) => /applying 0042_unpriced_cost_marker failed/.test(message))).toBe(true)
@@ -521,7 +524,7 @@ END;`
   // A probe that fails is not an answer about the schema, so the step must not be reported
   // as missing: the two producers of "pending" have to agree on what an unknown probe means.
   test('a failed post-apply probe does not report the step as pending', async () => {
-    const { db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { db } = createDb(tempDirs, { withoutWorkerSteps: true })
     let probeCalls = 0
     const flakyDb = {
       prepare(sql: string) {
@@ -582,7 +585,7 @@ END;`
   // step on the upstream deployment that never runs wrangler. Without it the probe would
   // report a pending step forever.
   test('the worker applies the pending step on its first request', async () => {
-    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const { path, db } = createDb(tempDirs, { withoutWorkerSteps: true })
     resetWorkerSchemaStateForTests()
 
     const response = await worker.fetch(
