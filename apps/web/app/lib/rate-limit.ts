@@ -308,12 +308,28 @@ export async function enforceRequestRateLimit(
     policy: RateLimitPolicy
     subject: RateLimitSubject
     now?: Date
+    /**
+     * Keeps the ceiling on the Workers Rate Limiting binding and skips the D1 counter
+     * fallback. The health endpoint uses it: the fallback writes to the very database the
+     * endpoint reports on, so a database that is down would turn the diagnostic into a 500
+     * — the one answer the endpoint exists to give — and a health check would become a
+     * write path. Without the binding the route is left uncapped instead; a production
+     * config that lacks the bindings cannot be published (check-production-config.mjs).
+     */
+    edgeOnly?: boolean
   }
 ): Promise<RateLimitResult> {
   const now = input.now ?? new Date()
   const limiter = edgeRateLimiter(env, input.policy)
   if (!limiter) {
-    return enforceRateLimit(env.DB, { ...input, now })
+    if (input.edgeOnly) {
+      return {
+        limit: input.policy.maxRequests,
+        remaining: input.policy.maxRequests,
+        resetAt: new Date(now.getTime() + input.policy.windowSeconds * 1000).toISOString()
+      }
+    }
+    return enforceRateLimit(env.DB, { policy: input.policy, subject: input.subject, now })
   }
   validatePolicy(input.policy)
   const key = await rateLimitKey(input.policy.id, input.subject)

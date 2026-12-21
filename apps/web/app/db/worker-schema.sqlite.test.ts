@@ -145,11 +145,23 @@ END;`
     expect(splitSqlStatements('BEGIN; SELECT 1; COMMIT;')).toEqual(['BEGIN', 'SELECT 1', 'COMMIT'])
   })
 
+  // A name that starts with a keyword is not the keyword: `end2` is a column, and treating
+  // it as an END would close the trigger body early.
+  test('splitSqlStatements does not read a name as a keyword', () => {
+    const sql = `CREATE TRIGGER t AFTER INSERT ON daily_usage BEGIN
+  UPDATE daily_usage SET end2 = 1;
+END;`
+    expect(splitSqlStatements(sql)).toHaveLength(1)
+  })
+
   // The mechanism is only as good as the next registration: a migration merged into the
   // code-only pipeline without a worker-managed step reproduces the outage this exists to
   // prevent (PR #87), and nothing else in CI would say so.
   test('every migration after the baseline is worker-managed or explicitly exempted', () => {
     const files = migrationFiles()
+    // The baseline names a file that has to exist: a typo in the constant would otherwise
+    // only move the comparison, not fail it.
+    expect(files).toContain(workerSchemaBaseline)
     const baseline = migrationNumber(workerSchemaBaseline)
     expect(baseline).toBeGreaterThanOrEqual(0)
     const registered = new Set(workerSchemaSteps.map((step) => `${step.id}.sql`))

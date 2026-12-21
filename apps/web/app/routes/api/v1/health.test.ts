@@ -74,6 +74,46 @@ describe('health route', () => {
     expect(response.status).toBe(429)
   })
 
+  // The ceiling stays on the edge binding: the D1 fallback would write to the very database
+  // this endpoint reports on, so a health check would become a write path.
+  test('the ceiling never writes to the database it reports on', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const written: string[] = []
+    const recordingDb = {
+      prepare(sql: string) {
+        if (/^\s*INSERT/i.test(sql)) written.push(sql)
+        return probeDb(() => 1).prepare(sql)
+      }
+    } as unknown as D1Database
+    // The configuration the reviewer named: a database but no edge bindings. The D1 counter
+    // fallback would write the counter row here.
+    const response = (await GET[0](
+      healthContext({ header: vi.fn(), json, env: { DB: recordingDb } }) as never,
+      async () => undefined
+    )) as Response
+
+    expect(response.status).toBe(200)
+    expect(written).toEqual([])
+  })
+
+  // A database that is down is exactly what the endpoint has to report: the answer is
+  // "cannot tell", not a 500 from the limiter's own counter.
+  test('answers "cannot tell" when the database is unreachable', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const brokenDb = {
+      prepare() {
+        throw new Error('D1_ERROR: network')
+      }
+    } as unknown as D1Database
+    const response = (await GET[0](
+      healthContext({ header: vi.fn(), json, env: { DB: brokenDb } }) as never,
+      async () => undefined
+    )) as Response
+
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toMatchObject({ schema: { ready: null, pending: [] } })
+  })
+
   // The bindings are the difference between the edge ceilings and the pre-migration D1
   // counter; a config missing them deploys cleanly and silently falls back, so health has to
   // be the place that tells the two deployments apart.

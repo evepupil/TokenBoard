@@ -8,16 +8,15 @@ import { serverVersion } from '../../../lib/version'
 export const GET = createRoute(async (c) => {
   try {
     // The schema probe reads the database on every request and the endpoint is anonymous, so
-    // the ceiling keeps health checks from becoming an unbounded read path. It is applied only
-    // when there is a database to bound: without the binding the probe cannot run at all, so
-    // the request costs no read — and the limiter's own D1 fallback would need the very
-    // database this endpoint is reporting on.
-    if (c.env.DB) {
-      await enforceRequestRateLimit(c.env, {
-        policy: readRateLimitPolicies.healthRead,
-        subject: clientIpRateLimitSubject(c.req.raw.headers)
-      })
-    }
+    // the ceiling keeps health checks from becoming an unbounded read path. The ceiling stays
+    // on the edge binding (`edgeOnly`): the D1 fallback would write to the very database this
+    // endpoint reports on, so a database that is down would turn the diagnostic into a 500
+    // instead of the "cannot tell" answer it exists to give.
+    await enforceRequestRateLimit(c.env, {
+      policy: readRateLimitPolicies.healthRead,
+      subject: clientIpRateLimitSubject(c.req.raw.headers),
+      edgeOnly: true
+    })
     // A health probe that an intermediary can cache reports a stale verdict: the endpoint
     // would keep answering "ok" after the deployment behind it stopped being healthy.
     c.header('Cache-Control', 'no-store')
