@@ -31,6 +31,8 @@ describe('DevicesPage layout', () => {
                 id: 'inst_1',
                 deviceId: 'device_1',
                 platform: 'darwin',
+                arch: 'arm64',
+                clientType: 'binary',
                 hostname: 'MacBook Pro',
                 clientVersion: '0.2.0',
                 firstSeenAt: '2026-04-29T10:03:36.232Z',
@@ -164,6 +166,8 @@ describe('DevicesPage layout', () => {
               id: 'inst_1',
               deviceId: 'device_1',
               platform: 'darwin',
+              arch: 'arm64',
+              clientType: 'binary',
               hostname: 'MacBook Pro',
               clientVersion: '0.2.0',
               firstSeenAt: '2026-04-29T10:03:36.232Z',
@@ -228,6 +232,8 @@ describe('DevicesPage layout', () => {
     expect(html).toContain('data-submitting-label="正在生成..."')
     expect(html).toContain('2026-05-29 01:27 UTC')
     expect(html).toContain('安装记录 1 / 凭证记录 2')
+    // The installation line carries what the client reported about itself on upload.
+    expect(html).toContain('macOS · arm64 · 二进制 / 0.2.0')
     expect(html).toContain('凭证记录 2')
     expect(html).toContain('MacBook Pro upload token')
     expect(html).toContain('安装：inst_1')
@@ -287,6 +293,8 @@ describe('DevicesPage layout', () => {
               id: 'inst_zero',
               deviceId: 'device_1',
               platform: 'darwin',
+              arch: null,
+              clientType: null,
               hostname: 'MacBook Pro',
               clientVersion: '0.2.0',
               firstSeenAt: '2026-04-29T10:03:36.232Z',
@@ -378,6 +386,8 @@ describe('DevicesPage layout', () => {
                 id: 'inst_1',
                 deviceId: 'device_1',
                 platform: 'darwin',
+                arch: 'arm64',
+                clientType: 'binary',
                 hostname: 'MacBook Pro',
                 clientVersion: '0.2.0',
                 firstSeenAt: '2026-04-29T10:03:36.232Z',

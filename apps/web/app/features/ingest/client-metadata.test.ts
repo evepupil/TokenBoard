@@ -1,0 +1,67 @@
+import { describe, expect, test } from 'vitest'
+import { parseClientMetadata } from './client-metadata'
+
+function headers(entries: Record<string, string>) {
+  return new Headers(entries)
+}
+
+describe('parseClientMetadata', () => {
+  test('reads the four client-reported headers', () => {
+    expect(
+      parseClientMetadata(
+        headers({
+          'x-tokenboard-client-version': '0.7.7',
+          'x-tokenboard-client-platform': 'darwin',
+          'x-tokenboard-client-arch': 'arm64',
+          'x-tokenboard-client-type': 'binary'
+        })
+      )
+    ).toEqual({ clientVersion: '0.7.7', platform: 'darwin', arch: 'arm64', clientType: 'binary' })
+  })
+
+  // The headers are advisory metadata written into a row that the settings page renders:
+  // an upload must never fail over them, and a value that is not the expected shape is
+  // dropped rather than stored.
+  test('drops values that are not the expected shape', () => {
+    expect(
+      parseClientMetadata(
+        headers({
+          'x-tokenboard-client-version': 'not a version',
+          'x-tokenboard-client-platform': 'Darwin',
+          'x-tokenboard-client-arch': 'arm:64',
+          'x-tokenboard-client-type': 'cargo'
+        })
+      )
+    ).toEqual({ clientVersion: null, platform: null, arch: null, clientType: null })
+  })
+
+  test('bounds every value and treats empty or missing headers as absent', () => {
+    const long = 'a'.repeat(64)
+    expect(
+      parseClientMetadata(
+        headers({
+          'x-tokenboard-client-version': long,
+          'x-tokenboard-client-platform': '   ',
+          'x-tokenboard-client-arch': 'x'.repeat(33)
+        })
+      )
+    ).toEqual({ clientVersion: null, platform: null, arch: null, clientType: null })
+    expect(parseClientMetadata(new Headers())).toEqual({
+      clientVersion: null,
+      platform: null,
+      arch: null,
+      clientType: null
+    })
+  })
+
+  test('accepts the development and git spellings the client can send', () => {
+    expect(
+      parseClientMetadata(
+        headers({
+          'x-tokenboard-client-version': 'dev',
+          'x-tokenboard-client-type': 'git'
+        })
+      )
+    ).toEqual({ clientVersion: 'dev', platform: null, arch: null, clientType: 'git' })
+  })
+})

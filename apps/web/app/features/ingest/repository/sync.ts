@@ -1,3 +1,4 @@
+import type { ClientMetadata } from '../client-metadata'
 import { runStatementBatches } from './types'
 
 export async function markIngestSynced(
@@ -7,6 +8,9 @@ export async function markIngestSynced(
     deviceId: string | null
     installationId?: string | null
     syncedAt: string
+    // What the client said about itself on this upload. Absent headers are null and leave
+    // the stored value alone; the row keeps what pairing or an earlier upload recorded.
+    clientMetadata?: ClientMetadata | null
   }
 ) {
   const syncedAt = normalizeSyncedAt(input.syncedAt)
@@ -46,12 +50,18 @@ export async function markIngestSynced(
   }
 
   if (input.installationId) {
+    const client = input.clientMetadata ?? null
     statements.push(
       db
         .prepare(
           `
           UPDATE device_installations
-          SET last_seen_at = ?, updated_at = ?
+          SET last_seen_at = ?,
+              updated_at = ?,
+              client_version = COALESCE(?, client_version),
+              platform = COALESCE(?, platform),
+              arch = COALESCE(?, arch),
+              client_type = COALESCE(?, client_type)
           WHERE id = ?
             AND (
               last_seen_at IS NULL
@@ -63,7 +73,17 @@ export async function markIngestSynced(
             )
         `
         )
-        .bind(syncedAt, syncedAt, input.installationId, syncedAt, input.uploadTokenHash)
+        .bind(
+          syncedAt,
+          syncedAt,
+          client?.clientVersion ?? null,
+          client?.platform ?? null,
+          client?.arch ?? null,
+          client?.clientType ?? null,
+          input.installationId,
+          syncedAt,
+          input.uploadTokenHash
+        )
     )
   }
   await runStatementBatches(db, statements)

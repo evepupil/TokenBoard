@@ -489,6 +489,8 @@ function createDeviceDb(tempDirs: string[]) {
       user_id TEXT NOT NULL,
       device_id TEXT NOT NULL REFERENCES devices(id),
       platform TEXT NOT NULL,
+      arch TEXT,
+      client_type TEXT,
       hostname TEXT,
       client_version TEXT,
       install_claim_hash TEXT,

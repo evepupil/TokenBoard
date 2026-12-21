@@ -989,7 +989,7 @@ function InstallationDenseRow(props: { installation: UserDevice['installations']
           {props.installation.hostname ?? formatPlatformLabel(props.installation.platform)}
         </p>
         <p class="mt-0.5 truncate text-xs font-semibold text-[var(--app-muted)]">
-          {formatPlatformLabel(props.installation.platform)} / {props.installation.clientVersion ?? '版本未知'}
+          {formatInstallationRuntime(props.installation)} / {props.installation.clientVersion ?? '版本未知'}
         </p>
         <p class="mt-1 font-mono text-xs text-[var(--app-muted)]">
           {lastSeenAt.primary}
@@ -1322,7 +1322,7 @@ function DeviceInstallations(props: { device: UserDevice; state: DevicesPageStat
                     {installation.hostname ?? formatPlatformLabel(installation.platform)}
                   </p>
                   <p class="mt-1 text-xs text-[var(--app-muted)]">
-                    {formatPlatformLabel(installation.platform)} / {installation.clientVersion ?? '版本未知'}
+                    {formatInstallationRuntime(installation)} / {installation.clientVersion ?? '版本未知'}
                   </p>
                 </div>
                 <span class="shrink-0 border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-[var(--app-muted)]">
@@ -1543,6 +1543,8 @@ function filterDevices(devices: DeviceViewModel[], query: string) {
         installation.hostname ?? '',
         installation.platform,
         formatPlatformLabel(installation.platform),
+        installation.arch ?? '',
+        installation.clientType ?? '',
         installation.clientVersion ?? ''
       ]),
       ...device.uploadTokens.flatMap((token) => [token.name, token.installationId ?? '', token.lastUsedAt ?? '']),
@@ -1552,6 +1554,16 @@ function filterDevices(devices: DeviceViewModel[], query: string) {
       .toLowerCase()
     return haystack.includes(normalized)
   })
+}
+
+// What the installation recorded about the runtime: the pairing-time platform plus what the
+// client reported on upload (arch and install type). Either part can be missing — a row that
+// has not uploaded since the metadata columns existed has only the pairing values.
+function formatInstallationRuntime(installation: Pick<UserDevice['installations'][number], 'platform' | 'arch' | 'clientType'>) {
+  const parts = [formatPlatformLabel(installation.platform)]
+  if (installation.arch) parts.push(installation.arch)
+  if (installation.clientType) parts.push(installation.clientType === 'binary' ? '二进制' : installation.clientType)
+  return parts.join(' · ')
 }
 
 function formatPlatformLabel(platform: string) {

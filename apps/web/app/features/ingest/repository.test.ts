@@ -423,9 +423,14 @@ describe('upsertUsageSnapshots', () => {
     expect(sqlStatements[2]).toContain('UPDATE device_installations')
     expect(sqlStatements[2]).toContain('last_seen_at = ?')
     expect(sqlStatements[2]).toContain('julianday(last_seen_at) <= julianday(?)')
+    // An absent header binds NULL and COALESCE keeps whatever the row already has.
     expect(bindings[2]).toEqual([
       '2026-04-28T08:00:00.000Z',
       '2026-04-28T08:00:00.000Z',
+      null,
+      null,
+      null,
+      null,
       'inst_123',
       '2026-04-28T08:00:00.000Z',
       'hash:upload-token'
@@ -457,6 +462,10 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE device_installations (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
+            platform TEXT,
+            client_version TEXT,
+            arch TEXT,
+            client_type TEXT,
             last_seen_at TEXT,
             updated_at TEXT
           );
@@ -508,6 +517,87 @@ describe('upsertUsageSnapshots', () => {
     }
   })
 
+  // The upload carries the client's own account of what it runs on. A supplied header is
+  // recorded on the installation; a missing one must not erase what an earlier upload (or
+  // pairing) stored.
+  test('records client metadata on the installation and keeps stored values when headers are absent', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-ingest-sync-'))
+    const dbPath = join(tempDir, 'sync.db')
+
+    try {
+      runSql(
+        dbPath,
+        `
+          CREATE TABLE upload_tokens (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            last_used_at TEXT
+          );
+          CREATE TABLE devices (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            last_synced_at TEXT,
+            updated_at TEXT
+          );
+          CREATE TABLE device_installations (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            platform TEXT,
+            client_version TEXT,
+            arch TEXT,
+            client_type TEXT,
+            last_seen_at TEXT,
+            updated_at TEXT
+          );
+          INSERT INTO upload_tokens (token_hash, user_id, last_used_at)
+          VALUES ('token_hash', 'user_1', NULL);
+          INSERT INTO devices (id, user_id, last_synced_at, updated_at)
+          VALUES ('device_1', 'user_1', NULL, NULL);
+          INSERT INTO device_installations (id, user_id, platform, client_version, arch, client_type, last_seen_at, updated_at)
+          VALUES ('installation_1', 'user_1', 'linux', NULL, NULL, NULL, NULL, NULL);
+        `
+      )
+      const db = createSqliteD1(dbPath)
+      const metadata = () =>
+        db
+          .prepare(
+            'SELECT platform, client_version AS clientVersion, arch, client_type AS clientType FROM device_installations WHERE id = ?'
+          )
+          .bind('installation_1')
+          .first<{ platform: string | null; clientVersion: string | null; arch: string | null; clientType: string | null }>()
+
+      await markIngestSynced(db, {
+        uploadTokenHash: 'token_hash',
+        deviceId: 'device_1',
+        installationId: 'installation_1',
+        syncedAt: '2026-04-28T11:00:00Z',
+        clientMetadata: { clientVersion: '0.7.7', platform: 'darwin', arch: 'arm64', clientType: 'binary' }
+      })
+      await expect(metadata()).resolves.toEqual({
+        platform: 'darwin',
+        clientVersion: '0.7.7',
+        arch: 'arm64',
+        clientType: 'binary'
+      })
+
+      await markIngestSynced(db, {
+        uploadTokenHash: 'token_hash',
+        deviceId: 'device_1',
+        installationId: 'installation_1',
+        syncedAt: '2026-04-28T12:00:00Z',
+        clientMetadata: { clientVersion: null, platform: null, arch: null, clientType: null }
+      })
+      await expect(metadata()).resolves.toEqual({
+        platform: 'darwin',
+        clientVersion: '0.7.7',
+        arch: 'arm64',
+        clientType: 'binary'
+      })
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('repairs malformed stored timestamps and rejects malformed incoming timestamps', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-ingest-sync-'))
     const dbPath = join(tempDir, 'sync.db')
@@ -530,6 +620,10 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE device_installations (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
+            platform TEXT,
+            client_version TEXT,
+            arch TEXT,
+            client_type TEXT,
             last_seen_at TEXT,
             updated_at TEXT
           );
