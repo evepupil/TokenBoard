@@ -609,14 +609,25 @@ skills/tokenboard/
   （本地私有目标，gitignored；存在时优先）→ 用 `wrangler.production.example.jsonc` 生成
   `wrangler.production.ci.jsonc`。`wrangler.jsonc` 是公共域名生产配置，不由 deploy 脚本使用；
   切换环境靠配置，不要手改 `wrangler.jsonc`。
-- **上游自动发布不带迁移**（2026-12-20 事故记录）：上游 `evepupil/TokenBoard` 合 master 后由
-  Workers Builds 直接发布 Worker，**不执行** `deploy.mjs` 的迁移与 schema 门禁。带
-  `apps/web/db/migrations/` 新文件的变更，合入 code 之前必须先在承载 chaosyn 的 Cloudflare 账号
-  应用迁移（`apps/web` 下 `pnpm exec wrangler d1 migrations apply DB --remote --config
-  wrangler.jsonc`，该配置的 database id 属于上游账号，本机 whoami 账号无权代跑）；否则引用新列的
-  读路径会在切版瞬间 500——PR #87 的 `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert
-  见 #88（squash 5652f79f）。私人目标（`wrangler.production.jsonc` → tokenboard.431695.xyz）走
-  `pnpm run deploy`，迁移、门禁、发布是完整的，可以先用它验证「迁移与代码兼容」。
+- **上游自动发布不带迁移；只靠合 code 落地的迁移必须登记为 Worker 托管步骤**（2026-12-20 事故
+  记录）：上游 `evepupil/TokenBoard` 合 master 后由 Workers Builds 直接发布 Worker，**不执行**
+  `deploy.mjs` 的迁移与 schema 门禁；本机 whoami 账号也够不到上游 D1（`wrangler.jsonc` 的
+  database id 属于上游账号）。此类迁移除了照常写进 `apps/web/db/migrations/`，还要登记到
+  `apps/web/app/db/worker-schema.ts` 的 `workerSchemaSteps`（语句从同一份 `.sql` 文件按 `?raw`
+  导入，另配一个**从数据库自查**的 `probe`）：Worker 在请求入口（每个 isolate 一次、成功即记忆）
+  和每个定时 tick 里幂等应用缺失步骤（并发下 `duplicate column name` 视为已应用），应用失败
+  不抛错、不挡其它路由。发版合并后 curl `/api/v1/health` 的 `schema: { ready, pending }` 就是
+  服务端探针：`pending` 列出还没落的步骤 id，`ready: null` 表示探不到（无绑定或库不可用）。
+  没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑五项门禁再发布，
+  可先在那里验证「迁移与代码兼容」）；不要把未登记的迁移合进不能执行迁移的管道——PR #87 的
+  `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert 见 #88（squash 5652f79f）。
+- **Worker 托管步骤与 wrangler 的迁移账本会分叉**：Worker 直接执行 DDL，不会往 wrangler 的
+  `d1_migrations` 表写行，所以「库上已有该列、账本上没这条迁移」是预期状态，不要为了对齐账本去
+  改 `d1_migrations`。代价是：再对同一个库跑 `wrangler d1 migrations apply` 时，那条迁移会因为列
+  已存在而报错。私人目标不受影响（`deploy.mjs` 总是先经 wrangler 迁移再发布，Worker 随后探到列已
+  在、不再重复执行）；只走代码发布通道的库目前没有账号能跑 wrangler 迁移。SQLite 的
+  `ALTER TABLE … ADD COLUMN` 不支持 `IF NOT EXISTS`，所以幂等只能靠 Worker 侧的 probe 与
+  `duplicate column name` 容错，不能靠 SQL 本身。
 
 ## 交流约定
 

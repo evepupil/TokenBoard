@@ -14,9 +14,35 @@ describe('health route', () => {
       ok: true,
       name: 'TokenBoard',
       version: serverVersion,
-      rateLimitEdge: false
+      rateLimitEdge: false,
+      // No DB binding: the probe cannot answer, which is distinct from "a step is pending".
+      schema: { ready: null, pending: [] }
     })
     expect(header).toHaveBeenCalledWith('Cache-Control', 'no-store')
+  })
+
+  // The schema block is the deployment-side answer to "did the migration reach this
+  // database": the upstream pipeline publishes code without running wrangler, so a merge can
+  // go live against a database one migration behind.
+  test('reports the live schema readiness from the database', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const appliedDb = probeDb(() => 1)
+    const applied = (await GET[0](
+      { header: vi.fn(), json, env: { DB: appliedDb } } as never,
+      async () => undefined
+    )) as Response
+    await expect(applied.json()).resolves.toMatchObject({ schema: { ready: true, pending: [] } })
+
+    // `daily_usage_summary` is the step's second column: the first can exist while the step
+    // is still incomplete, and the probe must report the step, not the column.
+    const partialDb = probeDb((sql) => (sql.includes('daily_usage_summary') ? 0 : 1))
+    const partial = (await GET[0](
+      { header: vi.fn(), json, env: { DB: partialDb } } as never,
+      async () => undefined
+    )) as Response
+    await expect(partial.json()).resolves.toMatchObject({
+      schema: { ready: false, pending: ['0042_unpriced_cost_marker'] }
+    })
   })
 
   // The bindings are the difference between the edge ceilings and the pre-migration D1
@@ -33,3 +59,19 @@ describe('health route', () => {
     await expect(response.json()).resolves.toMatchObject({ rateLimitEdge: true })
   })
 })
+
+function probeDb(okFor: (sql: string) => number) {
+  return {
+    prepare(sql: string) {
+      return {
+        bind() {
+          return {
+            async first() {
+              return { ok: okFor(sql) }
+            }
+          }
+        }
+      }
+    }
+  } as unknown as D1Database
+}

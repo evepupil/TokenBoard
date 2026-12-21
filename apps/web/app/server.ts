@@ -20,6 +20,7 @@ import { assertPublicUsageVisible } from './features/public-card/service'
 import type { PublicUsageVisibility } from './features/public-card/service'
 import { pruneDeviceRetention } from './features/device/retention'
 import { usageSummaryStrictMode } from './features/usage/deduped-daily-usage'
+import { ensureWorkerSchema } from './db/worker-schema'
 import type { Bindings } from './lib/db'
 import { ApiError } from './lib/errors'
 import {
@@ -41,6 +42,12 @@ export default {
     })
     const redirect = httpsRedirect(request)
     if (redirect) return withSecurityHeaders(redirect, headers)
+
+    // The upstream Workers Builds path publishes this Worker without running the wrangler
+    // migrations. Registered worker-managed steps are applied here, before any route reads
+    // the columns they add; the call is memoized per isolate and never throws (a failure is
+    // reported by `/api/v1/health`'s schema block instead).
+    await ensureWorkerSchema(env.DB)
 
     const publicResponse = await handlePublicApiRequest(request, env, ctx)
     if (publicResponse) {
@@ -248,6 +255,9 @@ function httpsRedirect(request: Request): Response | null {
 }
 
 async function runScheduledTasks(env: Bindings, now: Date) {
+  // The cron tick is the only traffic some deployments have: without it a schema step whose
+  // deploy landed on a cold isolate would wait for the next request.
+  await ensureWorkerSchema(env.DB)
   const dailyMaintenance = isDailyMaintenanceWindow(now)
   const results = await Promise.allSettled([
     runUsageSummaryBackfill(env),
