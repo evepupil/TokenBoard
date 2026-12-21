@@ -206,7 +206,7 @@ export function splitSqlStatements(source: string): string[] {
       current += char
       continue
     }
-    if (/[A-Za-z0-9_]/.test(char)) {
+    if (/[A-Za-z0-9_$]/.test(char)) {
       word += char
       current += char
       continue

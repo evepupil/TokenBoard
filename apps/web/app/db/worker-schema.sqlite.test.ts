@@ -205,6 +205,24 @@ END;`
     }
   })
 
+  // The step declares the columns it adds, and the probe is generated from that
+  // declaration. If the declaration and the migration's own DDL disagree, the probe watches
+  // the wrong columns: a column the declaration left out is never asked about, so a step
+  // whose probe answers "present" would skip its DDL and the column would stay missing on
+  // every deployment that cannot run wrangler migrations. That is the same shape of outage
+  // this mechanism exists to prevent, so the two lists have to be the same list.
+  test('each step declares exactly the columns its migration adds', () => {
+    for (const step of workerSchemaSteps) {
+      const file = readFileSync(join(migrationsDir, `${step.id}.sql`), 'utf8')
+      const added = [...file.matchAll(/ALTER TABLE\s+(\w+)\s+ADD COLUMN\s+(\w+)/gi)].map(
+        (match) => `${match[2]} ON ${match[1]}`
+      )
+
+      expect(added.length).toBeGreaterThan(0)
+      expect(step.targets.map((target) => `${target.column} ON ${target.table}`).sort()).toEqual(added.sort())
+    }
+  })
+
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table
   // or column would either apply the statements forever or skip them when they are needed.
   // Applying a step's own statements must flip its probe from "pending" to "not pending".

@@ -313,8 +313,10 @@ export async function enforceRequestRateLimit(
      * fallback. The health endpoint uses it: the fallback writes to the very database the
      * endpoint reports on, so a database that is down would turn the diagnostic into a 500
      * — the one answer the endpoint exists to give — and a health check would become a
-     * write path. Without the binding the route is left uncapped instead; a production
-     * config that lacks the bindings cannot be published (check-production-config.mjs).
+     * write path. Without the binding the route is left uncapped instead: the private
+     * target's config is checked by check-production-config.mjs, but the tracked
+     * `wrangler.jsonc` that Workers Builds deploys is not, so an upstream config that lost
+     * the bindings would leave this route without a ceiling rather than with a writer.
      */
     edgeOnly?: boolean
   }

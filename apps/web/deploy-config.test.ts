@@ -543,19 +543,22 @@ describe('Wrangler deploy config', () => {
   // The gate watches the tables the worker's probes watch. If a step is registered for a new
   // migration and the gate is not extended with it, the deploy would not notice the column is
   // missing — the registration gate in worker-schema.sqlite.test.ts would still be green.
-  test('the worker schema gate watches every column a worker-managed step probes', () => {
+  test('the worker schema gate watches exactly the columns a worker-managed step probes', () => {
     const schemaCheck = readPackageFile('db/verify-worker-schema.sql')
     const targets = workerSchemaSteps.flatMap((step) => step.targets)
+    // Every `SELECT <column> FROM <table>` in the gate, and nothing else: a gate that
+    // watches a column the Worker does not care about would fail a deploy over a column
+    // nobody reads, and one that watches fewer would let a missing column through. The
+    // table name is followed by whitespace so the `pragma_table_info(...)` probes, whose
+    // table is a function call, are not counted as columns.
+    const watched = [...schemaCheck.matchAll(/SELECT (\w+) FROM (\w+)\s/g)].map(
+      (match) => `${match[1]} FROM ${match[2]}`
+    )
 
     expect(targets.length).toBeGreaterThan(0)
+    expect(watched.sort()).toEqual(targets.map((target) => `${target.column} FROM ${target.table}`).sort())
     for (const target of targets) {
       expect(schemaCheck).toContain(`pragma_table_info('${target.table}')`)
-      expect(schemaCheck).toContain(`SELECT ${target.column} FROM ${target.table}`)
-      // And nothing more than that: a gate that watches a column the Worker does not care
-      // about would fail a deploy over a column nobody reads. The word boundary keeps
-      // `daily_usage` from matching the `daily_usage_summary` line.
-      const watched = schemaCheck.match(new RegExp(`SELECT ${target.column} FROM ${target.table}\\b`, 'g'))
-      expect(watched).toHaveLength(1)
     }
   })
 
