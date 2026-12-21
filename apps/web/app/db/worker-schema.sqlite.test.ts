@@ -321,7 +321,11 @@ END;`
 
     await expect(probeWorkerSchema(db)).resolves.toEqual({
       ready: false,
-      pending: ['0042_unpriced_cost_marker', '0043_report_history_unpriced', '0044_device_installations_client_metadata']
+      pending: [
+        '0042_unpriced_cost_marker',
+        '0043_report_history_unpriced',
+        '0044_device_installations_client_metadata'
+      ]
     })
 
     await expect(ensureWorkerSchema(db)).resolves.toEqual({ ready: true, pending: [] })
@@ -512,7 +516,11 @@ END;`
     try {
       await expect(ensureWorkerSchema(failingDb)).resolves.toEqual({
         ready: false,
-        pending: ['0042_unpriced_cost_marker', '0043_report_history_unpriced', '0044_device_installations_client_metadata']
+        pending: [
+          '0042_unpriced_cost_marker',
+          '0043_report_history_unpriced',
+          '0044_device_installations_client_metadata'
+        ]
       })
       const messages = consoleError.mock.calls.map((call) => String(call[0]))
       expect(messages.some((message) => /applying 0042_unpriced_cost_marker failed/.test(message))).toBe(true)

@@ -564,7 +564,12 @@ describe('upsertUsageSnapshots', () => {
             'SELECT platform, client_version AS clientVersion, arch, client_type AS clientType FROM device_installations WHERE id = ?'
           )
           .bind('installation_1')
-          .first<{ platform: string | null; clientVersion: string | null; arch: string | null; clientType: string | null }>()
+          .first<{
+            platform: string | null
+            clientVersion: string | null
+            arch: string | null
+            clientType: string | null
+          }>()
 
       await markIngestSynced(db, {
         uploadTokenHash: 'token_hash',

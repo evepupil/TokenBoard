@@ -1559,7 +1559,9 @@ function filterDevices(devices: DeviceViewModel[], query: string) {
 // What the installation recorded about the runtime: the pairing-time platform plus what the
 // client reported on upload (arch and install type). Either part can be missing — a row that
 // has not uploaded since the metadata columns existed has only the pairing values.
-function formatInstallationRuntime(installation: Pick<UserDevice['installations'][number], 'platform' | 'arch' | 'clientType'>) {
+function formatInstallationRuntime(
+  installation: Pick<UserDevice['installations'][number], 'platform' | 'arch' | 'clientType'>
+) {
   const parts = [formatPlatformLabel(installation.platform)]
   if (installation.arch) parts.push(installation.arch)
   if (installation.clientType) parts.push(installation.clientType === 'binary' ? '二进制' : installation.clientType)

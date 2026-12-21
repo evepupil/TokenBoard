@@ -321,6 +321,7 @@ HonoX 页面路由和 `/leaderboards/fragment` 直接渲染，不经这些 JSON 
 
 - 所有写接口必须鉴权。
 - 上传接口使用 `Authorization: Bearer <upload_token>`。
+- 客户端在 ingest/check 请求上带提示性元数据头 `x-tokenboard-client-{version,platform,arch,type}`（版本、Node 拼写平台、GOARCH、`binary`/`git`），ingest 校验后写入 `device_installations`（migration 0044 的 `arch`/`client_type`，并刷新 `client_version`/`platform`）。缺失或不合规的头保留库里的原值，绝不让整批上传失败；新增字段时同步 `apps/web/app/features/ingest/client-metadata.ts` 与 Go `upload.setClientMetadataHeaders`。
 - token 只保存 hash，不保存明文。
 - 所有请求 body、query、params 必须用 Zod 校验。
 - API 错误返回稳定结构：
