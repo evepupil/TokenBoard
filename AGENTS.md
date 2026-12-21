@@ -620,7 +620,8 @@ skills/tokenboard/
   `deploy.mjs` 的迁移与 schema 门禁；本机 whoami 账号也够不到上游 D1（`wrangler.jsonc` 的
   database id 属于上游账号）。此类迁移除了照常写进 `apps/web/db/migrations/`，还要登记到
   `apps/web/app/db/worker-schema.ts` 的 `workerSchemaSteps`（语句从同一份 `.sql` 文件按 `?raw`
-  导入，另配一个**从数据库自查**的 `probe`）：Worker 在请求入口（每个 isolate 一次、成功即记忆
+  导入；每步声明它加了哪些「表+列」，探针由这份声明生成，所以 Worker 问库的问题与部署门禁
+  查的东西不会各说各话）：Worker 在请求入口（每个 isolate 一次、成功即记忆
   15 分钟，之后重新探一次）和每个定时 tick 里幂等应用缺失步骤（并发下 `duplicate column name`
   视为已应用），应用失败不抛错、不挡其它路由；连续失败按 30s → 60s → … 指数退避（上限 15 分钟），
   免得一个永远补不上的库把日志和写入请求打满。发版合并后 curl `/api/v1/health` 的
