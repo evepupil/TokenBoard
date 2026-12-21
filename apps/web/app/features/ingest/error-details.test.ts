@@ -71,6 +71,22 @@ describe('toIngestErrorDetails', () => {
     ])
   })
 
+  // The marker has two ways to fail at the same path: the literal(true) value check and the
+  // rule that a source without cost cannot carry it. Either one missing from the field
+  // whitelist would leave the client an empty detail list for that row.
+  test('maps unpriced marker issues to the row', () => {
+    const { details } = detailsOf(ingestRequestSchema, {
+      snapshots: [
+        { ...baseSnapshot, source: 'antigravity', unpriced: true },
+        { ...baseSnapshot, unpriced: false }
+      ]
+    })
+    expect(details).toEqual([
+      { index: 0, path: 'snapshots.0.unpriced', code: 'invalid-value' },
+      { index: 1, path: 'snapshots.1.unpriced', code: 'invalid-value' }
+    ])
+  })
+
   test('maps request-level array issues without an index', () => {
     const { details } = detailsOf(ingestRequestSchema, {
       snapshots: Array.from({ length: maxIngestSnapshotBatchSize + 1 }, () => baseSnapshot)

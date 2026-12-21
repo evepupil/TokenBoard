@@ -240,6 +240,13 @@ END;`
     expect(addedColumns("INSERT INTO x VALUES ('ALTER TABLE t ADD COLUMN ghost INTEGER');")).toEqual([])
     // A schema-qualified table is the table it names.
     expect(addedColumns('ALTER TABLE main.t ADD COLUMN c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
+    // Only `main` is dropped: another schema stays in the name so the gate fails loudly
+    // rather than watching the main-schema table of the same name.
+    expect(addedColumns('ALTER TABLE temp.t ADD COLUMN c INTEGER;')).toEqual([{ table: 'temp.t', column: 'c' }])
+    // An apostrophe inside a quoted identifier is part of the name, not a literal opener.
+    expect(addedColumns(`CREATE TABLE x ("it's" TEXT); ALTER TABLE t ADD COLUMN real_x INTEGER;`)).toEqual([
+      { table: 't', column: 'real_x' }
+    ])
   })
 
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table

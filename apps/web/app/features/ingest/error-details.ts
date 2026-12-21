@@ -49,6 +49,7 @@ const snapshotFields = new Set([
   'costUsd',
   'sessionCount',
   'collectedAt',
+  'unpriced',
   'correction'
 ])
 
@@ -97,7 +98,8 @@ function resolveCode(issue: ZodIssue, path: string): IngestErrorDetailCode {
     case 'custom': {
       const known = customMessageCodes.get(issue.message)
       if (known) return known
-      // Path anchors for the two value-dependent custom issues in usageSnapshotSchema.
+      // Path anchors for the value-dependent custom issues in usageSnapshotSchema
+      // (cache-read over total, cost on a source without cost, marker on such a source).
       // They are custom issues at exactly these fields; no other custom issue uses them.
       if (path.endsWith('.cacheReadTokens')) return 'cache-read-exceeds-total'
       if (path.endsWith('.costUsd')) return 'cost-unavailable-source'

@@ -82,25 +82,60 @@ export function probeSql(targets: WorkerSchemaTarget[]): string {
 export function addedColumns(migrationSql: string): { table: string; column: string }[] {
   const identifier = '(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[[^\\]]+\\]|[A-Za-z0-9_$]+)'
   const pattern = new RegExp(
-    `ALTER\\s+TABLE\\s+(?:${identifier}\\s*\\.\\s*)?(${identifier})\\s+ADD(?:\\s+COLUMN)?\\s+(${identifier})`,
+    `ALTER\\s+TABLE\\s+(?:(${identifier})\\s*\\.\\s*)?(${identifier})\\s+ADD(?:\\s+COLUMN)?\\s+(${identifier})`,
     'gi'
   )
   return [...maskSqlStringLiterals(stripSqlComments(migrationSql)).matchAll(pattern)].map((match) => ({
-    table: unquoteIdentifier(match[1]),
-    column: unquoteIdentifier(match[2])
+    table: qualifyTable(match[1], match[2]),
+    column: unquoteIdentifier(match[3])
   }))
+}
+
+/**
+ * `main` is the schema every D1 migration addresses, so it is dropped from the name the
+ * probe asks about. Any other qualifier stays with the name: the probe would otherwise watch
+ * the main-schema table of the same name while the migration's own DDL names another schema,
+ * and the mismatch must fail the registration gate instead of passing silently.
+ */
+function qualifyTable(schema: string | undefined, table: string): string {
+  const name = unquoteIdentifier(table)
+  if (schema === undefined) return name
+  const schemaName = unquoteIdentifier(schema)
+  return schemaName.toLowerCase() === 'main' ? name : `${schemaName}.${name}`
 }
 
 /**
  * Replaces every string literal with spaces, leaving the rest of the text in place so match
  * offsets stay meaningful. A literal is data: an `ALTER TABLE` sample quoted in a default
- * value or an INSERT is not DDL.
+ * value or an INSERT is not DDL. Quoted identifiers are copied intact — an apostrophe inside
+ * `"it's"` is part of the name, not the start of a literal — so the masking cannot swallow
+ * the real statements that follow.
  */
 function maskSqlStringLiterals(source: string): string {
   let out = ''
   for (let index = 0; index < source.length; index += 1) {
-    if (source[index] !== "'") {
-      out += source[index]
+    const char = source[index]
+    if (char === '"' || char === '`' || char === '[') {
+      const close = char === '[' ? ']' : char
+      out += char
+      index += 1
+      while (index < source.length) {
+        out += source[index]
+        if (source[index] === close) {
+          // `"` and `` ` `` escape themselves by doubling; `[...]` has no escape.
+          if (close !== ']' && source[index + 1] === close) {
+            out += source[index + 1]
+            index += 2
+            continue
+          }
+          break
+        }
+        index += 1
+      }
+      continue
+    }
+    if (char !== "'") {
+      out += char
       continue
     }
     out += ' '
