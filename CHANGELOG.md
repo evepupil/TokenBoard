@@ -14,7 +14,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Added
 
-- **Worker 自己把必须在代码发布通道落地的 D1 迁移应用掉，并在健康端点里报告数据库侧的实际状态。** 上游的 Workers Builds 在每次合并 master 后直接发布 Worker 代码，不执行 `apps/web/scripts/deploy.mjs`，因此 `db/migrations/` 里的迁移到不了该部署的 D1：代码已经按新列名读写，库还在旧结构上，usage 路由直接 500（2026-12-20 的 PR #87 事故）。现在这类迁移除写进 `apps/web/db/migrations/` 外，还要登记到 `apps/web/app/db/worker-schema.ts` 的 `workerSchemaSteps`：语句用 `?raw` 从同一份 `.sql` 文件导入（两条路径不会漂移），Worker 在请求入口和每个定时 tick 里按 probe 判断缺哪些、幂等补上（并发下另一个 isolate 已经加过列导致的 `duplicate column name` 视为已应用），失败只记日志、不挡其它路由。`GET /api/v1/health` 新增 `schema` 段：`ready` 为真表示该部署期望的列都在库里，`pending` 列出还缺的步骤 id（`ready: null` 表示没有 D1 绑定或探不到库）。合并发布后 curl 一次即可确认「代码已上线」且「数据库侧已跟上」，不必再有上游账号权限才能验证。
+- **Worker 自己把必须在代码发布通道落地的 D1 迁移应用掉，并在健康端点里报告数据库侧的实际状态。** 上游的 Workers Builds 在每次合并 master 后直接发布 Worker 代码，不执行 `apps/web/scripts/deploy.mjs`，因此 `db/migrations/` 里的迁移到不了该部署的 D1：代码已经按新列名读写，库还在旧结构上，usage 路由直接 500（2026-12-20 的 PR #87 事故）。现在这类迁移除写进 `apps/web/db/migrations/` 外，还要登记到 `apps/web/app/db/worker-schema.ts` 的 `workerSchemaSteps`：语句用 `?raw` 从同一份 `.sql` 文件导入（两条路径不会漂移），Worker 在请求入口和每个定时 tick 里按 probe 判断缺哪些、幂等补上（并发下另一个 isolate 已经加过列导致的 `duplicate column name` 视为已应用），失败只记日志、不挡其它路由。`GET /api/v1/health` 新增 `schema` 段：`ready` 为真表示该部署期望的列都在库里，`pending` 列出还缺的步骤 id（`ready: null` 表示没有 D1 绑定或探不到库）。健康端点本身也经过请求入口，所以探针跑之前缺失的步骤通常已被补上——`pending` 非空意味着补列持续失败（库不可写、目标表不存在等），而不是「还没来得及补」。合并发布后 curl 一次即可确认「代码已上线」且「数据库侧已跟上」，不必再有上游账号权限才能验证。
 
 ## [0.7.6] - 2026-12-20
 

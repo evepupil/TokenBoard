@@ -618,6 +618,8 @@ skills/tokenboard/
   和每个定时 tick 里幂等应用缺失步骤（并发下 `duplicate column name` 视为已应用），应用失败
   不抛错、不挡其它路由。发版合并后 curl `/api/v1/health` 的 `schema: { ready, pending }` 就是
   服务端探针：`pending` 列出还没落的步骤 id，`ready: null` 表示探不到（无绑定或库不可用）。
+  注意健康端点本身也经过请求入口，所以它的探针跑之前缺失的步骤通常已经被补上——`pending`
+  非空意味着补列持续失败（库不可写、目标表不存在等），而不是「还没来得及补」。
   没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑五项门禁再发布，
   可先在那里验证「迁移与代码兼容」）；不要把未登记的迁移合进不能执行迁移的管道——PR #87 的
   `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert 见 #88（squash 5652f79f）。
