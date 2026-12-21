@@ -603,7 +603,9 @@ skills/tokenboard/
   `verify-worker-schema.sql` 在**真实 D1** 上跑 Worker 托管步骤的探针写法（`pragma_table_info`
   作表值函数）并检查新列存在：本地 `node:sqlite` 接受这个写法，但只有远端引擎说了算；它不通过
   就会在发布前停住，而不是等上线后让 Worker 永远探不到 schema（探针抛错 → `ready: null`）。
-  新增迁移时要同步扩这个文件。
+  新增迁移时要同步扩这个文件（`deploy-config.test.ts` 会把门禁里的表名与探针的表名绑定，少一处
+  就红）。注意这道门禁只在**私人部署路径**（`pnpm run deploy`）上跑——上游 chaosyn 的 Workers
+  Builds 不执行 `deploy.mjs`，那边等价的是运行时的 `schema.ready`（探针失败即 `ready: null`）。
 - D1 对 LIKE/GLOB 模式串有 **50 字节上限**（超限报 `LIKE or GLOB pattern too complex`），而本地
   `node:sqlite` 测试引擎默认 50000 字节，测试不会暴露。守卫 SQL 必须用短模式或 `substr` 拆分；
   `rate-limit.test.ts`（守卫模式）与 `d1-pattern-limit.test.ts`（部署期 SQL 文件）是闸门。验证平台行为用
@@ -646,8 +648,9 @@ skills/tokenboard/
   本身。
   **万一私人部署真的卡在这条上**（`d1 migrations apply` 报 `duplicate column name`）：说明 Worker
   已经先把这个库改了，而 wrangler 的账本里没有这一行。恢复办法是给 `d1_migrations` 补上那一行
-  （`INSERT INTO d1_migrations (name, applied_at) VALUES ('<迁移文件名>', datetime('now'))`），
-  让 wrangler 认为它已经应用过；不要去改或删已有的行。
+  （`INSERT INTO d1_migrations (name, applied_at) VALUES ('0042_unpriced_cost_marker.sql',
+  datetime('now'))`——`name` 必须是**带 `.sql` 后缀**的文件名，wrangler 按这个名字比对，填成不带
+  后缀的 id 它仍会当成未应用），让 wrangler 认为它已经应用过；不要去改或删已有的行。
 
 ## 交流约定
 
