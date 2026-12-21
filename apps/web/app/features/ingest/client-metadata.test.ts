@@ -70,4 +70,15 @@ describe('parseClientMetadata', () => {
       )
     ).toEqual({ clientVersion: 'dev', platform: null, arch: null, clientType: 'git' })
   })
+
+  // A leading v is tolerated but must not reach the row: the page renders the stored value
+  // next to bare X.Y.Z versions from version.ts, so both spellings have to look the same.
+  test('strips a leading v from the version header', () => {
+    expect(parseClientMetadata(headers({ 'x-tokenboard-client-version': 'v0.7.7' }))).toEqual({
+      clientVersion: '0.7.7',
+      platform: null,
+      arch: null,
+      clientType: null
+    })
+  })
 })

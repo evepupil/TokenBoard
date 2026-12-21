@@ -498,7 +498,8 @@ export class D1DevicePairingRepository implements DevicePairingRepository {
             updated_at
           )
           SELECT
-            ?, source.user_id, ?, ?, source.arch, source.client_type, source.client_version, ?, ?, ?, ?, ?, ?
+            ?, source.user_id, ?, ?, source.arch, source.client_type,
+            NULLIF(source.client_version, 'legacy'), ?, ?, ?, ?, ?, ?
           FROM device_installations source
           JOIN pairing_codes pairing
             ON pairing.id = ?
@@ -512,6 +513,7 @@ export class D1DevicePairingRepository implements DevicePairingRepository {
             AND source.revoked_at IS NULL
             AND (? IS NULL OR source.id = ?)
             AND (? IS NULL OR source.install_claim_hash = ?)
+          ORDER BY source.last_seen_at DESC, source.first_seen_at DESC, source.id ASC
           LIMIT 1
         `
       )

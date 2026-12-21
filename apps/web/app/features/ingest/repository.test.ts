@@ -458,7 +458,7 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
-            platform TEXT,
+            platform TEXT NOT NULL,
             last_synced_at TEXT,
             updated_at TEXT
           );
@@ -475,10 +475,10 @@ describe('upsertUsageSnapshots', () => {
           INSERT INTO users (id) VALUES ('user_1');
           INSERT INTO upload_tokens (token_hash, user_id, last_used_at)
           VALUES ('token_hash', 'user_1', '2026-04-28T10:00:00.000Z');
-          INSERT INTO devices (id, user_id, last_synced_at, updated_at)
-          VALUES ('device_1', 'user_1', '2026-04-28T10:00:00.000Z', '2026-04-28T10:00:00.000Z');
-          INSERT INTO devices (id, user_id, last_synced_at, updated_at)
-          VALUES ('device_other', 'user_2', '2026-04-28T10:00:00.000Z', '2026-04-28T10:00:00.000Z');
+          INSERT INTO devices (id, user_id, platform, last_synced_at, updated_at)
+          VALUES ('device_1', 'user_1', 'linux', '2026-04-28T10:00:00.000Z', '2026-04-28T10:00:00.000Z');
+          INSERT INTO devices (id, user_id, platform, last_synced_at, updated_at)
+          VALUES ('device_other', 'user_2', 'linux', '2026-04-28T10:00:00.000Z', '2026-04-28T10:00:00.000Z');
           INSERT INTO device_installations (id, user_id, last_seen_at, updated_at)
           VALUES ('installation_1', 'user_1', '2026-04-28T10:00:00.000Z', '2026-04-28T10:00:00.000Z');
         `
@@ -539,7 +539,7 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
-            platform TEXT,
+            platform TEXT NOT NULL,
             last_synced_at TEXT,
             updated_at TEXT
           );
@@ -555,8 +555,8 @@ describe('upsertUsageSnapshots', () => {
           );
           INSERT INTO upload_tokens (token_hash, user_id, last_used_at)
           VALUES ('token_hash', 'user_1', NULL);
-          INSERT INTO devices (id, user_id, last_synced_at, updated_at)
-          VALUES ('device_1', 'user_1', NULL, NULL);
+          INSERT INTO devices (id, user_id, platform, last_synced_at, updated_at)
+          VALUES ('device_1', 'user_1', 'linux', NULL, NULL);
           INSERT INTO device_installations (id, user_id, platform, client_version, arch, client_type, last_seen_at, updated_at)
           VALUES ('installation_1', 'user_1', 'linux', NULL, NULL, NULL, NULL, NULL);
         `
@@ -579,7 +579,7 @@ describe('upsertUsageSnapshots', () => {
       const devicePlatform = () =>
         db.prepare('SELECT platform FROM devices WHERE id = ?').bind('device_1').first<{ platform: string | null }>()
 
-      await expect(devicePlatform()).resolves.toEqual({ platform: null })
+      await expect(devicePlatform()).resolves.toEqual({ platform: 'linux' })
 
       await markIngestSynced(db, {
         uploadTokenHash: 'token_hash',
@@ -631,7 +631,7 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
-            platform TEXT,
+            platform TEXT NOT NULL,
             last_synced_at TEXT,
             updated_at TEXT
           );
@@ -647,8 +647,8 @@ describe('upsertUsageSnapshots', () => {
           );
           INSERT INTO upload_tokens (token_hash, user_id, last_used_at)
           VALUES ('token_hash', 'user_1', 'not-a-timestamp');
-          INSERT INTO devices (id, user_id, last_synced_at, updated_at)
-          VALUES ('device_1', 'user_1', 'not-a-timestamp', 'not-a-timestamp');
+          INSERT INTO devices (id, user_id, platform, last_synced_at, updated_at)
+          VALUES ('device_1', 'user_1', 'linux', 'not-a-timestamp', 'not-a-timestamp');
           INSERT INTO device_installations (id, user_id, last_seen_at, updated_at)
           VALUES ('installation_1', 'user_1', 'not-a-timestamp', 'not-a-timestamp');
         `
