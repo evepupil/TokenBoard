@@ -7,6 +7,7 @@ import { createSqliteD1, runSql } from '../test/sqlite-d1'
 import worker from '../server'
 import {
   ensureWorkerSchema,
+  migrationNumber,
   probeWorkerSchema,
   resetWorkerSchemaStateForTests,
   splitSqlStatements,
@@ -50,6 +51,12 @@ function recordingDb(inner: D1Database, statements: string[]): D1Database {
     },
     batch: inner.batch?.bind(inner)
   } as unknown as D1Database
+}
+
+function migrationFiles() {
+  return readdirSync(migrationsDir)
+    .filter((file) => file.endsWith('.sql'))
+    .sort()
 }
 
 function pragmaColumnNames(path: string, table: string) {
@@ -113,18 +120,42 @@ describe('worker-managed schema steps', () => {
     ])
   })
 
+  // A trigger body holds statements of its own: the semicolons inside it do not end the
+  // migration's statement, and a CASE expression inside it must not close the body early.
+  // SQLite's own tokenizer is what wrangler uses, so a splitter that cuts here would run
+  // different SQL than the private deploy did.
+  test('splitSqlStatements keeps a trigger body in one statement', () => {
+    const sql = `CREATE TRIGGER t AFTER INSERT ON daily_usage BEGIN
+  INSERT INTO audit_logs (id) VALUES ('x');
+  UPDATE daily_usage SET cost_usd = 0;
+END;`
+    const statements = splitSqlStatements(sql)
+    expect(statements).toHaveLength(1)
+    expect(statements[0]).toContain('END')
+  })
+
+  test('splitSqlStatements does not let a CASE expression close a trigger body', () => {
+    const sql = `CREATE TRIGGER t AFTER INSERT ON daily_usage BEGIN
+  UPDATE daily_usage SET cost_usd = CASE WHEN total_tokens > 0 THEN 0 ELSE cost_usd END;
+END;`
+    expect(splitSqlStatements(sql)).toHaveLength(1)
+  })
+
+  test('splitSqlStatements splits a transaction into statements', () => {
+    expect(splitSqlStatements('BEGIN; SELECT 1; COMMIT;')).toEqual(['BEGIN', 'SELECT 1', 'COMMIT'])
+  })
+
   // The mechanism is only as good as the next registration: a migration merged into the
   // code-only pipeline without a worker-managed step reproduces the outage this exists to
   // prevent (PR #87), and nothing else in CI would say so.
   test('every migration after the baseline is worker-managed or explicitly exempted', () => {
-    const files = readdirSync(migrationsDir)
-      .filter((file) => file.endsWith('.sql'))
-      .sort()
-    const baselineIndex = files.indexOf(workerSchemaBaseline)
-    expect(baselineIndex).toBeGreaterThanOrEqual(0)
+    const files = migrationFiles()
+    const baseline = migrationNumber(workerSchemaBaseline)
+    expect(baseline).toBeGreaterThanOrEqual(0)
     const registered = new Set(workerSchemaSteps.map((step) => `${step.id}.sql`))
 
-    for (const file of files.slice(baselineIndex + 1)) {
+    for (const file of files) {
+      if (migrationNumber(file) <= baseline) continue
       expect(
         registered.has(file) || Boolean(workerSchemaExemptions[file]),
         `${file} is neither registered as a worker-managed step nor exempted with a reason`
@@ -132,15 +163,23 @@ describe('worker-managed schema steps', () => {
     }
   })
 
+  // The chain is ordered by the number each file carries, not by its name. A migration that
+  // reuses a number (or renumbers one) would sort next to its neighbour and slip past the
+  // baseline comparison above, so the numbers have to be unique and to increase with the
+  // file order.
+  test('the migration numbers are unique and increase with the file order', () => {
+    const numbers = migrationFiles().map(migrationNumber)
+
+    expect(numbers).toEqual([...numbers].sort((left, right) => left - right))
+    expect(new Set(numbers).size).toBe(numbers.length)
+  })
+
   // Two ways to register the wrong thing without tripping the gate above: a step for a
   // migration that was applied long before this mechanism existed (the Worker would run
   // old, non-idempotent DDL on every attempt), and an exemption whose "reason" is blank.
   test('a step only exists for a migration after the baseline, and an exemption has a reason', () => {
-    const files = readdirSync(migrationsDir)
-      .filter((file) => file.endsWith('.sql'))
-      .sort()
-    const baselineIndex = files.indexOf(workerSchemaBaseline)
-    const afterBaseline = new Set(files.slice(baselineIndex + 1))
+    const baseline = migrationNumber(workerSchemaBaseline)
+    const afterBaseline = new Set(migrationFiles().filter((file) => migrationNumber(file) > baseline))
 
     for (const step of workerSchemaSteps) {
       expect(

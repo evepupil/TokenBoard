@@ -83,7 +83,11 @@ export const readRateLimitPolicies = {
   // on the site — and the 30-second cache hit cannot be decided until the viewer's session is
   // read (the viewer id is part of the key). The ceiling charges every request, hit or miss,
   // so an anonymous visitor cannot drive either path unbounded.
-  publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 }
+  publicLeaderboardRead: { id: 'public-leaderboard-read', maxRequests: 120, windowSeconds: 60 },
+  // Health answers with the live schema probe, which is two D1 reads per request, and the
+  // endpoint is anonymous. The ceiling sits far above any real monitoring rate; without it
+  // the probe would turn health checks into an unbounded read path.
+  healthRead: { id: 'health-read', maxRequests: 120, windowSeconds: 60 }
 } satisfies Record<string, RateLimitPolicy>
 
 // A stored `reset_at` has to look like the `toISOString()` values this module writes; anything
@@ -149,6 +153,7 @@ export const edgeRateLimitedPolicyIds = new Set([
   readRateLimitPolicies.publicCardRead.id,
   readRateLimitPolicies.publicReportRead.id,
   readRateLimitPolicies.publicLeaderboardRead.id,
+  readRateLimitPolicies.healthRead.id,
   writeRateLimitPolicies.ingestIp.id,
   writeRateLimitPolicies.ingestCheckIp.id
 ])

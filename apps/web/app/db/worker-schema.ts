@@ -16,15 +16,29 @@
 // The Worker writes the columns without a row in wrangler's `d1_migrations` ledger, so on a
 // code-only deployment "the column exists but the ledger has no row for this migration" is
 // the expected state. Running `wrangler d1 migrations apply` against that same database
-// afterwards fails on the duplicate column, because SQLite's ADD COLUMN has no IF NOT
-// EXISTS. That is the price of a deployment pipeline that cannot run migrations at all.
+// afterwards fails on the duplicate column — SQLite's ADD COLUMN has no IF NOT EXISTS — and
+// the command aborts the whole batch, so the migrations after it do not land either. That
+// database can therefore never be migrated by wrangler again: it is the price of a
+// deployment pipeline that cannot run migrations at all.
 import migration0042 from '../../db/migrations/0042_unpriced_cost_marker.sql?raw'
 import migration0043 from '../../db/migrations/0043_report_history_unpriced.sql?raw'
+
+export type WorkerSchemaTarget = {
+  /** The table the step adds a column to. */
+  table: string
+  /** The column the step adds. */
+  column: string
+}
 
 export type WorkerSchemaStep = {
   /** Matches the migration file's basename, so a pending report names the file to look at. */
   id: string
-  /** Returns a single row whose `ok` is truthy when the step's schema is present. */
+  /**
+   * The columns this step adds. The probe is generated from them, so the question the
+   * Worker asks the database and the question the deploy gate mirrors cannot drift apart.
+   */
+  targets: WorkerSchemaTarget[]
+  /** The probe: a single row whose `ok` is truthy when every target column is present. */
   probe: string
   /** DDL from the migration file, applied in order only when the probe says it is missing. */
   statements: string[]
@@ -45,23 +59,41 @@ export const workerSchemaBaseline = '0041_drop_daily_usage_user_date_index.sql'
  */
 export const workerSchemaExemptions: Record<string, string> = {}
 
+/**
+ * Builds the probe for a step's targets: one row whose `ok` is true when every target
+ * column exists. The table-valued pragma form is what the deploy gate also exercises on the
+ * real D1, because node:sqlite accepts it but only the remote engine decides the deployment.
+ */
+export function probeSql(targets: WorkerSchemaTarget[]): string {
+  const checks = targets.map(
+    (target) => `EXISTS (SELECT 1 FROM pragma_table_info('${target.table}') WHERE name = '${target.column}')`
+  )
+  return `SELECT (${checks.join('\n        AND ')}) AS ok`
+}
+
+/** The number a migration file carries, used to order the chain and to place the baseline. */
+export function migrationNumber(file: string): number {
+  const match = /^(\d+)/.exec(file)
+  return match ? Number(match[1]) : -1
+}
+
 export const workerSchemaSteps: WorkerSchemaStep[] = [
   {
     id: '0042_unpriced_cost_marker',
-    probe: `
-      SELECT (
-        EXISTS (SELECT 1 FROM pragma_table_info('daily_usage') WHERE name = 'unpriced')
-        AND EXISTS (SELECT 1 FROM pragma_table_info('daily_usage_summary') WHERE name = 'unpriced')
-      ) AS ok
-    `,
+    targets: [
+      { table: 'daily_usage', column: 'unpriced' },
+      { table: 'daily_usage_summary', column: 'unpriced' }
+    ],
+    probe: '',
     statements: splitSqlStatements(migration0042)
   },
   {
     id: '0043_report_history_unpriced',
-    probe: `SELECT EXISTS (SELECT 1 FROM pragma_table_info('daily_report_history') WHERE name = 'unpriced') AS ok`,
+    targets: [{ table: 'daily_report_history', column: 'unpriced' }],
+    probe: '',
     statements: splitSqlStatements(migration0043)
   }
-]
+].map((step) => ({ ...step, probe: probeSql(step.targets) }))
 
 export type WorkerSchemaStatus = {
   /** `null` when the database could not be asked (no binding, or a probe itself failed). */
@@ -126,6 +158,33 @@ export function splitSqlStatements(source: string): string[] {
   const statements: string[] = []
   let current = ''
   let quote: '"' | "'" | null = null
+  let word = ''
+  // A trigger body holds statements of its own: the semicolons inside it do not end the
+  // migration's statement, and wrangler lets SQLite parse the whole file as one script, so a
+  // splitter that cut here would run different SQL than the private deploy did. `BEGIN` only
+  // opens a body inside a CREATE TRIGGER, so a transaction's BEGIN stays an ordinary
+  // statement; a CASE expression inside the body carries its own END, so the body only closes
+  // on an END that no CASE is waiting for.
+  let triggerBodyDepth = 0
+  let caseDepth = 0
+  let createsTrigger = false
+
+  const flushWord = () => {
+    if (!word) return
+    const upper = word.toUpperCase()
+    if (upper === 'TRIGGER' && /\bCREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b/i.test(current)) {
+      createsTrigger = true
+    } else if (upper === 'CASE') {
+      caseDepth += 1
+    } else if (upper === 'BEGIN') {
+      if (createsTrigger) triggerBodyDepth += 1
+    } else if (upper === 'END') {
+      if (caseDepth > 0) caseDepth -= 1
+      else if (triggerBodyDepth > 0) triggerBodyDepth -= 1
+    }
+    word = ''
+  }
+
   const stripped = stripSqlComments(source)
   for (let index = 0; index < stripped.length; index += 1) {
     const char = stripped[index]
@@ -142,17 +201,27 @@ export function splitSqlStatements(source: string): string[] {
       continue
     }
     if (char === "'" || char === '"') {
+      flushWord()
       quote = char
       current += char
       continue
     }
-    if (char === ';') {
+    if (/[A-Za-z_]/.test(char)) {
+      word += char
+      current += char
+      continue
+    }
+    flushWord()
+    if (char === ';' && triggerBodyDepth === 0) {
       statements.push(current)
       current = ''
+      createsTrigger = false
+      caseDepth = 0
       continue
     }
     current += char
   }
+  flushWord()
   statements.push(current)
   return statements.map((statement) => statement.trim()).filter((statement) => statement.length > 0)
 }

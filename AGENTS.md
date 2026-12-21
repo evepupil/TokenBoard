@@ -625,7 +625,9 @@ skills/tokenboard/
   视为已应用），应用失败不抛错、不挡其它路由；连续失败按 30s → 60s → … 指数退避（上限 15 分钟），
   免得一个永远补不上的库把日志和写入请求打满。发版合并后 curl `/api/v1/health` 的
   `schema: { ready, pending }` 就是服务端探针：`pending` 列出还没落的步骤 id，`ready: null`
-  表示探不到（无绑定或库不可用）。
+  表示探不到（无绑定或库不可用）。`ready: true` 的含义是「**该部署登记的步骤**对应的列都在库里」，
+  不是「库里与任意一份代码一致」——baseline 之前的迁移不在探针范围内；`ready: null` 时 `pending`
+  只列探得到缺失的那几步，不可当成完整清单。
   注意健康端点本身也经过请求入口，所以它的探针跑之前缺失的步骤通常已经被补上——`pending`
   非空意味着补列持续失败（库不可写、目标表不存在等），而不是「还没来得及补」。
   **新迁移必须登记**：`workerSchemaBaseline` 之后的迁移要么进 `workerSchemaSteps`，要么进
@@ -646,6 +648,9 @@ skills/tokenboard/
   发布通道的库目前没有账号能跑 wrangler 迁移。SQLite 的 `ALTER TABLE … ADD COLUMN` 不支持
   `IF NOT EXISTS`，所以幂等只能靠 Worker 侧的 probe 与 `duplicate column name` 容错，不能靠 SQL
   本身。
+  **代价要写清楚**：被 Worker 改过的库（上游 chaosyn 的生产 D1 就是）从此**不能再用 wrangler 迁移**——
+  `wrangler d1 migrations apply` 会在那条迁移上因重复列报错并整批中止，之后的迁移也不会落地。
+  这就是「发布管道不带迁移」这个前提的价钱。
   **万一私人部署真的卡在这条上**（`d1 migrations apply` 报 `duplicate column name`）：说明 Worker
   已经先把这个库改了，而 wrangler 的账本里没有这一行。恢复办法是给 `d1_migrations` 补上那一行
   （`INSERT INTO d1_migrations (name, applied_at) VALUES ('0042_unpriced_cost_marker.sql',

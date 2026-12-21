@@ -22,6 +22,7 @@ import { describe, expect, test, vi } from 'vitest'
 // serial-spawn cases; the five explicit 15s values below are raised to match,
 // while the six 30s in-process sqlite cases keep their budget.
 vi.setConfig({ testTimeout: 60_000 })
+import { workerSchemaSteps } from './app/db/worker-schema'
 import { runSqliteScript } from './app/test/sqlite-script'
 import { defaultCollectorRepoUrl } from './app/features/device/components/install-command-commands'
 
@@ -542,19 +543,19 @@ describe('Wrangler deploy config', () => {
   // The gate watches the tables the worker's probes watch. If a step is registered for a new
   // migration and the gate is not extended with it, the deploy would not notice the column is
   // missing — the registration gate in worker-schema.sqlite.test.ts would still be green.
-  test('the worker schema gate watches every table a worker-managed step probes', () => {
+  test('the worker schema gate watches every column a worker-managed step probes', () => {
     const schemaCheck = readPackageFile('db/verify-worker-schema.sql')
-    const workerSchema = readPackageFile('app/db/worker-schema.ts')
-    const probed = [...workerSchema.matchAll(/pragma_table_info\('([^']+)'\)/g)].map((match) => match[1])
+    const targets = workerSchemaSteps.flatMap((step) => step.targets)
 
-    expect(probed.length).toBeGreaterThan(0)
-    for (const table of probed) {
-      expect(schemaCheck).toContain(`pragma_table_info('${table}')`)
-    }
-    // And the columns themselves, not only the tables: a probe that found the table but not
-    // the column would pass the gate above.
-    for (const column of ['unpriced']) {
-      expect(schemaCheck).toContain(`SELECT ${column} FROM`)
+    expect(targets.length).toBeGreaterThan(0)
+    for (const target of targets) {
+      expect(schemaCheck).toContain(`pragma_table_info('${target.table}')`)
+      expect(schemaCheck).toContain(`SELECT ${target.column} FROM ${target.table}`)
+      // And nothing more than that: a gate that watches a column the Worker does not care
+      // about would fail a deploy over a column nobody reads. The word boundary keeps
+      // `daily_usage` from matching the `daily_usage_summary` line.
+      const watched = schemaCheck.match(new RegExp(`SELECT ${target.column} FROM ${target.table}\\b`, 'g'))
+      expect(watched).toHaveLength(1)
     }
   })
 
