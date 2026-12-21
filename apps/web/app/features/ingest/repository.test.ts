@@ -412,10 +412,12 @@ describe('upsertUsageSnapshots', () => {
     expect(bindings[0]).toEqual(['2026-04-28T08:00:00.000Z', 'hash:upload-token', '2026-04-28T08:00:00.000Z'])
     expect(sqlStatements[1]).toContain('UPDATE devices')
     expect(sqlStatements[1]).toContain('last_synced_at = ?')
+    expect(sqlStatements[1]).toContain('platform = COALESCE(?, platform)')
     expect(sqlStatements[1]).toContain('julianday(last_synced_at) <= julianday(?)')
     expect(bindings[1]).toEqual([
       '2026-04-28T08:00:00.000Z',
       '2026-04-28T08:00:00.000Z',
+      null,
       'dev_123',
       '2026-04-28T08:00:00.000Z',
       'hash:upload-token'
@@ -456,6 +458,7 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
+            platform TEXT,
             last_synced_at TEXT,
             updated_at TEXT
           );
@@ -536,6 +539,7 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
+            platform TEXT,
             last_synced_at TEXT,
             updated_at TEXT
           );
@@ -570,6 +574,12 @@ describe('upsertUsageSnapshots', () => {
             arch: string | null
             clientType: string | null
           }>()
+      // The device row and the installation row must agree, or the card says one OS and
+      // the runtime line underneath says another.
+      const devicePlatform = () =>
+        db.prepare('SELECT platform FROM devices WHERE id = ?').bind('device_1').first<{ platform: string | null }>()
+
+      await expect(devicePlatform()).resolves.toEqual({ platform: null })
 
       await markIngestSynced(db, {
         uploadTokenHash: 'token_hash',
@@ -584,6 +594,7 @@ describe('upsertUsageSnapshots', () => {
         arch: 'arm64',
         clientType: 'binary'
       })
+      await expect(devicePlatform()).resolves.toEqual({ platform: 'darwin' })
 
       await markIngestSynced(db, {
         uploadTokenHash: 'token_hash',
@@ -598,6 +609,7 @@ describe('upsertUsageSnapshots', () => {
         arch: 'arm64',
         clientType: 'binary'
       })
+      await expect(devicePlatform()).resolves.toEqual({ platform: 'darwin' })
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
@@ -619,6 +631,7 @@ describe('upsertUsageSnapshots', () => {
           CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
+            platform TEXT,
             last_synced_at TEXT,
             updated_at TEXT
           );

@@ -1358,7 +1358,7 @@ function DeviceInstallations(props: { device: UserDevice; state: DevicesPageStat
                   {installation.hostname ?? formatPlatformLabel(installation.platform)}
                 </p>
                 <p class="mt-1 text-xs text-[var(--app-muted)]">
-                  {formatPlatformLabel(installation.platform)} / {installation.clientVersion ?? '版本未知'}
+                  {formatInstallationRuntime(installation)} / {installation.clientVersion ?? '版本未知'}
                 </p>
               </div>
               <span class="shrink-0 border border-[var(--app-border)] bg-[var(--app-panel)] px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-[var(--app-muted)]">
@@ -1545,6 +1545,7 @@ function filterDevices(devices: DeviceViewModel[], query: string) {
         formatPlatformLabel(installation.platform),
         installation.arch ?? '',
         installation.clientType ?? '',
+        installation.clientType ? formatClientTypeLabel(installation.clientType) : '',
         installation.clientVersion ?? ''
       ]),
       ...device.uploadTokens.flatMap((token) => [token.name, token.installationId ?? '', token.lastUsedAt ?? '']),
@@ -1559,12 +1560,16 @@ function filterDevices(devices: DeviceViewModel[], query: string) {
 // What the installation recorded about the runtime: the pairing-time platform plus what the
 // client reported on upload (arch and install type). Either part can be missing — a row that
 // has not uploaded since the metadata columns existed has only the pairing values.
+function formatClientTypeLabel(clientType: string) {
+  return clientType === 'binary' ? '二进制' : clientType
+}
+
 function formatInstallationRuntime(
   installation: Pick<UserDevice['installations'][number], 'platform' | 'arch' | 'clientType'>
 ) {
   const parts = [formatPlatformLabel(installation.platform)]
   if (installation.arch) parts.push(installation.arch)
-  if (installation.clientType) parts.push(installation.clientType === 'binary' ? '二进制' : installation.clientType)
+  if (installation.clientType) parts.push(formatClientTypeLabel(installation.clientType))
   return parts.join(' · ')
 }
 

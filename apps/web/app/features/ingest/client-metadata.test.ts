@@ -36,16 +36,22 @@ describe('parseClientMetadata', () => {
   })
 
   test('bounds every value and treats empty or missing headers as absent', () => {
-    const long = 'a'.repeat(64)
     expect(
       parseClientMetadata(
         headers({
-          'x-tokenboard-client-version': long,
+          'x-tokenboard-client-version': 'a'.repeat(65),
           'x-tokenboard-client-platform': '   ',
           'x-tokenboard-client-arch': 'x'.repeat(33)
         })
       )
     ).toEqual({ clientVersion: null, platform: null, arch: null, clientType: null })
+    // 64 is the version ceiling: build-tag spellings like 0.7.8-4-gabc1234-dirty fit.
+    expect(parseClientMetadata(headers({ 'x-tokenboard-client-version': 'a'.repeat(64) }))).toEqual({
+      clientVersion: 'a'.repeat(64),
+      platform: null,
+      arch: null,
+      clientType: null
+    })
     expect(parseClientMetadata(new Headers())).toEqual({
       clientVersion: null,
       platform: null,

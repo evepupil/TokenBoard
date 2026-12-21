@@ -18,8 +18,9 @@ export type ClientMetadata = {
 }
 
 // Version spellings the client can send: release versions ("0.7.7"), the development build
-// ("dev"), and a leading v is tolerated. Nothing longer than 32 chars is a client version.
-const versionPattern = /^v?[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$/
+// ("dev"), and a leading v is tolerated. 64 chars leaves room for go-style build tags
+// ("0.7.8-4-gabc1234-dirty") while still bounding what reaches the column.
+const versionPattern = /^v?[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/
 // Node/Go platform tokens: darwin, linux, win32, freebsd.
 const platformPattern = /^[a-z0-9]{1,32}$/
 // GOARCH tokens: arm64, amd64, 386, arm.

@@ -14,7 +14,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Added
 
-- **设备页显示客户端上报的实际版本、平台、架构与安装方式。** 之前 `device_installations.client_version` 只有 0022 迁移给存量设备回填的 `legacy`，新设备都显示「版本未知」；平台与主机名只在配对时记一次。现在 Go 客户端在每次 ingest/check 请求上带四个 `x-tokenboard-client-*` 头（版本、Node 拼写的平台、GOARCH、安装方式 `binary`/`git`，由 skill 通过 `TOKENBOARD_CLIENT_TYPE` 转发），ingest 按白名单校验后写入安装记录（migration 0044 新增 `arch`、`client_type` 两列；`client_version` 与 `platform` 也随上传刷新），设备页的安装行显示「平台 · 架构 · 安装方式 / 版本」。这四个头是提示性元数据：缺失或值不合规时保留库里的原值，绝不让整批上传失败；旧客户端不带头时行为与之前一致。
+- **设备页显示客户端上报的实际版本、平台、架构与安装方式。** 之前 `device_installations.client_version` 只有 0022 迁移给存量设备回填的 `legacy`，新设备都显示「版本未知」；平台与主机名只在配对时记一次。现在 Go 客户端在每次 ingest/check 请求上带四个 `x-tokenboard-client-*` 头（版本、Node 拼写的平台、GOARCH、安装方式 `binary`/`git`，由 skill 通过 `TOKENBOARD_CLIENT_TYPE` 转发），ingest 按白名单校验后写入安装记录（migration 0044 新增 `arch`、`client_type` 两列；`client_version` 与 `platform` 也随上传刷新），设备页的安装行显示「平台 · 架构 · 安装方式 / 版本」。这四个头是提示性元数据：缺失或值不合规时保留库里的原值，绝不让整批上传失败；旧客户端不带头时行为与之前一致。刷新写入只发生在绑定 installation 的上传 token 上，并受 `last_seen_at` 单调守卫（乱序批次不改时间也不改元数据）；设备卡与安装行的平台保持一致，重连新建的安装行沿用旧安装行最后上报的架构、安装方式与版本。
 
 ## [0.7.7] - 2026-12-21
 

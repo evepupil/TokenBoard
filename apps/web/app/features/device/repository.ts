@@ -487,6 +487,9 @@ export class D1DevicePairingRepository implements DevicePairingRepository {
             user_id,
             device_id,
             platform,
+            arch,
+            client_type,
+            client_version,
             hostname,
             install_claim_hash,
             first_seen_at,
@@ -495,7 +498,7 @@ export class D1DevicePairingRepository implements DevicePairingRepository {
             updated_at
           )
           SELECT
-            ?, source.user_id, ?, ?, ?, ?, ?, ?, ?, ?
+            ?, source.user_id, ?, ?, source.arch, source.client_type, source.client_version, ?, ?, ?, ?, ?, ?
           FROM device_installations source
           JOIN pairing_codes pairing
             ON pairing.id = ?

@@ -169,6 +169,40 @@ describe('device pairing sqlite contract', () => {
     expect(readCount(dbPath, "SELECT COUNT(*) FROM audit_logs WHERE id = 'audit_attempt'")).toBe(1)
   })
 
+  // A reconnect is the same machine re-installing, so the new installation row starts from
+  // what the previous one last reported instead of from pairing-time assumptions.
+  test('carries the source installation client metadata onto the reconnect row', async () => {
+    const { db, dbPath } = createDeviceDb(tempDirs)
+    seedReconnectPairing(dbPath)
+    runSql(
+      dbPath,
+      `
+      UPDATE device_installations
+      SET arch = 'arm64', client_type = 'binary', client_version = '0.7.7'
+      WHERE id = 'inst_old';
+    `
+    )
+
+    await pairDevice(
+      new D1DevicePairingRepository(db),
+      {
+        pairingCode: 'reconnect-pairing',
+        deviceName: 'Reinstalled workstation',
+        platform: 'darwin',
+        timezone: 'UTC'
+      },
+      pairingDeps()
+    )
+
+    expect(readColumn(dbPath, "SELECT arch FROM device_installations WHERE id = 'inst_attempt'", 'arch')).toBe('arm64')
+    expect(
+      readColumn(dbPath, "SELECT client_type FROM device_installations WHERE id = 'inst_attempt'", 'client_type')
+    ).toBe('binary')
+    expect(
+      readColumn(dbPath, "SELECT client_version FROM device_installations WHERE id = 'inst_attempt'", 'client_version')
+    ).toBe('0.7.7')
+  })
+
   test('preserves a device-link claim when the pairing code is consumed after lookup', async () => {
     const { db, dbPath } = createDeviceDb(tempDirs)
     seedReconnectPairing(dbPath)

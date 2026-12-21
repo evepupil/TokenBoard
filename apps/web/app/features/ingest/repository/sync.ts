@@ -30,11 +30,13 @@ export async function markIngestSynced(
   ]
 
   if (input.deviceId) {
+    // `devices.platform` starts from the pairing request; refreshing it here keeps the
+    // device card's label from disagreeing with the installation row the upload just wrote.
     statements.push(
       db
         .prepare(
           `UPDATE devices
-         SET last_synced_at = ?, updated_at = ?
+         SET last_synced_at = ?, updated_at = ?, platform = COALESCE(?, platform)
          WHERE id = ?
            AND (
              last_synced_at IS NULL
@@ -45,12 +47,22 @@ export async function markIngestSynced(
              SELECT user_id FROM upload_tokens WHERE token_hash = ? LIMIT 1
            )`
         )
-        .bind(syncedAt, syncedAt, input.deviceId, syncedAt, input.uploadTokenHash)
+        .bind(
+          syncedAt,
+          syncedAt,
+          input.clientMetadata?.platform ?? null,
+          input.deviceId,
+          syncedAt,
+          input.uploadTokenHash
+        )
     )
   }
 
   if (input.installationId) {
     const client = input.clientMetadata ?? null
+    // The last_seen guard is not just a stale-write guard for the timestamp: an upload
+    // that loses the race also leaves every metadata column as it was, so an out-of-order
+    // batch cannot roll the recorded client back to an older version.
     statements.push(
       db
         .prepare(

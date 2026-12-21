@@ -1141,3 +1141,39 @@ func TestUploadSendsClientMetadataHeaders(t *testing.T) {
 		t.Errorf("arch header = %q, want %q", got["arch"], runtime.GOARCH)
 	}
 }
+
+// /check is a separate request on the same sync, and the server only learns the installed
+// version from ingest. Both requests advertise the same identity so a deployment that strips
+// one path still records what the other saw.
+func TestUploadSendsClientMetadataHeadersOnCheckRequests(t *testing.T) {
+	headers := map[string]http.Header{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			headers["check"] = r.Header.Clone()
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		headers["ingest"] = r.Header.Clone()
+		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.ClientVersion = "0.7.8"
+	config.ClientType = "binary"
+	if _, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 1)}, server.Client()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"check", "ingest"} {
+		header, ok := headers[path]
+		if !ok {
+			t.Fatalf("no %s request reached the server", path)
+		}
+		if got := header.Get("x-tokenboard-client-version"); got != "0.7.8" {
+			t.Errorf("%s version header = %q, want 0.7.8", path, got)
+		}
+		if got := header.Get("x-tokenboard-client-type"); got != "binary" {
+			t.Errorf("%s type header = %q, want binary", path, got)
+		}
+	}
+}
