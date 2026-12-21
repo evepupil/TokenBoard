@@ -614,12 +614,17 @@ skills/tokenboard/
   `deploy.mjs` 的迁移与 schema 门禁；本机 whoami 账号也够不到上游 D1（`wrangler.jsonc` 的
   database id 属于上游账号）。此类迁移除了照常写进 `apps/web/db/migrations/`，还要登记到
   `apps/web/app/db/worker-schema.ts` 的 `workerSchemaSteps`（语句从同一份 `.sql` 文件按 `?raw`
-  导入，另配一个**从数据库自查**的 `probe`）：Worker 在请求入口（每个 isolate 一次、成功即记忆）
-  和每个定时 tick 里幂等应用缺失步骤（并发下 `duplicate column name` 视为已应用），应用失败
-  不抛错、不挡其它路由。发版合并后 curl `/api/v1/health` 的 `schema: { ready, pending }` 就是
-  服务端探针：`pending` 列出还没落的步骤 id，`ready: null` 表示探不到（无绑定或库不可用）。
+  导入，另配一个**从数据库自查**的 `probe`）：Worker 在请求入口（每个 isolate 一次、成功即记忆
+  15 分钟，之后重新探一次）和每个定时 tick 里幂等应用缺失步骤（并发下 `duplicate column name`
+  视为已应用），应用失败不抛错、不挡其它路由；连续失败按 30s → 60s → … 指数退避（上限 15 分钟），
+  免得一个永远补不上的库把日志和写入请求打满。发版合并后 curl `/api/v1/health` 的
+  `schema: { ready, pending }` 就是服务端探针：`pending` 列出还没落的步骤 id，`ready: null`
+  表示探不到（无绑定或库不可用）。
   注意健康端点本身也经过请求入口，所以它的探针跑之前缺失的步骤通常已经被补上——`pending`
   非空意味着补列持续失败（库不可写、目标表不存在等），而不是「还没来得及补」。
+  **新迁移必须登记**：`workerSchemaBaseline` 之后的迁移要么进 `workerSchemaSteps`，要么进
+  `workerSchemaExemptions`（写明理由）；两者都没有的话 `worker-schema.sqlite.test.ts` 会失败。
+  这道门禁是这套机制的命门——PR #87 正是「迁移没登记就合进代码通道」造成的。
   没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑五项门禁再发布，
   可先在那里验证「迁移与代码兼容」）；不要把未登记的迁移合进不能执行迁移的管道——PR #87 的
   `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert 见 #88（squash 5652f79f）。

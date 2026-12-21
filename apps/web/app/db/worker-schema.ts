@@ -9,8 +9,15 @@
 //
 // The statements are imported from the same migration files wrangler applies, so the two
 // paths cannot drift; `probe` is written per step and answers "is this schema present?" from
-// the database itself, never from bookkeeping. A probe-less migration stays wrangler-only and
-// must not be merged into a pipeline that cannot run migrations.
+// the database itself, never from bookkeeping. A migration the Worker must not apply goes
+// into `workerSchemaExemptions` with a reason, and the test fails when a migration is
+// neither registered nor exempted — the mechanism is only as good as the next registration.
+//
+// The Worker writes the columns without a row in wrangler's `d1_migrations` ledger, so on a
+// code-only deployment "the column exists but the ledger has no row for this migration" is
+// the expected state. Running `wrangler d1 migrations apply` against that same database
+// afterwards fails on the duplicate column, because SQLite's ADD COLUMN has no IF NOT
+// EXISTS. That is the price of a deployment pipeline that cannot run migrations at all.
 import migration0042 from '../../db/migrations/0042_unpriced_cost_marker.sql?raw'
 import migration0043 from '../../db/migrations/0043_report_history_unpriced.sql?raw'
 
@@ -22,6 +29,21 @@ export type WorkerSchemaStep = {
   /** DDL from the migration file, applied in order only when the probe says it is missing. */
   statements: string[]
 }
+
+/**
+ * The newest migration that was applied on every deployment before this mechanism existed.
+ * Migrations after it must be registered in `workerSchemaSteps`, because the pipeline that
+ * publishes the upstream deployment cannot run wrangler migrations at all.
+ */
+export const workerSchemaBaseline = '0041_drop_daily_usage_user_date_index.sql'
+
+/**
+ * Migrations the Worker deliberately leaves to wrangler, each with the reason. The key is
+ * the migration file's basename — the same name the step ids use. An entry here is a
+ * decision that shows up in the diff, which is the point: "forgot to register" must not
+ * look the same as "decided not to register".
+ */
+export const workerSchemaExemptions: Record<string, string> = {}
 
 export const workerSchemaSteps: WorkerSchemaStep[] = [
   {
@@ -42,24 +64,57 @@ export const workerSchemaSteps: WorkerSchemaStep[] = [
 ]
 
 export type WorkerSchemaStatus = {
-  /** `null` when the database could not be asked (no binding, or the probe itself failed). */
+  /** `null` when the database could not be asked (no binding, or a probe itself failed). */
   ready: boolean | null
   pending: string[]
 }
 
 /**
- * Splits a migration file into executable statements. `--` line comments are dropped: they
- * are prose about the change, and D1 would carry them through fine but the split has to keep
- * a trailing comment from swallowing the next statement.
+ * Splits a migration file into executable statements.
+ *
+ * `--` line comments are dropped: they are prose about the change, and a trailing comment
+ * must not swallow the next statement. Quoted literals are kept intact — a default value or
+ * a trigger body may contain a semicolon or a `--`, and cutting a statement in half would
+ * leave broken SQL whose failure the apply path swallows (the step would just stay pending).
  */
 export function splitSqlStatements(source: string): string[] {
-  return source
-    .split('\n')
-    .map((line) => line.replace(/--.*$/, ''))
-    .join('\n')
-    .split(';')
-    .map((statement) => statement.trim())
-    .filter((statement) => statement.length > 0)
+  const statements: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index]
+    if (quote) {
+      current += char
+      if (char === quote) {
+        // SQLite escapes a quote inside a literal by doubling it.
+        if (source[index + 1] === quote) {
+          current += source[index + 1]
+          index += 1
+        } else {
+          quote = null
+        }
+      }
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      current += char
+      continue
+    }
+    if (char === '-' && source[index + 1] === '-') {
+      while (index < source.length && source[index] !== '\n') index += 1
+      current += '\n'
+      continue
+    }
+    if (char === ';') {
+      statements.push(current)
+      current = ''
+      continue
+    }
+    current += char
+  }
+  statements.push(current)
+  return statements.map((statement) => statement.trim()).filter((statement) => statement.length > 0)
 }
 
 type ProbeRow = { ok?: unknown }
@@ -69,35 +124,52 @@ async function probeStep(db: D1Database, step: WorkerSchemaStep): Promise<boolea
   return Number(row?.ok) === 1
 }
 
-/** Reads the live schema for every registered step. */
+/**
+ * Reads the live schema for every registered step. A probe that fails is not an answer, so
+ * the step stays unknown and the result is `ready: null` — "cannot tell" rather than a
+ * guess. Nothing is logged here: the health route is polled, and the apply path (which is
+ * the one that needs a diagnostic) logs under its own backoff.
+ */
 export async function probeWorkerSchema(db: D1Database): Promise<WorkerSchemaStatus> {
   // No binding means no database to ask: "cannot tell" is the honest answer, and it is the
   // same shape the health route reports for a deployment without D1.
   if (!db) return { ready: null, pending: [] }
   const pending: string[] = []
+  let unknown = false
   for (const step of workerSchemaSteps) {
-    if (!(await probeStep(db, step))) pending.push(step.id)
+    try {
+      if (!(await probeStep(db, step))) pending.push(step.id)
+    } catch {
+      unknown = true
+    }
   }
-  return { ready: pending.length === 0, pending }
+  return { ready: unknown ? null : pending.length === 0, pending }
 }
 
 type EnsureState = {
-  ready: boolean
+  /** Until when the "every step is present" observation is trusted. */
+  readyUntil: number
   lastStatus: WorkerSchemaStatus | null
-  /** A failed attempt backs off so a broken database is not probed on every request. */
+  /** A failed attempt waits until this moment before trying again. */
   nextAttemptAt: number
+  /** How many attempts failed in a row; the backoff grows with it. */
+  failureCount: number
 }
 
-// Per-isolate memo: once every step is present the probes are not repeated until a new
-// deployment loads this module again (a new step then runs the loop afresh).
-const ensureState: EnsureState = { ready: false, lastStatus: null, nextAttemptAt: 0 }
-const ensureRetryDelayMs = 30_000
+// The memo is per isolate: once every step is present the request path stops asking the
+// database. It expires so a database that was restored, or a column dropped behind the
+// Worker's back, is noticed again instead of staying broken for the life of the isolate.
+const ensureState: EnsureState = { readyUntil: 0, lastStatus: null, nextAttemptAt: 0, failureCount: 0 }
+const readyMemoTtlMs = 15 * 60 * 1000
+const initialBackoffMs = 30_000
+const maxBackoffMs = 15 * 60 * 1000
 
 /** Test seam: the memo is per isolate, so a test suite that swaps databases must reset it. */
 export function resetWorkerSchemaStateForTests() {
-  ensureState.ready = false
+  ensureState.readyUntil = 0
   ensureState.lastStatus = null
   ensureState.nextAttemptAt = 0
+  ensureState.failureCount = 0
 }
 
 /**
@@ -109,29 +181,52 @@ export async function ensureWorkerSchema(db: D1Database): Promise<WorkerSchemaSt
   // Nothing to apply to and nothing to ask: a deployment without the D1 binding is not a
   // failure, and it must not spend a probe (or a log line) on every request.
   if (!db) return { ready: null, pending: [] }
-  if (ensureState.ready) return { ready: true, pending: [] }
   const now = Date.now()
-  if (ensureState.nextAttemptAt > now && ensureState.lastStatus) return ensureState.lastStatus
+  if (now < ensureState.readyUntil) return { ready: true, pending: [] }
+  if (now < ensureState.nextAttemptAt && ensureState.lastStatus) return ensureState.lastStatus
   let status: WorkerSchemaStatus
   try {
     status = await applyMissingSteps(db)
   } catch (error) {
     console.error('worker schema: probe failed', error)
-    status = { ready: null, pending: workerSchemaSteps.map((step) => step.id) }
+    status = { ready: null, pending: [] }
   }
+  ensureState.lastStatus = status
   if (status.ready === true) {
-    ensureState.ready = true
-    ensureState.lastStatus = status
+    ensureState.readyUntil = now + readyMemoTtlMs
+    ensureState.nextAttemptAt = 0
+    ensureState.failureCount = 0
   } else {
-    ensureState.lastStatus = status
-    ensureState.nextAttemptAt = now + ensureRetryDelayMs
+    ensureState.readyUntil = 0
+    ensureState.failureCount += 1
+    ensureState.nextAttemptAt = now + backoffMs(ensureState.failureCount)
   }
   return status
 }
 
+/**
+ * Each failure waits longer than the one before, so a database that will never accept the
+ * DDL does not turn into an endless retry storm across every isolate.
+ */
+function backoffMs(failureCount: number) {
+  return Math.min(initialBackoffMs * 2 ** (failureCount - 1), maxBackoffMs)
+}
+
 async function applyMissingSteps(db: D1Database): Promise<WorkerSchemaStatus> {
+  const pending: string[] = []
+  let unknown = false
   for (const step of workerSchemaSteps) {
-    if (await probeStep(db, step)) continue
+    let present: boolean
+    try {
+      present = await probeStep(db, step)
+    } catch (error) {
+      // A probe that cannot answer is not an answer: this step stays unknown, and the steps
+      // after it still get their chance to be applied.
+      unknown = true
+      console.error(`worker schema: probing ${step.id} failed`, error)
+      continue
+    }
+    if (present) continue
     for (const statement of step.statements) {
       try {
         await db.prepare(statement).bind().run()
@@ -144,14 +239,28 @@ async function applyMissingSteps(db: D1Database): Promise<WorkerSchemaStatus> {
         }
       }
     }
-    if (!(await probeStep(db, step))) {
+    let applied: boolean
+    try {
+      applied = await probeStep(db, step)
+    } catch (error) {
+      unknown = true
+      applied = false
+      console.error(`worker schema: probing ${step.id} failed`, error)
+    }
+    if (!applied) {
+      pending.push(step.id)
       console.error(`worker schema: step ${step.id} is still pending after apply`)
     }
   }
-  return probeWorkerSchema(db)
+  return { ready: unknown ? null : pending.length === 0, pending }
 }
 
 function isDuplicateColumnError(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error)
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' && error !== null && 'message' in error
+        ? String((error as { message: unknown }).message)
+        : String(error)
   return /duplicate column name/i.test(message)
 }

@@ -10,6 +10,8 @@ import {
   probeWorkerSchema,
   resetWorkerSchemaStateForTests,
   splitSqlStatements,
+  workerSchemaBaseline,
+  workerSchemaExemptions,
   workerSchemaSteps
 } from './worker-schema'
 
@@ -78,6 +80,34 @@ describe('worker-managed schema steps', () => {
     ])
   })
 
+  // A default value or a trigger body may contain a semicolon or a `--`. Splitting on the
+  // first semicolon would cut the statement in half, and the Worker would run broken SQL
+  // whose failure is swallowed — the step would just stay pending forever.
+  test('splitSqlStatements keeps semicolons and comment markers inside string literals', () => {
+    expect(
+      splitSqlStatements("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'a;b'; INSERT INTO t (c) VALUES ('x--y');")
+    ).toEqual(["ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'a;b'", "INSERT INTO t (c) VALUES ('x--y')"])
+  })
+
+  // The mechanism is only as good as the next registration: a migration merged into the
+  // code-only pipeline without a worker-managed step reproduces the outage this exists to
+  // prevent (PR #87), and nothing else in CI would say so.
+  test('every migration after the baseline is worker-managed or explicitly exempted', () => {
+    const files = readdirSync(migrationsDir)
+      .filter((file) => file.endsWith('.sql'))
+      .sort()
+    const baselineIndex = files.indexOf(workerSchemaBaseline)
+    expect(baselineIndex).toBeGreaterThanOrEqual(0)
+    const registered = new Set(workerSchemaSteps.map((step) => `${step.id}.sql`))
+
+    for (const file of files.slice(baselineIndex + 1)) {
+      expect(
+        registered.has(file) || Boolean(workerSchemaExemptions[file]),
+        `${file} is neither registered as a worker-managed step nor exempted with a reason`
+      ).toBe(true)
+    }
+  })
+
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table
   // or column would either apply the statements forever or skip them when they are needed.
   // Applying a step's own statements must flip its probe from "pending" to "not pending".
@@ -127,7 +157,8 @@ describe('worker-managed schema steps', () => {
   })
 
   // Once the schema is present, a second call must not attempt any DDL: the probe is the
-  // decision, so the Worker is a no-op on every deployment after the first.
+  // decision, so the Worker is a no-op on every deployment after the first. It must also not
+  // ask the database twice for the same answer: one probe per step is the whole cost.
   test('does not run the statements when the probe already reports them applied', async () => {
     const { path, db } = createDb(tempDirs)
     resetWorkerSchemaStateForTests()
@@ -137,8 +168,125 @@ describe('worker-managed schema steps', () => {
     await expect(ensureWorkerSchema(recorded)).resolves.toEqual({ ready: true, pending: [] })
 
     expect(statements.some((sql) => /ALTER TABLE/i.test(sql))).toBe(false)
+    expect(statements).toHaveLength(workerSchemaSteps.length)
     // The fully migrated database from the migration chain keeps its shape.
     expect(pragmaColumnNames(path, 'daily_usage')).toContain('unpriced')
+  })
+
+  // The Worker remembers "everything is present" so the request path does not ask the
+  // database on every call. That memory must not outlive the observation: a database that
+  // was restored, or a column that was dropped behind the Worker's back, would otherwise
+  // stay broken for the life of the isolate.
+  test('re-checks the schema after the memo expires', async () => {
+    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    resetWorkerSchemaStateForTests()
+    vi.useFakeTimers({ toFake: ['Date'] })
+
+    try {
+      await ensureWorkerSchema(db)
+      expect(pragmaColumnNames(path, 'daily_usage')).toContain('unpriced')
+
+      // A repaired or restored database loses the column again.
+      runSql(path, 'ALTER TABLE daily_usage DROP COLUMN unpriced;')
+
+      // Inside the memo window the Worker trusts its own observation.
+      await ensureWorkerSchema(db)
+      expect(pragmaColumnNames(path, 'daily_usage')).not.toContain('unpriced')
+
+      // Past the window it probes again and puts the column back.
+      vi.setSystemTime(Date.now() + 16 * 60 * 1000)
+      await ensureWorkerSchema(db)
+      expect(pragmaColumnNames(path, 'daily_usage')).toContain('unpriced')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // A database that will never accept the DDL (a table that does not exist, a table the
+  // Worker may not write) must not turn into an endless retry storm: every failure waits
+  // longer than the one before, so the attempt rate stays bounded no matter how many
+  // isolates are running.
+  test('backs off further after each failed attempt', async () => {
+    const { db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    let attempts = 0
+    const failingDb = {
+      prepare(sql: string) {
+        if (/ALTER TABLE/i.test(sql)) {
+          attempts += 1
+          return {
+            bind: () => ({
+              run: async () => {
+                throw new Error('D1_ERROR: no such table: daily_usage')
+              }
+            })
+          } as unknown as ReturnType<D1Database['prepare']>
+        }
+        return db.prepare(sql)
+      },
+      batch: db.batch?.bind(db)
+    } as unknown as D1Database
+    vi.useFakeTimers({ toFake: ['Date'] })
+
+    try {
+      await ensureWorkerSchema(failingDb)
+      const first = attempts
+      expect(first).toBeGreaterThan(0)
+
+      // The backoff holds: no new attempt right away.
+      await ensureWorkerSchema(failingDb)
+      expect(attempts).toBe(first)
+
+      // Past the first backoff: another attempt.
+      vi.setSystemTime(Date.now() + 31_000)
+      await ensureWorkerSchema(failingDb)
+      const second = attempts
+      expect(second).toBeGreaterThan(first)
+
+      // The second backoff is longer, so 30 more seconds is not enough any more.
+      vi.setSystemTime(Date.now() + 31_000)
+      await ensureWorkerSchema(failingDb)
+      expect(attempts).toBe(second)
+
+      // Past the longer backoff: another attempt.
+      vi.setSystemTime(Date.now() + 31_000)
+      await ensureWorkerSchema(failingDb)
+      expect(attempts).toBeGreaterThan(second)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // One step's probe failing is not an answer about the other steps: the ones after it
+  // still get their chance to be applied, or a single flaky read would hold the whole
+  // schema back for a backoff window.
+  test('a probe failure on one step does not stop the later steps', async () => {
+    const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    const flakyDb = {
+      prepare(sql: string) {
+        if (/pragma_table_info\('daily_usage'\)/.test(sql)) {
+          return {
+            bind: () => ({
+              first: async () => {
+                throw new Error('D1_ERROR: transient read failure')
+              }
+            })
+          } as unknown as ReturnType<D1Database['prepare']>
+        }
+        return db.prepare(sql)
+      },
+      batch: db.batch?.bind(db)
+    } as unknown as D1Database
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    try {
+      await ensureWorkerSchema(flakyDb)
+      // The later step was applied even though the earlier probe could not answer.
+      expect(pragmaColumnNames(path, 'daily_report_history')).toContain('unpriced')
+      const messages = consoleError.mock.calls.map((call) => String(call[0]))
+      expect(messages.some((message) => /probing 0042_unpriced_cost_marker failed/.test(message))).toBe(true)
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 
   // Two isolates can race between the probe and the ALTER. The loser sees "duplicate column
