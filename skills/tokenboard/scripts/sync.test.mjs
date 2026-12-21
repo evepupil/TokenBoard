@@ -357,6 +357,8 @@ test('a binary client invocation runs the Go binary with the same env contract',
   assert.equal(invocation.env.TOKENBOARD_UPLOAD_TOKEN, 'test-upload-token')
   assert.equal(invocation.env.TOKENBOARD_TIMEZONE, 'Asia/Shanghai')
   assert.equal(invocation.env.TOKENBOARD_SOURCE, 'all')
+  // The install channel travels with every run so the server can label the device.
+  assert.equal(invocation.env.TOKENBOARD_CLIENT_TYPE, 'binary')
   // The bundled ccusage config is the one thing a binary client does not get
   // injected (it materializes the baseline itself), but an explicitly set
   // value in the environment is forwarded untouched — the same passthrough

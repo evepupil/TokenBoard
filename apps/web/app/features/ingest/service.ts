@@ -1,5 +1,6 @@
 import type { UsageSnapshot, UsageSnapshotKey } from '@tokenboard/usage-core'
 import type { AuthenticatedUser } from '../auth/middleware'
+import type { ClientMetadata } from './client-metadata'
 import { findExistingSnapshotHashes, markIngestSynced, normalizeSyncedAt, upsertUsageSnapshots } from './repository'
 
 const legacyDeviceId = 'legacy'
@@ -8,7 +9,8 @@ export async function ingestSnapshots(
   db: D1Database,
   user: AuthenticatedUser,
   snapshots: UsageSnapshot[],
-  syncedAt = new Date().toISOString()
+  syncedAt = new Date().toISOString(),
+  clientMetadata: ClientMetadata | null = null
 ) {
   const normalizedSyncedAt = normalizeSyncedAt(syncedAt)
   const result = await upsertUsageSnapshots(
@@ -24,7 +26,8 @@ export async function ingestSnapshots(
     uploadTokenHash: user.uploadTokenHash,
     deviceId: user.deviceId,
     installationId: user.installationId,
-    syncedAt: normalizedSyncedAt
+    syncedAt: normalizedSyncedAt,
+    clientMetadata
   })
   return result
 }

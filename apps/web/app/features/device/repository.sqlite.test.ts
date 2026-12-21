@@ -169,6 +169,112 @@ describe('device pairing sqlite contract', () => {
     expect(readCount(dbPath, "SELECT COUNT(*) FROM audit_logs WHERE id = 'audit_attempt'")).toBe(1)
   })
 
+  // A reconnect is the same machine re-installing, so the new installation row starts from
+  // what the previous one last reported instead of from pairing-time assumptions.
+  test('carries the source installation client metadata onto the reconnect row', async () => {
+    const { db, dbPath } = createDeviceDb(tempDirs)
+    seedReconnectPairing(dbPath)
+    runSql(
+      dbPath,
+      `
+      UPDATE device_installations
+      SET arch = 'arm64', client_type = 'binary', client_version = '0.7.7'
+      WHERE id = 'inst_old';
+    `
+    )
+
+    await pairDevice(
+      new D1DevicePairingRepository(db),
+      {
+        pairingCode: 'reconnect-pairing',
+        deviceName: 'Reinstalled workstation',
+        platform: 'darwin',
+        timezone: 'UTC'
+      },
+      pairingDeps()
+    )
+
+    expect(readColumn(dbPath, "SELECT arch FROM device_installations WHERE id = 'inst_attempt'", 'arch')).toBe('arm64')
+    expect(
+      readColumn(dbPath, "SELECT client_type FROM device_installations WHERE id = 'inst_attempt'", 'client_type')
+    ).toBe('binary')
+    expect(
+      readColumn(dbPath, "SELECT client_version FROM device_installations WHERE id = 'inst_attempt'", 'client_version')
+    ).toBe('0.7.7')
+  })
+
+  // 0022 backfilled "legacy" for installations that predate client reporting. Carrying the
+  // sentinel onto the fresh row would render it as an installed version; the page must say
+  // "version unknown" until the first upload reports the real one.
+  test('does not carry the backfilled legacy client version onto the reconnect row', async () => {
+    const { db, dbPath } = createDeviceDb(tempDirs)
+    seedReconnectPairing(dbPath)
+    runSql(
+      dbPath,
+      `
+      UPDATE device_installations
+      SET client_version = 'legacy'
+      WHERE id = 'inst_old';
+    `
+    )
+
+    await pairDevice(
+      new D1DevicePairingRepository(db),
+      {
+        pairingCode: 'reconnect-pairing',
+        deviceName: 'Reinstalled workstation',
+        platform: 'darwin',
+        timezone: 'UTC'
+      },
+      pairingDeps()
+    )
+
+    expect(
+      readColumn(dbPath, "SELECT client_version FROM device_installations WHERE id = 'inst_attempt'", 'client_version')
+    ).toBeNull()
+  })
+
+  // The web reconnect form mints a code without source metadata, so the source row is chosen
+  // by the query. It must be deterministic and prefer the installation that was active most
+  // recently, not an arbitrary row of the same device.
+  test('prefers the most recently seen source installation when the code carries no source metadata', async () => {
+    const { db, dbPath } = createDeviceDb(tempDirs)
+    seedReconnectPairing(dbPath)
+    runSql(
+      dbPath,
+      `
+      UPDATE device_installations
+      SET arch = 'x86_64', client_type = 'git', client_version = '0.6.0',
+          last_seen_at = '2026-07-10T00:00:00.000Z'
+      WHERE id = 'inst_old';
+      INSERT INTO device_installations (
+        id, user_id, device_id, platform, arch, client_type, client_version,
+        install_claim_hash, first_seen_at, last_seen_at, created_at, updated_at
+      ) VALUES (
+        'inst_newer', 'user_1', 'dev_old', 'darwin', 'arm64', 'binary', '0.7.7',
+        'hash:newer-claim', '2026-07-10T12:00:00.000Z', '2026-07-11T00:30:00.000Z',
+        '2026-07-10T12:00:00.000Z', '2026-07-11T00:30:00.000Z'
+      );
+    `
+    )
+
+    await pairDevice(
+      new D1DevicePairingRepository(db),
+      {
+        pairingCode: 'reconnect-pairing',
+        deviceName: 'Reinstalled workstation',
+        platform: 'linux',
+        timezone: 'UTC'
+      },
+      pairingDeps()
+    )
+
+    expect(readColumn(dbPath, "SELECT arch FROM device_installations WHERE id = 'inst_attempt'", 'arch')).toBe('arm64')
+    expect(
+      readColumn(dbPath, "SELECT client_version FROM device_installations WHERE id = 'inst_attempt'", 'client_version')
+    ).toBe('0.7.7')
+  })
+
   test('preserves a device-link claim when the pairing code is consumed after lookup', async () => {
     const { db, dbPath } = createDeviceDb(tempDirs)
     seedReconnectPairing(dbPath)
@@ -489,6 +595,8 @@ function createDeviceDb(tempDirs: string[]) {
       user_id TEXT NOT NULL,
       device_id TEXT NOT NULL REFERENCES devices(id),
       platform TEXT NOT NULL,
+      arch TEXT,
+      client_type TEXT,
       hostname TEXT,
       client_version TEXT,
       install_claim_hash TEXT,

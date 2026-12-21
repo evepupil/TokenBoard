@@ -1101,3 +1101,79 @@ func TestUploadAcceptsUnknownStatusFromANewerServer(t *testing.T) {
 		t.Errorf("delivered=%d upserted=%d, want 0 and 0", len(result.Delivered), result.Upserted)
 	}
 }
+
+// The device page shows the installed version and runtime, so every upload carries them.
+// The platform header uses Node's spelling (windows → win32) because the page maps that
+// form to a label; the rest are sent as the runtime reports them.
+func TestUploadSendsClientMetadataHeaders(t *testing.T) {
+	var got map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = map[string]string{
+			"version":  r.Header.Get("x-tokenboard-client-version"),
+			"platform": r.Header.Get("x-tokenboard-client-platform"),
+			"arch":     r.Header.Get("x-tokenboard-client-arch"),
+			"type":     r.Header.Get("x-tokenboard-client-type"),
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 0})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.ClientVersion = "0.7.8"
+	config.ClientType = "binary"
+	if _, err := UploadSnapshots(t.Context(), config, nil, server.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if got["version"] != "0.7.8" {
+		t.Errorf("version header = %q, want 0.7.8", got["version"])
+	}
+	if got["type"] != "binary" {
+		t.Errorf("type header = %q, want binary", got["type"])
+	}
+	wantPlatform := runtime.GOOS
+	if wantPlatform == "windows" {
+		wantPlatform = "win32"
+	}
+	if got["platform"] != wantPlatform {
+		t.Errorf("platform header = %q, want %q", got["platform"], wantPlatform)
+	}
+	if got["arch"] != runtime.GOARCH {
+		t.Errorf("arch header = %q, want %q", got["arch"], runtime.GOARCH)
+	}
+}
+
+// /check is a separate request on the same sync, and the server only learns the installed
+// version from ingest. Both requests advertise the same identity so a deployment that strips
+// one path still records what the other saw.
+func TestUploadSendsClientMetadataHeadersOnCheckRequests(t *testing.T) {
+	headers := map[string]http.Header{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			headers["check"] = r.Header.Clone()
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		headers["ingest"] = r.Header.Clone()
+		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
+	}))
+	defer server.Close()
+
+	config := testConfig(server.URL)
+	config.ClientVersion = "0.7.8"
+	config.ClientType = "binary"
+	if _, err := UploadSnapshots(t.Context(), config, []contract.Snapshot{baseSnapshot("gpt-5", 1)}, server.Client()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"check", "ingest"} {
+		header, ok := headers[path]
+		if !ok {
+			t.Fatalf("no %s request reached the server", path)
+		}
+		if got := header.Get("x-tokenboard-client-version"); got != "0.7.8" {
+			t.Errorf("%s version header = %q, want 0.7.8", path, got)
+		}
+		if got := header.Get("x-tokenboard-client-type"); got != "binary" {
+			t.Errorf("%s type header = %q, want binary", path, got)
+		}
+	}
+}

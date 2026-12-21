@@ -10,6 +10,12 @@
 MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
 （代码内），不使用截短写法。
 
+## [Unreleased]
+
+### Added
+
+- **设备页显示客户端上报的实际版本、平台、架构与安装方式。** 之前 `device_installations.client_version` 只有 0022 迁移给存量设备回填的 `legacy`，新设备都显示「版本未知」；平台与主机名只在配对时记一次。现在 Go 客户端在每次 ingest/check 请求上带四个 `x-tokenboard-client-*` 头（版本、Node 拼写的平台、GOARCH、安装方式 `binary`/`git`，由 skill 通过 `TOKENBOARD_CLIENT_TYPE` 转发），ingest 按白名单校验后写入安装记录（migration 0044 新增 `arch`、`client_type` 两列；`client_version` 与 `platform` 也随上传刷新），设备页的安装行显示「平台 · 架构 · 安装方式 / 版本」。这四个头是提示性元数据：缺失或值不合规时保留库里的原值，绝不让整批上传失败；旧客户端不带头时行为与之前一致。安装行的刷新只发生在绑定 installation 的上传 token 上，并受 `last_seen_at` 单调守卫（乱序批次不改时间也不改元数据）；设备卡的平台按设备 id 随上传刷新，与安装行尽力保持一致（两行守卫不同，多安装设备极端情况下会晚一轮对齐，下一次上传自愈）；重连新建的安装行沿用旧安装行记录的架构、安装方式与版本（0022 回填的 `legacy` 哨兵不沿用；无源安装指认时按最近活跃优先选取）。
+
 ## [0.7.7] - 2026-12-21
 
 ### Added

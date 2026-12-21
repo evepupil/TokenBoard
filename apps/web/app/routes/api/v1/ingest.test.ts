@@ -1,11 +1,16 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { verifyUploadToken } from '../../../features/auth/middleware'
+import { ingestSnapshots } from '../../../features/ingest/service'
 import { ApiError } from '../../../lib/errors'
 import { clientIpRateLimitSubject, enforceRequestRateLimit } from '../../../lib/rate-limit'
 import { POST, maxIngestBodyBytes } from './ingest'
 
 vi.mock('../../../features/auth/middleware', () => ({
   verifyUploadToken: vi.fn()
+}))
+
+vi.mock('../../../features/ingest/service', () => ({
+  ingestSnapshots: vi.fn()
 }))
 
 vi.mock('../../../lib/rate-limit', () => ({
@@ -21,12 +26,14 @@ vi.mock('../../../lib/rate-limit', () => ({
 }))
 
 const mockedVerifyUploadToken = vi.mocked(verifyUploadToken)
+const mockedIngestSnapshots = vi.mocked(ingestSnapshots)
 const mockedClientIpRateLimitSubject = vi.mocked(clientIpRateLimitSubject)
 const mockedEnforceRequestRateLimit = vi.mocked(enforceRequestRateLimit)
 
 describe('ingest route', () => {
   beforeEach(() => {
     mockedVerifyUploadToken.mockReset()
+    mockedIngestSnapshots.mockReset()
     mockedClientIpRateLimitSubject.mockClear()
     mockedEnforceRequestRateLimit.mockReset()
   })
@@ -260,5 +267,64 @@ describe('ingest route', () => {
     // 8 chunks of 512 KiB is 4 MiB, twice the cap: reading must stop in the middle, not drain
     // the stream first.
     expect(pulls).toBeLessThan(8)
+  })
+
+  // The headers the client sends about itself are advisory metadata for this upload. The route
+  // has to hand what it parsed to the service on the very path that writes the installation row,
+  // or the settings page never learns the installed version.
+  test('passes the parsed client metadata headers to the ingest service', async () => {
+    const db = {}
+    const request = new Request('https://tokenboard.example/api/v1/ingest', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-tokenboard-client-version': '0.7.7',
+        'x-tokenboard-client-platform': 'win32',
+        'x-tokenboard-client-arch': 'amd64',
+        'x-tokenboard-client-type': 'binary'
+      },
+      body: JSON.stringify({
+        snapshots: [
+          {
+            source: 'codex',
+            usageDate: '2026-12-20',
+            timezone: 'UTC',
+            model: 'gpt-5',
+            inputTokens: 1,
+            outputTokens: 1,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            totalTokens: 2,
+            costUsd: 0,
+            sessionCount: 1,
+            collectedAt: '2026-12-20T00:00:00.000Z'
+          }
+        ]
+      })
+    })
+    const context = {
+      env: { DB: db },
+      req: {
+        raw: request,
+        header: vi.fn(() => 'Bearer token')
+      },
+      json: vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    }
+
+    mockedVerifyUploadToken.mockResolvedValue({
+      id: 'user_1',
+      uploadTokenHash: 'token_hash',
+      deviceId: null,
+      installationId: null
+    })
+    mockedIngestSnapshots.mockResolvedValue({ accepted: 1, duplicates: 0, rejected: 0 } as never)
+
+    const response = (await POST[0](context as never, async () => undefined)) as Response
+
+    expect(response.status).toBe(200)
+    expect(mockedIngestSnapshots).toHaveBeenCalledTimes(1)
+    const call = mockedIngestSnapshots.mock.calls[0]
+    expect(call[0]).toBe(db)
+    expect(call[4]).toEqual({ clientVersion: '0.7.7', platform: 'win32', arch: 'amd64', clientType: 'binary' })
   })
 })

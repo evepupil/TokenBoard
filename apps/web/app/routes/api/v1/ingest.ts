@@ -1,5 +1,6 @@
 import { createRoute } from 'honox/factory'
 import { verifyUploadToken } from '../../../features/auth/middleware'
+import { parseClientMetadata } from '../../../features/ingest/client-metadata'
 import { toIngestErrorDetails } from '../../../features/ingest/error-details'
 import { ingestRequestSchema, maxIngestBodyBytes } from '../../../features/ingest/schema'
 import { ingestSnapshots } from '../../../features/ingest/service'
@@ -28,7 +29,10 @@ export const POST = createRoute(async (c) => {
       // them a single bad row fails the whole batch until uploads pause for a day.
       throw new ApiError('BAD_REQUEST', 'Invalid request', 400, undefined, toIngestErrorDetails(parsed.error))
     }
-    const result = await ingestSnapshots(c.env.DB, user, parsed.data.snapshots)
+    // The client's own account of what it runs on rides along with every upload; an absent
+    // or malformed header is advisory metadata, never a reason to reject the batch.
+    const clientMetadata = parseClientMetadata(c.req.raw.headers)
+    const result = await ingestSnapshots(c.env.DB, user, parsed.data.snapshots, undefined, clientMetadata)
     return c.json(result)
   } catch (error) {
     return jsonError(c, error)

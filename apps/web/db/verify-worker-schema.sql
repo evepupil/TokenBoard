@@ -21,9 +21,15 @@ SELECT name
 FROM pragma_table_info('daily_report_history')
 LIMIT 1;
 
+SELECT name
+FROM pragma_table_info('device_installations')
+LIMIT 1;
+
 -- The columns the probes watch. Extend this file when a migration is added: a column that
 -- is missing from the database has to fail the deploy, not wait for a usage route to start
 -- reading it.
 SELECT unpriced FROM daily_usage LIMIT 0;
 SELECT unpriced FROM daily_usage_summary LIMIT 0;
 SELECT unpriced FROM daily_report_history LIMIT 0;
+SELECT arch FROM device_installations LIMIT 0;
+SELECT client_type FROM device_installations LIMIT 0;

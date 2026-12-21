@@ -145,6 +145,8 @@ export type UserDeviceInstallation = {
   id: string
   deviceId: string
   platform: string
+  arch: string | null
+  clientType: string | null
   hostname: string | null
   clientVersion: string | null
   firstSeenAt: string
@@ -246,6 +248,8 @@ export async function listUserDevices(db: D1Database, userId: string): Promise<U
             device_installations.id,
             device_installations.device_id as deviceId,
             device_installations.platform,
+            device_installations.arch,
+            device_installations.client_type as clientType,
             device_installations.hostname,
             device_installations.client_version as clientVersion,
             device_installations.first_seen_at as firstSeenAt,
@@ -288,6 +292,8 @@ export async function listUserDevices(db: D1Database, userId: string): Promise<U
       id: row.id,
       deviceId: row.deviceId,
       platform: row.platform,
+      arch: row.arch ?? null,
+      clientType: row.clientType ?? null,
       hostname: row.hostname ?? null,
       clientVersion: row.clientVersion ?? null,
       firstSeenAt: row.firstSeenAt,

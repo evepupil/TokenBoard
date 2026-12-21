@@ -22,6 +22,7 @@
 // deployment pipeline that cannot run migrations at all.
 import migration0042 from '../../db/migrations/0042_unpriced_cost_marker.sql?raw'
 import migration0043 from '../../db/migrations/0043_report_history_unpriced.sql?raw'
+import migration0044 from '../../db/migrations/0044_device_installations_client_metadata.sql?raw'
 
 export type WorkerSchemaTarget = {
   /** The table the step adds a column to. */
@@ -213,6 +214,15 @@ export const workerSchemaSteps: WorkerSchemaStep[] = [
     targets: [{ table: 'daily_report_history', column: 'unpriced' }],
     probe: '',
     statements: splitSqlStatements(migration0043)
+  },
+  {
+    id: '0044_device_installations_client_metadata',
+    targets: [
+      { table: 'device_installations', column: 'arch' },
+      { table: 'device_installations', column: 'client_type' }
+    ],
+    probe: '',
+    statements: splitSqlStatements(migration0044)
   }
 ].map((step) => ({ ...step, probe: probeSql(step.targets) }))
 

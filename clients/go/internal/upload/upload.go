@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +68,12 @@ type Config struct {
 	// the already-present count from the ingest response's `counts.same`. Opt-in:
 	// off until the server's row outcomes have a week of delivery evidence.
 	SkipSnapshotCheck bool
+	// ClientVersion is the binary's own version, sent with every request so the
+	// server can show the installed version per device. Empty means omit.
+	ClientVersion string
+	// ClientType is the install channel ("binary" or "git") the skill recorded.
+	// Empty means omit.
+	ClientType string
 }
 
 // ExistingSnapshotHash is one row of the /check response.
@@ -1058,6 +1065,26 @@ func requestDeadlineExceeded(parent context.Context, config Config, err error) e
 	return fmt.Errorf("TokenBoard request timed out after %dms", requestTimeoutMs(config))
 }
 
+// clientMetadataPlatform maps GOOS onto the Node spelling the device page labels
+// (windows → win32); every other value passes through unchanged.
+func clientMetadataPlatform(goos string) string {
+	if goos == "windows" {
+		return "win32"
+	}
+	return goos
+}
+
+func setClientMetadataHeaders(request *http.Request, config Config) {
+	if config.ClientVersion != "" {
+		request.Header.Set("x-tokenboard-client-version", config.ClientVersion)
+	}
+	request.Header.Set("x-tokenboard-client-platform", clientMetadataPlatform(runtime.GOOS))
+	request.Header.Set("x-tokenboard-client-arch", runtime.GOARCH)
+	if config.ClientType != "" {
+		request.Header.Set("x-tokenboard-client-type", config.ClientType)
+	}
+}
+
 func postOnce(ctx context.Context, config Config, url string, body []byte, client *http.Client) (*http.Response, context.CancelFunc, error) {
 	timeoutMs := requestTimeoutMs(config)
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
@@ -1068,6 +1095,10 @@ func postOnce(ctx context.Context, config Config, url string, body []byte, clien
 	}
 	request.Header.Set("authorization", "Bearer "+config.UploadToken)
 	request.Header.Set("content-type", "application/json")
+	// The client's own account of what it runs on. Advisory metadata: the server stores
+	// what it recognises and ignores the rest, so nothing here can fail an upload. The
+	// platform uses Node's spelling because the device page maps that form to a label.
+	setClientMetadataHeaders(request, config)
 	// The upload carries the bearer token, and Go's redirect policy only drops the
 	// Authorization header when the *host* changes — a same-host redirect to another port
 	// keeps it, which hands the credential to whatever is listening there. The pricing
