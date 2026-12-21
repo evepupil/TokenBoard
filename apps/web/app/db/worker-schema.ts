@@ -70,25 +70,70 @@ export type WorkerSchemaStatus = {
 }
 
 /**
+ * Removes the comments from a SQL file and keeps everything else byte for byte: line
+ * comments, block comments, and the text inside string literals (a comment marker inside a
+ * literal is data, not a comment). A comment becomes a newline so the statements around it
+ * stay on separate lines.
+ */
+export function stripSqlComments(source: string): string {
+  let out = ''
+  let quote: '"' | "'" | null = null
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index]
+    if (quote) {
+      out += char
+      if (char === quote) {
+        // SQLite escapes a quote inside a literal by doubling it.
+        if (source[index + 1] === quote) {
+          out += source[index + 1]
+          index += 1
+        } else {
+          quote = null
+        }
+      }
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      out += char
+      continue
+    }
+    if (char === '-' && source[index + 1] === '-') {
+      while (index < source.length && source[index] !== '\n') index += 1
+      out += '\n'
+      continue
+    }
+    if (char === '/' && source[index + 1] === '*') {
+      const end = source.indexOf('*/', index + 2)
+      index = (end === -1 ? source.length : end + 2) - 1
+      out += '\n'
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
+/**
  * Splits a migration file into executable statements.
  *
- * `--` line comments are dropped: they are prose about the change, and a trailing comment
- * must not swallow the next statement. Quoted literals are kept intact — a default value or
- * a trigger body may contain a semicolon or a `--`, and cutting a statement in half would
- * leave broken SQL whose failure the apply path swallows (the step would just stay pending).
+ * Comments are dropped first: they are prose about the change, and a trailing comment must
+ * not swallow the next statement. The split itself is quote-aware — a default value or a
+ * trigger body may contain a semicolon, and cutting a statement in half would leave broken
+ * SQL whose failure the apply path swallows (the step would just stay pending).
  */
 export function splitSqlStatements(source: string): string[] {
   const statements: string[] = []
   let current = ''
   let quote: '"' | "'" | null = null
-  for (let index = 0; index < source.length; index += 1) {
-    const char = source[index]
+  const stripped = stripSqlComments(source)
+  for (let index = 0; index < stripped.length; index += 1) {
+    const char = stripped[index]
     if (quote) {
       current += char
       if (char === quote) {
-        // SQLite escapes a quote inside a literal by doubling it.
-        if (source[index + 1] === quote) {
-          current += source[index + 1]
+        if (stripped[index + 1] === quote) {
+          current += stripped[index + 1]
           index += 1
         } else {
           quote = null
@@ -99,18 +144,6 @@ export function splitSqlStatements(source: string): string[] {
     if (char === "'" || char === '"') {
       quote = char
       current += char
-      continue
-    }
-    if (char === '-' && source[index + 1] === '-') {
-      while (index < source.length && source[index] !== '\n') index += 1
-      current += '\n'
-      continue
-    }
-    if (char === '/' && source[index + 1] === '*') {
-      // A block comment runs to its closing marker and is prose like the line comment.
-      const end = source.indexOf('*/', index + 2)
-      index = (end === -1 ? source.length : end + 2) - 1
-      current += '\n'
       continue
     }
     if (char === ';') {

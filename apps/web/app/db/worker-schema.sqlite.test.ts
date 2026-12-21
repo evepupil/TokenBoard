@@ -10,6 +10,7 @@ import {
   probeWorkerSchema,
   resetWorkerSchemaStateForTests,
   splitSqlStatements,
+  stripSqlComments,
   workerSchemaBaseline,
   workerSchemaExemptions,
   workerSchemaSteps
@@ -68,9 +69,21 @@ describe('worker-managed schema steps', () => {
     for (const step of workerSchemaSteps) {
       const file = readFileSync(join(migrationsDir, `${step.id}.sql`), 'utf8')
       expect(step.statements.length).toBeGreaterThan(0)
+      const stripped = stripSqlComments(file).replace(/\s+/g, ' ')
       for (const statement of step.statements) {
-        expect(file.replace(/\s+/g, ' ')).toContain(statement.replace(/\s+/g, ' '))
+        expect(stripped).toContain(statement.replace(/\s+/g, ' '))
       }
+    }
+  })
+
+  // A migration may explain itself in the middle of a statement. The statement the Worker
+  // runs has the comment removed, so the containment check has to compare against the
+  // comment-stripped file — otherwise a legitimate migration trips a false alarm.
+  test('the containment check survives a comment inside a statement', () => {
+    const file = 'ALTER TABLE t /* why */ ADD COLUMN c INTEGER;'
+    const stripped = stripSqlComments(file).replace(/\s+/g, ' ')
+    for (const statement of splitSqlStatements(file)) {
+      expect(stripped).toContain(statement.replace(/\s+/g, ' '))
     }
   })
 
