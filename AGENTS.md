@@ -596,10 +596,14 @@ skills/tokenboard/
   不加额外保护层；前提是差异逐条进台账（见 `docs/research/2026-11-13-s5-migration-diff-ledger.md`）。
   改采集端计价时不要以为「不重算历史」会挡住这次覆盖。
 - 部署模型定价前，`deploy.mjs` 的实际顺序是：配置校验 → build → dry-run → **生产路由检查** →
-  按序应用全部待执行 migration（当前到 `0041`）→ 五项 schema 校验（`verify-critical-schema.sql`、
+  按序应用全部待执行 migration（当前到 `0043`）→ 六项 schema 校验（`verify-critical-schema.sql`、
   `verify-rate-limit-index.sql`、`verify-retention-index.sql`、`verify-public-card-index.sql`、
-  `verify-foreign-keys.sql`）→ 发布。
+  `verify-worker-schema.sql`、`verify-foreign-keys.sql`）→ 发布。
   每步 fail-fast（`spawnSync` 非零即 `process.exit`）。
+  `verify-worker-schema.sql` 在**真实 D1** 上跑 Worker 托管步骤的探针写法（`pragma_table_info`
+  作表值函数）并检查新列存在：本地 `node:sqlite` 接受这个写法，但只有远端引擎说了算；它不通过
+  就会在发布前停住，而不是等上线后让 Worker 永远探不到 schema（探针抛错 → `ready: null`）。
+  新增迁移时要同步扩这个文件。
 - D1 对 LIKE/GLOB 模式串有 **50 字节上限**（超限报 `LIKE or GLOB pattern too complex`），而本地
   `node:sqlite` 测试引擎默认 50000 字节，测试不会暴露。守卫 SQL 必须用短模式或 `substr` 拆分；
   `rate-limit.test.ts`（守卫模式）与 `d1-pattern-limit.test.ts`（部署期 SQL 文件）是闸门。验证平台行为用
@@ -626,19 +630,24 @@ skills/tokenboard/
   `workerSchemaExemptions`（写明理由）；两者都没有的话 `worker-schema.sqlite.test.ts` 会失败。
   这道门禁是这套机制的命门——PR #87 正是「迁移没登记就合进代码通道」造成的。
   **已知的能力边界**：库被恢复到迁移前的快照、或列被误删时，Worker 能把 schema 补回来
-  （列以 `NOT NULL DEFAULT 0` 重建），但补不回数据——`unpriced` 标记会全部归零，于是那些
-  界面会把「费用是下界」显示成一个精确值。健康端点探不到这一层（`schema.ready` 又变回真），
-  所以它是已知的、明确接受的数据层损失，不是可以靠本机制修掉的问题。
-  没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑五项门禁再发布，
+  （列以 `NOT NULL DEFAULT 0` 重建），但补不回数据。这些列存的是 `unpriced` 标记——一旦承载
+  标记的那版功能上线，被删列里的标记会全部归零，于是那些界面会把「费用是下界」显示成一个
+  精确值。健康端点探不到这一层（`schema.ready` 又变回真），所以它是已知的、明确接受的
+  数据层损失，不是可以靠本机制修掉的问题。
+  没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑六项门禁再发布，
   可先在那里验证「迁移与代码兼容」）；不要把未登记的迁移合进不能执行迁移的管道——PR #87 的
   `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert 见 #88（squash 5652f79f）。
 - **Worker 托管步骤与 wrangler 的迁移账本会分叉**：Worker 直接执行 DDL，不会往 wrangler 的
-  `d1_migrations` 表写行，所以「库上已有该列、账本上没这条迁移」是预期状态，不要为了对齐账本去
-  改 `d1_migrations`。代价是：再对同一个库跑 `wrangler d1 migrations apply` 时，那条迁移会因为列
-  已存在而报错。私人目标不受影响（`deploy.mjs` 总是先经 wrangler 迁移再发布，Worker 随后探到列已
-  在、不再重复执行）；只走代码发布通道的库目前没有账号能跑 wrangler 迁移。SQLite 的
-  `ALTER TABLE … ADD COLUMN` 不支持 `IF NOT EXISTS`，所以幂等只能靠 Worker 侧的 probe 与
-  `duplicate column name` 容错，不能靠 SQL 本身。
+  `d1_migrations` 表写行，所以「库上已有该列、账本上没这条迁移」是预期状态。代价是：再对同一个
+  库跑 `wrangler d1 migrations apply` 时，那条迁移会因为列已存在而报错。私人目标不受影响
+  （`deploy.mjs` 总是先经 wrangler 迁移再发布，Worker 随后探到列已在、不再重复执行）；只走代码
+  发布通道的库目前没有账号能跑 wrangler 迁移。SQLite 的 `ALTER TABLE … ADD COLUMN` 不支持
+  `IF NOT EXISTS`，所以幂等只能靠 Worker 侧的 probe 与 `duplicate column name` 容错，不能靠 SQL
+  本身。
+  **万一私人部署真的卡在这条上**（`d1 migrations apply` 报 `duplicate column name`）：说明 Worker
+  已经先把这个库改了，而 wrangler 的账本里没有这一行。恢复办法是给 `d1_migrations` 补上那一行
+  （`INSERT INTO d1_migrations (name, applied_at) VALUES ('<迁移文件名>', datetime('now'))`），
+  让 wrangler 认为它已经应用过；不要去改或删已有的行。
 
 ## 交流约定
 

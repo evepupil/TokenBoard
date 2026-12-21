@@ -44,6 +44,10 @@ export const dailyUsage = sqliteTable(
     totalTokens: integer('total_tokens').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
     sessionCount: integer('session_count').notNull().default(0),
+    // Migration 0042: 1 means part of this row's usage has no price, so cost_usd
+    // covers only the priced part (it may be non-zero). It tells an unpriced model
+    // apart from a genuinely free $0 one.
+    unpriced: integer('unpriced').notNull().default(0),
     snapshotHash: text('snapshot_hash'),
     syncedAt: text('synced_at').notNull()
   },
@@ -81,6 +85,9 @@ export const dailyUsageSummary = sqliteTable(
     totalTokensWithoutCacheRead: integer('total_tokens_without_cache_read').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
     sessionCount: integer('session_count').notNull().default(0),
+    // Migration 0042: the OR over the contributing device rows' unpriced markers —
+    // one unpriced device makes this aggregate's cost incomplete.
+    unpriced: integer('unpriced').notNull().default(0),
     updatedAt: text('updated_at').notNull()
   },
   (table) => [
@@ -204,6 +211,9 @@ export const dailyReportHistory = sqliteTable(
     cacheReadRate: real('cache_read_rate').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
     sessionCount: integer('session_count').notNull().default(0),
+    // Migration 0043: the report is a point-in-time figure, so the marker cannot be
+    // recomputed later — it is stored with the report's own totals.
+    unpriced: integer('unpriced').notNull().default(0),
     sourceSplit: text('source_split').notNull(),
     topModels: text('top_models').notNull(),
     shareRevokedAt: text('share_revoked_at'),
