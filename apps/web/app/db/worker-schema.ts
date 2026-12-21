@@ -71,6 +71,21 @@ export function probeSql(targets: WorkerSchemaTarget[]): string {
   return `SELECT (${checks.join('\n        AND ')}) AS ok`
 }
 
+/**
+ * The columns a migration file adds, read from its own `ALTER TABLE … ADD COLUMN`
+ * statements. SQLite accepts both the long form (`ADD COLUMN <name>`) and the short one
+ * (`ADD <name>`), and an identifier may be quoted or carry `$`; comments are stripped first so
+ * an example inside a comment is not counted as a column.
+ */
+export function addedColumns(migrationSql: string): { table: string; column: string }[] {
+  const identifier = '("[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z0-9_$]+)'
+  const pattern = new RegExp(`ALTER\\s+TABLE\\s+${identifier}\\s+ADD(?:\\s+COLUMN)?\\s+${identifier}`, 'gi')
+  return [...stripSqlComments(migrationSql).matchAll(pattern)].map((match) => ({
+    table: match[1],
+    column: match[2]
+  }))
+}
+
 /** The number a migration file carries, used to order the chain and to place the baseline. */
 export function migrationNumber(file: string): number {
   const match = /^(\d+)/.exec(file)

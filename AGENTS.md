@@ -635,6 +635,11 @@ skills/tokenboard/
   **新迁移必须登记**：`workerSchemaBaseline` 之后的迁移要么进 `workerSchemaSteps`，要么进
   `workerSchemaExemptions`（写明理由）；两者都没有的话 `worker-schema.sqlite.test.ts` 会失败。
   这道门禁是这套机制的命门——PR #87 正是「迁移没登记就合进代码通道」造成的。
+  **登记时写三处、且必须彼此一致**：迁移文件自己的 `ALTER TABLE … ADD COLUMN` 列表、步骤声明的
+  `targets`（表+列）、部署门禁 `verify-worker-schema.sql` 盯的列。`worker-schema.sqlite.test.ts`
+  把前两者双向比对（少声明或多声明一列都红），`deploy-config.test.ts` 把后两者整集合比对（多盯或
+  少盯一列都红）——少声明一列的后果是那一列永远不会被探针问到，步骤的 DDL 可能永不执行，
+  那正是这次事故从另一扇门进来的形状。
   **已知的能力边界**：库被恢复到迁移前的快照、或列被误删时，Worker 能把 schema 补回来
   （列以 `NOT NULL DEFAULT 0` 重建），但补不回数据。这些列存的是 `unpriced` 标记——一旦承载
   标记的那版功能上线，被删列里的标记会全部归零，于是那些界面会把「费用是下界」显示成一个

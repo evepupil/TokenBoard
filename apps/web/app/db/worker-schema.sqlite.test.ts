@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createSqliteD1, runSql } from '../test/sqlite-d1'
 import worker from '../server'
 import {
+  addedColumns,
   ensureWorkerSchema,
   migrationNumber,
   probeWorkerSchema,
@@ -214,13 +215,23 @@ END;`
   test('each step declares exactly the columns its migration adds', () => {
     for (const step of workerSchemaSteps) {
       const file = readFileSync(join(migrationsDir, `${step.id}.sql`), 'utf8')
-      const added = [...file.matchAll(/ALTER TABLE\s+(\w+)\s+ADD COLUMN\s+(\w+)/gi)].map(
-        (match) => `${match[2]} ON ${match[1]}`
-      )
+      const added = addedColumns(file)
 
       expect(added.length).toBeGreaterThan(0)
-      expect(step.targets.map((target) => `${target.column} ON ${target.table}`).sort()).toEqual(added.sort())
+      expect(step.targets.map((target) => `${target.column} ON ${target.table}`).sort()).toEqual(
+        added.map((column) => `${column.column} ON ${column.table}`).sort()
+      )
     }
+  })
+
+  // SQLite writes the column in either form, and a commented-out example is not a column.
+  test('the migration reader accepts both ALTER forms and ignores comments', () => {
+    expect(addedColumns('ALTER TABLE t ADD COLUMN c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
+    expect(addedColumns('ALTER TABLE t ADD c INTEGER;')).toEqual([{ table: 't', column: 'c' }])
+    expect(addedColumns('-- ALTER TABLE t ADD COLUMN ghost INTEGER;\nALTER TABLE t ADD real_x INTEGER;')).toEqual([
+      { table: 't', column: 'real_x' }
+    ])
+    expect(addedColumns('/* ALTER TABLE t ADD COLUMN ghost INTEGER; */')).toEqual([])
   })
 
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table
