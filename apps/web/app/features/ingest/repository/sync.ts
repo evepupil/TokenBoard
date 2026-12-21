@@ -30,8 +30,10 @@ export async function markIngestSynced(
   ]
 
   if (input.deviceId) {
-    // `devices.platform` starts from the pairing request; refreshing it here keeps the
-    // device card's label from disagreeing with the installation row the upload just wrote.
+    // `devices.platform` starts from the pairing request; refreshing it here keeps the card
+    // label aligned with the installation row on a best-effort basis. The two rows carry
+    // different guards (`devices.last_synced_at` vs `device_installations.last_seen_at`), so a
+    // device with several installations can straddle one upload; the next upload heals it.
     statements.push(
       db
         .prepare(
