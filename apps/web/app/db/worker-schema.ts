@@ -106,6 +106,13 @@ export function splitSqlStatements(source: string): string[] {
       current += '\n'
       continue
     }
+    if (char === '/' && source[index + 1] === '*') {
+      // A block comment runs to its closing marker and is prose like the line comment.
+      const end = source.indexOf('*/', index + 2)
+      index = (end === -1 ? source.length : end + 2) - 1
+      current += '\n'
+      continue
+    }
     if (char === ';') {
       statements.push(current)
       current = ''
@@ -191,15 +198,18 @@ export async function ensureWorkerSchema(db: D1Database): Promise<WorkerSchemaSt
     console.error('worker schema: probe failed', error)
     status = { ready: null, pending: [] }
   }
+  // The clock is read after the attempt: a slow apply must not eat into the memo window or
+  // the backoff it just earned.
+  const finishedAt = Date.now()
   ensureState.lastStatus = status
   if (status.ready === true) {
-    ensureState.readyUntil = now + readyMemoTtlMs
+    ensureState.readyUntil = finishedAt + readyMemoTtlMs
     ensureState.nextAttemptAt = 0
     ensureState.failureCount = 0
   } else {
     ensureState.readyUntil = 0
     ensureState.failureCount += 1
-    ensureState.nextAttemptAt = now + backoffMs(ensureState.failureCount)
+    ensureState.nextAttemptAt = finishedAt + backoffMs(ensureState.failureCount)
   }
   return status
 }
@@ -239,15 +249,17 @@ async function applyMissingSteps(db: D1Database): Promise<WorkerSchemaStatus> {
         }
       }
     }
-    let applied: boolean
+    let applied: boolean | null
     try {
       applied = await probeStep(db, step)
     } catch (error) {
+      // The apply may well have worked; the probe just cannot say. Reporting the step as
+      // missing would be a guess, so it stays unknown and the answer is "cannot tell".
       unknown = true
-      applied = false
+      applied = null
       console.error(`worker schema: probing ${step.id} failed`, error)
     }
-    if (!applied) {
+    if (applied === false) {
       pending.push(step.id)
       console.error(`worker schema: step ${step.id} is still pending after apply`)
     }

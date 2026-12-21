@@ -625,6 +625,10 @@ skills/tokenboard/
   **新迁移必须登记**：`workerSchemaBaseline` 之后的迁移要么进 `workerSchemaSteps`，要么进
   `workerSchemaExemptions`（写明理由）；两者都没有的话 `worker-schema.sqlite.test.ts` 会失败。
   这道门禁是这套机制的命门——PR #87 正是「迁移没登记就合进代码通道」造成的。
+  **已知的能力边界**：库被恢复到迁移前的快照、或列被误删时，Worker 能把 schema 补回来
+  （列以 `NOT NULL DEFAULT 0` 重建），但补不回数据——`unpriced` 标记会全部归零，于是那些
+  界面会把「费用是下界」显示成一个精确值。健康端点探不到这一层（`schema.ready` 又变回真），
+  所以它是已知的、明确接受的数据层损失，不是可以靠本机制修掉的问题。
   没有登记 probe 的迁移仍只走 wrangler（私人目标 `pnpm run deploy` 会先迁移、跑五项门禁再发布，
   可先在那里验证「迁移与代码兼容」）；不要把未登记的迁移合进不能执行迁移的管道——PR #87 的
   `unpriced` 列就是这样让 `/leaderboards` 全量 500 的，revert 见 #88（squash 5652f79f）。

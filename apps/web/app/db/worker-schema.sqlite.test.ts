@@ -89,6 +89,17 @@ describe('worker-managed schema steps', () => {
     ).toEqual(["ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'a;b'", "INSERT INTO t (c) VALUES ('x--y')"])
   })
 
+  // A block comment is prose too, and it may hold a semicolon or a quote. Left in place it
+  // splits the file into broken statements whose errors are swallowed.
+  test('splitSqlStatements drops block comments', () => {
+    expect(splitSqlStatements('/* block; comment */ ALTER TABLE t ADD COLUMN c;')).toEqual([
+      'ALTER TABLE t ADD COLUMN c'
+    ])
+    expect(splitSqlStatements("/* it's a comment */ ALTER TABLE t ADD COLUMN c;")).toEqual([
+      'ALTER TABLE t ADD COLUMN c'
+    ])
+  })
+
   // The mechanism is only as good as the next registration: a migration merged into the
   // code-only pipeline without a worker-managed step reproduces the outage this exists to
   // prevent (PR #87), and nothing else in CI would say so.
@@ -105,6 +116,28 @@ describe('worker-managed schema steps', () => {
         registered.has(file) || Boolean(workerSchemaExemptions[file]),
         `${file} is neither registered as a worker-managed step nor exempted with a reason`
       ).toBe(true)
+    }
+  })
+
+  // Two ways to register the wrong thing without tripping the gate above: a step for a
+  // migration that was applied long before this mechanism existed (the Worker would run
+  // old, non-idempotent DDL on every attempt), and an exemption whose "reason" is blank.
+  test('a step only exists for a migration after the baseline, and an exemption has a reason', () => {
+    const files = readdirSync(migrationsDir)
+      .filter((file) => file.endsWith('.sql'))
+      .sort()
+    const baselineIndex = files.indexOf(workerSchemaBaseline)
+    const afterBaseline = new Set(files.slice(baselineIndex + 1))
+
+    for (const step of workerSchemaSteps) {
+      expect(
+        afterBaseline.has(`${step.id}.sql`),
+        `${step.id} is registered as a worker-managed step but its migration is not after the baseline`
+      ).toBe(true)
+    }
+
+    for (const [file, reason] of Object.entries(workerSchemaExemptions)) {
+      expect(reason.trim().length, `${file} is exempted without a reason`).toBeGreaterThan(0)
     }
   })
 
@@ -337,6 +370,45 @@ describe('worker-managed schema steps', () => {
       })
       const messages = consoleError.mock.calls.map((call) => String(call[0]))
       expect(messages.some((message) => /applying 0042_unpriced_cost_marker failed/.test(message))).toBe(true)
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  // A probe that fails is not an answer about the schema, so the step must not be reported
+  // as missing: the two producers of "pending" have to agree on what an unknown probe means.
+  test('a failed post-apply probe does not report the step as pending', async () => {
+    const { db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+    let probeCalls = 0
+    const flakyDb = {
+      prepare(sql: string) {
+        if (/pragma_table_info/.test(sql)) {
+          probeCalls += 1
+          // The first probe of the 0042 step answers; the one after the apply throws.
+          if (probeCalls === 2) {
+            return {
+              bind: () => ({
+                first: async () => {
+                  throw new Error('D1_ERROR: transient read failure')
+                }
+              })
+            } as unknown as ReturnType<D1Database['prepare']>
+          }
+        }
+        return db.prepare(sql)
+      },
+      batch: db.batch?.bind(db)
+    } as unknown as D1Database
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    try {
+      const status = await ensureWorkerSchema(flakyDb)
+      expect(status.ready).toBeNull()
+      expect(status.pending).not.toContain('0042_unpriced_cost_marker')
+      const messages = consoleError.mock.calls.map((call) => String(call[0]))
+      expect(messages.some((message) => /still pending after apply/.test(message) && message.includes('0042'))).toBe(
+        false
+      )
     } finally {
       consoleError.mockRestore()
     }
