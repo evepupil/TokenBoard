@@ -26,28 +26,6 @@ const report: DailyTokenReport = {
 }
 
 describe('notification adapters', () => {
-  // The webhook text is the report a user reads in chat; it must not present a
-  // priced-only sum as the day's full cost, and a model with no price must not show
-  // its fallback zero as a dollar figure.
-  test('marks unpriced usage in the chat report', () => {
-    const unpricedReport: DailyTokenReport = {
-      ...report,
-      unpriced: true,
-      topModels: [
-        { ...report.topModels[0], unpriced: false },
-        { model: 'glm_for_coding', totalTokens: 200, totalTokensWithoutCacheRead: 200, costUsd: 0, unpriced: true },
-        { model: 'partial-model', totalTokens: 100, totalTokensWithoutCacheRead: 100, costUsd: 5, unpriced: true }
-      ]
-    }
-    const text = formatWeComDailyReport(unpricedReport)
-
-    expect(text).toContain('含未定价模型，未计入费用')
-    expect(text).toContain('- **glm_for_coding**：200 token / <font color="warning">未定价</font>')
-    expect(text).toContain(
-      '- **partial-model**：100 token / <font color="warning">$5.00 (含未定价模型，未计入费用)</font>'
-    )
-  })
-
   test('formats the daily token report without raw usage content', () => {
     const text = formatDailyReport(report)
 

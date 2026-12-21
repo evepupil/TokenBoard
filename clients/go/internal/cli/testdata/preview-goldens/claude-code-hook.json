@@ -1,19 +1,5 @@
 [
   {
-    "cacheCreationTokens": 0,
-    "cacheReadTokens": 0,
-    "costUsd": 0,
-    "inputTokens": 400,
-    "model": "glm_for_coding",
-    "outputTokens": 40,
-    "sessionCount": 0,
-    "source": "claude-code",
-    "timezone": "UTC",
-    "totalTokens": 440,
-    "unpriced": true,
-    "usageDate": "2026-07-31"
-  },
-  {
     "cacheCreationTokens": 200,
     "cacheReadTokens": 3500,
     "costUsd": 0.00392,

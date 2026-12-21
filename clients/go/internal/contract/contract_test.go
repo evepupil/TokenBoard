@@ -64,18 +64,6 @@ func goldenSnapshotByName(t *testing.T, name string) Snapshot {
 		base.Source = SourceGrokBuild
 		base.CostUSD = 0
 		return base
-	case "unpriced":
-		base.CostUSD = 0
-		base.Unpriced = true
-		return base
-	case "unpriced-with-cost":
-		base.Unpriced = true
-		return base
-	case "unpriced-with-correction":
-		base.CostUSD = 0
-		base.Unpriced = true
-		base.Correction = CorrectionCodexContextPricing
-		return base
 	case "all-zero":
 		base.InputTokens, base.OutputTokens, base.CacheCreation = 0, 0, 0
 		base.CacheRead, base.TotalTokens = 0, 0
@@ -228,16 +216,6 @@ func TestValidateFailClosedCases(t *testing.T) {
 			mutate:  func(s *Snapshot) { s.Correction = "codex-other" },
 			wantErr: "correction",
 		},
-
-		{
-			name: "unpriced is invalid on a cost-unavailable source",
-			mutate: func(s *Snapshot) {
-				s.Source = SourceGrokBuild
-				s.CostUSD = 0
-				s.Unpriced = true
-			},
-			wantErr: "unpriced is only valid for sources that report a cost",
-		},
 		{
 			name:    "collectedAt not RFC3339",
 			mutate:  func(s *Snapshot) { s.CollectedAt = "2026-05-09 10:00:00" },
@@ -265,38 +243,6 @@ func TestValidateAcceptsGoldenBase(t *testing.T) {
 	}
 	if err := goldenSnapshotByName(t, "extreme-tokens").Validate(); err != nil {
 		t.Fatalf("max tokens must validate: %v", err)
-	}
-	if err := goldenSnapshotByName(t, "unpriced").Validate(); err != nil {
-		t.Fatalf("a zero-cost unpriced snapshot must validate: %v", err)
-	}
-}
-
-// The marker travels on the wire JSON that /check and ingest read: it must round-trip, and
-// a priced snapshot must not carry it, because the server's dedup hash omits an absent
-// marker and a stray `"unpriced":false` would drift the hash of every re-posted row.
-func TestSnapshotUnpricedMarkerRoundTripsThroughWireJSON(t *testing.T) {
-	unpriced := goldenSnapshotByName(t, "unpriced")
-	encoded, err := json.Marshal(unpriced)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(encoded), `"unpriced":true`) {
-		t.Fatalf("wire JSON lost the marker: %s", encoded)
-	}
-	var decoded Snapshot
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if !decoded.Unpriced {
-		t.Fatalf("marker did not round-trip: %+v", decoded)
-	}
-
-	base, err := json.Marshal(goldenSnapshotByName(t, "base"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(base), "unpriced") {
-		t.Fatalf("priced snapshot must not carry the marker: %s", base)
 	}
 }
 

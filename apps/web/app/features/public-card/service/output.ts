@@ -23,24 +23,21 @@ export async function getPublicUsageJson(
       tokensWithoutCacheRead: profile.totalTokensWithoutCacheRead,
       cacheReadRate: profile.totalCacheReadRate,
       costUsd: profile.totalCostUsd,
-      costAvailable: profile.totalCostAvailable,
-      unpriced: profile.totalUnpriced
+      costAvailable: profile.totalCostAvailable
     },
     today: {
       tokens: profile.todayTokens,
       tokensWithoutCacheRead: profile.todayTokensWithoutCacheRead,
       cacheReadRate: profile.todayCacheReadRate,
       costUsd: profile.todayCostUsd,
-      costAvailable: profile.todayCostAvailable,
-      unpriced: profile.todayUnpriced
+      costAvailable: profile.todayCostAvailable
     },
     month: {
       tokens: profile.monthTokens,
       tokensWithoutCacheRead: profile.monthTokensWithoutCacheRead,
       cacheReadRate: profile.monthCacheReadRate,
       costUsd: profile.monthCostUsd,
-      costAvailable: profile.monthCostAvailable,
-      unpriced: profile.monthUnpriced
+      costAvailable: profile.monthCostAvailable
     },
     sourceSplit: profile.sourceSplit,
     topModels: profile.topModels
@@ -68,19 +65,16 @@ export async function getPublicUsageCard(
       totalCacheReadRate: profile.totalCacheReadRate,
       totalCostUsd: profile.totalCostUsd,
       totalCostAvailable: profile.totalCostAvailable,
-      totalUnpriced: profile.totalUnpriced,
       monthTokens: profile.monthTokens,
       monthTokensWithoutCacheRead: profile.monthTokensWithoutCacheRead,
       monthCacheReadRate: profile.monthCacheReadRate,
       monthCostUsd: profile.monthCostUsd,
       monthCostAvailable: profile.monthCostAvailable,
-      monthUnpriced: profile.monthUnpriced,
       todayTokens: profile.todayTokens,
       todayTokensWithoutCacheRead: profile.todayTokensWithoutCacheRead,
       todayCacheReadRate: profile.todayCacheReadRate,
       todayCostUsd: profile.todayCostUsd,
       todayCostAvailable: profile.todayCostAvailable,
-      todayUnpriced: profile.todayUnpriced,
       allTimeModels: profile.cardAllTimeModels,
       allTimeModelCount: profile.allTimeModelCount > 0 ? profile.allTimeModelCount : profile.cardAllTimeModels.length,
       monthModels: profile.cardMonthModels,

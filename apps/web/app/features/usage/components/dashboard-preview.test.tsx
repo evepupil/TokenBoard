@@ -14,14 +14,12 @@ describe('DashboardPreview', () => {
           todayCacheHitRate: 80 / 180,
           todayCostUsd: 0.42,
           todayCostAvailable: true,
-          todayUnpriced: false,
           monthTokens: 9027123784974,
           monthTokensWithoutCacheRead: 680228706,
           monthCacheReadRate: 300 / 1200,
           monthCacheHitRate: 0.6,
           monthCostUsd: 1.7,
           monthCostAvailable: true,
-          monthUnpriced: false,
           lastSyncedAt: '2026-04-28T08:00:00.000Z',
           deviceCount: 2,
           sourceSplit: [
@@ -48,8 +46,7 @@ describe('DashboardPreview', () => {
               totalTokensWithoutCacheRead: 100,
               cacheReadRate: 20 / 120,
               costUsd: 0.12,
-              costAvailable: true,
-              unpriced: false
+              costAvailable: true
             },
             {
               usageDate: '2026-04-28',
@@ -57,8 +54,7 @@ describe('DashboardPreview', () => {
               totalTokensWithoutCacheRead: 240,
               cacheReadRate: 100 / 340,
               costUsd: 0.34,
-              costAvailable: true,
-              unpriced: false
+              costAvailable: true
             }
           ]
         }}
@@ -124,13 +120,11 @@ describe('DashboardPreview', () => {
           todayCacheReadRate: 0,
           todayCostUsd: 0,
           todayCostAvailable: true,
-          todayUnpriced: false,
           monthTokens: 100,
           monthTokensWithoutCacheRead: 100,
           monthCacheReadRate: 0,
           monthCostUsd: 0,
           monthCostAvailable: true,
-          monthUnpriced: false,
           lastSyncedAt: null,
           deviceCount: 1,
           sourceSplit: [
@@ -145,8 +139,7 @@ describe('DashboardPreview', () => {
               totalTokensWithoutCacheRead: 50,
               cacheReadRate: 0.5,
               costUsd: 0.1,
-              costAvailable: true,
-              unpriced: false
+              costAvailable: true
             },
             {
               usageDate: '2026-04-28',
@@ -154,8 +147,7 @@ describe('DashboardPreview', () => {
               totalTokensWithoutCacheRead: 20,
               cacheReadRate: 0.5,
               costUsd: 0.04,
-              costAvailable: true,
-              unpriced: false
+              costAvailable: true
             }
           ]
         }}
@@ -191,13 +183,11 @@ describe('DashboardPreview', () => {
           todayCacheReadRate: 0,
           todayCostUsd: 0,
           todayCostAvailable: false,
-          todayUnpriced: false,
           monthTokens: 100,
           monthTokensWithoutCacheRead: 100,
           monthCacheReadRate: 0,
           monthCostUsd: 0,
           monthCostAvailable: false,
-          monthUnpriced: false,
           lastSyncedAt: null,
           deviceCount: 1,
           sourceSplit: [
@@ -224,13 +214,11 @@ describe('DashboardPreview', () => {
           todayCacheReadRate: 0,
           todayCostUsd: 1.23,
           todayCostAvailable: true,
-          todayUnpriced: false,
           monthTokens: 200,
           monthTokensWithoutCacheRead: 180,
           monthCacheReadRate: 0.1,
           monthCostUsd: 4.56,
           monthCostAvailable: false,
-          monthUnpriced: false,
           lastSyncedAt: null,
           deviceCount: 1,
           sourceSplit: [
@@ -310,13 +298,11 @@ function emptySummary() {
     todayCacheReadRate: 0,
     todayCostUsd: 0,
     todayCostAvailable: true,
-    todayUnpriced: false,
     monthTokens: 0,
     monthTokensWithoutCacheRead: 0,
     monthCacheReadRate: 0,
     monthCostUsd: 0,
     monthCostAvailable: true,
-    monthUnpriced: false,
     lastSyncedAt: null,
     deviceCount: 0,
     sourceSplit: [],
@@ -366,89 +352,5 @@ describe('DashboardPreview collector timezone warning', () => {
     )
 
     expect(html).not.toContain('data-dashboard-timezone-mismatch="true"')
-  })
-
-  // An unpriced model makes the cost figure a lower bound. The card must say so beside the
-  // number rather than presenting the priced sum as the full spend; a window without one
-  // keeps the plain figure.
-  test('marks a cost card whose window contains unpriced models', async () => {
-    const summary = {
-      todayTokens: 100,
-      todayTokensWithoutCacheRead: 100,
-      todayCacheReadRate: 0,
-      todayCacheHitRate: 0,
-      todayCostUsd: 1.5,
-      todayCostAvailable: true,
-      todayUnpriced: true,
-      monthTokens: 100,
-      monthTokensWithoutCacheRead: 100,
-      monthCacheReadRate: 0,
-      monthCacheHitRate: 0,
-      monthCostUsd: 1.5,
-      monthCostAvailable: true,
-      monthUnpriced: false,
-      lastSyncedAt: null,
-      deviceCount: 1,
-      sourceSplit: [
-        {
-          source: 'claude-code' as const,
-          totalTokens: 100,
-          totalTokensWithoutCacheRead: 100,
-          cacheReadRate: 0,
-          cacheHitRate: 0
-        }
-      ],
-      mismatchedUsageTimezones: [],
-      dailyTrend: []
-    }
-    const html = await renderToString(<DashboardPreview summary={summary} />)
-
-    expect(html).toContain('含未定价模型，未计入费用')
-    // The month window has no unpriced usage, so its card keeps the plain figure.
-    expect(html.split('本月费用')[1] ?? '').not.toContain('含未定价模型')
-  })
-
-  // The month's source split is the only split in the payload. Today's card must not borrow
-  // a previous day's unavailable source for its own notice: with today's cost source-
-  // available, only the unpriced notice applies, while the month card keeps the source note.
-  test('does not attribute a month-level unavailable source to today', async () => {
-    const summary = {
-      todayTokens: 100,
-      todayTokensWithoutCacheRead: 100,
-      todayCacheReadRate: 0,
-      todayCacheHitRate: 0,
-      todayCostUsd: 1.5,
-      todayCostAvailable: true,
-      todayUnpriced: true,
-      monthTokens: 100,
-      monthTokensWithoutCacheRead: 100,
-      monthCacheReadRate: 0,
-      monthCacheHitRate: 0,
-      monthCostUsd: 0,
-      monthCostAvailable: false,
-      monthUnpriced: false,
-      lastSyncedAt: null,
-      deviceCount: 1,
-      sourceSplit: [
-        {
-          source: 'antigravity' as const,
-          totalTokens: 100,
-          totalTokensWithoutCacheRead: 100,
-          cacheReadRate: 0,
-          cacheHitRate: 0
-        }
-      ],
-      mismatchedUsageTimezones: [],
-      dailyTrend: []
-    }
-    const html = await renderToString(<DashboardPreview summary={summary} />)
-    // The label appears on the card and in its sr-only value, so take the first and last
-    // occurrences as the window boundaries rather than splitting.
-    const todaySection = html.slice(0, html.indexOf('本月费用'))
-    const monthSection = html.slice(html.lastIndexOf('本月费用'))
-
-    expect(todaySection).toContain('含未定价模型，未计入费用')
-    expect(todaySection).not.toContain('Antigravity 费用不可用')
-    expect(monthSection).toContain('Antigravity 费用不可用')
   })
 })

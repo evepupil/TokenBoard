@@ -47,8 +47,7 @@ describe('public card service', () => {
                       totalTokens: 500,
                       totalTokensWithoutCacheRead: 410,
                       costUsd: 1.5,
-                      costAvailable: 0,
-                      unpriced: 0
+                      costAvailable: 0
                     }
                   ])
                 }
@@ -68,30 +67,9 @@ describe('public card service', () => {
       slug: 'eve',
       displayName: 'Eve',
       timezone: 'Asia/Hong_Kong',
-      today: {
-        tokens: 100,
-        tokensWithoutCacheRead: 70,
-        cacheReadRate: 0.3,
-        costUsd: 0.2,
-        costAvailable: true,
-        unpriced: false
-      },
-      total: {
-        tokens: 1200,
-        tokensWithoutCacheRead: 900,
-        cacheReadRate: 0.25,
-        costUsd: 3.75,
-        costAvailable: false,
-        unpriced: false
-      },
-      month: {
-        tokens: 500,
-        tokensWithoutCacheRead: 380,
-        cacheReadRate: 0.24,
-        costUsd: 1.5,
-        costAvailable: false,
-        unpriced: false
-      },
+      today: { tokens: 100, tokensWithoutCacheRead: 70, cacheReadRate: 0.3, costUsd: 0.2, costAvailable: true },
+      total: { tokens: 1200, tokensWithoutCacheRead: 900, cacheReadRate: 0.25, costUsd: 3.75, costAvailable: false },
+      month: { tokens: 500, tokensWithoutCacheRead: 380, cacheReadRate: 0.24, costUsd: 1.5, costAvailable: false },
       sourceSplit: [{ source: 'codex', totalTokens: 300, totalTokensWithoutCacheRead: 240, cacheReadRate: 0.2 }],
       topModels: [
         {
@@ -100,8 +78,7 @@ describe('public card service', () => {
           totalTokensWithoutCacheRead: 410,
           cacheReadRate: 0.18,
           costUsd: 1.5,
-          costAvailable: false,
-          unpriced: false
+          costAvailable: false
         }
       ]
     })

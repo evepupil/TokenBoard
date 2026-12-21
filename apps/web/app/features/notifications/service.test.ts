@@ -527,14 +527,7 @@ describe('notification service', () => {
     expect(historyJsonValues(bindings)).toEqual({
       sourceSplit: [{ source: 'codex', totalTokens: 1200, totalTokensWithoutCacheRead: 900, cacheReadRate: 0.25 }],
       topModels: [
-        {
-          model: 'gpt-5',
-          totalTokens: 1200,
-          totalTokensWithoutCacheRead: 900,
-          cacheReadRate: 0.25,
-          costUsd: 1.23,
-          unpriced: false
-        }
+        { model: 'gpt-5', totalTokens: 1200, totalTokensWithoutCacheRead: 900, cacheReadRate: 0.25, costUsd: 1.23 }
       ]
     })
     expect(bindings.some((values) => values.includes('sub_1') && values.includes('2026-04-29T01:31:00.000Z'))).toBe(
@@ -2552,8 +2545,8 @@ function historyJsonValues(bindings: unknown[][]) {
   )
   if (!historyBindings) throw new Error('Missing daily report history bindings')
   return {
-    sourceSplit: JSON.parse(String(historyBindings[13])),
-    topModels: JSON.parse(String(historyBindings[14]))
+    sourceSplit: JSON.parse(String(historyBindings[12])),
+    topModels: JSON.parse(String(historyBindings[13]))
   }
 }
 
