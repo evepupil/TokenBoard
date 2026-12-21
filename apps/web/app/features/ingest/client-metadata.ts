@@ -19,8 +19,9 @@ export type ClientMetadata = {
 
 // Version spellings the client can send: release versions ("0.7.7"), the development build
 // ("dev"), and a leading v is tolerated but stripped, so the stored value matches the bare
-// form the UI displays. 64 chars leaves room for go-style build tags
-// ("0.7.8-4-gabc1234-dirty") while still bounding what reaches the column.
+// form the UI displays. Only a v in front of a digit counts as the tag prefix: a hand-stamped
+// value like "version-1.2" keeps its first letter. 64 chars leaves room for go-style build
+// tags ("0.7.8-4-gabc1234-dirty") while still bounding what reaches the column.
 const versionPattern = /^v?[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/
 // Node/Go platform tokens: darwin, linux, win32, freebsd.
 const platformPattern = /^[a-z0-9]{1,32}$/
@@ -41,7 +42,7 @@ export function parseClientMetadata(headers: Headers): ClientMetadata {
   const arch = readHeader(headers, clientMetadataHeaderNames.arch)
   const clientType = readHeader(headers, clientMetadataHeaderNames.clientType)
   return {
-    clientVersion: version !== null && versionPattern.test(version) ? version.replace(/^v/, '') : null,
+    clientVersion: version !== null && versionPattern.test(version) ? version.replace(/^v(?=\d)/, '') : null,
     platform: platform !== null && platformPattern.test(platform) ? platform : null,
     arch: arch !== null && archPattern.test(arch) ? arch : null,
     clientType: clientType !== null && clientTypes.has(clientType) ? clientType : null

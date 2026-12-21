@@ -73,9 +73,16 @@ describe('parseClientMetadata', () => {
 
   // A leading v is tolerated but must not reach the row: the page renders the stored value
   // next to bare X.Y.Z versions from version.ts, so both spellings have to look the same.
+  // Only a v in front of a digit is a tag prefix; a value like "version-1.2" keeps its v.
   test('strips a leading v from the version header', () => {
     expect(parseClientMetadata(headers({ 'x-tokenboard-client-version': 'v0.7.7' }))).toEqual({
       clientVersion: '0.7.7',
+      platform: null,
+      arch: null,
+      clientType: null
+    })
+    expect(parseClientMetadata(headers({ 'x-tokenboard-client-version': 'version-1.2' }))).toEqual({
+      clientVersion: 'version-1.2',
       platform: null,
       arch: null,
       clientType: null
