@@ -78,6 +78,23 @@ describe('worker-managed schema steps', () => {
     ])
   })
 
+  // The probe is what decides whether the DDL runs, so a probe that watches the wrong table
+  // or column would either apply the statements forever or skip them when they are needed.
+  // Applying a step's own statements must flip its probe from "pending" to "not pending".
+  test('each step probe flips to applied once that step own statements are applied', async () => {
+    for (const step of workerSchemaSteps) {
+      const { path, db } = createDb(tempDirs, { withoutUnpricedMigrations: true })
+
+      await expect(probeWorkerSchema(db)).resolves.toMatchObject({ pending: expect.arrayContaining([step.id]) })
+
+      for (const statement of step.statements) runSql(path, statement)
+
+      await expect(probeWorkerSchema(db)).resolves.toMatchObject({
+        pending: expect.not.arrayContaining([step.id])
+      })
+    }
+  })
+
   // A database migrated only through wrangler up to the last pre-feature migration is the
   // upstream deployment's shape: the probe must name both steps as pending, and the ensure
   // call must add the columns without touching existing rows.
