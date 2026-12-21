@@ -37,14 +37,6 @@ const cases = [
   { name: 'base', snapshot: base },
   { name: 'with-correction', snapshot: { ...base, correction: 'codex-context-pricing' } },
   { name: 'cost-unavailable-grok', snapshot: { ...base, source: 'grok-build', costUsd: 0 } },
-  // The unpriced marker rides after correction so a snapshot carrying both keeps the
-  // established correction bytes and appends the newer field.
-  { name: 'unpriced', snapshot: { ...base, costUsd: 0, unpriced: true } },
-  { name: 'unpriced-with-cost', snapshot: { ...base, unpriced: true } },
-  {
-    name: 'unpriced-with-correction',
-    snapshot: { ...base, costUsd: 0, unpriced: true, correction: 'codex-context-pricing' }
-  },
   {
     name: 'all-zero',
     snapshot: {

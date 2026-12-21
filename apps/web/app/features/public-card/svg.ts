@@ -171,7 +171,7 @@ function buildEditorialMatrixBody(
     const colX = 18 + index * colWidth
     const textX = index === 0 ? 18 : Number((colX + 10).toFixed(1))
     const value = metricValue(input, metric)
-    const label = metricLabel(metric, config, costFigureIncomplete(input, metric))
+    const label = metricLabel(metric, config, !costAvailabilityForMetric(input, metric))
     const sub = metricSubCaption(input, metric, config)
     const baseSize = isWide ? 28.5 : count <= 2 ? 27 : 25
     const valueSize = fitBigNumberSize(value, baseSize, colWidth - (index === 0 ? 10 : 18))
@@ -469,7 +469,7 @@ function buildCompactBody(input: UsageCardInput, config: PublicCardConfig, palet
     const y = 43 + row * rowHeight
     const textX = col === 0 ? 18 : x + 10
     const value = metricValue(input, metric)
-    const label = metricLabel(metric, config, costFigureIncomplete(input, metric))
+    const label = metricLabel(metric, config, !costAvailabilityForMetric(input, metric))
     const sub = metricSubCaption(input, metric, config)
     const valueSize = fitBigNumberSize(value, rowHeight < 80 ? 21 : 23.5, colWidths[col] - 14)
     const valueY = y + (rowHeight < 80 ? 31.5 : 36)
@@ -587,7 +587,6 @@ function labels(language: PublicCardConfig['language']) {
     return {
       title: 'TokenBoard Stats',
       costUnavailableNote: '* Some sources report no cost',
-      unpricedCostNote: '* Some models have no price',
       metrics: {
         totalTokens: 'Total Tokens',
         totalTokensWithoutCacheRead: 'No Cache Read',
@@ -608,7 +607,6 @@ function labels(language: PublicCardConfig['language']) {
   return {
     title: 'TokenBoard 统计',
     costUnavailableNote: '* 部分来源费用不可用',
-    unpricedCostNote: '* 部分模型未定价',
     metrics: {
       totalTokens: '总 token',
       totalTokensWithoutCacheRead: '总量不含缓存读',
@@ -626,9 +624,9 @@ function labels(language: PublicCardConfig['language']) {
   }
 }
 
-function metricLabel(metric: PublicCardMetric, config: PublicCardConfig, marksIncompleteCost: boolean) {
+function metricLabel(metric: PublicCardMetric, config: PublicCardConfig, marksUnavailableCost: boolean) {
   const label = labels(config.language).metrics[metric]
-  return marksIncompleteCost && isCostMetric(metric) ? `${label}*` : label
+  return marksUnavailableCost && isCostMetric(metric) ? `${label}*` : label
 }
 
 function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, config: PublicCardConfig) {
@@ -666,9 +664,6 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
       if (!costAvailabilityForMetric(input, 'totalCost')) {
         return isEn ? 'Partial billed' : '含未计费源'
       }
-      if (unpricedForMetric(input, 'totalCost')) {
-        return isEn ? 'Unpriced models' : '含未定价模型'
-      }
       return isEn ? `Month ${formatUsd(input.monthCostUsd)}` : `本月 ${formatUsd(input.monthCostUsd)}`
     }
     case 'monthTokens':
@@ -685,9 +680,6 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
     case 'monthCost': {
       if (!costAvailabilityForMetric(input, 'monthCost')) {
         return isEn ? 'Partial billed' : '含未计费源'
-      }
-      if (unpricedForMetric(input, 'monthCost')) {
-        return isEn ? 'Unpriced models' : '含未定价模型'
       }
       if (input.totalCostUsd > 0) {
         const pct = Math.min(100, Math.round((input.monthCostUsd / input.totalCostUsd) * 100))
@@ -710,27 +702,15 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
       if (!costAvailabilityForMetric(input, 'todayCost')) {
         return isEn ? 'Partial billed' : '含未计费源'
       }
-      if (unpricedForMetric(input, 'todayCost')) {
-        return isEn ? 'Unpriced models' : '含未定价模型'
-      }
       return isEn ? 'Billed today' : '当日计费开销'
     }
   }
 }
 
 function buildUnavailableCostNote(input: UsageCardInput, config: PublicCardConfig) {
-  // Two different incompletenesses, two different footnotes: a cost-unavailable source
-  // never reports cost at all, while an unpriced model is this account's own usage that the
-  // pricing tables could not price. A reader seeing `$1.50*` needs the note to say which.
-  const visible = visibleMetrics(config)
-  const notes: string[] = []
-  if (visible.some((metric) => isCostMetric(metric) && !costAvailabilityForMetric(input, metric))) {
-    notes.push(labels(config.language).costUnavailableNote)
-  }
-  if (visible.some((metric) => isCostMetric(metric) && unpricedForMetric(input, metric))) {
-    notes.push(labels(config.language).unpricedCostNote)
-  }
-  return notes.join(' · ')
+  return visibleMetrics(config).some((metric) => isCostMetric(metric) && !costAvailabilityForMetric(input, metric))
+    ? labels(config.language).costUnavailableNote
+    : ''
 }
 
 function buildTimezoneNote(input: UsageCardInput, config: PublicCardConfig) {
@@ -751,22 +731,6 @@ function costAvailabilityForMetric(input: UsageCardInput, metric: PublicCardMetr
   if (metric === 'monthCost') return input.monthCostAvailable ?? true
   if (metric === 'todayCost') return input.todayCostAvailable ?? true
   return true
-}
-
-/** True when the metric's window contains usage from models with no price. */
-function unpricedForMetric(input: UsageCardInput, metric: PublicCardMetric) {
-  if (metric === 'totalCost') return input.totalUnpriced ?? false
-  if (metric === 'monthCost') return input.monthUnpriced ?? false
-  if (metric === 'todayCost') return input.todayUnpriced ?? false
-  return false
-}
-
-/**
- * A cost figure is incomplete when some usage reports no cost at all or could not be
- * priced; either way the displayed number is a lower bound, and the metric gets the `*`.
- */
-function costFigureIncomplete(input: UsageCardInput, metric: PublicCardMetric) {
-  return isCostMetric(metric) && (!costAvailabilityForMetric(input, metric) || unpricedForMetric(input, metric))
 }
 
 function isCostMetric(metric: PublicCardMetric) {

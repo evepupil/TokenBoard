@@ -85,7 +85,7 @@ describe('ingest service', () => {
       'Asia/Shanghai',
       'gpt-5'
     ])
-    expect(usageUpsert?.values[15]).toBe('2026-05-22T08:00:00.000Z')
+    expect(usageUpsert?.values[14]).toBe('2026-05-22T08:00:00.000Z')
     const tokenUpdate = bound.find((entry) => entry.sql.includes('UPDATE upload_tokens'))
     expect(tokenUpdate?.values).toEqual([
       '2026-05-22T09:00:00.000Z',
@@ -136,7 +136,6 @@ describe('ingest service', () => {
             cache_read_tokens INTEGER NOT NULL,
             total_tokens INTEGER NOT NULL,
             cost_usd REAL NOT NULL,
-            unpriced INTEGER NOT NULL DEFAULT 0,
             session_count INTEGER NOT NULL,
             snapshot_hash TEXT,
             synced_at TEXT NOT NULL,
@@ -155,7 +154,6 @@ describe('ingest service', () => {
             total_tokens INTEGER NOT NULL,
             total_tokens_without_cache_read INTEGER NOT NULL,
             cost_usd REAL NOT NULL,
-            unpriced INTEGER NOT NULL DEFAULT 0,
             session_count INTEGER NOT NULL,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (user_id, usage_date, source, model)

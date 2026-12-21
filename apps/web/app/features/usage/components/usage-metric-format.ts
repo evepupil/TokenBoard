@@ -1,5 +1,5 @@
 import { formatUsd } from '../../../lib/money'
-import { formatCostIncompleteNotice, hasUnavailableCostSource, type SourceSplitItem } from '../source-format'
+import { formatCostUnavailableNotice, hasUnavailableCostSource, type SourceSplitItem } from '../source-format'
 
 const compactThreshold = 1_000_000
 const defaultCostUnavailableNotice = 'Antigravity 费用不可用'
@@ -41,20 +41,11 @@ export function formatUsageMetricUsd(value: number): UsageMetricValue {
   }
 }
 
-/**
- * `unpriced` names the other reason a cost figure can be incomplete: individual models
- * with no price. It adds its notice and withholds the "available" claim so the detail line
- * renders, exactly like a cost-unavailable source does.
- */
-export function formatUsageMetricUsdWithAvailability(
-  value: number,
-  sourceSplit: SourceSplitItem[],
-  unpriced = false
-): UsageMetricValue {
+export function formatUsageMetricUsdWithAvailability(value: number, sourceSplit: SourceSplitItem[]): UsageMetricValue {
   return formatUsageMetricUsdWithCostAvailability(
     value,
-    !hasUnavailableCostSource(sourceSplit) && !unpriced,
-    formatCostIncompleteNotice(sourceSplit, unpriced)
+    !hasUnavailableCostSource(sourceSplit),
+    formatCostUnavailableNotice(sourceSplit)
   )
 }
 

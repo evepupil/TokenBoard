@@ -144,14 +144,7 @@ type Snapshot struct {
 	CostUSD       float64    `json:"costUsd"`
 	SessionCount  int64      `json:"sessionCount"`
 	Correction    Correction `json:"correction,omitempty"`
-	// Unpriced marks a row whose usage includes tokens the pricing tables
-	// could not price; CostUSD then covers only the priced part (possibly
-	// nothing), so a zero is an unknown fallback rather than a free price.
-	// True-only on the wire: omitempty keeps it absent for priced and free
-	// snapshots alike, so their hash payload is unchanged from before the
-	// field existed.
-	Unpriced    bool   `json:"unpriced,omitempty"`
-	CollectedAt string `json:"collectedAt"`
+	CollectedAt   string     `json:"collectedAt"`
 }
 
 // allSources is the ordered source list, matching usage-core's usageSources.
@@ -224,9 +217,6 @@ func (s Snapshot) HashPayload() string {
 	if s.Correction != "" {
 		b.WriteString(`,"correction":`)
 		b.WriteString(QuoteJSONString(string(s.Correction)))
-	}
-	if s.Unpriced {
-		b.WriteString(`,"unpriced":true`)
 	}
 	b.WriteString("}")
 	return b.String()
@@ -532,15 +522,6 @@ func (s Snapshot) Validate() error {
 	}
 	if msg, blocked := costUnavailableSources[s.Source]; blocked && s.CostUSD > 0 {
 		return errors.New(msg)
-	}
-	// The unpriced marker says part of the row's usage has no price; the cost it keeps is
-	// the priced part (or a fallback zero), so a non-zero cost is legitimate. It is only
-	// rejected where no cost exists at all: a cost-unavailable source is governed by the
-	// source's own rule, and marking it would be redundant.
-	if s.Unpriced {
-		if _, blocked := costUnavailableSources[s.Source]; blocked {
-			return errors.New("unpriced is only valid for sources that report a cost")
-		}
 	}
 	// An explicitly empty correction is not the same as absent: Zod's
 	// z.literal rejects "".

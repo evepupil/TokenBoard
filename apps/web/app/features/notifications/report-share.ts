@@ -33,7 +33,6 @@ export async function getDailyReportHistoryById(input: {
           daily_report_history.total_tokens_without_cache_read as totalTokensWithoutCacheRead,
           daily_report_history.cache_read_rate as cacheReadRate,
           daily_report_history.cost_usd as costUsd,
-          daily_report_history.unpriced,
           daily_report_history.session_count as sessionCount,
           daily_report_history.source_split as sourceSplit,
           daily_report_history.top_models as topModels,

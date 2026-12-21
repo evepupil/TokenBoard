@@ -32,8 +32,7 @@ describe('UsageDetailsPanel', () => {
             cacheReadRate: 3456 / 123456,
             costUsd: 42.31,
             sessionCount: 12,
-            activeDays: 3,
-            unpriced: false
+            activeDays: 3
           },
           dailyRows: [
             {
@@ -43,7 +42,6 @@ describe('UsageDetailsPanel', () => {
               cacheReadRate: 3456 / 123456,
               costUsd: 42.31,
               sessionCount: 12,
-              unpriced: false,
               sourceSplit: [
                 {
                   source: 'codex',
@@ -100,8 +98,7 @@ describe('UsageDetailsPanel', () => {
             cacheReadRate: 0.19,
             costUsd: 133_333_332_222.46,
             sessionCount: 2_222_222_211,
-            activeDays: 2,
-            unpriced: false
+            activeDays: 2
           },
           dailyRows: [],
           modelRows: []
@@ -133,8 +130,7 @@ describe('UsageDetailsPanel', () => {
             cacheReadRate: 0,
             costUsd: 0,
             sessionCount: 0,
-            activeDays: 0,
-            unpriced: false
+            activeDays: 0
           },
           dailyRows: [
             {
@@ -144,7 +140,6 @@ describe('UsageDetailsPanel', () => {
               cacheReadRate: 0,
               costUsd: 0,
               sessionCount: 0,
-              unpriced: false,
               sourceSplit: [],
               modelRows: []
             },
@@ -155,7 +150,6 @@ describe('UsageDetailsPanel', () => {
               cacheReadRate: 0,
               costUsd: 0,
               sessionCount: 0,
-              unpriced: false,
               sourceSplit: [],
               modelRows: []
             }
@@ -186,8 +180,7 @@ describe('UsageDetailsPanel', () => {
             cacheReadRate: 0.1,
             costUsd: 1.5,
             sessionCount: 2,
-            activeDays: 2,
-            unpriced: false
+            activeDays: 2
           },
           dailyRows: [
             {
@@ -197,7 +190,6 @@ describe('UsageDetailsPanel', () => {
               cacheReadRate: 0.1,
               costUsd: 1.5,
               sessionCount: 2,
-              unpriced: false,
               sourceSplit: [
                 {
                   source: 'codex',
@@ -217,7 +209,6 @@ describe('UsageDetailsPanel', () => {
               cacheReadRate: 0,
               costUsd: 0,
               sessionCount: 0,
-              unpriced: false,
               sourceSplit: [],
               modelRows: []
             }
@@ -249,8 +240,7 @@ describe('UsageDetailsPanel', () => {
             cacheReadRate: 0.1,
             costUsd: 0,
             sessionCount: 2,
-            activeDays: 1,
-            unpriced: false
+            activeDays: 1
           },
           dailyRows: [
             {
@@ -260,7 +250,6 @@ describe('UsageDetailsPanel', () => {
               cacheReadRate: 0.1,
               costUsd: 0,
               sessionCount: 2,
-              unpriced: false,
               sourceSplit: [
                 { source: 'antigravity-ide', totalTokens: 1000, totalTokensWithoutCacheRead: 900, cacheReadRate: 0.1 }
               ],
@@ -277,8 +266,7 @@ describe('UsageDetailsPanel', () => {
                   totalTokensWithoutCacheRead: 900,
                   cacheReadRate: 0.1,
                   costUsd: 0,
-                  sessionCount: 2,
-                  unpriced: false
+                  sessionCount: 2
                 }
               ]
             }
@@ -296,8 +284,7 @@ describe('UsageDetailsPanel', () => {
               totalTokensWithoutCacheRead: 900,
               cacheReadRate: 0.1,
               costUsd: 0,
-              sessionCount: 2,
-              unpriced: false
+              sessionCount: 2
             }
           ]
         }}
@@ -346,142 +333,9 @@ function emptyDetails() {
       cacheReadRate: 0,
       costUsd: 0,
       sessionCount: 0,
-      activeDays: 0,
-      unpriced: false
+      activeDays: 0
     },
     dailyRows: [],
     modelRows: []
   }
 }
-
-// The details page is where a user checks model-level figures: an unpriced model must show
-// the marker, not "$0.00", and its day and the range summary must carry the notice saying
-// the cost excludes it.
-describe('UsageDetailsPanel unpriced cost', () => {
-  test('marks an unpriced model, its day, and the range summary', async () => {
-    const modelRow = {
-      usageDate: '2026-05-25',
-      source: 'claude-code' as const,
-      model: 'glm_for_coding',
-      inputTokens: 100,
-      outputTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      totalTokens: 100,
-      totalTokensWithoutCacheRead: 100,
-      cacheReadRate: 0,
-      costUsd: 0,
-      sessionCount: 1,
-      unpriced: true
-    }
-    const html = await renderToString(
-      <UsageDetailsPanel
-        devices={[]}
-        filters={{ source: 'all', startDate: '2026-05-25', endDate: '2026-05-25', deviceId: 'all', modelQuery: '' }}
-        details={{
-          summary: {
-            totalTokens: 100,
-            totalTokensWithoutCacheRead: 100,
-            cacheReadRate: 0,
-            costUsd: 0,
-            sessionCount: 1,
-            activeDays: 1,
-            unpriced: true
-          },
-          dailyRows: [
-            {
-              usageDate: '2026-05-25',
-              totalTokens: 100,
-              totalTokensWithoutCacheRead: 100,
-              cacheReadRate: 0,
-              costUsd: 0,
-              sessionCount: 1,
-              unpriced: true,
-              sourceSplit: [
-                { source: 'claude-code', totalTokens: 100, totalTokensWithoutCacheRead: 100, cacheReadRate: 0 }
-              ],
-              modelRows: [modelRow]
-            }
-          ],
-          modelRows: [modelRow]
-        }}
-      />
-    )
-
-    expect(html).toContain('未定价')
-    expect(html).toContain('含未定价模型，未计入费用')
-  })
-
-  // A priced range keeps its plain figures: the marker fields exist on every payload, so the
-  // absence of unpriced usage must not leave a notice behind.
-  test('leaves priced ranges unmarked', async () => {
-    const details = emptyDetails()
-    details.summary.costUsd = 1.25
-    const html = await renderToString(
-      <UsageDetailsPanel
-        devices={[]}
-        filters={{ source: 'all', startDate: '2026-05-25', endDate: '2026-05-25', deviceId: 'all', modelQuery: '' }}
-        details={details}
-      />
-    )
-
-    expect(html).not.toContain('未定价')
-  })
-})
-
-// A merged hook share can carry a priced part and unpriced usage in one row. The cell keeps
-// the priced figure and names what is missing instead of hiding the number.
-describe('UsageDetailsPanel partially unpriced cost', () => {
-  test('keeps the priced part with a partial-notice suffix', async () => {
-    const modelRow = {
-      usageDate: '2026-05-25',
-      source: 'claude-code' as const,
-      model: 'glm_for_coding',
-      inputTokens: 100,
-      outputTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      totalTokens: 100,
-      totalTokensWithoutCacheRead: 100,
-      cacheReadRate: 0,
-      costUsd: 5,
-      sessionCount: 1,
-      unpriced: true
-    }
-    const html = await renderToString(
-      <UsageDetailsPanel
-        devices={[]}
-        filters={{ source: 'all', startDate: '2026-05-25', endDate: '2026-05-25', deviceId: 'all', modelQuery: '' }}
-        details={{
-          summary: {
-            totalTokens: 100,
-            totalTokensWithoutCacheRead: 100,
-            cacheReadRate: 0,
-            costUsd: 5,
-            sessionCount: 1,
-            activeDays: 1,
-            unpriced: true
-          },
-          dailyRows: [
-            {
-              usageDate: '2026-05-25',
-              totalTokens: 100,
-              totalTokensWithoutCacheRead: 100,
-              cacheReadRate: 0,
-              costUsd: 5,
-              sessionCount: 1,
-              unpriced: true,
-              sourceSplit: [
-                { source: 'claude-code', totalTokens: 100, totalTokensWithoutCacheRead: 100, cacheReadRate: 0 }
-              ],
-              modelRows: [modelRow]
-            }
-          ],
-          modelRows: [modelRow]
-        }}
-      />
-    )
-
-    expect(html).toContain('$5.00 (部分用量未计入)')
-  })
-})

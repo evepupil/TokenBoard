@@ -14,19 +14,12 @@ export type UsageSummary = {
   todayCacheHitRate?: number
   todayCostUsd: number
   todayCostAvailable: boolean
-  /**
-   * True when the window contains usage whose model found no price, so `costUsd` is the
-   * priced part only. Distinct from `costAvailable`: that one is about sources that cannot
-   * report cost at all, this one about individual unpriced models.
-   */
-  todayUnpriced: boolean
   monthTokens: number
   monthTokensWithoutCacheRead: number
   monthCacheReadRate: number
   monthCacheHitRate?: number
   monthCostUsd: number
   monthCostAvailable: boolean
-  monthUnpriced: boolean
   lastSyncedAt: string | null
   deviceCount: number
   sourceSplit: Array<{
@@ -52,8 +45,6 @@ export type DailyUsageTrendItem = {
   cacheReadRate: number
   costUsd: number
   costAvailable: boolean
-  /** True when that day's cost excludes usage from models with no price. */
-  unpriced: boolean
 }
 
 export type UsageDetailsInput = {
@@ -72,8 +63,6 @@ export type UsageDetailsDailyRow = {
   cacheReadRate: number
   costUsd: number
   sessionCount: number
-  /** True when this day contains usage from models with no price; costUsd is priced-only. */
-  unpriced: boolean
   sourceSplit: Array<{
     source: UsageSource
     totalTokens: number
@@ -96,8 +85,6 @@ export type UsageDetailsModelRow = {
   cacheReadRate: number
   costUsd: number
   sessionCount: number
-  /** True when the pricing tables had no row for this model; costUsd is the priced part (possibly zero). */
-  unpriced: boolean
 }
 
 export type UsageDetails = {
@@ -108,8 +95,6 @@ export type UsageDetails = {
     costUsd: number
     sessionCount: number
     activeDays: number
-    /** True when any row in the window is unpriced; costUsd is priced-only. */
-    unpriced: boolean
   }
   dailyRows: UsageDetailsDailyRow[]
   modelRows: UsageDetailsModelRow[]

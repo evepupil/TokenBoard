@@ -124,7 +124,6 @@ const summaryColumns = [
   'total_tokens',
   'total_tokens_without_cache_read',
   `${billableCostSql()} as cost_usd`,
-  'unpriced',
   'session_count',
   'updated_at'
 ]
@@ -156,7 +155,6 @@ fallback_daily_usage_summary AS (
     COALESCE(SUM(total_tokens), 0) as total_tokens,
     COALESCE(SUM(total_tokens - cache_read_tokens), 0) as total_tokens_without_cache_read,
     COALESCE(SUM(${billableCostSql()}), 0) as cost_usd,
-    COALESCE(MAX(unpriced), 0) as unpriced,
     COALESCE(SUM(session_count), 0) as session_count,
     MAX(synced_at) as updated_at
   FROM deduped_daily_usage

@@ -122,7 +122,6 @@ async function insertDailyReportHistory(
           total_tokens_without_cache_read,
           cache_read_rate,
           cost_usd,
-          unpriced,
           session_count,
           source_split,
           top_models,
@@ -130,7 +129,7 @@ async function insertDailyReportHistory(
           generated_at,
           updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, report_date, schedule_slot) DO NOTHING
         RETURNING
           id,
@@ -150,7 +149,6 @@ async function insertDailyReportHistory(
       input.report.totalTokensWithoutCacheRead,
       input.report.cacheReadRate ?? 0,
       input.report.costUsd,
-      input.report.unpriced ? 1 : 0,
       input.report.sessionCount,
       JSON.stringify(input.report.sourceSplit),
       JSON.stringify(input.report.topModels),
@@ -184,7 +182,6 @@ async function updateDailyReportHistory(
           total_tokens_without_cache_read = ?,
           cache_read_rate = ?,
           cost_usd = ?,
-          unpriced = ?,
           session_count = ?,
           source_split = ?,
           top_models = ?,
@@ -207,7 +204,6 @@ async function updateDailyReportHistory(
       input.report.totalTokensWithoutCacheRead,
       input.report.cacheReadRate ?? 0,
       input.report.costUsd,
-      input.report.unpriced ? 1 : 0,
       input.report.sessionCount,
       JSON.stringify(input.report.sourceSplit),
       JSON.stringify(input.report.topModels),
@@ -279,7 +275,6 @@ export async function listDailyReportHistory(input: {
           total_tokens_without_cache_read as totalTokensWithoutCacheRead,
           cache_read_rate as cacheReadRate,
           cost_usd as costUsd,
-          unpriced,
           session_count as sessionCount,
           source_split as sourceSplit,
           top_models as topModels,

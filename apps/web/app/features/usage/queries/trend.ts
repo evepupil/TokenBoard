@@ -21,8 +21,7 @@ export async function getDailyUsageTrend(db: D1Database, input: DailyUsageTrendI
           COALESCE(SUM(total_tokens), 0) as totalTokens,
           COALESCE(SUM(total_tokens_without_cache_read), 0) as totalTokensWithoutCacheRead,
           COALESCE(SUM(${billableCostSql()}), 0) as costUsd,
-          MIN(CASE WHEN source IN (${costUnavailableSourcesSql}) THEN 0 ELSE 1 END) as costAvailable,
-          COALESCE(MAX(unpriced), 0) as unpriced
+          MIN(CASE WHEN source IN (${costUnavailableSourcesSql}) THEN 0 ELSE 1 END) as costAvailable
         FROM effective_daily_usage_summary
         GROUP BY usage_date
         ORDER BY usage_date ASC
@@ -43,8 +42,7 @@ export async function getDailyUsageTrend(db: D1Database, input: DailyUsageTrendI
           totalTokensWithoutCacheRead: Number(row.totalTokensWithoutCacheRead)
         }),
         costUsd: Number(row.costUsd),
-        costAvailable: Number(row.costAvailable) !== 0,
-        unpriced: Number(row.unpriced ?? 0) !== 0
+        costAvailable: Number(row.costAvailable) !== 0
       }
     ])
   )
@@ -57,8 +55,7 @@ export async function getDailyUsageTrend(db: D1Database, input: DailyUsageTrendI
         totalTokensWithoutCacheRead: 0,
         cacheReadRate: 0,
         costUsd: 0,
-        costAvailable: true,
-        unpriced: false
+        costAvailable: true
       }
   )
 }
