@@ -102,7 +102,17 @@ function qualifyTable(schema: string | undefined, table: string): string {
   const name = unquoteIdentifier(table)
   if (schema === undefined) return name
   const schemaName = unquoteIdentifier(schema)
-  return schemaName.toLowerCase() === 'main' ? name : `${schemaName}.${name}`
+  return asciiFold(schemaName) === 'main' ? name : `${schemaName}.${name}`
+}
+
+/**
+ * Folds ASCII letters the way SQLite compares identifiers: `sqlite3_stricmp` maps only A–Z,
+ * and a non-ASCII name is compared byte for byte. JS `toLowerCase()` also folds non-ASCII,
+ * which would make `CAFÉ` and `café` look equal to the gate while SQLite treats them as
+ * different tables (`pragma_table_info('café')` finds nothing for `CAFÉ`).
+ */
+export function asciiFold(name: string): string {
+  return name.replace(/[A-Z]/g, (char) => char.toLowerCase())
 }
 
 /**

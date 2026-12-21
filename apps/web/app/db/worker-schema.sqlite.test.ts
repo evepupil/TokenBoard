@@ -7,6 +7,7 @@ import { createSqliteD1, runSql } from '../test/sqlite-d1'
 import worker from '../server'
 import {
   addedColumns,
+  asciiFold,
   ensureWorkerSchema,
   migrationNumber,
   probeWorkerSchema,
@@ -225,11 +226,12 @@ END;`
   // every deployment that cannot run wrangler migrations. That is the same shape of outage
   // this mechanism exists to prevent, so the two lists have to be the same list.
   test('each step declares exactly the columns its migration adds', () => {
-    // SQLite resolves table names case-insensitively (and `pragma_table_info` follows), so a
-    // migration that writes DAILY_USAGE names the same table; column names stay
-    // case-sensitive because the probe's `name = ...` match is exact. NUL separates the
+    // SQLite resolves table names case-insensitively for ASCII (and `pragma_table_info`
+    // follows), so a migration that writes DAILY_USAGE names the same table; column names
+    // stay case-sensitive because the probe's `name = ...` match is exact, and non-ASCII
+    // letters are not folded at all (SQLite compares them byte for byte). NUL separates the
     // parts so a name containing " ON " cannot be mistaken for the separator.
-    const key = (target: { table: string; column: string }) => `${target.column}\u0000${target.table.toLowerCase()}`
+    const key = (target: { table: string; column: string }) => `${target.column}\u0000${asciiFold(target.table)}`
     for (const step of workerSchemaSteps) {
       const file = readFileSync(join(migrationsDir, `${step.id}.sql`), 'utf8')
       const added = addedColumns(file)
@@ -237,6 +239,13 @@ END;`
       expect(added.length).toBeGreaterThan(0)
       expect(step.targets.map(key).sort()).toEqual(added.map(key).sort())
     }
+  })
+
+  // SQLite's identifier comparison folds A-Z only; a non-ASCII letter is compared byte for
+  // byte, so CAFÉ and café are different tables (JS toLowerCase would hide that).
+  test('the gate folds table names the way SQLite compares them', () => {
+    expect(asciiFold('DAILY_USAGE')).toBe('daily_usage')
+    expect(asciiFold('CAFÉ')).not.toBe(asciiFold('café'))
   })
 
   // SQLite writes the column in either form, and a commented-out example is not a column.
