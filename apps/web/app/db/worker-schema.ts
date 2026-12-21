@@ -74,13 +74,14 @@ export function probeSql(targets: WorkerSchemaTarget[]): string {
 /**
  * The columns a migration file adds, read from its own `ALTER TABLE … ADD COLUMN`
  * statements. SQLite accepts both the long form (`ADD COLUMN <name>`) and the short one
- * (`ADD <name>`), an identifier may be quoted (as `"name"`, `` `name` `` or `[name]`) or
- * carry `$`, and the table may be written `schema.table`. Comments are stripped and string
- * literals are masked first so DDL text quoted inside either is not counted as a column; the
- * names come back without their quotes, the way `pragma_table_info` reports them.
+ * (`ADD <name>`), an identifier may be quoted (as `"name"`, `` `name` `` or `[name]`), carry
+ * `$`, or contain non-ASCII letters (SQLite's tokenizer allows any byte >= 0x80), and the
+ * table may be written `schema.table`. Comments are stripped and string literals are masked
+ * first so DDL text quoted inside either is not counted as a column; the names come back
+ * without their quotes, the way `pragma_table_info` reports them.
  */
 export function addedColumns(migrationSql: string): { table: string; column: string }[] {
-  const identifier = '(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[[^\\]]+\\]|[A-Za-z0-9_$]+)'
+  const identifier = '(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[[^\\]]+\\]|[A-Za-z0-9_$\\u0080-\\uFFFF]+)'
   const pattern = new RegExp(
     `ALTER\\s+TABLE\\s+(?:(${identifier})\\s*\\.\\s*)?(${identifier})\\s+ADD(?:\\s+COLUMN)?\\s+(${identifier})`,
     'gi'

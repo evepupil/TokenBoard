@@ -225,14 +225,17 @@ END;`
   // every deployment that cannot run wrangler migrations. That is the same shape of outage
   // this mechanism exists to prevent, so the two lists have to be the same list.
   test('each step declares exactly the columns its migration adds', () => {
+    // SQLite resolves table names case-insensitively (and `pragma_table_info` follows), so a
+    // migration that writes DAILY_USAGE names the same table; column names stay
+    // case-sensitive because the probe's `name = ...` match is exact. NUL separates the
+    // parts so a name containing " ON " cannot be mistaken for the separator.
+    const key = (target: { table: string; column: string }) => `${target.column}\u0000${target.table.toLowerCase()}`
     for (const step of workerSchemaSteps) {
       const file = readFileSync(join(migrationsDir, `${step.id}.sql`), 'utf8')
       const added = addedColumns(file)
 
       expect(added.length).toBeGreaterThan(0)
-      expect(step.targets.map((target) => `${target.column} ON ${target.table}`).sort()).toEqual(
-        added.map((column) => `${column.column} ON ${column.table}`).sort()
-      )
+      expect(step.targets.map(key).sort()).toEqual(added.map(key).sort())
     }
   })
 
@@ -266,6 +269,10 @@ END;`
         "CREATE TABLE x (`it's` TEXT);\n-- ALTER TABLE t ADD COLUMN ghost INTEGER;\nALTER TABLE t ADD COLUMN real_x INTEGER;"
       )
     ).toEqual([{ table: 't', column: 'real_x' }])
+    // SQLite's tokenizer treats any byte >= 0x80 as part of a bare identifier, so a
+    // non-ASCII name must not be truncated to its ASCII prefix.
+    expect(addedColumns('ALTER TABLE t ADD COLUMN café INTEGER;')).toEqual([{ table: 't', column: 'café' }])
+    expect(addedColumns('ALTER TABLE café ADD COLUMN c INTEGER;')).toEqual([{ table: 'café', column: 'c' }])
   })
 
   // The probe is what decides whether the DDL runs, so a probe that watches the wrong table
