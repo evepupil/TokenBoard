@@ -23,4 +23,4 @@
 // client version (what a user actually has installed) comes from `device_installations`,
 // not from this constant.
 export const serverVersion = '0.4.0'
-export const clientVersion = '0.7.6'
+export const clientVersion = '0.7.7'
