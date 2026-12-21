@@ -877,6 +877,9 @@ export function buildSyncInvocation({
     TOKENBOARD_UPLOAD_TOKEN: config.uploadToken,
     TOKENBOARD_TIMEZONE: config.timezone,
     TOKENBOARD_SOURCE: source,
+    // The install channel, forwarded so the server can show what kind of client this
+    // device runs (the device page labels it next to the version and runtime).
+    TOKENBOARD_CLIENT_TYPE: clientType,
     ...codexSymlinkRoots,
     ...(until !== undefined ? { TOKENBOARD_UNTIL: until } : {}),
     TOKENBOARD_SINCE: since,

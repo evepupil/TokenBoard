@@ -34,3 +34,22 @@ func TestUploadConfigCarriesSkipSnapshotCheck(t *testing.T) {
 		t.Fatal("the config must keep /check without the exact opt-in")
 	}
 }
+
+// uploadConfigFor wires the binary's own identity into the upload: the version stamped at
+// build time and the install type the skill records in its config. An unrecognised type is
+// dropped rather than sent.
+func TestUploadConfigCarriesClientIdentity(t *testing.T) {
+	options := Options{Endpoint: "https://tokenboard.example.com/api/v1/ingest", UploadToken: "tb_test_token"}
+	t.Setenv("TOKENBOARD_CLIENT_TYPE", "binary")
+	config := uploadConfigFor(options, Env(os.Getenv))
+	if config.ClientVersion != Version {
+		t.Fatalf("ClientVersion = %q, want %q", config.ClientVersion, Version)
+	}
+	if config.ClientType != "binary" {
+		t.Fatalf("ClientType = %q, want binary", config.ClientType)
+	}
+	t.Setenv("TOKENBOARD_CLIENT_TYPE", "cargo")
+	if got := uploadConfigFor(options, Env(os.Getenv)).ClientType; got != "" {
+		t.Fatalf("ClientType = %q, want empty for an unknown install type", got)
+	}
+}

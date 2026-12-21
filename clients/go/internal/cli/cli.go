@@ -254,6 +254,10 @@ func uploadConfigFor(options Options, env Env) upload.Config {
 		// delivery evidence: /check is skipped, every row is posted, and the
 		// ingest response's `same` count keeps the skipped reporting identical.
 		SkipSnapshotCheck: skipSnapshotCheckEnv(env),
+		// What the device page shows next to the installation. The version is the
+		// one stamped into this binary; the type is what the skill recorded.
+		ClientVersion: Version,
+		ClientType:    clientTypeEnv(env),
 	}
 }
 
@@ -261,6 +265,16 @@ func uploadConfigFor(options Options, env Env) upload.Config {
 // exact value live in one place the tests can pin.
 func skipSnapshotCheckEnv(env Env) bool {
 	return env("TOKENBOARD_SKIP_SNAPSHOT_CHECK") == "1"
+}
+
+// clientTypeEnv reads the install channel the skill records. Only the two known
+// values are forwarded; anything else is omitted rather than sent as fact.
+func clientTypeEnv(env Env) string {
+	switch value := env("TOKENBOARD_CLIENT_TYPE"); value {
+	case "binary", "git":
+		return value
+	}
+	return ""
 }
 
 func syncLocked(
