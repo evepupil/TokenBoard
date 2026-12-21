@@ -153,7 +153,7 @@ function HistoryDetails(props: { item: DailyReportHistoryItem }) {
           title="主要模型"
           items={props.item.topModels.map(
             (model) =>
-              `${model.model}: ${formatInteger(model.totalTokensWithoutCacheRead)} / ${formatInteger(model.totalTokens)} tokens, ${formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit)}`
+              `${model.model}: ${formatInteger(model.totalTokensWithoutCacheRead)} / ${formatInteger(model.totalTokens)} tokens, ${model.unpriced ? (model.costUsd > 0 ? formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit, true) : '未定价') : formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit)}`
           )}
         />
       </div>
@@ -164,7 +164,7 @@ function HistoryDetails(props: { item: DailyReportHistoryItem }) {
 function formatHistoryCost(item: DailyReportHistoryItem) {
   return item.detailsParseError
     ? '费用不可用（历史明细异常）'
-    : formatCostWithAvailability(item.costUsd, item.sourceSplit)
+    : formatCostWithAvailability(item.costUsd, item.sourceSplit, item.unpriced)
 }
 
 function HistoryList(props: { title: string; items: string[] }) {

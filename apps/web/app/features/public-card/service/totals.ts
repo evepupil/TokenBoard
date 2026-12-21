@@ -129,6 +129,13 @@ export async function getPublicTotals(input: {
           , CASE WHEN EXISTS (SELECT 1 FROM total_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as totalCostAvailable
           , CASE WHEN EXISTS (SELECT 1 FROM today_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as todayCostAvailable
           , CASE WHEN EXISTS (SELECT 1 FROM month_source_usage WHERE source IN (${costUnavailableSourcesSql})) THEN 0 ELSE 1 END as monthCostAvailable
+          , CASE WHEN EXISTS (SELECT 1 FROM effective_daily_usage_summary AS unpriced_rows
+                WHERE unpriced_rows.user_id = params.user_id AND unpriced_rows.unpriced = 1)
+              THEN 1 ELSE 0 END as totalUnpriced
+          , CASE WHEN EXISTS (SELECT 1 FROM month_usage WHERE month_usage.usage_date = params.today AND month_usage.unpriced = 1)
+              THEN 1 ELSE 0 END as todayUnpriced
+          , CASE WHEN EXISTS (SELECT 1 FROM month_usage WHERE month_usage.unpriced = 1)
+              THEN 1 ELSE 0 END as monthUnpriced
           ${publicBreakdownSelect(input.includeBreakdown, input.includeSourceSplit, includeCardModels)}
         FROM params
         LEFT JOIN effective_totals ON effective_totals.user_id = params.user_id
@@ -166,6 +173,7 @@ function modelBreakdownCte() {
             COALESCE(total(total_tokens), 0) as total_tokens,
             COALESCE(total(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read,
             COALESCE(SUM(${billableCostSql()}), 0) as cost_usd,
+            MAX(unpriced) as unpriced,
             MIN(CASE
               WHEN source IN (${costUnavailableSourcesSql}) THEN 0
               ELSE 1
@@ -216,7 +224,8 @@ function topModelsSelect(includeBreakdown: boolean) {
               'totalTokens', ordered_models.total_tokens,
               'totalTokensWithoutCacheRead', ordered_models.total_tokens_without_cache_read,
               'costUsd', ordered_models.cost_usd,
-              'costAvailable', ordered_models.cost_available
+              'costAvailable', ordered_models.cost_available,
+              'unpriced', ordered_models.unpriced
             )), '[]')
             FROM (
               SELECT
@@ -224,7 +233,8 @@ function topModelsSelect(includeBreakdown: boolean) {
                 total_tokens,
                 total_tokens_without_cache_read,
                 cost_usd,
-                cost_available
+                cost_available,
+                unpriced
               FROM model_usage
               ORDER BY total_tokens_without_cache_read DESC, total_tokens DESC
               LIMIT 5

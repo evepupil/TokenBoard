@@ -33,6 +33,9 @@ func MergeSnapshots(snapshots []contract.Snapshot) []contract.Snapshot {
 		current.CacheRead += snapshot.CacheRead
 		current.TotalTokens += snapshot.TotalTokens
 		current.CostUSD += snapshot.CostUSD
+		// The marker is the OR of the parts: any unpriced share makes the merged cost a
+		// lower bound, whatever the priced parts contribute.
+		current.Unpriced = current.Unpriced || snapshot.Unpriced
 		current.SessionCount += snapshot.SessionCount
 	}
 	merged := make([]contract.Snapshot, 0, len(order))

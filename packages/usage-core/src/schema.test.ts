@@ -5,6 +5,7 @@ import {
   isValidTimezone,
   maxSnapshotCostUsd,
   maxSnapshotTokens,
+  snapshotHashPayload,
   timezoneValidationCacheSize,
   usageSnapshotSchema,
   usageSourceSchema,
@@ -234,5 +235,36 @@ describe('usage snapshot schema', () => {
         correction: 'codex-context-pricing'
       }).correction
     ).toBe('codex-context-pricing')
+  })
+
+  // `unpriced` separates "the cost is an unknown-zero fallback because no price row
+  // matched the model" from "the model is genuinely free". It is a true-only marker on a
+  // zero cost; a priced snapshot must not claim it, and an explicitly false marker is
+  // rejected like the other literal markers rather than silently coerced.
+  test('retains the unpriced marker on a zero cost', () => {
+    expect(usageSnapshotSchema.parse({ ...baseSnapshot, costUsd: 0, unpriced: true }).unpriced).toBe(true)
+  })
+
+  // A merged row (cached unpriced usage plus fresh priced usage for the same day/model)
+  // carries the priced part and the marker together: the number is real, just a lower bound.
+  test('accepts an unpriced marker on a non-zero partial cost', () => {
+    expect(usageSnapshotSchema.parse({ ...baseSnapshot, unpriced: true }).unpriced).toBe(true)
+  })
+
+  test('rejects an unpriced marker from a source whose cost is unavailable', () => {
+    expect(() =>
+      usageSnapshotSchema.parse({ ...baseSnapshot, source: 'grok-build', costUsd: 0, unpriced: true })
+    ).toThrow('unpriced is only valid for sources that report a cost')
+  })
+
+  test('rejects an explicit false unpriced marker', () => {
+    expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, costUsd: 0, unpriced: false })).toThrow()
+  })
+
+  test('hash payload carries the unpriced marker only when it is set', () => {
+    const plain = snapshotHashPayload({ ...baseSnapshot, costUsd: 0 })
+    expect(plain).not.toContain('unpriced')
+    const marked = snapshotHashPayload({ ...baseSnapshot, costUsd: 0, unpriced: true })
+    expect(marked).toBe(`${plain.slice(0, -1)},"unpriced":true}`)
   })
 })

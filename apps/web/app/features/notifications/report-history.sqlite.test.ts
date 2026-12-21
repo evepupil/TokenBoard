@@ -81,7 +81,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -145,7 +146,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -178,7 +180,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -207,7 +210,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -237,7 +241,8 @@ describe('daily report history sqlite contract', () => {
         readMigration('0000_initial.sql'),
         readMigration('0003_better_auth.sql'),
         readMigration('0015_daily_report_history.sql'),
-        readMigration('0020_daily_report_share_controls.sql')
+        readMigration('0020_daily_report_share_controls.sql'),
+        readMigration('0043_report_history_unpriced.sql')
       ].join('\n')
     )
     seedUserAndProfile(dbPath)
@@ -256,7 +261,8 @@ describe('daily report history sqlite contract', () => {
     const updated = await saveDailyReportHistory({
       db,
       userId: 'user_1',
-      report: report(1500),
+      // The update path must write the marker as well as the insert path does.
+      report: report(1500, { unpriced: true }),
       scheduleSlot: '2026-04-29T18:00',
       generatedAt: new Date('2026-04-29T11:00:00.000Z'),
       id: 'drr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
@@ -277,12 +283,15 @@ describe('daily report history sqlite contract', () => {
     })
 
     const row = await db
-      .prepare('SELECT id, total_tokens as totalTokens, generated_at as generatedAt FROM daily_report_history')
+      .prepare(
+        'SELECT id, total_tokens as totalTokens, unpriced, generated_at as generatedAt FROM daily_report_history'
+      )
       .bind()
-      .first<{ id: string; totalTokens: number; generatedAt: string }>()
+      .first<{ id: string; totalTokens: number; unpriced: number; generatedAt: string }>()
     expect(row).toEqual({
       id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       totalTokens: 1500,
+      unpriced: 1,
       generatedAt: '2026-04-29T11:00:00.000Z'
     })
 
@@ -305,7 +314,8 @@ describe('daily report history sqlite contract', () => {
       totalTokens: 1500,
       totalTokensWithoutCacheRead: 1400,
       cacheReadRate: 100 / 1500,
-      costUsd: 1.23
+      costUsd: 1.23,
+      unpriced: false
     })
   })
 })
@@ -324,7 +334,7 @@ function seedUserAndProfile(dbPath: string) {
   )
 }
 
-function report(totalTokens: number) {
+function report(totalTokens: number, overrides: { unpriced?: boolean } = {}) {
   return {
     displayName: 'Example',
     reportDate: '2026-04-29',
@@ -334,6 +344,7 @@ function report(totalTokens: number) {
     totalTokensWithoutCacheRead: totalTokens - 100,
     cacheReadRate: 100 / totalTokens,
     costUsd: 1.23,
+    unpriced: overrides.unpriced,
     sessionCount: 4,
     sourceSplit: [
       {

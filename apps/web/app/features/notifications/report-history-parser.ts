@@ -45,7 +45,9 @@ function parseTopModelItem(value: unknown, column: string): DailyTokenReport['to
     cacheHitRate: optionalHistoryNumber(item.cacheHitRate, column),
     cacheReadRate: optionalHistoryNumber(item.cacheReadRate, column),
     costUsd: historyNumber(item.costUsd, column),
-    sourceSplit: optionalHistoryModelSourceSplit(item.sourceSplit, column)
+    sourceSplit: optionalHistoryModelSourceSplit(item.sourceSplit, column),
+    // Reports stored before the marker existed carry no key; they read as priced.
+    unpriced: item.unpriced === true || item.unpriced === 1
   }
 }
 

@@ -138,3 +138,26 @@ func TestProjectCodexDailyCostsRejectsNegativeCosts(t *testing.T) {
 		t.Fatal("a negative cost must fail closed")
 	}
 }
+
+// The projection spreads the day's priced total across the models that carry cost. An
+// unpriced model must not join that spread: any share it received would be fabricated (its
+// own cost is unknown), and the priced models would lose part of the day's real cost to it.
+// The unpriced row therefore keeps its zero and its marker, and the priced row keeps the
+// whole day total.
+func TestProjectCodexDailyCostsSkipsUnpricedRows(t *testing.T) {
+	unpriced := projectionSnapshot("custom-unpriced", 100, 0)
+	unpriced.Unpriced = true
+	projected, err := ProjectCodexDailyCosts([]contract.Snapshot{
+		projectionSnapshot("gpt-5", 100, 3),
+		unpriced,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projected[0].CostUSD != 3 {
+		t.Errorf("priced row must keep the day total: %+v", projected[0])
+	}
+	if projected[1].CostUSD != 0 || !projected[1].Unpriced {
+		t.Errorf("unpriced row must stay zero and marked: %+v", projected[1])
+	}
+}
