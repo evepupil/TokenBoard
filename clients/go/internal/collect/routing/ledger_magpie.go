@@ -1,0 +1,864 @@
+package routing
+
+import (
+	"bufio"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The magpie ledger is a plain append-only JSONL stream: usage.jsonl, plus
+// numbered volumes under usage-archive/. Nothing here opens a socket, a database,
+// or any of magpie's credential files; the whole design reads two filenames.
+//
+// Two properties of that stream shape the code below. Volumes are renamed to
+// .jsonl and later gzipped, so the plaintext and the .gz of one number are the
+// same batch and only one of them may be counted. And between the rename and the
+// creation of the new empty usage.jsonl there is a window in which the active file
+// does not exist, so a missing active file is a normal state, not a missing ledger.
+//
+// Stage 1 is a read-only bypass: this file never writes, and a caller that ignores
+// the returned error still completes its sync, which is the point of the error
+// being a diagnostic rather than a failure.
+
+// MagpieVolumeActive names the position of a row read from usage.jsonl rather than
+// from a numbered volume. Its position carries Base - the volume count at record
+// time - because a rotation moves the active file into the archive, and an offset
+// that survived that would be pointing at different bytes.
+const MagpieVolumeActive = "active"
+
+// Configuration root candidate names. Only these words may be printed: an absolute
+// path names the user's account, so a probe result is a candidate name and never a
+// path, the same whitelist the diagnostics error text follows.
+const (
+	MagpieRootXDGConfig    = "xdg-config"
+	MagpieRootHomeConfig   = "home-config"
+	MagpieRootAppData      = "appdata"
+	MagpieRootLocalAppData = "localappdata"
+)
+
+const (
+	magpieActiveFile = "usage.jsonl"
+	magpieArchiveDir = "usage-archive"
+	// defaultLedgerBudget caps one pass. The live ledger is around 260k rows and a
+	// full parse measures 1-2s, which is tolerable once a day and not per hook
+	// event, so the budget is the safety valve rather than a tuning knob.
+	defaultLedgerBudget = 2 * time.Second
+	// maxLedgerLineBytes bounds one row. Measured rows are about 1.2 KiB, so this
+	// leaves three orders of magnitude of headroom; past it a line is damage, and
+	// buffering it would let a corrupt stream make the collector allocate freely.
+	maxLedgerLineBytes = 1 << 20
+)
+
+// volumePattern matches an archived volume name, capturing its number and whether
+// it is gzipped. magpie writes usage-000001.jsonl[.gz]; anything else in that
+// directory belongs to magpie, not to us.
+var volumePattern = regexp.MustCompile(`^usage-(\d+)\.jsonl(\.gz)?$`)
+
+// LoadOptions is what the ledger loader needs, and nothing else.
+//
+// HomeDir and Env are injected rather than resolved: the same loader runs inside a
+// sync, inside a hook and inside the golden-sample test, and a call to
+// os.UserHomeDir there would make "which ledger did this run read" depend on whose
+// process happened to run it. A nil Env resolves every key to the empty string on
+// purpose: unlike collect.Options it never falls back to the real process
+// environment, so a test cannot read the maintainer's own gateway.
+type LoadOptions struct {
+	HomeDir        string
+	Env            func(string) string
+	EndpointOrigin string
+	StateDir       string
+	Since          time.Time
+	Until          time.Time
+	Now            time.Time
+	LedgerBudget   time.Duration
+}
+
+// envValue resolves one configuration key, with no process fallback.
+func (o LoadOptions) envValue(key string) string {
+	if o.Env == nil {
+		return ""
+	}
+	return o.Env(key)
+}
+
+// location is the zone a ledger row is attributed to. Every date key in this
+// design is the collection timezone's calendar date, and Now is the value that
+// carries it: the CLI passes the instant it resolved the round at, in the zone the
+// snapshots use. A zero Now is UTC.
+func (o LoadOptions) location() *time.Location {
+	if o.Now.IsZero() {
+		return time.UTC
+	}
+	return o.Now.Location()
+}
+
+func (o LoadOptions) budget() time.Duration {
+	if o.LedgerBudget > 0 {
+		return o.LedgerBudget
+	}
+	return defaultLedgerBudget
+}
+
+// inWindow applies the date window to one row's instant. Both bounds are inclusive
+// and a zero bound is unbounded.
+//
+// The window filters rows; it never stops a scan. Measured on a live ledger, rows
+// are not ordered by `t` (concurrent requests flush as they finish), so a first
+// out-of-window row says nothing about the rows after it. The lower bound cannot
+// skip bytes either: a position's prefix hash is defined over everything before it
+// in the stream, so the leading rows still have to be read. LedgerBudget is what
+// bounds that work.
+func (o LoadOptions) inWindow(at time.Time) bool {
+	if !o.Since.IsZero() && at.Before(o.Since) {
+		return false
+	}
+	if !o.Until.IsZero() && at.After(o.Until) {
+		return false
+	}
+	return true
+}
+
+// MagpieCandidate is one ledger row that could rename a session row. It carries
+// only whitelisted ledger fields: a candidate that held a host, an account, a
+// client address or an upstream error body would defeat the privacy rule simply by
+// being returned.
+type MagpieCandidate struct {
+	ResponseID string
+	// Req is the alias the client asked for (the json tag is `req`, not
+	// `requested`); HasReq tells an absent key apart from an empty one, which the
+	// same-price comparison has to treat differently.
+	Req       string
+	HasReq    bool
+	Model     string
+	Served    string
+	Agent     string
+	Status    int
+	UsageDate string
+	// TimestampMs is the row's own instant, which is what a pricing lookup is
+	// anchored to: scheduled rates are time sensitive, and a join must judge a call
+	// at the time it happened, not at the time the round ran.
+	TimestampMs      int64
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+}
+
+// LedgerPosition is where one usage date starts in the ledger stream: the first
+// row's start, not the last byte read. A stage-2 round re-reads from here to the
+// current end of stream, which is what lets a row that arrived before its
+// transcript still be joined; an index built from an offset delta alone would miss
+// it forever.
+type LedgerPosition struct {
+	// Volume is a decimal volume number, or MagpieVolumeActive.
+	Volume string `json:"volume"`
+	// Offset is the byte offset in the decompressed stream.
+	Offset int64 `json:"offset"`
+	// Base is the volume count at record time, active rows only.
+	Base int `json:"base,omitempty"`
+	// PrefixHash covers the stream bytes before Offset, so a volume that was
+	// rewritten rather than appended to fails the check instead of silently
+	// resuming at the wrong row.
+	PrefixHash string `json:"prefixHash"`
+}
+
+// LedgerState maps a usage date to its start position.
+type LedgerState struct {
+	Dates map[string]LedgerPosition `json:"dates,omitempty"`
+}
+
+// Position returns one date's start.
+func (s LedgerState) Position(date string) (LedgerPosition, bool) {
+	position, ok := s.Dates[date]
+	return position, ok
+}
+
+// PrefixHashOf is the short hash a position stores: FNV-1a over the stream bytes
+// before the offset. It is a checksum of "the same bytes", not a security
+// primitive, and an incremental hash lets a scan record a position without
+// re-reading the prefix.
+func PrefixHashOf(prefix []byte) string {
+	hash := fnv.New64a()
+	_, _ = hash.Write(prefix)
+	return strconv.FormatUint(hash.Sum64(), 16)
+}
+
+// MagpieRoot is one candidate configuration directory.
+type MagpieRoot struct {
+	// Name is the candidate enumeration word, safe to print.
+	Name string
+	Dir  string
+}
+
+// MagpieRootCandidates lists the directories to probe, most preferred first.
+//
+// POSIX follows magpie's documented rule - XDG_CONFIG_HOME when set, otherwise
+// ~/.config - and keeps the other candidate as a fallback, so a stale environment
+// variable does not read as "no gateway installed". Windows is not documented
+// upstream (its appdir package is not in the checked-out tree), so all three
+// plausible roots are probed by file existence in the order the design names.
+//
+// The goos parameter exists so both branches are testable from any host: the
+// Windows probe list is real code and should be real-tested.
+func MagpieRootCandidates(goos, homeDir string, env func(string) string) []MagpieRoot {
+	value := func(key string) string {
+		if env == nil {
+			return ""
+		}
+		return strings.TrimSpace(env(key))
+	}
+	home := strings.TrimSpace(homeDir)
+	var roots []MagpieRoot
+	switch goos {
+	case "windows":
+		if appData := value("APPDATA"); appData != "" {
+			roots = append(roots, MagpieRoot{Name: MagpieRootAppData, Dir: filepath.Join(appData, "magpie")})
+		}
+		if local := value("LOCALAPPDATA"); local != "" {
+			roots = append(roots, MagpieRoot{Name: MagpieRootLocalAppData, Dir: filepath.Join(local, "magpie")})
+		}
+		if home == "" {
+			home = value("USERPROFILE")
+		}
+		if home != "" {
+			roots = append(roots, MagpieRoot{Name: MagpieRootHomeConfig, Dir: filepath.Join(home, ".config", "magpie")})
+		}
+	default:
+		if xdg := value("XDG_CONFIG_HOME"); xdg != "" {
+			roots = append(roots, MagpieRoot{Name: MagpieRootXDGConfig, Dir: filepath.Join(xdg, "magpie")})
+		}
+		if home != "" {
+			roots = append(roots, MagpieRoot{Name: MagpieRootHomeConfig, Dir: filepath.Join(home, ".config", "magpie")})
+		}
+	}
+	return roots
+}
+
+// MagpieIndex is the join index plus what the pass measured about the ledger.
+//
+// ByResponseID holds one entry per usable response id: an ambiguous id's rows are
+// dropped here rather than marked, so a lookup cannot succeed by accident and a
+// caller never has to remember a second rule to use the index safely.
+type MagpieIndex struct {
+	ByResponseID map[string][]MagpieCandidate
+	State        LedgerState
+	RootName     string
+	Presence     Presence
+	Counts       map[string]int
+}
+
+// Usable returns the candidate for one response id. It reports false for an unknown
+// id and, defensively, for a list that is not exactly one row: a rename needs a
+// single answer, and two rows that disagree is the case the design gives up on.
+func (i MagpieIndex) Usable(responseID string) (MagpieCandidate, bool) {
+	candidates := i.ByResponseID[responseID]
+	if len(candidates) != 1 {
+		return MagpieCandidate{}, false
+	}
+	return candidates[0], true
+}
+
+// ledgerRow is the whitelist decode of one magpie record. magpie adds optional
+// fields over time and has no version field, so an unknown key is normal and must
+// stay invisible; declaring a field here is what makes it readable, which is why
+// this struct is the enforcement point of the whitelist rather than a filter applied
+// afterwards.
+//
+// The token fields and status are pointers because an absent bucket and a recorded
+// zero are different facts for the "metered nothing" filter: a row that never
+// mentions `in` is not a row that read zero input tokens.
+type ledgerRow struct {
+	T          string `json:"t"`
+	Agent      string `json:"agent"`
+	Provider   string `json:"provider"`
+	Req        string `json:"req"`
+	Model      string `json:"model"`
+	Served     string `json:"served"`
+	ResponseID string `json:"response_id"`
+	Source     string `json:"source"`
+	Via        string `json:"via"`
+	In         *int64 `json:"in"`
+	Out        *int64 `json:"out"`
+	CacheRead  *int64 `json:"cache_read"`
+	CacheWrite *int64 `json:"cache_write"`
+	Status     *int   `json:"status"`
+}
+
+// Category errors. Every filesystem and database error quotes an absolute path, and
+// the ledger lives under the user's home directory, so an error is reduced to one
+// of these at the point it is created: a value that can be shown or stored is a
+// value that must not contain a path in the first place. ErrorCategory maps each
+// back to the same whitelist word, so the reduction is stable.
+var (
+	errLedgerNotFound   = fmt.Errorf("ledger path unavailable: %w", fs.ErrNotExist)
+	errLedgerPermission = fmt.Errorf("ledger access refused: %w", fs.ErrPermission)
+	errLedgerBusy       = errors.New("ledger is busy")
+	errLedgerSchema     = errors.New("ledger schema is older than this reader")
+	errLedgerParse      = errors.New("ledger row could not be parsed")
+)
+
+// LedgerError reduces err to a path-free error of the whitelist. A nil in is a nil
+// out, so a caller can wrap unconditionally.
+func LedgerError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var category error
+	switch ErrorCategory(err) {
+	case CategoryNotFound:
+		category = errLedgerNotFound
+	case CategoryPermission:
+		category = errLedgerPermission
+	case CategoryBusy:
+		category = errLedgerBusy
+	case CategorySchemaOld:
+		category = errLedgerSchema
+	default:
+		category = errLedgerParse
+	}
+	return fmt.Errorf("routing: %s: %w", operation, category)
+}
+
+// LoadMagpie reads the magpie ledger and returns the join index.
+//
+// The returned error is a diagnostic, not a failure: an unreadable ledger yields
+// both a Presence and an error, and the stage-1 caller folds it into its report and
+// continues. An absent ledger is not an error at all, and a ledger that read but
+// contained damaged rows stays ok - only a stream that could not be opened at all
+// degrades the presence, because "no data" would otherwise look identical to "no
+// gateway".
+func LoadMagpie(opts LoadOptions) (MagpieIndex, error) {
+	index := MagpieIndex{
+		ByResponseID: map[string][]MagpieCandidate{},
+		State:        LedgerState{Dates: map[string]LedgerPosition{}},
+		Presence:     PresenceAbsent,
+		Counts:       map[string]int{},
+	}
+	roots := MagpieRootCandidates(runtime.GOOS, opts.HomeDir, opts.Env)
+	root := ""
+	var probeErr error
+	for _, candidate := range roots {
+		present, err := ledgerPresent(candidate.Dir)
+		if err != nil {
+			// The probe itself failed on a directory that could be a ledger root. It
+			// counts as a hit: "cannot tell" must not collapse into "not installed",
+			// which is the exact confusion the three states exist to prevent.
+			root = candidate.Dir
+			index.RootName = candidate.Name
+			probeErr = LedgerError("ledger probe", err)
+			break
+		}
+		if present {
+			root = candidate.Dir
+			index.RootName = candidate.Name
+			break
+		}
+	}
+	if root == "" {
+		// Nothing to attribute. This is the common case on a machine that runs no
+		// local gateway, and it must read differently from a ledger that exists but
+		// could not be opened.
+		index.Counts[CounterLedgerAbsent]++
+		return index, nil
+	}
+	if probeErr != nil {
+		index.Presence = PresenceUnreadable
+		index.Counts[CounterLedgerUnreadable]++
+		return index, probeErr
+	}
+	index.Presence = PresenceOK
+
+	loader := &magpieLoader{options: opts, index: index, deadline: time.Now().Add(opts.budget())}
+	streams, err := loader.planStreams(root)
+	if err != nil {
+		index.Presence = PresenceUnreadable
+		index.Counts[CounterLedgerUnreadable]++
+		return index, err
+	}
+	for _, stream := range streams {
+		if err := loader.readStream(stream); err != nil {
+			index.Presence = PresenceUnreadable
+			index.Counts[CounterLedgerUnreadable]++
+			return index, err
+		}
+		if loader.stopped {
+			break
+		}
+	}
+	if index.Counts[CounterLedgerBudget] > 0 {
+		// A budget stop leaves a usable partial index and no error: the round must
+		// stop trusting it for new decisions, which is what the counter tells the
+		// caller, not a failure.
+		return index, nil
+	}
+	return index, loader.firstDamage
+}
+
+// ledgerPresent reports whether a directory holds a magpie usage stream: the active
+// file, or the archive directory (the rotation window leaves the file absent while
+// the ledger is very much there). A directory holding only magpie's other files is
+// not a hit.
+//
+// A stat that fails for any reason other than "it is not there" is returned as an
+// error rather than treated as a miss: on a ledger root whose permissions exclude us
+// both filenames look absent, and reporting that as "no gateway installed" is the one
+// reading the whole three-state design exists to forbid.
+func ledgerPresent(dir string) (bool, error) {
+	for _, name := range []string{magpieActiveFile, magpieArchiveDir} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return false, err
+		}
+		if name == magpieActiveFile && info.Mode().IsRegular() {
+			return true, nil
+		}
+		if name == magpieArchiveDir && info.IsDir() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// magpieLoader carries one pass. Every counter it writes is a spec name, and nothing
+// it holds outlives the pass.
+type magpieLoader struct {
+	options  LoadOptions
+	index    MagpieIndex
+	deadline time.Time
+	stopped  bool
+	// volumes is the highest archived volume number seen, which becomes Base for a
+	// position recorded in the active file.
+	volumes int
+	// retired holds the response ids that were seen more than once and taken out of
+	// the index. Without it a third sighting would look like a first one and go back
+	// in, and the id would be counted twice.
+	retired map[string]bool
+	// firstDamage keeps one representative parse failure instead of a list that
+	// grows with the corruption.
+	firstDamage error
+}
+
+// planStreams lists the streams to read in the design's order: archived volumes by
+// number, then the active file. Two names for one number are the same batch, and the
+// plaintext one is authoritative while it exists - gzip runs after the rename and
+// only removes the plaintext when it succeeds - so a .gz twin is skipped whenever a
+// plaintext sibling is there.
+func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
+	archive := filepath.Join(root, magpieArchiveDir)
+	entries, err := os.ReadDir(archive)
+	if err != nil {
+		if os.IsNotExist(err) {
+			entries = nil
+		} else {
+			return nil, LedgerError("ledger archive", err)
+		}
+	}
+	byNumber := map[int]string{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		match := volumePattern.FindStringSubmatch(name)
+		if match == nil {
+			continue
+		}
+		number, convErr := strconv.Atoi(match[1])
+		if convErr != nil {
+			continue
+		}
+		if match[2] == "" {
+			byNumber[number] = name
+			continue
+		}
+		if _, plain := byNumber[number]; plain {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(archive, fmt.Sprintf("usage-%d.jsonl", number))); err == nil {
+			// A plaintext twin that listing did not show (it was created between the
+			// two calls) still wins: the batch is the same bytes either way.
+			continue
+		}
+		byNumber[number] = name
+	}
+	numbers := make([]int, 0, len(byNumber))
+	for number := range byNumber {
+		numbers = append(numbers, number)
+	}
+	sort.Ints(numbers)
+
+	streams := make([]ledgerStream, 0, len(numbers)+1)
+	for _, number := range numbers {
+		streams = append(streams, ledgerStream{
+			path:    filepath.Join(archive, byNumber[number]),
+			volume:  strconv.Itoa(number),
+			gzipped: strings.HasSuffix(byNumber[number], ".gz"),
+		})
+	}
+	l.volumes = 0
+	if len(numbers) > 0 {
+		l.volumes = numbers[len(numbers)-1]
+	}
+	if _, err := os.Stat(filepath.Join(root, magpieActiveFile)); err == nil {
+		streams = append(streams, ledgerStream{
+			path:   filepath.Join(root, magpieActiveFile),
+			volume: MagpieVolumeActive,
+			base:   l.volumes,
+		})
+	}
+	return streams, nil
+}
+
+type ledgerStream struct {
+	path    string
+	volume  string
+	base    int
+	gzipped bool
+}
+
+// readStream walks one ledger stream a line at a time. The offset and the running
+// prefix hash advance only over bytes the pass accounted for, so a recorded
+// position always sits on a line boundary the next round can resume from.
+func (l *magpieLoader) readStream(stream ledgerStream) error {
+	file, err := os.Open(stream.path)
+	if err != nil {
+		return LedgerError("ledger open", err)
+	}
+	defer file.Close()
+
+	var source io.Reader = file
+	if stream.gzipped {
+		// magpie stamps a self-check marker in the gzip header. It is a write-side
+		// assertion, so the reader does not require it: refusing a volume over a
+		// missing comment would call an intact ledger unreadable.
+		reader, err := gzip.NewReader(file)
+		if err != nil {
+			return LedgerError("ledger gzip", err)
+		}
+		defer reader.Close()
+		source = reader
+	}
+
+	buffered := bufio.NewReaderSize(source, 64*1024)
+	hash := fnv.New64a()
+	var offset int64
+	for {
+		if !time.Now().Before(l.deadline) {
+			// Over budget is a degradation, not a failure: the pass says so and
+			// stops. Reading on would turn a slow disk into an unbounded hook, and
+			// failing the source would turn a slow disk into lost usage.
+			l.index.Counts[CounterLedgerBudget]++
+			l.stopped = true
+			return nil
+		}
+		line, readErr := readLedgerLine(buffered)
+		if line.content != nil {
+			l.record(line.content, stream, offset, hash.Sum64(), line.complete)
+		}
+		if line.oversized {
+			l.noteDamage(errors.New("routing: ledger row is longer than the line bound"))
+		}
+		if line.consumed > 0 {
+			_, _ = hash.Write(line.raw[:line.consumed])
+			offset += int64(line.consumed)
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil
+			}
+			if line.keepPartial {
+				// A trailing partial line is magpie mid-write: the bytes stay
+				// unaccounted so the next round reads them again.
+				return nil
+			}
+			return LedgerError("ledger read", readErr)
+		}
+	}
+}
+
+// record judges one line. A line that is not complete is a tail magpie is still
+// writing; it is discarded without a word, because on a live ledger it is the
+// normal state of the file rather than damage.
+func (l *magpieLoader) record(line []byte, stream ledgerStream, offset int64, prefix uint64, complete bool) {
+	if !complete {
+		return
+	}
+	trimmed := strings.TrimSpace(string(line))
+	if trimmed == "" {
+		return
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		// A newline-terminated non-object line is debris, not a half line.
+		l.noteDamage(errLedgerParse)
+		return
+	}
+	var row ledgerRow
+	if err := json.Unmarshal(line, &row); err != nil {
+		// json quotes the offending shape, never the ledger's contents, so this
+		// error is safe to keep - and it is reduced to a category before storage
+		// anyway.
+		l.noteDamage(errLedgerParse)
+		return
+	}
+	if !l.consider(row) {
+		return
+	}
+	at, ok := l.rowTime(row)
+	if !ok {
+		l.noteDamage(errLedgerParse)
+		return
+	}
+	if !l.options.inWindow(at) {
+		return
+	}
+	date := at.In(l.options.location()).Format("2006-01-02")
+	candidate, indexed := l.candidate(row, at, date)
+	if !indexed {
+		// No position for a row that never became a candidate. A date's recorded start
+		// is where its first *usable* row is, because that is the row a stage-2 resume
+		// has to land on; a start taken from a row that failed name validation or a
+		// filter would sit ahead of the index it is supposed to reproduce.
+		return
+	}
+	l.indexById(candidate)
+	if _, exists := l.index.State.Dates[date]; !exists {
+		l.index.State.Dates[date] = LedgerPosition{
+			Volume:     stream.volume,
+			Offset:     offset,
+			Base:       stream.base,
+			PrefixHash: strconv.FormatUint(prefix, 16),
+		}
+	}
+}
+
+// indexById inserts one candidate, and retires the whole response id the moment it
+// sees it twice.
+//
+// This is a scan-time rule, not a derived one, and it has to be: a ledger can repeat
+// an id across two streams, so an index that accumulated a list and settled the
+// question afterwards would be exposing a `len > 1` entry to every caller that reads
+// the map in the meantime. Retiring the key where it happens means the ambiguous id
+// is in neither the index nor any candidate list, and `ambiguous` is counted once per
+// id - a third sighting of an already retired id changes nothing.
+//
+// A row is only passed here once it is a validated candidate, which is also what
+// gates the ledgerState position: the start of a date is the first row a caller can
+// actually resolve, never an earlier row that a filter or a name check rejected.
+//
+// The pairing rule is magpie's own: one response id must answer for exactly one row,
+// or it answers for nothing.
+func (l *magpieLoader) indexById(candidate MagpieCandidate) {
+	if l.retired[candidate.ResponseID] {
+		return
+	}
+	if _, seen := l.index.ByResponseID[candidate.ResponseID]; seen {
+		delete(l.index.ByResponseID, candidate.ResponseID)
+		if l.retired == nil {
+			l.retired = map[string]bool{}
+		}
+		l.retired[candidate.ResponseID] = true
+		l.index.Counts[CounterAmbiguous]++
+		return
+	}
+	l.index.ByResponseID[candidate.ResponseID] = []MagpieCandidate{candidate}
+}
+
+// consider applies the filters that define "a proxied Anthropic call this collector
+// could rename". Each excluded family is a distinct shape in the ledger:
+//
+//   - source set: a client-reported row, or a probe/MCP/search row magpie invented.
+//     Their token counts were not metered on this stream.
+//   - via set: a request another magpie forwarded here, already counted there.
+//   - status outside 200-399: an MCP call records no status at all (0), and a failed
+//     or handed-on attempt has no billable response. route_id repeats across those
+//     retries, which is why it is never a key.
+//   - no token bucket, or every bucket zero: a row that metered nothing.
+//   - a response id that is not msg_: gateways reuse placeholder ids for every
+//     response, so such an id cannot identify one call.
+func (l *magpieLoader) consider(row ledgerRow) bool {
+	if row.Source != "" || row.Via != "" {
+		return false
+	}
+	if row.Status == nil || *row.Status < 200 || *row.Status > 399 {
+		return false
+	}
+	var total int64
+	for _, value := range []*int64{row.In, row.Out, row.CacheRead, row.CacheWrite} {
+		if value != nil && *value > 0 {
+			total += *value
+		}
+	}
+	if total <= 0 {
+		return false
+	}
+	return IsAnthropicMessageID(row.ResponseID)
+}
+
+// rowTime parses the ledger's `t`. A live install writes RFC3339 with a zone offset
+// and fractional seconds; the plain RFC3339 form is accepted too. A row whose time
+// cannot be read cannot be placed in the window or dated at all, so it is damage
+// rather than a row to guess about.
+func (l *magpieLoader) rowTime(row ledgerRow) (time.Time, bool) {
+	text := strings.TrimSpace(row.T)
+	if text == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, text); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// candidate validates the names a rename could produce and reports whether the row
+// is indexable. An unusable name is dropped here rather than at upload time: an
+// over-long or empty model name is not one rejected row but a whole-source failure on
+// both collector chains, so it must never reach a snapshot.
+func (l *magpieLoader) candidate(row ledgerRow, at time.Time, date string) (MagpieCandidate, bool) {
+	model := strings.TrimSpace(row.Model)
+	served := strings.TrimSpace(row.Served)
+	if !ValidModelName(model) {
+		l.index.Counts[CounterNameInvalid]++
+		return MagpieCandidate{}, false
+	}
+	if served != "" && !ValidModelName(served) {
+		// The fallback name is unusable while the member id is not: keep the row and
+		// lose only the fallback.
+		l.index.Counts[CounterNameInvalid]++
+		served = ""
+	}
+	requested := strings.TrimSpace(row.Req)
+	candidate := MagpieCandidate{
+		ResponseID:       row.ResponseID,
+		Req:              requested,
+		HasReq:           requested != "",
+		Model:            model,
+		Served:           served,
+		Agent:            strings.TrimSpace(row.Agent),
+		Status:           0,
+		UsageDate:        date,
+		TimestampMs:      at.UnixMilli(),
+		InputTokens:      tokenValue(row.In),
+		OutputTokens:     tokenValue(row.Out),
+		CacheReadTokens:  tokenValue(row.CacheRead),
+		CacheWriteTokens: tokenValue(row.CacheWrite),
+	}
+	if row.Status != nil {
+		candidate.Status = *row.Status
+	}
+	if !candidate.HasReq {
+		// A written-out branch, not a silent verdict: magpie recorded nothing about
+		// what was asked in rows from before that field existed, so the caller
+		// compares against the session's own model and counts the row req-missing
+		// instead of treating it as an established no-op.
+		//
+		// Missing `req` is an input to that counter, not a gate on the row: the
+		// candidate is still legitimate, it still enters the index, and it still
+		// records its date's position. Only a row that cannot name a target (a failed
+		// model name) or that a filter excludes is barred from both.
+		l.index.Counts[CounterReqMissing]++
+	}
+	return candidate, true
+}
+
+func tokenValue(value *int64) int64 {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
+// noteDamage keeps the first parse failure of the pass. Reporting every damaged line
+// would be a list that grows with the corruption and says the same thing once.
+func (l *magpieLoader) noteDamage(err error) {
+	if l.firstDamage == nil {
+		l.firstDamage = err
+	}
+}
+
+// ledgerLine is one read attempt against a stream.
+type ledgerLine struct {
+	// raw is every byte taken from the stream, delimiter included.
+	raw []byte
+	// content is the line without its delimiter, or nil when the line was unusable.
+	content []byte
+	// consumed is how many bytes of raw to account for in the offset and the prefix
+	// hash.
+	consumed int
+	// complete reports a line that ended with its delimiter.
+	complete bool
+	// oversized marks a line beyond maxLedgerLineBytes.
+	oversized bool
+	// keepPartial marks the trailing partial line, whose bytes are deliberately not
+	// accounted for: the next round must read them again, and a position that walked
+	// past them could never come back for the finished row.
+	keepPartial bool
+}
+
+// readLedgerLine reads one line, accumulating across bufio's buffer-full returns so
+// a row larger than the read buffer still works, and bounds the accumulation so a
+// pathological stream cannot make this pass allocate.
+func readLedgerLine(reader *bufio.Reader) (ledgerLine, error) {
+	var raw []byte
+	for {
+		if len(raw) >= maxLedgerLineBytes {
+			return drainOversized(reader, raw)
+		}
+		chunk, err := reader.ReadSlice('\n')
+		raw = append(raw, chunk...)
+		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+			return ledgerLine{raw: raw, content: raw, consumed: len(raw)}, err
+		}
+		terminated := len(chunk) > 0 && chunk[len(chunk)-1] == '\n'
+		if terminated {
+			return ledgerLine{
+				raw:      raw,
+				content:  raw[:len(raw)-1],
+				consumed: len(raw),
+				complete: true,
+			}, nil
+		}
+		if err == io.EOF {
+			return ledgerLine{raw: raw, content: raw, keepPartial: true}, io.EOF
+		}
+	}
+}
+
+// drainOversized consumes the rest of a line that passed the bound. The bytes are
+// still accounted for - skipping them would desynchronize every position recorded
+// afterwards - but the line itself is never parsed.
+func drainOversized(reader *bufio.Reader, already []byte) (ledgerLine, error) {
+	raw := already
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		raw = append(raw, chunk...)
+		if len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
+			return ledgerLine{raw: raw, consumed: len(raw), oversized: true}, nil
+		}
+		if err == io.EOF {
+			// An oversized line with no terminator is a partial tail: leave its bytes
+			// for the next round.
+			return ledgerLine{raw: raw, oversized: true, keepPartial: true}, io.EOF
+		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return ledgerLine{raw: raw, consumed: len(raw), oversized: true}, err
+		}
+	}
+}
