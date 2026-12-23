@@ -52,6 +52,12 @@ const activityFormat = "2006-01-02T15:04:05.000Z"
 // goes through resolveModelName, exactly like the upstream accumulator resolves
 // the display name it was handed.
 func displayModel(entry Entry) (string, bool) {
+	if entry.DisplayOverride != "" {
+		// A routed class delivers the display frozen with its booked decision.
+		// Re-normalizing it would add a second "-fast" suffix or move the key
+		// when the alias environment changes (spec L122).
+		return entry.DisplayOverride, true
+	}
 	if entry.Advisor {
 		// An advisor row reports the iteration's model verbatim: upstream sets
 		// model to advisor.model (lib.rs:566, daily.rs:390) without the

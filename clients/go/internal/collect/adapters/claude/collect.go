@@ -32,6 +32,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/claudedisplay"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
@@ -78,6 +80,16 @@ type Options struct {
 	// resolved; when false the session chain reuses the daily scope, which is
 	// what a caller that predates per-report scoping meant.
 	HasSessionScope bool
+	// Routing is the optional stage-2 gateway-routing round. nil leaves the
+	// collection exactly as the ccusage port produced it: no decisions are
+	// replayed, booked or priced, and the reports are unchanged. The caller
+	// loads State (routing.LoadState) before Collect; the daily chain is the
+	// only decision point and the session chain always runs ReadOnly.
+	Routing *routing.RoundConfig
+	// RoutingDisplayOf resolves a renamed raw model to its delivery key, with
+	// the same "-fast" suffix and environment alias rule as displayModel. nil
+	// uses claudedisplay.RawDisplayName.
+	RoutingDisplayOf func(raw string, fast bool) string
 	// Stderr receives progress lines such as the --since prune report. nil
 	// discards them.
 	Stderr func(string)
@@ -194,13 +206,34 @@ func Collect(ctx context.Context, opts Options) (dailyJSON, sessionsJSON []byte,
 		}
 	}
 
-	dailyEntries, err := streamChain(ctx, files, ParseDailyLineEntries, cost, NewDedupe(DedupeDaily), stderr)
+	dailyIndex := NewDedupe(DedupeDaily)
+	dailyEntries, err := streamChain(ctx, files, ParseDailyLineEntries, cost, dailyIndex, stderr)
 	if err != nil {
 		return nil, nil, err
 	}
-	sessionEntries, err := streamChain(ctx, files, ParseLineEntries, sessionCost, NewDedupe(DedupeEntry), stderr)
+	sessionIndex := NewDedupe(DedupeEntry)
+	sessionEntries, err := streamChain(ctx, files, ParseLineEntries, sessionCost, sessionIndex, stderr)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if opts.Routing != nil {
+		displayOf := opts.RoutingDisplayOf
+		if displayOf == nil {
+			displayOf = claudedisplay.RawDisplayName
+		}
+		// The daily chain is the only decision point: it accepts the
+		// AgentProgress wrapper, so its survivors are a superset of the
+		// session chain's. The session chain replays booked decisions
+		// read-only; letting it decide would pin a class whose wrapper-only
+		// bearer is invisible here and overwrite the daily decision (spec L174).
+		dailyConfig := *opts.Routing
+		dailyEntries = applyRouting(dailyEntries, dailyIndex, cost, displayOf,
+			opts.Timezone, sinceBound, untilBound, dailyConfig)
+		sessionConfig := *opts.Routing
+		sessionConfig.ReadOnly = true
+		sessionEntries = applyRouting(sessionEntries, sessionIndex, sessionCost, displayOf,
+			opts.Timezone, sinceBound, untilBound, sessionConfig)
 	}
 
 	dailyJSON = BuildDaily(dailyEntries, DailyOptions{
@@ -234,6 +267,80 @@ func compactDateBound(value string) string {
 // buffer that holds a whole line lets ReadBytes hand it back after one fill,
 // where the default would reassemble it from dozens of fragments.
 const transcriptReadBufferBytes = 256 * 1024
+
+// resolveRound is the routing resolver reached from this adapter. It is a
+// variable only so tests can pin that each chain calls it once per round;
+// production code never replaces it.
+var resolveRound = routing.ResolveRound
+
+// applyRouting turns the dedupe survivors into routing classes and writes the
+// resolved model, price and display back before the report builders run.
+//
+// Only survivors inside the --since/--until window reach the resolver: the
+// reports filter by date after building, so a class outside the window must
+// neither book a decision nor count as a carrier. streamChain itself is
+// untouched - dedupe and its pricing happen before the rename.
+func applyRouting(entries []Entry, index *Dedupe, cost CostFunc, displayOf func(raw string, fast bool) string,
+	timezone, since, until string, cfg routing.RoundConfig) []Entry {
+	inWindow := func(date string) bool { return dateInRange(date, since, until) }
+	cfg.InWindow = inWindow
+
+	classes := make([]routing.Class, 0, len(entries))
+	positions := make([]int, 0, len(entries))
+	for position := range entries {
+		entry := entries[position]
+		date := sessionusage.FormatDate(entry.Timestamp, timezone)
+		if !inWindow(date) {
+			continue
+		}
+		if !cfg.ReadOnly && entry.MessageID == "" {
+			// Entry-level counters belong to the caller constructing classes
+			// (Task 7 ruling); ReadOnly never counts.
+			cfg.Counters.AddCount(routing.CounterNoMsgID, 1)
+		}
+		displayName, _ := displayModel(entry)
+		var identities []string
+		if index != nil {
+			identities = index.MemberIdentities(position)
+		}
+		classes = append(classes, routing.Class{
+			RawModel:         entry.Model,
+			Fast:             entry.Usage.Speed == speedFast,
+			Skippable:        routingClassSkippable(entry),
+			MemberIdentities: identities,
+			DisplayName:      displayName,
+			UsageDate:        date,
+			TimestampMs:      entry.Timestamp.UnixMilli(),
+		})
+		positions = append(positions, position)
+	}
+
+	resolved := resolveRound(classes, displayOf, cfg)
+	for classIndex, result := range resolved {
+		if classIndex >= len(positions) || result.Display == nil {
+			continue
+		}
+		if result.Model == nil {
+			panic("claude: routing resolved a class without a model")
+		}
+		position := positions[classIndex]
+		entry := entries[position]
+		entry.Model = *result.Model
+		entry.Cost, entry.MissingPricing = cost(entry.Model, entry.Usage, entry.Timestamp)
+		entry.DisplayOverride = *result.Display
+		entries[position] = entry
+	}
+	return entries
+}
+
+// routingClassSkippable marks classes the resolver may carry but never rename:
+// an entry without a message id has no identity to book, an advisor row is not
+// the parent call, and a synthetic, empty or "all" model name must never be
+// turned into a real model (spec L122, L131).
+func routingClassSkippable(entry Entry) bool {
+	return entry.MessageID == "" || entry.Advisor || entry.IsSynthetic ||
+		entry.Model == "" || entry.Model == "<synthetic>" || entry.Model == "all"
+}
 
 // streamChain reads every kept transcript in discovery order, parses each line
 // with parse, prices and indexes every resulting entry, and returns the dedupe
