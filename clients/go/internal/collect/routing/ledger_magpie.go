@@ -86,14 +86,6 @@ type LoadOptions struct {
 	LedgerBudget   time.Duration
 }
 
-// envValue resolves one configuration key, with no process fallback.
-func (o LoadOptions) envValue(key string) string {
-	if o.Env == nil {
-		return ""
-	}
-	return o.Env(key)
-}
-
 // location is the zone a ledger row is attributed to. Every date key in this
 // design is the collection timezone's calendar date, and Now is the value that
 // carries it: the CLI passes the instant it resolved the round at, in the zone the
@@ -193,7 +185,14 @@ func (s LedgerState) Position(date string) (LedgerPosition, bool) {
 func PrefixHashOf(prefix []byte) string {
 	hash := fnv.New64a()
 	_, _ = hash.Write(prefix)
-	return strconv.FormatUint(hash.Sum64(), 16)
+	return formatPrefixHash(hash.Sum64())
+}
+
+// formatPrefixHash is the single encoding a position's hash uses, so the value a
+// scan records while streaming (a running FNV state) and the value a verifier
+// computes over a byte slice are the same string by construction, not by accident.
+func formatPrefixHash(sum uint64) string {
+	return strconv.FormatUint(sum, 16)
 }
 
 // MagpieRoot is one candidate configuration directory.
@@ -639,7 +638,7 @@ func (l *magpieLoader) record(line []byte, stream ledgerStream, offset int64, pr
 			Volume:     stream.volume,
 			Offset:     offset,
 			Base:       stream.base,
-			PrefixHash: strconv.FormatUint(prefix, 16),
+			PrefixHash: formatPrefixHash(prefix),
 		}
 	}
 }
