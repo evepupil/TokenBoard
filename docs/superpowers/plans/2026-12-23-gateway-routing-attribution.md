@@ -107,7 +107,7 @@ git commit -m "fix(collect): unify model display normalization across full and h
 
 **Interfaces:**
 - Consumes: `nativepricing.Corpus.FindAt`, `nativepricing.CorpusModel`, `clients/go/internal/collect/adapters/claude` 的 `exactKey` 口径（spec L155）
-- Produces: `routing.ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) string`; `routing.IsAnthropicMessageID(string) bool`; `routing.ValidModelName(string) bool`; `routing.GroupPrefixes = []string{"group/", "auto/"}`; `routing.SamePrice(corpus *nativepricing.Corpus, lhs, rhs string, atMillis int64, fast bool) (same bool, lhsHit, rhsHit bool)`; `routing.PickTarget(corpus *nativepricing.Corpus, model, served string, atMillis int64) (target string, priced bool)`
+- Produces: `routing.ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) string`; `routing.IsAnthropicMessageID(string) bool`; `routing.ValidModelName(name string) (trimmed string, ok bool)`（返回可直接落盘/入快照的 trim 名，spec L96/L98）; `routing.IsGroupName(name string) bool`（`group/`、`auto/` 为包内常量，不导出可变切片）; `routing.SamePrice(corpus *nativepricing.Corpus, lhs, rhs string, atMillis int64, fast bool) (same bool, lhsHit, rhsHit bool)`; `routing.PickTarget(corpus *nativepricing.Corpus, model, served string, atMillis int64) (target string, priced bool)`（Task 6 接线时须只接受已校验的 trim 名）
 
 - [ ] **Step 1: Write the failing test**
 
