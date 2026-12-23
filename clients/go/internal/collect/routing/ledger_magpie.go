@@ -398,12 +398,10 @@ func LoadMagpie(opts LoadOptions) (MagpieIndex, error) {
 			break
 		}
 	}
-	if index.Counts[CounterLedgerBudget] > 0 {
-		// A budget stop leaves a usable partial index and no error: the round must
-		// stop trusting it for new decisions, which is what the counter tells the
-		// caller, not a failure.
-		return index, nil
-	}
+	// A budget stop is a degradation, not a failure: the round stops trusting this
+	// index for new decisions because the counter says so, not because an error came
+	// back. Any damage the pass did see still travels, so a slow disk that also found
+	// a corrupt line reports both instead of hiding one behind the other.
 	return index, loader.firstDamage
 }
 
@@ -487,12 +485,11 @@ func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
 			byNumber[number] = name
 			continue
 		}
+		// os.ReadDir sorts by name, and the plaintext form of a number is a strict
+		// prefix of its .gz twin, so the plaintext entry is always recorded first:
+		// this one check is what makes the pair count once, and no second stat for a
+		// padded filename is needed (or trustworthy) beside it.
 		if _, plain := byNumber[number]; plain {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(archive, fmt.Sprintf("usage-%d.jsonl", number))); err == nil {
-			// A plaintext twin that listing did not show (it was created between the
-			// two calls) still wins: the batch is the same bytes either way.
 			continue
 		}
 		byNumber[number] = name
