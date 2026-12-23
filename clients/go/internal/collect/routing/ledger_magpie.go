@@ -104,23 +104,29 @@ func (o LoadOptions) budget() time.Duration {
 	return defaultLedgerBudget
 }
 
-// inWindow applies the date window to one row's instant. Both bounds are inclusive
-// and a zero bound is unbounded.
+// windowBounds turns the injected instants into the inclusive calendar days they
+// fall on in the run's zone, so the ledger window is compared the same way every
+// other date in this feature is: as a `2006-01-02` string, like the collector's
+// dateInRange and the server's usageDate.
 //
-// The window filters rows; it never stops a scan. Measured on a live ledger, rows
-// are not ordered by `t` (concurrent requests flush as they finish), so a first
-// out-of-window row says nothing about the rows after it. The lower bound cannot
-// skip bytes either: a position's prefix hash is defined over everything before it
-// in the stream, so the leading rows still have to be read. LedgerBudget is what
-// bounds that work.
-func (o LoadOptions) inWindow(at time.Time) bool {
-	if !o.Since.IsZero() && at.Before(o.Since) {
-		return false
+// Comparing the raw instants instead would be a different, wrong question. A caller
+// that converts the window's first day to UTC midnight, on a machine whose
+// collection zone is UTC+8, cuts the row that the zone calls 02:00 on that day - it
+// precedes the instant - while the claude side keeps its own entry for the same
+// calendar day, because the claude window is a date string. The ledger row would be
+// silently missing from the join exactly where the join is supposed to be provable.
+// Judging the formatted date closes that gap in both directions and is what makes
+// "the ledger window is a subset of the claude window" (spec L265) assertable.
+//
+// A zero bound is unbounded.
+func (o LoadOptions) windowBounds() (since, until string) {
+	if !o.Since.IsZero() {
+		since = o.Since.In(o.location()).Format("2006-01-02")
 	}
-	if !o.Until.IsZero() && at.After(o.Until) {
-		return false
+	if !o.Until.IsZero() {
+		until = o.Until.In(o.location()).Format("2006-01-02")
 	}
-	return true
+	return since, until
 }
 
 // MagpieCandidate is one ledger row that could rename a session row. It carries
@@ -380,7 +386,9 @@ func LoadMagpie(opts LoadOptions) (MagpieIndex, error) {
 	}
 	index.Presence = PresenceOK
 
-	loader := &magpieLoader{options: opts, index: index, deadline: time.Now().Add(opts.budget())}
+	sinceDate, untilDate := opts.windowBounds()
+	loader := &magpieLoader{options: opts, index: &index, deadline: time.Now().Add(opts.budget()),
+		sinceDate: sinceDate, untilDate: untilDate}
 	streams, err := loader.planStreams(root)
 	if err != nil {
 		index.Presence = PresenceUnreadable
@@ -435,10 +443,14 @@ func ledgerPresent(dir string) (bool, error) {
 // magpieLoader carries one pass. Every counter it writes is a spec name, and nothing
 // it holds outlives the pass.
 type magpieLoader struct {
-	options  LoadOptions
-	index    MagpieIndex
-	deadline time.Time
-	stopped  bool
+	options LoadOptions
+	index   *MagpieIndex
+	// sinceDate and untilDate are the window as calendar days, resolved once per pass
+	// rather than per row; a 260k-row scan should not format two dates per line.
+	sinceDate string
+	untilDate string
+	deadline  time.Time
+	stopped   bool
 	// volumes is the highest archived volume number seen, which becomes Base for a
 	// position recorded in the active file.
 	volumes int
@@ -578,14 +590,26 @@ func (l *magpieLoader) readStream(stream ledgerStream) error {
 			if readErr == io.EOF {
 				return nil
 			}
-			if line.keepPartial {
-				// A trailing partial line is magpie mid-write: the bytes stay
-				// unaccounted so the next round reads them again.
-				return nil
-			}
 			return LedgerError("ledger read", readErr)
 		}
 	}
+}
+
+// inWindowDate compares a row's calendar date to the window's calendar days.
+//
+// It filters rows; it never ends the scan. Measured on a live ledger, rows are not
+// ordered by `t` (concurrent requests flush as they finish), so a first out-of-window
+// row says nothing about the rows after it. The lower bound cannot skip bytes either:
+// a position's prefix hash is defined over everything before it in the stream, so the
+// leading rows still have to be read. LedgerBudget is what bounds that work.
+func (l *magpieLoader) inWindowDate(date string) bool {
+	if l.sinceDate != "" && date < l.sinceDate {
+		return false
+	}
+	if l.untilDate != "" && date > l.untilDate {
+		return false
+	}
+	return true
 }
 
 // record judges one line. A line that is not complete is a tail magpie is still
@@ -606,9 +630,10 @@ func (l *magpieLoader) record(line []byte, stream ledgerStream, offset int64, pr
 	}
 	var row ledgerRow
 	if err := json.Unmarshal(line, &row); err != nil {
-		// json quotes the offending shape, never the ledger's contents, so this
-		// error is safe to keep - and it is reduced to a category before storage
-		// anyway.
+		// The json error is deliberately not kept: whether it quotes any part of the
+		// record is encoding/json's business, not a guarantee this package wants to
+		// depend on for a value that reaches a file. The pass records the category and
+		// moves on.
 		l.noteDamage(errLedgerParse)
 		return
 	}
@@ -620,10 +645,10 @@ func (l *magpieLoader) record(line []byte, stream ledgerStream, offset int64, pr
 		l.noteDamage(errLedgerParse)
 		return
 	}
-	if !l.options.inWindow(at) {
+	date := at.In(l.options.location()).Format("2006-01-02")
+	if !l.inWindowDate(date) {
 		return
 	}
-	date := at.In(l.options.location()).Format("2006-01-02")
 	candidate, indexed := l.candidate(row, at, date)
 	if !indexed {
 		// No position for a row that never became a candidate. A date's recorded start
@@ -796,16 +821,14 @@ type ledgerLine struct {
 	// content is the line without its delimiter, or nil when the line was unusable.
 	content []byte
 	// consumed is how many bytes of raw to account for in the offset and the prefix
-	// hash.
+	// hash. It is zero for a trailing partial line: those bytes are magpie mid-write,
+	// the next round must read them again, and a position that walked past them could
+	// never come back for the finished row.
 	consumed int
 	// complete reports a line that ended with its delimiter.
 	complete bool
 	// oversized marks a line beyond maxLedgerLineBytes.
 	oversized bool
-	// keepPartial marks the trailing partial line, whose bytes are deliberately not
-	// accounted for: the next round must read them again, and a position that walked
-	// past them could never come back for the finished row.
-	keepPartial bool
 }
 
 // readLedgerLine reads one line, accumulating across bufio's buffer-full returns so
@@ -832,7 +855,7 @@ func readLedgerLine(reader *bufio.Reader) (ledgerLine, error) {
 			}, nil
 		}
 		if err == io.EOF {
-			return ledgerLine{raw: raw, content: raw, keepPartial: true}, io.EOF
+			return ledgerLine{raw: raw, content: raw}, io.EOF
 		}
 	}
 }
@@ -851,7 +874,7 @@ func drainOversized(reader *bufio.Reader, already []byte) (ledgerLine, error) {
 		if err == io.EOF {
 			// An oversized line with no terminator is a partial tail: leave its bytes
 			// for the next round.
-			return ledgerLine{raw: raw, oversized: true, keepPartial: true}, io.EOF
+			return ledgerLine{raw: raw, oversized: true}, io.EOF
 		}
 		if err != nil && err != bufio.ErrBufferFull {
 			return ledgerLine{raw: raw, consumed: len(raw), oversized: true}, err
