@@ -119,8 +119,11 @@ type CCSwitchIndex struct {
 	ByRequestID map[string]string
 	Alias       map[string]string
 	// Rows is the count of proxy rows the query kept - the terminal `proxy-rows`
-	// field. Zero with Presence ok is a normal state: an install with logging turned
-	// off, or one with nothing in the window.
+	// field, which the spec defines as the claude rows the SQL kept after the
+	// `data_source='proxy'` filter inside the window (spec L115). Rows the per-row
+	// rules then skip are still counted here; this is not the size of the join index.
+	// Zero with Presence ok is a normal state: an install with logging turned off, or
+	// one with nothing in the window.
 	Rows     int
 	Presence Presence
 	Counts   map[string]int
@@ -140,34 +143,35 @@ type ccSwitchWindow struct {
 // `--until` that reaches past today cannot pull ledger rows the claude side will never
 // join: the ledger window has to stay inside the date window (spec "账本窗口与每轮成本").
 //
-// The bounds are calendar days in the run's zone, not the instants the caller handed.
-// The claude side filters on date strings, so a window that starts on 2026-12-20 includes
-// the row a UTC+8 machine calls 02:00 that day; taking the lower bound straight from a
-// UTC-midnight instant would drop exactly that row, and the ledger would miss joins the
-// transcript still reports - a silently smaller rename set, not an error. The magpie side
-// states the same rule over LoadOptions.windowBounds; this one filters a numeric column,
-// so it resolves the days to seconds here.
+// The days themselves come from LoadOptions.windowBounds, the same calendar-day rule
+// the magpie side filters by: the run zone's date strings, not the instants the caller
+// handed. The claude side filters on date strings too, so a window that starts on
+// 2026-12-20 includes the row a UTC+8 machine calls 02:00 that day; taking the lower
+// bound straight from a UTC-midnight instant would drop exactly that row, and the
+// ledger would miss joins the transcript still reports - a silently smaller rename
+// set, not an error. Only the conversion of each day to the Unix seconds this table
+// stores in created_at happens here.
 func (o LoadOptions) ledgerBounds() ccSwitchWindow {
 	var window ccSwitchWindow
-	location := o.location()
-	dayStart := func(at time.Time) int64 {
-		year, month, day := at.In(location).Date()
-		return time.Date(year, month, day, 0, 0, 0, 0, location).Unix()
-	}
-	dayEnd := func(at time.Time) int64 {
-		year, month, day := at.In(location).Date()
-		return time.Date(year, month, day, 23, 59, 59, 0, location).Unix()
-	}
-	if !o.Since.IsZero() {
-		window.from, window.hasFrom = dayStart(o.Since), true
-	}
-	if !o.Until.IsZero() {
-		window.to, window.hasTo = dayEnd(o.Until), true
-	}
+	sinceDate, untilDate := o.windowBounds()
 	if !o.Now.IsZero() {
-		end := dayEnd(o.Now)
-		if !window.hasTo || end < window.to {
-			window.to, window.hasTo = end, true
+		if today := o.Now.In(o.location()).Format(dateLayout); untilDate == "" || today < untilDate {
+			untilDate = today
+		}
+	}
+	location := o.location()
+	// windowBounds formats in o.location() with dateLayout, so each parse sees its
+	// own zone and its own output; the err guard is there only so an unexpected
+	// zero-value day cannot panic the round, and it leaves that end unbounded - a
+	// wider read, never a silently dropped row.
+	if sinceDate != "" {
+		if day, err := time.ParseInLocation(dateLayout, sinceDate, location); err == nil {
+			window.from, window.hasFrom = day.Unix(), true
+		}
+	}
+	if untilDate != "" {
+		if day, err := time.ParseInLocation(dateLayout, untilDate, location); err == nil {
+			window.to, window.hasTo = day.AddDate(0, 0, 1).Unix()-1, true
 		}
 	}
 	return window
