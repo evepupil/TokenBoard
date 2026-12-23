@@ -1164,6 +1164,37 @@ func TestResolveRoundNeverEnabledOff(t *testing.T) {
 		routing.CounterOrphanSkipped, routing.CounterRetired)
 }
 
+// TestResolveRoundEmptyDecisionBucketsStayNeverEnabled: a materialized empty bucket is
+// not evidence of a lost marker. Only an identity entry anywhere in the decisions table
+// makes the switch form (2); `{}` and `{D:{}}` must stay form (1), never enabled.
+func TestResolveRoundEmptyDecisionBucketsStayNeverEnabled(t *testing.T) {
+	state := rState()
+	state.DecisionsByEndpoint[rEndpoint][rDate] = map[string]routing.Decision{}
+	state.DecisionsByEndpoint["https://other.example"] = map[string]map[string]routing.Decision{}
+	answers := &rAnswers{byID: map[string][]routing.Candidate{
+		"msg_empty": rOne(rMemberCandidate(rOther)),
+	}}
+	cfg := rConfig(t, state, answers)
+	cfg.RoutingEnabled = false
+	cfg.MarkerPresent = false
+
+	got := routing.ResolveRound([]routing.Class{rClass(t, "msg_empty", "s1", rAlias)}, rDisplayOf, cfg)
+
+	for _, resolved := range got {
+		rWantAlias(t, resolved)
+	}
+	if answers.Calls != 0 {
+		t.Fatalf("an empty decisions bucket read the ledger %d times", answers.Calls)
+	}
+	rWantBucket(t, state, rDate, map[string]routing.Decision{})
+	rNoCounts(t, cfg.Counters, routing.CounterStateMissing, routing.CounterSharedID,
+		routing.CounterBelowBound, routing.CounterNoopSamePrice, routing.CounterRenamed,
+		routing.CounterPinned, routing.CounterOrphanSkipped, routing.CounterRetired)
+	if cfg.Counters.Flags[routing.FlagBoundsReconstructed] {
+		t.Fatalf("empty decisions bucket set the rebuilt-bound flag: %v", cfg.Counters.Flags)
+	}
+}
+
 // TestResolveRoundDamagedMarker is switch form ②: the marker is gone but decisions
 // exist, so the bound is rebuilt in memory and the round may only reproduce and keep
 // keys. Collisions are still worth recording, since they are a machine-level fact.
