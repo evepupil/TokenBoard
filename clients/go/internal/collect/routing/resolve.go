@@ -1,0 +1,716 @@
+package routing
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
+)
+
+// Class is one dedupe survivor headed for the stage-2 resolver: the alias the
+// transcript recorded (RawModel), the alias display key it is filed under
+// (DisplayName), the exact identities of the members dedupe merged into it, and
+// the day and event time the row is priced at.
+//
+// Fast says the claude cost path will read the fast multiplier for this class, so
+// same-price compares it; Skippable marks an advisor, synthetic or empty-model
+// class that can only carry the alias key and is never renamed or booked.
+type Class struct {
+	RawModel         string
+	Fast             bool
+	Skippable        bool
+	MemberIdentities []string
+	DisplayName      string
+	UsageDate        string
+	TimestampMs      int64
+}
+
+// Resolved is what one class delivers after this round. Display == nil means the
+// class is skipped (no rename, no decision), and then Model is nil too; any
+// non-nil Display carries the raw model name too, because the caller prices the
+// class under Model and delivers it under Display.
+type Resolved struct {
+	Model   *string
+	Display *string
+}
+
+// Candidate is one gateway ledger row joined on the message id. Ledger is which
+// ledger family answered (magpie wins a tie and breaks a chain), Model is the
+// member id the gateway recorded and Served is an optional vendor spelling the
+// member id may fall back to.
+type Candidate struct {
+	Ledger string
+	Model  string
+	Served string
+}
+
+// RoundConfig is one round's inputs. InWindow is the caller's dateInRange
+// predicate: the `retired` counter only counts delivered keys on dates the
+// collector's window covers (spec L186), and a nil predicate never counts
+// retired at all. Everything else is nil-safe so a miswired caller gets a plain
+// alias answer rather than a panic.
+type RoundConfig struct {
+	Endpoint        string
+	State           *State
+	Counters        *Diagnostics
+	Corpus          *nativepricing.Corpus
+	Candidates      func(messageID string) []Candidate
+	FrozenThrough   string
+	RoutingEnabled  bool
+	MarkerPresent   bool
+	LedgerAvailable bool
+	ReadOnly        bool
+	DecisionsMax    int
+	InWindow        func(date string) bool
+}
+
+// roundMode is the four switch forms of spec L227, plus the read-only session
+// chain which takes precedence over all of them.
+type roundMode int
+
+const (
+	modeOn roundMode = iota
+	modeOffWithMarker
+	modeDamaged
+	modeNeverEnabled
+)
+
+// ResolveRound decides one round of renames class by class. It mutates only the
+// state it is handed (booked decisions, sharedIds), never the diagnostics file
+// directly and never delivered keys, and ReadOnly mutates nothing at all.
+//
+// Privacy: identities, paths and ledger text never reach Counters; only the
+// fixed counter and flag names of diagnostics.go are written, and TopModels is
+// left alone because the caller owns the model list.
+func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string, cfg RoundConfig) []Resolved {
+	resolved := make([]Resolved, len(classes))
+	if cfg.ReadOnly {
+		return resolveReadOnly(classes, resolved, cfg)
+	}
+	var mode roundMode
+	switch {
+	case cfg.RoutingEnabled:
+		mode = modeOn
+	case cfg.MarkerPresent:
+		mode = modeOffWithMarker
+	case stateHasDecisionEntries(cfg.State):
+		mode = modeDamaged
+		cfg.Counters.AddCount(CounterStateMissing, 1)
+		cfg.Counters.SetFlag(FlagBoundsReconstructed, true)
+	default:
+		// Form (1), never enabled: no ledger read, no marker touch, no sharedIds
+		// write, no decision of any kind, only the alias display.
+		return resolved
+	}
+
+	full := false
+	if mode == modeOn || mode == modeOffWithMarker {
+		if decisionCapReached(cfg) {
+			full = true
+			cfg.Counters.AddCount(CounterStateFull, 1)
+			cfg.Counters.SetFlag(FlagStateFull, true)
+		}
+	}
+
+	deliveredCache := map[string]map[string]bool{}
+	deliveredFor := func(date string) map[string]bool {
+		if set, ok := deliveredCache[date]; ok {
+			return set
+		}
+		set := deliveredKeySet(cfg.State, cfg.Endpoint, date)
+		deliveredCache[date] = set
+		return set
+	}
+
+	classByMsg := map[string]map[int]struct{}{}
+	messageOf := make([]string, len(classes))
+	for i, class := range classes {
+		ids := usableIdentities(class)
+		seen := map[string]struct{}{}
+		for _, id := range ids {
+			mid := identityMessageID(id)
+			if mid == "" {
+				continue
+			}
+			owners := classByMsg[mid]
+			if owners == nil {
+				owners = map[int]struct{}{}
+				classByMsg[mid] = owners
+			}
+			owners[i] = struct{}{}
+			if _, ok := seen[mid]; ok {
+				continue
+			}
+			seen[mid] = struct{}{}
+			if messageOf[i] == "" {
+				messageOf[i] = mid
+			}
+		}
+	}
+	collided := map[string]bool{}
+	for mid, owners := range classByMsg {
+		if len(owners) > 1 {
+			collided[mid] = true
+		}
+	}
+	if cfg.State != nil && len(collided) > 0 {
+		mids := make([]string, 0, len(collided))
+		for mid := range collided {
+			mids = append(mids, mid)
+		}
+		sort.Strings(mids)
+		for _, mid := range mids {
+			cfg.State.AddSharedID(mid)
+		}
+	}
+
+	outcomes := make([]classOutcome, len(classes))
+	countedShared := map[string]bool{}
+	countedConflict := map[string]bool{}
+
+	for i := range classes {
+		class := classes[i]
+		o := &outcomes[i]
+		ids := usableIdentities(class)
+		o.ids = ids
+		o.sortKey = classSortKey(ids)
+		o.finalDisplay = class.DisplayName
+		o.rewritable = !class.Skippable && len(ids) > 0
+		if !o.rewritable {
+			// Skippable and identity-less classes only carry the alias key.
+			continue
+		}
+
+		entries := bookedEntries(cfg.State, cfg.Endpoint, class.UsageDate, ids)
+		if len(entries) > 0 {
+			o.hadPreRound = true
+			chosen, conflict := chooseBookedDecision(entries, deliveredFor(class.UsageDate))
+			o.decision = chosen
+			o.hasDecision = true
+			o.finalDisplay = chosen.Display
+			resolved[i] = resolvedOf(chosen)
+			if conflict {
+				cfg.Counters.AddCount(CounterClassConflict, 1)
+			}
+			if cfg.State != nil {
+				for _, id := range ids {
+					cfg.State.SetDecision(cfg.Endpoint, class.UsageDate, id, chosen)
+				}
+			}
+			continue
+		}
+
+		if belowBound(cfg.FrozenThrough, class.UsageDate) {
+			cfg.Counters.AddCount(CounterBelowBound, 1)
+			continue
+		}
+
+		msgID := messageOf[i]
+		shared := msgID != "" && (collided[msgID] ||
+			(cfg.State != nil && cfg.State.HasSharedID(msgID)))
+		if shared {
+			if !countedShared[msgID] {
+				countedShared[msgID] = true
+				cfg.Counters.AddCount(CounterSharedID, 1)
+			}
+			continue
+		}
+
+		if mode == modeDamaged || !cfg.LedgerAvailable || full || cfg.Candidates == nil {
+			continue
+		}
+
+		candidates := cfg.Candidates(msgID)
+		remaining := make([]weightedCandidate, 0, len(candidates))
+		for _, c := range candidates {
+			if c.Model == class.RawModel {
+				continue
+			}
+			target, priced := pickTargetSafe(cfg.Corpus, c.Model, c.Served, class.TimestampMs)
+			var row nativepricing.CorpusModel
+			if priced {
+				if r, ok := corpusRow(cfg.Corpus, target, class.TimestampMs); ok {
+					row = r
+				} else {
+					priced = false
+				}
+			}
+			remaining = append(remaining, weightedCandidate{cand: c, target: target, priced: priced, row: row})
+		}
+		if len(remaining) == 0 {
+			continue
+		}
+
+		var target string
+		if len(remaining) == 1 {
+			target = remaining[0].target
+		} else {
+			pricedCount := 0
+			for _, w := range remaining {
+				if w.priced {
+					pricedCount++
+				}
+			}
+			switch {
+			case pricedCount == 0:
+				// Both sides miss: not a conflict, take the magpie member id.
+				target = preferredCandidate(remaining).target
+			case pricedCount == len(remaining):
+				allSame := true
+				for k := 1; k < len(remaining); k++ {
+					if !sameRates(remaining[0].row, remaining[k].row, class.Fast) {
+						allSame = false
+						break
+					}
+				}
+				if !allSame {
+					if !countedConflict[msgID] {
+						countedConflict[msgID] = true
+						cfg.Counters.AddCount(CounterConflict, 1)
+					}
+					continue
+				}
+				target = preferredCandidate(remaining).target
+			default:
+				target = preferredPricedCandidate(remaining).target
+			}
+		}
+
+		trimmedTarget, ok := ValidModelName(target)
+		if !ok {
+			continue
+		}
+		target = trimmedTarget
+		same, lhsHit, rhsHit := samePriceSafe(cfg.Corpus, class.RawModel, target, class.TimestampMs, class.Fast)
+		if !IsGroupName(class.RawModel) && same {
+			if _, ok := ValidModelName(class.DisplayName); !ok {
+				continue
+			}
+			decision := Decision{Model: class.RawModel, Display: class.DisplayName}
+			bookDecision(cfg, class, ids, decision)
+			o.decision = decision
+			o.hasDecision = true
+			o.newNoop = true
+			o.finalDisplay = class.DisplayName
+			resolved[i] = resolvedOf(decision)
+			continue
+		}
+
+		if mode == modeOffWithMarker {
+			// While the switch is off only the same-price verdict above may book;
+			// a new rename is suppressed.
+			continue
+		}
+		display := target
+		if displayOf != nil {
+			display = displayOf(target, class.Fast)
+		}
+		trimmedDisplay, ok := ValidModelName(display)
+		if !ok {
+			continue
+		}
+		decision := Decision{Model: target, Display: trimmedDisplay}
+		bookDecision(cfg, class, ids, decision)
+		o.decision = decision
+		o.hasDecision = true
+		o.newRename = true
+		o.groupName = IsGroupName(class.RawModel)
+		o.finalDisplay = trimmedDisplay
+		switch {
+		case lhsHit && !rhsHit:
+			o.priceMove = priceToUnpriced
+		case !lhsHit && rhsHit:
+			o.priceMove = priceToPriced
+		}
+		resolved[i] = resolvedOf(decision)
+	}
+
+	// Step 2: per alias group (D, A), make sure the delivered alias key still has
+	// a carrier, pinning the smallest safe class back onto it when it does not.
+	type groupKey struct{ date, alias string }
+	groups := map[groupKey][]int{}
+	for i, class := range classes {
+		key := groupKey{date: class.UsageDate, alias: class.DisplayName}
+		groups[key] = append(groups[key], i)
+	}
+	keys := make([]groupKey, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].date != keys[b].date {
+			return keys[a].date < keys[b].date
+		}
+		return keys[a].alias < keys[b].alias
+	})
+	for _, key := range keys {
+		if belowBound(cfg.FrozenThrough, key.date) {
+			continue
+		}
+		delivered := deliveredFor(key.date)
+		if !delivered[key.alias] {
+			continue
+		}
+		members := groups[key]
+		bearer := false
+		for _, idx := range members {
+			if outcomes[idx].finalDisplay == key.alias {
+				bearer = true
+				break
+			}
+		}
+		if bearer {
+			continue
+		}
+		chosenIdx := -1
+		chosenKey := ""
+		for _, idx := range members {
+			o := &outcomes[idx]
+			if !o.rewritable {
+				continue
+			}
+			safe := !delivered[o.finalDisplay]
+			if !safe {
+				for _, other := range members {
+					if other != idx && outcomes[other].finalDisplay == o.finalDisplay {
+						safe = true
+						break
+					}
+				}
+			}
+			if !safe {
+				continue
+			}
+			if chosenIdx == -1 || o.sortKey < chosenKey || (o.sortKey == chosenKey && idx < chosenIdx) {
+				chosenIdx = idx
+				chosenKey = o.sortKey
+			}
+		}
+		if chosenIdx == -1 {
+			cfg.Counters.AddCount(CounterOrphanSkipped, 1)
+			continue
+		}
+		o := &outcomes[chosenIdx]
+		class := classes[chosenIdx]
+		rewrite := Decision{Model: class.RawModel, Display: key.alias}
+		if o.hadPreRound {
+			cfg.Counters.AddCount(CounterPinnedOrphan, 1)
+		} else {
+			cfg.Counters.AddCount(CounterPinned, 1)
+		}
+		if cfg.State != nil {
+			for _, id := range o.ids {
+				cfg.State.SetDecision(cfg.Endpoint, key.date, id, rewrite)
+			}
+		}
+		o.decision = rewrite
+		o.hasDecision = true
+		o.finalDisplay = key.alias
+		o.pinned = true
+		resolved[chosenIdx] = resolvedOf(rewrite)
+	}
+
+	// Rename and same-price counters describe the final outcome of a class: a
+	// class that was pinned back onto the alias did not keep a rename.
+	for i := range classes {
+		o := outcomes[i]
+		if o.pinned {
+			continue
+		}
+		switch {
+		case o.newNoop:
+			cfg.Counters.AddCount(CounterNoopSamePrice, 1)
+		case o.newRename:
+			cfg.Counters.AddCount(CounterRenamed, 1)
+			switch o.priceMove {
+			case priceToUnpriced:
+				cfg.Counters.AddCount(CounterPricedToUnpriced, 1)
+			case priceToPriced:
+				cfg.Counters.AddCount(CounterUnpricedToPriced, 1)
+			}
+			if o.groupName {
+				cfg.Counters.AddCount(CounterGroupName, 1)
+			}
+		}
+	}
+
+	// retired: a delivered claude key whose group has no entry this round, only
+	// for dates the caller's window covers. Delivered keys are never deleted.
+	if cfg.InWindow != nil && cfg.State != nil {
+		dates := make([]string, 0, len(cfg.State.DeliveredByEndpoint[cfg.Endpoint]))
+		for date := range cfg.State.DeliveredByEndpoint[cfg.Endpoint] {
+			dates = append(dates, date)
+		}
+		sort.Strings(dates)
+		for _, date := range dates {
+			if !cfg.InWindow(date) {
+				continue
+			}
+			keys := cfg.State.DeliveredClaude(cfg.Endpoint, date)
+			if len(keys) == 0 {
+				continue
+			}
+			covered := map[string]bool{}
+			for i, class := range classes {
+				if class.UsageDate != date {
+					continue
+				}
+				covered[class.DisplayName] = true
+				if outcomes[i].finalDisplay != "" {
+					covered[outcomes[i].finalDisplay] = true
+				}
+			}
+			for _, key := range keys {
+				if !covered[key] {
+					cfg.Counters.AddCount(CounterRetired, 1)
+				}
+			}
+		}
+	}
+
+	return resolved
+}
+
+type classOutcome struct {
+	ids          []string
+	sortKey      string
+	rewritable   bool
+	hadPreRound  bool
+	hasDecision  bool
+	decision     Decision
+	finalDisplay string
+	newNoop      bool
+	newRename    bool
+	groupName    bool
+	pinned       bool
+	priceMove    int
+}
+
+const (
+	priceNoMove = iota
+	priceToUnpriced
+	priceToPriced
+)
+
+type bookedEntry struct {
+	identity string
+	decision Decision
+}
+
+type weightedCandidate struct {
+	cand   Candidate
+	target string
+	priced bool
+	row    nativepricing.CorpusModel
+}
+
+// resolveReadOnly is the preview and routing-status path (spec L221): booked
+// decisions come back verbatim, nothing is booked, unified, back-filled, pinned
+// or counted, and the ledger is never consulted.
+func resolveReadOnly(classes []Class, resolved []Resolved, cfg RoundConfig) []Resolved {
+	for i, class := range classes {
+		if class.Skippable {
+			continue
+		}
+		ids := usableIdentities(class)
+		if len(ids) == 0 {
+			continue
+		}
+		entries := bookedEntries(cfg.State, cfg.Endpoint, class.UsageDate, ids)
+		if len(entries) == 0 {
+			continue
+		}
+		chosen, _ := chooseBookedDecision(entries, deliveredKeySet(cfg.State, cfg.Endpoint, class.UsageDate))
+		resolved[i] = resolvedOf(chosen)
+	}
+	return resolved
+}
+
+func bookDecision(cfg RoundConfig, class Class, ids []string, decision Decision) {
+	if cfg.State == nil {
+		return
+	}
+	for _, id := range ids {
+		cfg.State.SetDecision(cfg.Endpoint, class.UsageDate, id, decision)
+	}
+}
+
+func usableIdentities(class Class) []string {
+	ids := make([]string, 0, len(class.MemberIdentities))
+	for _, id := range class.MemberIdentities {
+		if id == "" {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func classSortKey(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	min := ids[0]
+	for _, id := range ids[1:] {
+		if id < min {
+			min = id
+		}
+	}
+	return min
+}
+
+func identityMessageID(identity string) string {
+	mid, _, ok := strings.Cut(identity, identitySeparator)
+	if !ok {
+		return identity
+	}
+	return mid
+}
+
+func bookedEntries(state *State, endpoint, date string, ids []string) []bookedEntry {
+	if state == nil {
+		return nil
+	}
+	var entries []bookedEntry
+	for _, id := range ids {
+		if decision, ok := state.Decision(endpoint, date, id); ok {
+			entries = append(entries, bookedEntry{identity: id, decision: decision})
+		}
+	}
+	return entries
+}
+
+// chooseBookedDecision picks one decision for a class whose member identities
+// disagree (mechanism 3): the display already present in delivered[D] wins when
+// exactly one distinct decided display is delivered; otherwise (zero or several
+// delivered displays, or the same display with different models) the class sort
+// key - its smallest member identity string - arbitrates.
+func chooseBookedDecision(entries []bookedEntry, delivered map[string]bool) (Decision, bool) {
+	first := entries[0].decision
+	allSame := true
+	for _, entry := range entries[1:] {
+		if entry.decision != first {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return first, false
+	}
+	distinct := map[string]bool{}
+	for _, entry := range entries {
+		distinct[entry.decision.Display] = true
+	}
+	var inDelivered []string
+	for display := range distinct {
+		if delivered[display] {
+			inDelivered = append(inDelivered, display)
+		}
+	}
+	pool := entries
+	if len(inDelivered) == 1 {
+		targetDisplay := inDelivered[0]
+		pool = make([]bookedEntry, 0, len(entries))
+		for _, entry := range entries {
+			if entry.decision.Display == targetDisplay {
+				pool = append(pool, entry)
+			}
+		}
+	}
+	best := pool[0]
+	for _, entry := range pool[1:] {
+		if entry.identity < best.identity {
+			best = entry
+		}
+	}
+	return best.decision, true
+}
+
+func deliveredKeySet(state *State, endpoint, date string) map[string]bool {
+	set := map[string]bool{}
+	if state == nil {
+		return set
+	}
+	for _, key := range state.DeliveredClaude(endpoint, date) {
+		set[key] = true
+	}
+	return set
+}
+
+func stateHasDecisionEntries(state *State) bool {
+	if state == nil {
+		return false
+	}
+	for _, days := range state.DecisionsByEndpoint {
+		if hasDecisionEntries(days) {
+			return true
+		}
+	}
+	return false
+}
+
+func decisionCapReached(cfg RoundConfig) bool {
+	count := 0
+	if cfg.State != nil {
+		count = cfg.State.DecisionCount()
+	}
+	limit := cfg.DecisionsMax
+	if limit <= 0 {
+		limit = DecisionsLimit(nil)
+	}
+	return count >= limit
+}
+
+func belowBound(frozenThrough, date string) bool {
+	return frozenThrough != "" && date != "" && date <= frozenThrough
+}
+
+func pickTargetSafe(corpus *nativepricing.Corpus, model, served string, atMillis int64) (string, bool) {
+	if corpus == nil {
+		return model, false
+	}
+	return PickTarget(corpus, model, served, atMillis)
+}
+
+func samePriceSafe(corpus *nativepricing.Corpus, lhs, rhs string, atMillis int64, fast bool) (bool, bool, bool) {
+	if corpus == nil {
+		return false, false, false
+	}
+	return SamePrice(corpus, lhs, rhs, atMillis, fast)
+}
+
+func corpusRow(corpus *nativepricing.Corpus, name string, atMillis int64) (nativepricing.CorpusModel, bool) {
+	if corpus == nil {
+		return nativepricing.CorpusModel{}, false
+	}
+	return findRow(corpus, name, atMillis)
+}
+
+func preferredCandidate(list []weightedCandidate) weightedCandidate {
+	for _, w := range list {
+		if w.cand.Ledger == LedgerMagpie {
+			return w
+		}
+	}
+	return list[0]
+}
+
+func preferredPricedCandidate(list []weightedCandidate) weightedCandidate {
+	for _, w := range list {
+		if w.priced && w.cand.Ledger == LedgerMagpie {
+			return w
+		}
+	}
+	for _, w := range list {
+		if w.priced {
+			return w
+		}
+	}
+	return list[0]
+}
+
+func resolvedOf(d Decision) Resolved {
+	model := d.Model
+	display := d.Display
+	return Resolved{Model: &model, Display: &display}
+}
