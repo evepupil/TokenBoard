@@ -413,12 +413,20 @@ func TestHookIncrementalNormalizesClaudeDisplayNames(t *testing.T) {
 	writeSessionFile(t, root, "sessions/project-a/session.jsonl",
 		`{"type":"assistant","timestamp":"2026-05-22T02:00:00.000Z","message":{"model":"claude-fable-5","usage":{"input_tokens":8,"output_tokens":13,"speed":"fast"}}}`)
 
-	result, err := CollectHookIncremental(hookInput(root, stateDir))
+	input := hookInput(root, stateDir)
+	var stderr []string
+	input.Stderr = func(line string) { stderr = append(stderr, line) }
+	result, err := CollectHookIncremental(input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(result.ChangedKeys) != 1 || result.ChangedKeys[0].Model != "alias-fable-fast" {
 		t.Fatalf("changed keys = %+v, want alias-fable-fast", result.ChangedKeys)
+	}
+	for _, line := range stderr {
+		if strings.Contains(line, "Migrated") {
+			t.Fatalf("a fresh parse must not report a cursor migration: %q", line)
+		}
 	}
 	cursor, err := Read(filepath.Join(stateDir, "claude-code-cursor.json"), "claude-code")
 	if err != nil {
@@ -479,9 +487,18 @@ func TestHookIncrementalMigratesLegacyBarePendingSnapshots(t *testing.T) {
 
 	input := hookInput(root, stateDir)
 	input.IncludePendingSnapshotEntries = true
+	var stderr []string
+	input.Stderr = func(line string) { stderr = append(stderr, line) }
 	result, err := CollectHookIncremental(input)
 	if err != nil {
 		t.Fatal(err)
+	}
+	requireStderrLine(t, stderr,
+		"Migrated 1 pending claude-code cursor snapshots to normalized model names")
+	for _, line := range stderr {
+		if strings.Contains(line, "project-a") || strings.Contains(line, "gone.jsonl") {
+			t.Fatalf("migration diagnostic leaked a path: %q", line)
+		}
 	}
 	if len(result.CachedSnapshots) != 1 || result.CachedSnapshots[0].Model != "alias-fable" {
 		t.Fatalf("cached snapshots = %+v, want model alias-fable", result.CachedSnapshots)
@@ -502,6 +519,16 @@ func TestHookIncrementalMigratesLegacyBarePendingSnapshots(t *testing.T) {
 	}
 }
 
+func requireStderrLine(t *testing.T, lines []string, want string) {
+	t.Helper()
+	for _, line := range lines {
+		if line == want {
+			return
+		}
+	}
+	t.Fatalf("stderr = %q, want a line %q", lines, want)
+}
+
 func TestHookIncrementalPendingOnlyPathMigratesLegacyBareSnapshots(t *testing.T) {
 	t.Setenv("CCUSAGE_MODEL_ALIASES", "claude-fable-5=alias-fable")
 	stateDir := t.TempDir()
@@ -510,6 +537,7 @@ func TestHookIncrementalPendingOnlyPathMigratesLegacyBareSnapshots(t *testing.T)
 		t.Fatal(err)
 	}
 
+	var stderr []string
 	result, err := CollectHookIncremental(HookInput{
 		Source:                        contract.SourceClaudeCode,
 		StateDir:                      stateDir,
@@ -517,10 +545,13 @@ func TestHookIncrementalPendingOnlyPathMigratesLegacyBareSnapshots(t *testing.T)
 		CollectedAt:                   "2026-05-22T10:00:00.000Z",
 		SkipSessionScan:               true,
 		IncludePendingSnapshotEntries: true,
+		Stderr:                        func(line string) { stderr = append(stderr, line) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	requireStderrLine(t, stderr,
+		"Migrated 1 pending claude-code cursor snapshots to normalized model names")
 	if len(result.PendingSnapshotEntries) != 1 || result.PendingSnapshotEntries[0].Snapshot.Model != "alias-fable" {
 		t.Fatalf("pending entries = %+v", result.PendingSnapshotEntries)
 	}
