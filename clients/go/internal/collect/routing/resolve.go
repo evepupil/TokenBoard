@@ -666,6 +666,22 @@ func deliveredKeySet(state *State, endpoint, date string) map[string]bool {
 	return set
 }
 
+// hasDecisionEntries reports whether a decisions bucket holds any booked decision.
+// The distinction is what makes "judged by entries, not by structural keys" work: a
+// bucket that was only materialized is empty content, and reading it as evidence would
+// turn every machine that ever went through a first enable into a permanent
+// reconstruction. It lives here because state.go no longer needs it: that layer now
+// treats any decisions key without a delivered side as damaged outright, while the
+// resolver's switch-form test still asks whether a valid state holds entries.
+func hasDecisionEntries(days map[string]map[string]Decision) bool {
+	for _, entries := range days {
+		if len(entries) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func stateHasDecisionEntries(state *State) bool {
 	if state == nil {
 		return false
