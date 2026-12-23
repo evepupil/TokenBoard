@@ -405,3 +405,130 @@ func readCursorFiles(t *testing.T, path string) map[string]Entry {
 	}
 	return cursor.Files
 }
+
+func TestHookIncrementalNormalizesClaudeDisplayNames(t *testing.T) {
+	t.Setenv("CCUSAGE_MODEL_ALIASES", "claude-fable-5=alias-fable")
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	writeSessionFile(t, root, "sessions/project-a/session.jsonl",
+		`{"type":"assistant","timestamp":"2026-05-22T02:00:00.000Z","message":{"model":"claude-fable-5","usage":{"input_tokens":8,"output_tokens":13,"speed":"fast"}}}`)
+
+	result, err := CollectHookIncremental(hookInput(root, stateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.ChangedKeys) != 1 || result.ChangedKeys[0].Model != "alias-fable-fast" {
+		t.Fatalf("changed keys = %+v, want alias-fable-fast", result.ChangedKeys)
+	}
+	cursor, err := Read(filepath.Join(stateDir, "claude-code-cursor.json"), "claude-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := cursor.Files["project-a/session.jsonl"]
+	if len(entry.Snapshots) != 1 || entry.Snapshots[0].Model != "alias-fable-fast" {
+		t.Fatalf("cursor snapshots = %+v", entry.Snapshots)
+	}
+}
+
+// preFixPendingCursor is the shape the pre-fix binary left behind: a pending
+// entry whose snapshot carries the bare model name the hook parser used to
+// emit, before the display normalization was shared with the full chain.
+func preFixPendingCursor() string {
+	return `{
+  "version": 1,
+  "source": "claude-code",
+  "files": {
+    "project-a/gone.jsonl": {
+      "size": 120,
+      "mtimeMs": 1779415200000,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "snapshots": [
+        {
+          "source": "claude-code",
+          "usageDate": "2026-05-22",
+          "timezone": "Asia/Shanghai",
+          "model": "claude-fable-5",
+          "inputTokens": 8,
+          "outputTokens": 13,
+          "cacheCreationTokens": 0,
+          "cacheReadTokens": 0,
+          "totalTokens": 21,
+          "costUsd": 0.01,
+          "sessionCount": 1
+        }
+      ],
+      "missingCost": false,
+      "pendingUpload": true,
+      "updatedAt": "2026-05-22T10:00:00.000Z"
+    }
+  }
+}`
+}
+
+func TestHookIncrementalMigratesLegacyBarePendingSnapshots(t *testing.T) {
+	t.Setenv("CCUSAGE_MODEL_ALIASES", "claude-fable-5=alias-fable")
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cursorPath := filepath.Join(stateDir, "claude-code-cursor.json")
+	if err := os.WriteFile(cursorPath, []byte(preFixPendingCursor()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	input := hookInput(root, stateDir)
+	input.IncludePendingSnapshotEntries = true
+	result, err := CollectHookIncremental(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.CachedSnapshots) != 1 || result.CachedSnapshots[0].Model != "alias-fable" {
+		t.Fatalf("cached snapshots = %+v, want model alias-fable", result.CachedSnapshots)
+	}
+	if len(result.PendingSnapshotEntries) != 1 || result.PendingSnapshotEntries[0].Snapshot.Model != "alias-fable" {
+		t.Fatalf("pending entries = %+v", result.PendingSnapshotEntries)
+	}
+	rewritten, err := Read(cursorPath, "claude-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := rewritten.Files["project-a/gone.jsonl"]
+	if len(entry.Snapshots) != 1 || entry.Snapshots[0].Model != "alias-fable" {
+		t.Fatalf("rewritten cursor snapshots = %+v", entry.Snapshots)
+	}
+	if entry.PendingUpload == nil || !*entry.PendingUpload {
+		t.Fatal("the migrated entry must stay pending until it is acknowledged")
+	}
+}
+
+func TestHookIncrementalPendingOnlyPathMigratesLegacyBareSnapshots(t *testing.T) {
+	t.Setenv("CCUSAGE_MODEL_ALIASES", "claude-fable-5=alias-fable")
+	stateDir := t.TempDir()
+	cursorPath := filepath.Join(stateDir, "claude-code-cursor.json")
+	if err := os.WriteFile(cursorPath, []byte(preFixPendingCursor()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := CollectHookIncremental(HookInput{
+		Source:                        contract.SourceClaudeCode,
+		StateDir:                      stateDir,
+		CursorName:                    "claude-code-cursor.json",
+		CollectedAt:                   "2026-05-22T10:00:00.000Z",
+		SkipSessionScan:               true,
+		IncludePendingSnapshotEntries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.PendingSnapshotEntries) != 1 || result.PendingSnapshotEntries[0].Snapshot.Model != "alias-fable" {
+		t.Fatalf("pending entries = %+v", result.PendingSnapshotEntries)
+	}
+	rewritten, err := Read(cursorPath, "claude-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rewritten.Files["project-a/gone.jsonl"].Snapshots[0].Model; got != "alias-fable" {
+		t.Fatalf("rewritten model = %q, want alias-fable", got)
+	}
+}

@@ -775,3 +775,30 @@ func TestCollectFullTieResolvesByFileOrder(t *testing.T) {
 			dailyIn, dailyOut, sessionIn, sessionOut)
 	}
 }
+
+func TestCollectAppliesFastAndAliasDisplayNames(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "claude-fable-5=alias-fable")
+	root := t.TempDir()
+	at := "2026-10-30T12:00:00.000Z"
+	line := `{"sessionId":"sess-a","timestamp":"` + at +
+		`","message":{"id":"msg_f","model":"claude-fable-5","usage":{"input_tokens":10,"output_tokens":5,"speed":"fast"}}}`
+	writeTranscript(t, root, "proj-a", "sess-a", collectNow, line)
+
+	dailyJSON, _, err := Collect(context.Background(), Options{
+		Timezone: "UTC", Roots: collectRoots(root), Now: collectNow,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	daily := reportRows(t, collectReport(t, dailyJSON), "daily")
+	if len(daily) != 1 {
+		t.Fatalf("daily rows = %d, want 1", len(daily))
+	}
+	breakdowns := reportRows(t, daily[0], "modelBreakdowns")
+	if len(breakdowns) != 1 {
+		t.Fatalf("breakdowns = %d, want 1", len(breakdowns))
+	}
+	if got := breakdowns[0]["modelName"]; got != "alias-fable-fast" {
+		t.Fatalf("modelName = %v, want alias-fable-fast", got)
+	}
+}

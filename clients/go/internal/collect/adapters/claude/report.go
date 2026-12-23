@@ -30,15 +30,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/claudedisplay"
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 )
 
 // modelAliasesEnv is ccusage's CCUSAGE_MODEL_ALIASES (model_aliases.rs:8).
 const modelAliasesEnv = "CCUSAGE_MODEL_ALIASES"
-
-// fastSuffix is the marker suffix_string appends for the fast service tier
-// (daily.rs:341-343, fast.rs:105-110).
-const fastSuffix = "-fast"
 
 // activityFormat is format_rfc3339_millis (date_utils.rs:356-368): the UTC
 // instant with exactly three fractional digits.
@@ -60,23 +57,17 @@ func displayModel(entry Entry) (string, bool) {
 		// model to advisor.model (lib.rs:566, daily.rs:390) without the
 		// `<synthetic>` filter or the "-fast" suffix, and only the
 		// accumulator's alias resolution applies afterwards.
-		return resolveModelName(entry.Model), true
+		return claudedisplay.RawDisplayName(entry.Model, false), true
 	}
-	if entry.IsSynthetic || entry.Model == "" {
-		return "", false
-	}
-	name := entry.Model
-	if entry.Usage.Speed == speedFast {
-		name += fastSuffix
-	}
-	return resolveModelName(name), true
+	return claudedisplay.DisplayName(entry.Model, entry.Usage.Speed == speedFast)
 }
 
-// resolveModelName delegates to the shared implementation in nativepricing,
-// which also resolves aliases during FindAt. The environment variable and the
-// "-fast" rule are unchanged (model_aliases.rs:14-26).
+// resolveModelName delegates to the shared claudedisplay implementation,
+// which resolves aliases through nativepricing during FindAt as well. The
+// environment variable and the "-fast" rule are unchanged
+// (model_aliases.rs:14-26).
 func resolveModelName(model string) string {
-	return nativepricing.ResolveModelNameWithSuffix(model, fastSuffix)
+	return claudedisplay.RawDisplayName(model, false)
 }
 
 // modelAliases delegates to the shared parser so the existing alias tests keep

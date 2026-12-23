@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/claudedisplay"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/jsonl"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/MisonL/TokenBoard/clients/go/internal/jsdate"
@@ -376,6 +377,13 @@ func readClaudeMetric(record map[string]any, location *time.Location) *metricRow
 	}
 	if isSyntheticZeroUsage(model, usage) {
 		return nil
+	}
+	// The hook chain must key its snapshots under the same display name the
+	// full chain reports (adapters/claude displayModel): the "-fast" suffix
+	// from usage.speed plus alias resolution. Both chains share one function
+	// so the reconciliation assertion and MergeSnapshots see identical keys.
+	if name, ok := claudedisplay.DisplayName(model, stringValue(usage["speed"]) == "fast"); ok {
+		model = name
 	}
 	return buildMetric(contract.SourceClaudeCode, record, usage, model, timestamp, location)
 }

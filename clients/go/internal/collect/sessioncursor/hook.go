@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/claudedisplay"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/collate"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionfile"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
@@ -150,6 +151,13 @@ func CollectHookIncremental(input HookInput) (HookIncrementalResult, error) {
 	if scan.HasUnreadablePendingUpload {
 		return HookIncrementalResult{}, fmt.Errorf("%s hook has pending upload entries that are not readable", input.Source)
 	}
+	// Pre-fix cursors carry pending snapshots under the bare model name the
+	// old hook parser emitted. Normalize them in the cursor and in the
+	// restored sets so they match the normalized keys the full chain and the
+	// updated parser produce; otherwise MergeSnapshots would add both rows.
+	if migrateScanPendingSnapshots(scan, input.Source) {
+		scan.HasCursorSnapshotMigration = true
+	}
 
 	// Snapshots carried for files that vanished while still pending: the
 	// server never acknowledged them, so they ride along with this run. The
@@ -270,6 +278,7 @@ func collectPendingHookCursorLocked(input HookInput, cursorPath string) (HookInc
 	}
 	entries := []HookPendingSnapshotEntry{}
 	cleanedSnapshotlessPending := false
+	migratedPendingSnapshots := false
 	for _, key := range sortedEntryKeys(cursor.Files) {
 		entry := cursor.Files[key]
 		if entry.PendingUpload == nil || !*entry.PendingUpload {
@@ -279,6 +288,10 @@ func collectPendingHookCursorLocked(input HookInput, cursorPath string) (HookInc
 			delete(cursor.Files, key)
 			cleanedSnapshotlessPending = true
 			continue
+		}
+		if input.Source == contract.SourceClaudeCode && migratePendingSnapshotModels(entry.Snapshots) {
+			cursor.Files[key] = entry
+			migratedPendingSnapshots = true
 		}
 		for _, snapshot := range entry.Snapshots {
 			restored := SnapshotsOf([]Snapshot{snapshot}, input.CollectedAt)[0]
@@ -290,7 +303,7 @@ func collectPendingHookCursorLocked(input HookInput, cursorPath string) (HookInc
 			})
 		}
 	}
-	if cleanedSnapshotlessPending {
+	if cleanedSnapshotlessPending || migratedPendingSnapshots {
 		if err := Write(cursorPath, cursor); err != nil {
 			return HookIncrementalResult{}, err
 		}
@@ -482,7 +495,67 @@ func reportSkippedOversizedRows(input HookInput, parsed parsedFiles) {
 }
 
 func hasCursorMaintenance(scan *ScanResult) bool {
-	return scan.HasCursorCleanup || scan.HasCursorMetadataUpdate || scan.HasCursorProfileUpdate
+	return scan.HasCursorCleanup || scan.HasCursorMetadataUpdate ||
+		scan.HasCursorProfileUpdate || scan.HasCursorSnapshotMigration
+}
+
+// migratePendingSnapshotModels rewrites the bare model names a pre-fix hook
+// cursor stored in its pending snapshots to the normalized display name. The
+// old snapshots carry no usage.speed, so the fast flag is false: alias
+// resolution still applies, and fast rows keep their bare name until the
+// file is re-read.
+func migratePendingSnapshotModels(snapshots []Snapshot) bool {
+	changed := false
+	for index := range snapshots {
+		if snapshots[index].Source != string(contract.SourceClaudeCode) {
+			continue
+		}
+		name, ok := claudedisplay.DisplayName(snapshots[index].Model, false)
+		if !ok || name == snapshots[index].Model {
+			continue
+		}
+		snapshots[index].Model = name
+		changed = true
+	}
+	return changed
+}
+
+// migrateScanPendingSnapshots normalizes the pending snapshots preserved in
+// the scan's next cursor state and in the missing-pending sets derived from
+// it. The slices are shared with the initial state, so the cursor entries are
+// cloned before rewriting; otherwise CursorStatesEqual would see no change
+// and Commit would skip the write.
+func migrateScanPendingSnapshots(scan *ScanResult, source contract.Source) bool {
+	if source != contract.SourceClaudeCode {
+		return false
+	}
+	migrated := map[string][]Snapshot{}
+	for key, entry := range scan.Cursor.Files {
+		if entry.PendingUpload == nil || !*entry.PendingUpload {
+			continue
+		}
+		cloned := cloneSnapshots(entry.Snapshots)
+		if !migratePendingSnapshotModels(cloned) {
+			continue
+		}
+		entry.Snapshots = cloned
+		scan.Cursor.Files[key] = entry
+		migrated[key] = cloned
+	}
+	if len(migrated) == 0 {
+		return false
+	}
+	for index := range scan.MissingPendingSnapshots {
+		if snapshots, ok := migrated[scan.MissingPendingSnapshots[index].RelativePath]; ok {
+			scan.MissingPendingSnapshots[index].Snapshots = snapshots
+		}
+	}
+	for index := range scan.MissingPendingSnapshotEntries {
+		if snapshots, ok := migrated[scan.MissingPendingSnapshotEntries[index].RelativePath]; ok {
+			scan.MissingPendingSnapshotEntries[index].Snapshots = snapshots
+		}
+	}
+	return true
 }
 
 // AssertHookReconciliationSnapshots ports assertHookReconciliationSnapshots:
