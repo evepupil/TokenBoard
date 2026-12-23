@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/renameatomic"
 	"github.com/MisonL/TokenBoard/clients/go/internal/state"
+	"github.com/MisonL/TokenBoard/clients/go/internal/urlorigin"
 )
 
 // This file owns the two vocabularies the whole feature shares - the diagnostic
@@ -83,6 +85,50 @@ const (
 	FlagBoundsReconstructed = "boundsReconstructed"
 	FlagWatermarkHint       = "watermark-hint"
 	FlagStateFull           = "state-full"
+)
+
+// The three maps below are the closed key sets of the persisted file. The writer
+// validates every value it emits and nothing else, so these are what stop a caller
+// from turning a key into a free-text channel: the file is read by status.mjs and
+// pasted into issue reports, and a key that can be any string is a key that will one
+// day carry a candidate root name (spec L242) or a counter someone invented (spec L62
+// forbids the two spellings it names). Adding a member of each family means adding it
+// here as well - an unlisted key is dropped, not silently passed through.
+var (
+	// counterNames is the spec's authoritative list (L195), spelled once. A count
+	// that is not here is a typo, and `would-rename`/`priced->unpriced` are the
+	// examples the design calls out as wrong.
+	counterNames = map[string]bool{
+		CounterScanned: true, CounterJoinHit: true, CounterNoMsgID: true,
+		CounterAmbiguous: true, CounterNameInvalid: true, CounterReqMissing: true,
+		CounterNoopSamePrice: true, CounterSharedID: true, CounterClassConflict: true,
+		CounterRenamed: true, CounterPricedToUnpriced: true, CounterUnpricedToPriced: true,
+		CounterGroupName: true, CounterConflict: true, CounterTargetPriceDelta: true,
+		CounterPinned: true, CounterPinnedOrphan: true, CounterOrphanSkipped: true,
+		CounterRetired: true, CounterBelowBound: true, CounterLockBusy: true,
+		CounterLedgerBudget: true, CounterLedgerTruncated: true, CounterSemanticsMismatch: true,
+		CounterColumnsMissing: true, CounterCollisionSkipped: true, CounterScopedSkipped: true,
+		CounterLedgerAbsent: true, CounterLedgerUnreadable: true, CounterLedgerOwnerMismatch: true,
+		CounterStateMissing: true, CounterStateLost: true, CounterStateUnreadable: true,
+		CounterStateUnwritable: true, CounterStateFull: true,
+	}
+
+	// ledgerNames is every key the presence map may hold. It is deliberately not
+	// derived from a value check: `SetPresence(index.RootName, index.Presence)` is the
+	// easiest mistake a caller can make, because the index exposes the root name
+	// beside the presence and the spec prints them adjacently
+	// (`magpie=ok(xdg-config)`), while the root name is terminal-only.
+	ledgerNames = map[string]bool{
+		LedgerMagpie:   true,
+		LedgerCCSwitch: true,
+	}
+
+	// flagNames is every status boolean the file may carry.
+	flagNames = map[string]bool{
+		FlagBoundsReconstructed: true,
+		FlagWatermarkHint:       true,
+		FlagStateFull:           true,
+	}
 )
 
 // Presence is the availability of one gateway ledger. The three words are the
@@ -234,7 +280,7 @@ func (d Diagnostics) counts() map[string]int {
 	}
 	out := make(map[string]int, len(d.Counts))
 	for name, value := range d.Counts {
-		if value <= 0 || name == "" {
+		if value <= 0 || !counterNames[name] {
 			continue
 		}
 		out[name] = value
@@ -248,7 +294,9 @@ func (d Diagnostics) presence() map[string]string {
 	}
 	out := make(map[string]string, len(d.Presence))
 	for ledger, value := range d.Presence {
-		if ledger == "" || !isPresence(value) {
+		// Key and value are two separate gates on purpose: the key must be a ledger
+		// family, the value one of the three states.
+		if !ledgerNames[ledger] || !isPresence(value) {
 			continue
 		}
 		out[ledger] = string(value)
@@ -262,7 +310,7 @@ func (d Diagnostics) flags() map[string]bool {
 	}
 	out := make(map[string]bool, len(d.Flags))
 	for name, value := range d.Flags {
-		if !value || name == "" {
+		if !value || !flagNames[name] {
 			continue
 		}
 		out[name] = true
@@ -410,6 +458,36 @@ func (d Diagnostics) toBucket(now time.Time) persistedBucket {
 	}
 }
 
+// diagnosticsPartitionKey reduces the caller's endpoint to the origin used as the
+// file's first-level key. The design says the partition key carries no token, but
+// nothing else in the repo enforces that on this value: the CLI's own gate
+// (internal/cli/endpoint.go) checks only scheme, host and loopback, so
+// `https://user:tok@host/ingest` is a perfectly valid endpoint that would otherwise
+// land a credential in a file meant to be pasted into issues. Running the value
+// through urlorigin.Origin drops userinfo, path and query, which also merges the
+// spellings of one server into one bucket instead of splitting the evidence.
+//
+// An empty endpoint is the documented empty bucket and passes through: a report that
+// belongs to no server still has exactly one home, and refusing it would push a
+// caller to invent a key. Anything that is not empty must be a real origin, because a
+// value that does not parse is not evidence of a server - it is a token or a path
+// someone concatenated, and it must not be persisted nor echoed back.
+func diagnosticsPartitionKey(endpoint string) (string, error) {
+	value := strings.TrimSpace(endpoint)
+	if value == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", errors.New("routing diagnostics: endpoint partition key is not an origin")
+	}
+	origin, err := urlorigin.Origin(parsed)
+	if err != nil {
+		return "", errors.New("routing diagnostics: endpoint partition key has an unusable host")
+	}
+	return origin, nil
+}
+
 // WriteDiagnostics persists one round into routing-diagnostics.json. It is the
 // only writer of that file, shared by the stage-1 daily mount and the stage-2
 // sync path (hooks included), because the stage-2-only categories (lock-busy,
@@ -428,18 +506,25 @@ func (d Diagnostics) toBucket(now time.Time) persistedBucket {
 // caller must not print it again. Diagnostics is an observability surface, so no
 // caller may let this error affect an upload.
 func WriteDiagnostics(stateDir, endpoint string, d Diagnostics, hook bool, now time.Time) error {
-	if stateDir == "" {
-		// Nothing to report to: the caller resolves the directory with
-		// state.ResolveDir and passes it in, so an empty one is a wiring failure.
-		// It is reported like any other write failure, in the same words.
-		err := fmt.Errorf("routing diagnostics: state directory: %w", fs.ErrNotExist)
-		reportDiagnosticsFailure(err)
-		return err
-	}
 	if d.isEmpty() {
 		// A round with nothing to say does not create the file: a read-only
 		// command must not leave a diagnostics file behind.
 		return nil
+	}
+	origin, keyErr := diagnosticsPartitionKey(endpoint)
+	if keyErr != nil {
+		reportDiagnosticsFailure(keyErr)
+		return keyErr
+	}
+	if stateDir == "" {
+		// Nothing to report to: the caller resolves the directory with
+		// state.ResolveDir and passes it in, so an empty one is a wiring failure.
+		// It is reported like any other write failure, in the same words. Without
+		// this guard an empty path resolves to "." and the caller's working directory
+		// is chmodded and written into.
+		err := fmt.Errorf("routing diagnostics: state directory: %w", fs.ErrNotExist)
+		reportDiagnosticsFailure(err)
+		return err
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -459,7 +544,7 @@ func WriteDiagnostics(stateDir, endpoint string, d Diagnostics, hook bool, now t
 		file = &persistedFile{Version: diagnosticsVersion}
 	}
 	date := now.UTC().Format("2006-01-02")
-	previous := file.Endpoints[endpoint][date]
+	previous := file.Endpoints[origin][date]
 	if bucketsEqual(previous.withoutTimestamp(), newBucket.withoutTimestamp()) {
 		return nil
 	}
@@ -470,10 +555,10 @@ func WriteDiagnostics(stateDir, endpoint string, d Diagnostics, hook bool, now t
 	if file.Endpoints == nil {
 		file.Endpoints = map[string]map[string]persistedBucket{}
 	}
-	if file.Endpoints[endpoint] == nil {
-		file.Endpoints[endpoint] = map[string]persistedBucket{}
+	if file.Endpoints[origin] == nil {
+		file.Endpoints[origin] = map[string]persistedBucket{}
 	}
-	file.Endpoints[endpoint][date] = newBucket
+	file.Endpoints[origin][date] = newBucket
 	file.Version = diagnosticsVersion
 	file.LastWriteAt = now.UTC().Format(time.RFC3339Nano)
 	pruneDiagnosticsBuckets(file, now)
@@ -576,15 +661,24 @@ func sameFlags(a, b map[string]bool) bool {
 	return true
 }
 
-// pruneDiagnosticsBuckets drops run dates outside the retention window, and an
-// endpoint whose buckets all fell out of it. A key that is not a date cannot be
-// placed in the window, so it goes too: the file is written only by this
-// function, so a foreign key is either damage or someone's edit.
+// isRunDate reports whether a bucket key is a calendar date this writer could have
+// produced.
+func isRunDate(value string) bool {
+	_, err := time.Parse("2006-01-02", value)
+	return err == nil
+}
+
+// pruneDiagnosticsBuckets drops run dates outside the retention window, keys that are
+// not dates at all, and an endpoint whose buckets all fell out of it.
 func pruneDiagnosticsBuckets(file *persistedFile, now time.Time) {
 	oldest := now.UTC().Add(-diagnosticsRetention).Format("2006-01-02")
 	for endpoint, days := range file.Endpoints {
 		for date := range days {
-			if date < oldest {
+			// The comparison below is lexicographic, so a key that is merely shaped
+			// like text sorts after "2026-.." and would survive forever. A day key is
+			// only meaningful as a real date, so anything that does not parse as one is
+			// damage or an edit and goes now.
+			if !isRunDate(date) || date < oldest {
 				delete(days, date)
 			}
 		}

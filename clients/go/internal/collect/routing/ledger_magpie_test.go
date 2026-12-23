@@ -666,6 +666,59 @@ func TestLoadMagpieTimezone(t *testing.T) {
 	}
 }
 
+// TestLoadMagpieWindowAcrossTimezone is the boundary rule: the window is a set of
+// calendar days in the collection zone, not a pair of instants. With a UTC-midnight
+// bound on a UTC+8 machine, the first eight hours of the lower day and the whole
+// morning of the upper day fall outside the instants but inside the dates the claude
+// side keeps, so an instant comparison would silently drop exactly the rows the join
+// needs.
+func TestLoadMagpieWindowAcrossTimezone(t *testing.T) {
+	f := newFixture(t)
+	east := time.FixedZone("utc8", 8*60*60)
+	f.active = lines(
+		// 2026-12-19T18:00Z, i.e. 02:00 on the 20th locally: before the bound
+		// instant, but the zone says it is the window's first day.
+		baseRow(time.Date(2026, 12, 20, 2, 0, 0, 0, east), "msg_lower_edge", "alias/l", "model-l", "served-l"),
+		baseRow(time.Date(2026, 12, 21, 12, 0, 0, 0, east), "msg_inside", "alias/i", "model-i", "served-i"),
+		// 2026-12-22T17:00Z is after the upper bound instant, yet still the 23rd
+		// locally, which is the window's last day.
+		baseRow(time.Date(2026, 12, 23, 1, 0, 0, 0, east), "msg_upper_edge", "alias/u", "model-u", "served-u"),
+		baseRow(time.Date(2026, 12, 24, 1, 0, 0, 0, east), "msg_after", "alias/a", "model-a", "served-a"),
+		baseRow(time.Date(2026, 12, 19, 23, 0, 0, 0, east), "msg_before", "alias/b", "model-b", "served-b"),
+	)
+	f.write(t)
+
+	options := loadOptions(f)
+	options.Now = time.Date(2026, 12, 23, 12, 0, 0, 0, east)
+	options.Since = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	options.Until = time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	index, err := routing.LoadMagpie(options)
+	if err != nil {
+		t.Fatalf("LoadMagpie: %v", err)
+	}
+	for _, id := range []string{"msg_lower_edge", "msg_inside", "msg_upper_edge"} {
+		if _, ok := index.Usable(id); !ok {
+			t.Errorf("a row inside the window's calendar days was dropped: %s (%v)", id, sortedIDs(index))
+		}
+	}
+	for _, id := range []string{"msg_before", "msg_after"} {
+		if _, ok := index.ByResponseID[id]; ok {
+			t.Errorf("a row outside the window's calendar days was indexed: %s", id)
+		}
+	}
+	// The recorded positions cover the same days and no others.
+	for _, date := range []string{"2026-12-20", "2026-12-21", "2026-12-23"} {
+		if _, ok := index.State.Position(date); !ok {
+			t.Errorf("ledgerState is missing %s: %+v", date, index.State)
+		}
+	}
+	for _, date := range []string{"2026-12-19", "2026-12-24"} {
+		if _, ok := index.State.Position(date); ok {
+			t.Errorf("ledgerState holds a date outside the window: %s", date)
+		}
+	}
+}
+
 // TestLoadMagpieNeverReadsForbiddenPaths: every credential-bearing config file
 // and the other-machine sync directory hold a sentinel that must not surface.
 func TestLoadMagpieNeverReadsForbiddenPaths(t *testing.T) {

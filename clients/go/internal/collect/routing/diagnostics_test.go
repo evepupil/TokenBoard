@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -124,41 +125,245 @@ func TestWriteDiagnosticsWhitelist(t *testing.T) {
 	}
 }
 
-func TestWriteDiagnosticsTopModelsAreValidatedAndCapped(t *testing.T) {
+// TestWriteDiagnosticsTopModelsAreValidated pins the validation gate on its own, with
+// the bad names first: the writer stops at twenty, so a fixture that appends them after
+// thirty good names never reaches the branch and the test would pass with validation
+// deleted entirely.
+func TestWriteDiagnosticsTopModelsAreValidated(t *testing.T) {
 	stateDir := t.TempDir()
 	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 
-	names := make([]string, 0, 40)
-	for i := 0; i < 30; i++ {
-		names = append(names, fmt.Sprintf("model-%02d", i))
+	// Each of these must be dropped by validation itself, not by the cap.
+	invalid := []string{
+		strings.Repeat("x", 161), // over the 160-unit wire bound
+		"two\nlines",             // a newline forges a line in a report
+		"tab\there",              // a control character mid-name
+		"bell\aaround",
+		"   ", // blank after trim
 	}
-	// An over-long name and one carrying a newline would forge a line in a report.
-	names = append(names, strings.Repeat("x", 161), "two\nlines", "  padded-ok  ", " ")
-	// A model name that never passed validation is a ledger value, not a label.
-	names = append(names, "/Users/mison/.config/magpie/usage.jsonl")
+	// A leading U+2028 (LINE SEPARATOR) is Unicode space, so trimming removes it and
+	// the name is usable: what lands must be the trimmed spelling that validation
+	// judged, never the raw one.
+	separatorCase := "\u2028line sep"
 
-	diagnostics := routing.Diagnostics{TopModels: names}
-	if err := routing.WriteDiagnostics(stateDir, "", diagnostics, false, now); err != nil {
+	diagnostics := routing.Diagnostics{TopModels: append(append([]string{}, invalid...),
+		separatorCase, "deepseek-v4.1-flash", "  padded-ok  ")}
+	if err := routing.WriteDiagnostics(stateDir, "https://x.example", diagnostics, false, now); err != nil {
 		t.Fatalf("WriteDiagnostics: %v", err)
 	}
 
 	file, raw := readDiagnostics(t, stateDir)
-	stored := bucket(t, file, "", "2026-12-23")
-	if len(stored.TopModels) != 20 {
-		t.Fatalf("top 20 truncation: got %d entries: %+v", len(stored.TopModels), stored.TopModels)
+	stored := bucket(t, file, "https://x.example", "2026-12-23")
+	want := []string{"line sep", "deepseek-v4.1-flash", "padded-ok"}
+	if strings.Join(stored.TopModels, ",") != strings.Join(want, ",") {
+		t.Errorf("persisted names: got %v, want %v", stored.TopModels, want)
 	}
 	for _, name := range stored.TopModels {
-		// What was persisted is what validation judged: the stored spelling is the
-		// trimmed value the predicate returned.
 		if trimmed, ok := routing.ValidModelName(name); !ok || trimmed != name {
-			t.Errorf("an invalid or untrimmed name was persisted: %q", name)
+			t.Errorf("a name was persisted that validation did not return: %q", name)
 		}
 	}
-	if strings.Contains(raw, "two\\nlines") || strings.Contains(raw, "magpie") {
-		t.Errorf("an unvalidated name reached the file: %s", raw)
+	for _, rejected := range invalid {
+		if rejected == "   " {
+			continue // any JSON indentation would match a substring check
+		}
+		if containsName(stored.TopModels, rejected) {
+			t.Errorf("a name that failed validation was persisted: %q", rejected)
+		}
 	}
-	if stored.TopModels[0] != "model-00" {
-		t.Errorf("the cap must keep the caller's order: %+v", stored.TopModels)
+	if containsName(stored.TopModels, separatorCase) {
+		t.Errorf("the untrimmed spelling was stored instead of the judged one")
+	}
+	// The shapes that would corrupt a report must not be in the file at all.
+	if strings.Contains(raw, strings.Repeat("x", 161)) || strings.Contains(raw, "two\\nlines") ||
+		strings.Contains(raw, "\\t") || strings.Contains(raw, "\\a") {
+		t.Errorf("a control-character name reached the file: %s", raw)
+	}
+}
+
+// containsName reports whether any persisted entry carries the given text.
+func containsName(names []string, text string) bool {
+	for _, name := range names {
+		if strings.Contains(name, text) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWriteDiagnosticsTopModelsCappedAtTwenty(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+
+	names := make([]string, 0, 30)
+	for i := 0; i < 30; i++ {
+		names = append(names, fmt.Sprintf("model-%02d", i))
+	}
+	diagnostics := routing.Diagnostics{TopModels: names}
+	if err := routing.WriteDiagnostics(stateDir, "https://x.example", diagnostics, false, now); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	file, _ := readDiagnostics(t, stateDir)
+	stored := bucket(t, file, "https://x.example", "2026-12-23")
+	if len(stored.TopModels) != 20 {
+		t.Fatalf("top 20 truncation: got %d entries", len(stored.TopModels))
+	}
+	for i, name := range stored.TopModels {
+		if want := fmt.Sprintf("model-%02d", i); name != want {
+			t.Fatalf("the cap must keep the caller's order: entry %d is %q, want %q", i, name, want)
+		}
+	}
+	if stored.TopModels[19] != "model-19" {
+		t.Errorf("cap boundary: %q", stored.TopModels[19])
+	}
+}
+
+// TestWriteDiagnosticsKeysAreClosed is the write side of the channel split: values are
+// not the only leak surface, the keys are. A candidate root name used as a presence key
+// (the likeliest mistake, since the index exposes RootName beside Presence and the spec
+// prints them adjacently) must never reach the file, and neither may an invented counter
+// spelling or an undeclared status boolean.
+func TestWriteDiagnosticsKeysAreClosed(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	diagnostics := routing.Diagnostics{
+		Counts: map[string]int{
+			routing.CounterScanned: 4120,
+			"would-rename":         7, // spec L62 names this spelling as wrong
+			"priced->unpriced":     3,
+		},
+		Presence: map[string]routing.Presence{
+			routing.LedgerMagpie:        routing.PresenceOK,
+			routing.MagpieRootXDGConfig: routing.PresenceOK, // SetPresence(RootName, ...)
+			"/home/user/.config/magpie": routing.PresenceOK,
+		},
+		Flags: map[string]bool{
+			routing.FlagStateFull: true,
+			"some-future-flag":    true,
+		},
+	}
+	if err := routing.WriteDiagnostics(stateDir, "https://x.example", diagnostics, false, now); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	file, raw := readDiagnostics(t, stateDir)
+	stored := bucket(t, file, "https://x.example", "2026-12-23")
+
+	if stored.Counts[routing.CounterScanned] != 4120 {
+		t.Errorf("a declared counter was dropped: %+v", stored.Counts)
+	}
+	for _, forbidden := range []string{"would-rename", "priced->unpriced"} {
+		if _, ok := stored.Counts[forbidden]; ok {
+			t.Errorf("an undeclared counter name was persisted: %s", forbidden)
+		}
+	}
+	if len(stored.Presence) != 1 || stored.Presence[routing.LedgerMagpie] != "ok" {
+		t.Errorf("presence keys must be the two ledger families: %+v", stored.Presence)
+	}
+	if len(stored.Flags) != 1 || !stored.Flags[routing.FlagStateFull] {
+		t.Errorf("flag keys must be the declared status booleans: %+v", stored.Flags)
+	}
+	for _, forbidden := range []string{"xdg-config", "home-config", "appdata", "localappdata",
+		"would-rename", "some-future-flag", "/home/user"} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("a terminal-only or invented key reached the file: %s in %s", forbidden, raw)
+		}
+	}
+}
+
+// TestWriteDiagnosticsEndpointIsNormalizedOrigin closes the token hole. The repo's own
+// endpoint gate checks scheme and host only, so a userinfo credential is a legal
+// endpoint; the bucket key must be the origin, and no part of the credential may be
+// persisted or printed.
+func TestWriteDiagnosticsEndpointIsNormalizedOrigin(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	dirty := "https://user:SECRETTOKEN@tokenboard.example:443/base/ingest?x=1"
+
+	if err := routing.WriteDiagnostics(stateDir, dirty, routing.Diagnostics{
+		Counts: map[string]int{routing.CounterScanned: 5},
+	}, false, now); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	file, raw := readDiagnostics(t, stateDir)
+	if _, ok := file.Endpoints["https://tokenboard.example"]; !ok {
+		t.Fatalf("the bucket must be keyed by origin: %+v", file.Endpoints)
+	}
+	if _, ok := file.Endpoints[dirty]; ok {
+		t.Errorf("the raw endpoint was used as a key")
+	}
+	for _, forbidden := range []string{"SECRETTOKEN", "user:", "/base/ingest", "x=1"} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("%q leaked into the diagnostics file: %s", forbidden, raw)
+		}
+	}
+	// One server, one bucket: the same origin in another spelling merges with it.
+	if err := routing.WriteDiagnostics(stateDir, "https://tokenboard.example", routing.Diagnostics{
+		Counts: map[string]int{routing.CounterScanned: 6},
+	}, false, now.Add(time.Second)); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	merged, _ := readDiagnostics(t, stateDir)
+	if len(merged.Endpoints) != 1 {
+		t.Errorf("userinfo and path spellings forked the bucket: %+v", merged.Endpoints)
+	}
+	if got := bucket(t, merged, "https://tokenboard.example", "2026-12-23").Counts[routing.CounterScanned]; got != 6 {
+		t.Errorf("merged bucket value: %d", got)
+	}
+}
+
+// TestWriteDiagnosticsRejectsUnusableEndpoint: a value that is not an origin is refused
+// without creating the file, and neither the returned error nor the one stderr line
+// repeats it - it may itself be a credential.
+func TestWriteDiagnosticsRejectsUnusableEndpoint(t *testing.T) {
+	for _, bad := range []string{
+		"tokenboard.example",
+		"/home/user/.tokenboard",
+		"SECRETTOKEN@tokenboard.example",
+		"//tokenboard.example",
+	} {
+		stateDir := t.TempDir()
+		stderr := captureStderr(t, func() error {
+			return routing.WriteDiagnostics(stateDir, bad, routing.Diagnostics{
+				Counts: map[string]int{routing.CounterScanned: 1},
+			}, false, time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC))
+		})
+		if _, err := os.Stat(filepath.Join(stateDir, diagnosticsFileName)); !os.IsNotExist(err) {
+			t.Errorf("an unusable endpoint still wrote the file: %q (%v)", bad, err)
+		}
+		if strings.Contains(stderr, bad) || strings.Contains(stderr, "SECRETTOKEN") {
+			t.Errorf("stderr echoed the endpoint: %q", stderr)
+		}
+		assertOnlyCategoryLine(t, stderr)
+	}
+}
+
+// TestWriteDiagnosticsEmptyEndpointIsTheEmptyBucket covers the pass-through half of the
+// partition-key rule: an explicitly empty endpoint has one documented home, so it is
+// written rather than refused. An empty report is never written at all, and never
+// speaks, whatever endpoint it carries.
+func TestWriteDiagnosticsEmptyEndpointIsTheEmptyBucket(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	if err := routing.WriteDiagnostics(stateDir, "", routing.Diagnostics{
+		Counts: map[string]int{routing.CounterScanned: 3},
+	}, false, now); err != nil {
+		t.Fatalf("an explicitly empty endpoint must be accepted: %v", err)
+	}
+	file, _ := readDiagnostics(t, stateDir)
+	if got := bucket(t, file, "", "2026-12-23").Counts[routing.CounterScanned]; got != 3 {
+		t.Errorf("empty-bucket counts: %d", got)
+	}
+
+	// Nothing to report: no file, no stderr, even beside an unusable endpoint.
+	quiet := t.TempDir()
+	stderr := captureStderr(t, func() error {
+		return routing.WriteDiagnostics(quiet, "SECRETTOKEN@broken", routing.Diagnostics{}, false, now)
+	})
+	if stderr != "" {
+		t.Errorf("an empty round printed %q", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(quiet, diagnosticsFileName)); !os.IsNotExist(err) {
+		t.Errorf("an empty round created the file: %v", err)
 	}
 }
 
@@ -344,6 +549,46 @@ func TestWriteDiagnosticsRefusesSymlinkedStateDir(t *testing.T) {
 	}
 }
 
+// TestWriteDiagnosticsPrunesUndatedKeys: retention compares day keys as strings, so a
+// key that merely sorts after "2026-.." (damage, or someone's edit) would live in the
+// file forever. Every day key must parse as a date or go.
+func TestWriteDiagnosticsPrunesUndatedKeys(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	planted := `{
+  "version": 1,
+  "lastWriteAt": "2020-01-01T00:00:00Z",
+  "endpoints": {
+    "https://x.example": {
+      "9999-99-99": {"updatedAt": "2020-01-01T00:00:00Z", "counts": {"scanned": 1}},
+      "somewhere": {"updatedAt": "2020-01-01T00:00:00Z", "counts": {"scanned": 2}},
+      "2020-01-01": {"updatedAt": "2020-01-01T00:00:00Z", "counts": {"scanned": 3}}
+    }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(stateDir, diagnosticsFileName), []byte(planted), 0o600); err != nil {
+		t.Fatalf("plant: %v", err)
+	}
+	if err := routing.WriteDiagnostics(stateDir, "https://x.example", routing.Diagnostics{
+		Counts: map[string]int{routing.CounterScanned: 9},
+	}, false, time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	file, _ := readDiagnostics(t, stateDir)
+	days := file.Endpoints["https://x.example"]
+	for _, key := range []string{"9999-99-99", "somewhere", "2020-01-01"} {
+		if _, ok := days[key]; ok {
+			t.Errorf("a key that is not a usable run date survived: %q (%v)", key, days)
+		}
+	}
+	if _, ok := days["2026-12-23"]; !ok {
+		t.Errorf("the new bucket is missing: %+v", days)
+	}
+}
+
 func TestWriteDiagnosticsCorruptFileIsReplaced(t *testing.T) {
 	stateDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(stateDir, diagnosticsFileName), []byte("{ half written"), 0o600); err != nil {
@@ -416,17 +661,78 @@ func TestDiagnosticsCarriesNoTerminalOnlyFields(t *testing.T) {
 func TestWriteDiagnosticsRefusesEmptyStateDir(t *testing.T) {
 	cwd := t.TempDir()
 	t.Chdir(cwd)
-	err := routing.WriteDiagnostics("", "https://x", routing.Diagnostics{
-		Counts: map[string]int{routing.CounterScanned: 1},
-	}, false, time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC))
-	if err == nil {
-		t.Fatalf("an empty state directory was accepted")
+	stderr := captureStderr(t, func() error {
+		return routing.WriteDiagnostics("", "https://x", routing.Diagnostics{
+			Counts: map[string]int{routing.CounterScanned: 1},
+		}, false, time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC))
+	})
+	if !strings.Contains(stderr, failureLine) {
+		t.Errorf("the failure was not reported on stderr")
 	}
-	if !routing.IsLedgerCategory(routing.ErrorCategory(err)) {
-		t.Errorf("the failure is not reported as a whitelist category: %v", err)
+	assertOnlyCategoryLine(t, stderr)
+	if strings.Contains(stderr, "https://x") || filepath.IsAbs(strings.TrimSpace(stderr)) {
+		t.Errorf("stderr carried the endpoint or a path: %q", stderr)
 	}
 	if _, statErr := os.Stat(filepath.Join(cwd, diagnosticsFileName)); !os.IsNotExist(statErr) {
 		t.Errorf("a file was written into the working directory: %v", statErr)
+	}
+}
+
+// failureLine = the writer's one fixed sentence, in the same spelling the code prints.
+const failureLine = "tokenboard: routing diagnostics write failed ("
+
+// assertOnlyCategoryLine requires stderr to be exactly one line: the fixed sentence and
+// nothing else but a whitelisted category in parentheses. The design lets a failed
+// diagnostic write speak once, because this output lands in logs people paste into
+// issues, so "no path" is not enough - there must be no detail at all beyond the
+// category.
+func assertOnlyCategoryLine(t *testing.T, stderr string) {
+	t.Helper()
+	trimmed := strings.TrimSuffix(stderr, "\n")
+	if strings.Contains(trimmed, "\n") {
+		t.Fatalf("stderr is more than one line: %q", stderr)
+	}
+	if !strings.HasPrefix(trimmed, failureLine) || !strings.HasSuffix(trimmed, ")") {
+		t.Fatalf("stderr is not the fixed line: %q", stderr)
+	}
+	category := strings.TrimSuffix(strings.TrimPrefix(trimmed, failureLine), ")")
+	if !routing.IsLedgerCategory(category) {
+		t.Errorf("stderr carries %q, which is not one of the five categories", category)
+	}
+}
+
+// captureStderr runs fn with os.Stderr redirected and returns what was written. The
+// writer's failure channel is exactly one line, so a test has to see it to prove it
+// carries no path and no endpoint.
+func captureStderr(t *testing.T, fn func() error) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	saved := os.Stderr
+	os.Stderr = writer
+	callErr := fn()
+	os.Stderr = saved
+	closeErr := writer.Close()
+	if closeErr != nil {
+		t.Fatalf("close pipe: %v", closeErr)
+	}
+	done := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(reader)
+		done <- string(data)
+	}()
+	select {
+	case out := <-done:
+		_ = reader.Close()
+		if callErr != nil && strings.TrimSpace(out) == "" {
+			t.Errorf("a failed write printed nothing: %v", callErr)
+		}
+		return out
+	case <-time.After(2 * time.Second):
+		t.Fatalf("stderr capture timed out")
+		return ""
 	}
 }
 
