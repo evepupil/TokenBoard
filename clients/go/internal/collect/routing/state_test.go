@@ -349,6 +349,93 @@ func TestStateActivateNeverMovesABound(t *testing.T) {
 	if rebuilt.FrozenThrough != "2026-11-19" || !rebuilt.BoundsReconstructed {
 		t.Errorf("rebuilt marker = %+v", rebuilt)
 	}
+
+	// A caller without the round's instant gets no date at all rather than a plausible one
+	// read off the wall clock: the bound is the collection timezone's day, which only the
+	// caller knows, and a marker that silently picks its own would look activated forever
+	// while carrying a date nobody asked for.
+	blind := routing.EnabledMarker{}
+	blind.Activate(time.Time{}, loc)
+	if blind.FrozenThrough != "" || blind.ActivatedAt != "" {
+		t.Errorf("zero instant produced %+v", blind)
+	}
+	dir := t.TempDir()
+	if _, err := routing.WriteStateAtomic(dir, pairedState(), &blind); !errors.Is(err, routing.ErrMarkerNotActivated) {
+		t.Errorf("err = %v, want the write to refuse the unactivated marker", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, markerName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused write left a marker behind")
+	}
+}
+
+// TestMarkerFactsRequireAVersion keeps the "is there a marker?" probe from reading a file
+// it does not understand as no marker at all, which would let the next write replace it
+// without ever having parsed what was in it.
+func TestMarkerFactsRequireAVersion(t *testing.T) {
+	cases := map[string]string{
+		"activatedAt only":       `{"activatedAt":"2026-11-01T00:00:00Z"}`,
+		"reconstruction only":    `{"boundsReconstructed":true}`,
+		"registration only":      `{"endpoints":["https://a.example"]}`,
+		"bound only":             `{"frozenThrough":"2026-11-01"}`,
+		"bound is not a date":    `{"version":1,"frozenThrough":"2026-11"}`,
+		"bound is a future form": `{"version":1,"frozenThrough":"2026-11-01T00:00:00Z"}`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			putFile(t, dir, markerName, content)
+			putFile(t, dir, stateFileName, `{"version":1,"deliveredByEndpoint":{"https://a.example":{}},"decisionsByEndpoint":{"https://a.example":{}}}`)
+			_, _, outcome, err := routing.LoadState(dir, epA)
+			if !errors.Is(err, routing.ErrStateUnreadable) || outcome.Class != routing.StateUnreadable {
+				t.Errorf("err = %v outcome = %+v, want state-unreadable", err, outcome)
+			}
+		})
+	}
+
+	// A genuinely empty marker stays the "no marker" shape it is.
+	dir := t.TempDir()
+	putFile(t, dir, markerName, `{}`)
+	if _, _, outcome := mustLoad(t, dir, epA); outcome.Class != routing.StateFirstEnable {
+		t.Errorf("an empty object should read as no marker, got %+v", outcome)
+	}
+}
+
+// TestStaleWriteTempFilesAreSwept stops a machine that dies mid-write from accumulating a
+// full copy of the state under routing.json.tmp-* with nothing left to remove it.
+func TestStaleWriteTempFilesAreSwept(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, stateFileName+".tmp-stale")
+	fresh := filepath.Join(dir, stateFileName+".tmp-fresh")
+	other := filepath.Join(dir, "routing-diagnostics.json.tmp-other")
+	for _, path := range []string{stale, fresh, other} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	// The stale one is a day old, so it is wreckage; `fresh` is inside the window and
+	// belongs to a write that could still be in flight; `other` is stale too but belongs to
+	// another file, so even the age test must not let the sweep reach across prefixes.
+	old := time.Now().Add(-24 * time.Hour)
+	for _, path := range []string{stale, other} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+	}
+
+	marker := routing.EnabledMarker{Endpoints: []string{epA}}
+	marker.Activate(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), time.UTC)
+	writeState(t, dir, pairedState(), &marker)
+
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the stale temp file survived the write")
+	}
+	for _, path := range []string{fresh, other} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s was removed by the sweep", filepath.Base(path))
+		}
+	}
+	_ = os.Remove(fresh)
+	_ = os.Remove(other)
 }
 
 // TestStateRebuildBoundsFromDecisions walks the damaged-marker branch: the marker is
@@ -438,9 +525,11 @@ func TestStateRebuildBoundsFromDecisions(t *testing.T) {
 	if !equalStrings(sortedCopy(persisted.Endpoints), want) {
 		t.Errorf("persisted endpoints = %v", persisted.Endpoints)
 	}
-	// Reading the same machine again is now a clean round.
-	if _, _, again := mustLoad(t, dir, epA); again.Class != routing.StateOK || again.BoundsReconstructed {
-		t.Errorf("second read = %+v", again)
+	// Reading the same machine again is now a clean round, and the reconstruction mark
+	// keeps coming back: status.mjs prints "the bound was rebuilt" from this flag, and
+	// the fact does not stop being true once the marker is back on disk.
+	if _, _, again := mustLoad(t, dir, epA); again.Class != routing.StateOK || !again.BoundsReconstructed {
+		t.Errorf("second read = %+v, want the reconstruction flag mirrored", again)
 	}
 }
 
@@ -504,9 +593,12 @@ func TestStateDeliveredOnlyIsNotAReconstruction(t *testing.T) {
 // would turn the first-enable write itself into a permanent reconstruction.
 func TestStateMaterializedEmptyBucketsAreNotContent(t *testing.T) {
 	dir := t.TempDir()
+	// Both tables carry both endpoint keys, which is the only pair shape this writer
+	// produces. A decisions key with no delivered side is damage, not an empty bucket, and
+	// it is covered in the state-lost table.
 	putFile(t, dir, stateFileName, `{
 	  "version": 1,
-	  "deliveredByEndpoint": {"https://a.example": {}},
+	  "deliveredByEndpoint": {"https://a.example": {}, "https://b.example": {}},
 	  "decisionsByEndpoint": {"https://a.example": {}, "https://b.example": {}},
 	  "sharedIds": []
 	}`)
@@ -590,7 +682,42 @@ func TestStateLostOnBrokenBucketPair(t *testing.T) {
 			  "version": 1,
 			  "decisionsByEndpoint": {"https://b.example": {"2026-12-05": {"id-1": {"model": "member-a", "display": "member-a"}}}}
 			}`,
-			marker: `{}` + "",
+			marker: `{}`,
+		},
+		{
+			// The direction the design refuses to repair even when the decisions bucket is
+			// empty: inventing the delivered half establishes a library whose renamed rows are
+			// unrecorded. Pruning cannot leave this shape - a pruned day loses its entries from
+			// both tables and keeps both endpoint keys - so a decisions key without a
+			// delivered key means the delivered side was deleted.
+			name: "empty decisions key with no delivered key",
+			state: `{
+			  "version": 1,
+			  "decisionsByEndpoint": {"https://b.example": {}}
+			}`,
+			marker: `{}`,
+		},
+		{
+			name: "both bucket values are null",
+			state: `{
+			  "version": 1,
+			  "deliveredByEndpoint": {"https://b.example": null},
+			  "decisionsByEndpoint": {"https://b.example": null}
+			}`,
+			marker: `{}`,
+		},
+		{
+			name: "a registered endpoint whose bucket was nulled out",
+			state: `{
+			  "version": 1,
+			  "deliveredByEndpoint": {"https://a.example": {"2026-12-05": {"sources": {"claude-code": ["member-a"]}}}},
+			  "decisionsByEndpoint": {"https://a.example": null}
+			}`,
+			marker: `{
+			  "version": 1,
+			  "frozenThrough": "2026-11-01",
+			  "endpoints": ["https://a.example"]
+			}`,
 		},
 		{
 			name: "delivered key present under a different source only",
@@ -903,23 +1030,62 @@ func TestStateMergeOnWriteKeepsOtherWriters(t *testing.T) {
 	}
 }
 
-// TestStateMergeNeverUnwritesADecision is the one direction the union must not go:
-// rewriting an identity that the disk already carries could replace a delivered
-// display with an alias, which is the key-disappearing direction. A same-round
-// disagreement is a race the run lock is supposed to prevent, so disk wins.
-func TestStateMergeNeverUnwritesADecision(t *testing.T) {
+// TestStateMergeWritesThisRoundsRewrite is the key-preserving half of the merge. A round
+// that re-decides an identity it already has a booked decision for must land the new value:
+// a pinned orphan replaces the alias on disk, a class conflict converges every member of the
+// class onto one display, a late member is back-filled onto its class - and this round's
+// payload is already being delivered under that value, so losing the rewrite would put the
+// file at odds with the rows on the server and report a changed=false round that did write.
+// Anything the round did not carry must still survive, which is what keeps merge-on-write
+// from deleting a record on its way to fixing one.
+func TestStateMergeWritesThisRoundsRewrite(t *testing.T) {
 	dir := t.TempDir()
 	onDisk := pairedState()
+	onDisk.SetDecision(epB, "2026-12-05", "id-b", routing.Decision{Model: "member-a", Display: "member-a"})
+	onDisk.AddDelivered(epB, "2026-12-05", "claude-code", "member-a")
+	onDisk.AddDelivered(epA, "2026-12-07", "claude-code", "untouched-day")
 	writeState(t, dir, onDisk, nil)
 
-	conflict := routing.State{}
-	conflict.AddDelivered(epA, "2026-12-05", "claude-code", "member-a")
-	conflict.SetDecision(epA, "2026-12-05", "id-1", routing.Decision{Model: "alias-a", Display: "alias-a"})
-	writeState(t, dir, conflict, nil)
+	// A round that only touches epA / 2026-12-05 and rewrites id-1.
+	round := routing.State{}
+	round.AddDelivered(epA, "2026-12-05", "claude-code", "member-a")
+	round.SetDecision(epA, "2026-12-05", "id-1", routing.Decision{Model: "member-a", Display: "alias-a"})
 
+	changed := writeState(t, dir, round, nil)
+	if !changed {
+		t.Errorf("changed = false for a round that rewrote a decision")
+	}
 	file := loadStateFile(t, dir)
-	if got := file.DecisionsByEndpoint[epA]["2026-12-05"]["id-1"]; got.Display != "member-a" {
-		t.Errorf("decision = %+v, want the recorded display to survive", got)
+	if got := file.DecisionsByEndpoint[epA]["2026-12-05"]["id-1"]; got.Display != "alias-a" {
+		t.Errorf("decision = %+v, want this round's rewrite to land", got)
+	}
+	// Preserved: another endpoint, another day, another identity, another delivered key.
+	if got := file.DecisionsByEndpoint[epB]["2026-12-05"]["id-b"]; got.Display != "member-a" {
+		t.Errorf("the other endpoint's bucket was disturbed: %+v", got)
+	}
+	if got := file.DecisionsByEndpoint[epA]["2026-12-06"]["id-2"]; got.Display != "member-b" {
+		t.Errorf("the other day's bucket was disturbed: %+v", got)
+	}
+	if got := file.DeliveredByEndpoint[epA]["2026-12-06"].Sources["claude-code"]; !contains(got, "member-b") {
+		t.Errorf("delivered evidence lost: %v", got)
+	}
+	if got := file.DeliveredByEndpoint[epA]["2026-12-07"].Sources["claude-code"]; !contains(got, "untouched-day") {
+		t.Errorf("a day this round never carried was dropped: %v", got)
+	}
+
+	// An identity disk has and this round lacks is left alone rather than cleared, and
+	// shared ids still union.
+	second := routing.State{}
+	second.AddSharedID("msg_new")
+	if changed := writeState(t, dir, second, nil); !changed {
+		t.Errorf("changed = false for a new shared id")
+	}
+	file = loadStateFile(t, dir)
+	if _, ok := file.DecisionsByEndpoint[epA]["2026-12-05"]["id-1"]; !ok {
+		t.Errorf("a round that carried nothing for the bucket emptied it")
+	}
+	if !contains(file.SharedIDs, "msg_new") {
+		t.Errorf("sharedIds = %v", file.SharedIDs)
 	}
 }
 
@@ -1225,15 +1391,137 @@ func TestStatePruneOnlyFollowsTheBound(t *testing.T) {
 		t.Errorf("a day outside the bound changed its key list")
 	}
 
-	// A pruned state that is then written and read back must still be a clean bucket
-	// pair, not a state-lost machine.
-	dir := t.TempDir()
-	marker := routing.EnabledMarker{FrozenThrough: "2026-11-30", Endpoints: []string{epA, epB}}
-	marker.Activate(time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), time.UTC)
-	st.Prune("2026-11-30", routing.PruneDatesAndLedger)
-	writeState(t, dir, st, &marker)
-	if _, _, outcome := mustLoad(t, dir, epA); outcome.Class != routing.StateOK {
-		t.Errorf("read after prune = %+v", outcome)
+	// A ledger position whose day has no table entry left is inside the bound all the
+	// same, and it must not be unreachable for reclamation.
+	st5 := routing.State{}
+	st5.EnsureBucket(epA)
+	st5.LedgerState = routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+		"2026-11-15": {Volume: "000001", Offset: 0, PrefixHash: "z"},
+		"2026-12-05": {Volume: "000002", Offset: 0, PrefixHash: "y"},
+	}}
+	if got := st5.Prune("2026-11-30", routing.PruneDatesAndLedger); got != 1 {
+		t.Errorf("position-only removal = %d, want 1", got)
+	}
+	if _, ok := st5.LedgerState.Position("2026-11-15"); ok {
+		t.Errorf("a position inside the bound with no table entry survived")
+	}
+	if _, ok := st5.LedgerState.Position("2026-12-05"); !ok {
+		t.Errorf("a position outside the bound was cut")
+	}
+}
+
+// TestStatePruneReachesTheDisk is the round-trip the design actually needs: a stage-2
+// round is load -> classify -> prune -> write, and the write merges this round into the
+// copy on disk. A merge only ever adds, so if the deletion is not carried into the write the
+// pruned day comes straight back off the file and nothing is ever reclaimed - silently, with
+// changed=false to prove it.
+func TestStatePruneReachesTheDisk(t *testing.T) {
+	seed := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		st := routing.State{}
+		marker := routing.EnabledMarker{Endpoints: []string{epA, epB}}
+		marker.Activate(time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), time.UTC)
+		for _, endpoint := range []string{epA, epB} {
+			st.AddDelivered(endpoint, "2026-11-20", "claude-code", "old-name")
+			st.SetDecision(endpoint, "2026-11-20", "id-old", routing.Decision{Model: "old-name", Display: "old-name"})
+			st.AddDelivered(endpoint, "2026-12-05", "claude-code", "new-name")
+			st.SetDecision(endpoint, "2026-12-05", "id-new", routing.Decision{Model: "new-name", Display: "new-name"})
+		}
+		st.LedgerState = routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+			"2026-11-20": {Volume: "000001", Offset: 0, PrefixHash: "a"},
+			"2026-12-05": {Volume: "000002", Offset: 0, PrefixHash: "b"},
+		}}
+		if changed := writeState(t, dir, st, &marker); !changed {
+			t.Fatalf("seed write reported no change")
+		}
+		return dir
+	}
+
+	// The additive write must NOT delete, and must say so: a caller that pruned its copy and
+	// then used WriteStateAtomic would otherwise believe the day was gone.
+	additive := seed(t)
+	st, marker, _ := mustLoad(t, additive, epA)
+	if got := st.Prune("2026-11-30", routing.PruneDatesAndLedger); got != 1 {
+		t.Fatalf("in-memory removal = %d, want 1", got)
+	}
+	if changed := writeState(t, additive, st, &marker); changed {
+		t.Errorf("changed = true for an additive write of an equal set")
+	}
+	file := loadStateFile(t, additive)
+	if _, ok := file.DeliveredByEndpoint[epA]["2026-11-20"]; !ok {
+		t.Fatalf("the additive write deleted a day, which is not its contract")
+	}
+
+	// The prune-aware write is the deletion channel, and it has to cover every part of the
+	// rule: both tables, every bucket, the ledger position, the reported change, and a
+	// re-read that agrees.
+	pruned := seed(t)
+	st, marker, outcome := mustLoad(t, pruned, epA)
+	if outcome.Class != routing.StateOK || outcome.FrozenThrough != "2026-11-30" {
+		t.Fatalf("classify = %+v", outcome)
+	}
+	st.Prune(outcome.FrozenThrough, routing.PruneDatesAndLedger)
+	changed, err := routing.WriteStateAtomicWithPrune(pruned, st, &marker, outcome.FrozenThrough, routing.PruneDatesAndLedger)
+	if err != nil {
+		t.Fatalf("pruned write: %v", err)
+	}
+	if !changed {
+		t.Fatalf("changed = false although a whole day was deleted")
+	}
+	file = loadStateFile(t, pruned)
+	for _, endpoint := range []string{epA, epB} {
+		if _, ok := file.DeliveredByEndpoint[endpoint]["2026-11-20"]; ok {
+			t.Errorf("%s still has the pruned delivered day", endpoint)
+		}
+		if _, ok := file.DecisionsByEndpoint[endpoint]["2026-11-20"]; ok {
+			t.Errorf("%s still has the pruned decision day", endpoint)
+		}
+		// The bucket key survives as an empty object so the next read is not state-lost.
+		if _, ok := file.DeliveredByEndpoint[endpoint]; !ok {
+			t.Errorf("%s lost its delivered bucket key", endpoint)
+		}
+		if _, ok := file.DecisionsByEndpoint[endpoint]; !ok {
+			t.Errorf("%s lost its decisions bucket key", endpoint)
+		}
+		if _, ok := file.DeliveredByEndpoint[endpoint]["2026-12-05"]; !ok {
+			t.Errorf("%s lost the day outside the bound", endpoint)
+		}
+	}
+	if _, ok := file.LedgerState.Dates["2026-11-20"]; ok {
+		t.Errorf("the pruned day's ledger position is still on disk")
+	}
+	if _, ok := file.LedgerState.Dates["2026-12-05"]; !ok {
+		t.Errorf("the ledger position outside the bound was cut")
+	}
+	// The next round finds the same state and nothing left to cut.
+	if _, _, again := mustLoad(t, pruned, epA); again.Class != routing.StateOK {
+		t.Errorf("read after the pruned write = %+v", again)
+	}
+	if changed, err := routing.WriteStateAtomicWithPrune(pruned, st, &marker, "2026-11-30", routing.PruneDatesAndLedger); err != nil || changed {
+		t.Errorf("second pruned write = (%v, %v), want the idempotent no-op", changed, err)
+	}
+
+	// state-full: the same channel must not take the ledger positions with it.
+	capRound := seed(t)
+	if changed, err := routing.WriteStateAtomicWithPrune(capRound, func() routing.State {
+		st, _, _ := mustLoad(t, capRound, epA)
+		return st
+	}(), nil, "2026-11-30", routing.PruneEntriesOnly); err != nil || !changed {
+		t.Fatalf("entries-only pruned write = (%v, %v)", changed, err)
+	}
+	entries := loadStateFile(t, capRound)
+	if _, ok := entries.DeliveredByEndpoint[epA]["2026-11-20"]; ok {
+		t.Errorf("the entries-only write left the day's delivered entries")
+	}
+	if _, ok := entries.LedgerState.Dates["2026-11-20"]; !ok {
+		t.Errorf("an entries-only prune cut the ledger position")
+	}
+
+	// A bound that is not a calendar date is refused instead of being compared as text:
+	// "2026-11" would string-match every November day.
+	if _, err := routing.WriteStateAtomicWithPrune(pruned, st, &marker, "2026-11", routing.PruneDatesAndLedger); err == nil {
+		t.Errorf("a malformed prune bound was accepted")
 	}
 }
 
