@@ -44,11 +44,19 @@ type Candidate struct {
 	Served string
 }
 
-// RoundConfig is one round's inputs. InWindow is the caller's dateInRange
-// predicate: the `retired` counter only counts delivered keys on dates the
-// collector's window covers (spec L186), and a nil predicate never counts
-// retired at all. Everything else is nil-safe so a miswired caller gets a plain
-// alias answer rather than a panic.
+// RoundConfig is one round's inputs.
+//
+// InWindow is required: it is the caller's `dateInRange` predicate, and the
+// `retired` counter only counts delivered keys on dates the collector's window
+// covers (spec L186). A nil predicate therefore means `retired` is always 0,
+// which silently hides retired keys; a caller that has no window concept must
+// still pass a predicate returning true for the dates it scanned.
+//
+// Corpus is required on any path that can consult the ledger: the pricing
+// lookups follow catalogue.go's convention and panic on a nil corpus, because a
+// missing directory is a wiring bug and treating every name as unpriced would
+// rename priced rows to `unpriced` ones and then freeze that in a decision.
+// Everything else is nil-safe, so a miswired caller gets a plain alias answer.
 type RoundConfig struct {
 	Endpoint        string
 	State           *State
@@ -79,6 +87,16 @@ const (
 // state it is handed (booked decisions, sharedIds), never the diagnostics file
 // directly and never delivered keys, and ReadOnly mutates nothing at all.
 //
+// Callers must pass the collector's `dateInRange` equivalent as
+// RoundConfig.InWindow; the package cannot import the claude adapter to ask for
+// it, and a nil predicate leaves `retired` permanently at zero.
+//
+// The decision cap (spec L164) stops new ledger-driven renames and same-price
+// no-ops the moment the state reaches the limit, including part-way through a
+// round; key-preserving actions (pinning, class-conflict unification, back-fill)
+// stay allowed and may cross the cap. Reaching the cap reports state-full once
+// per round and sets the state-full flag.
+//
 // Privacy: identities, paths and ledger text never reach Counters; only the
 // fixed counter and flag names of diagnostics.go are written, and TopModels is
 // left alone because the caller owns the model list.
@@ -104,13 +122,25 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 	}
 
 	full := false
-	if mode == modeOn || mode == modeOffWithMarker {
-		if decisionCapReached(cfg) {
-			full = true
-			cfg.Counters.AddCount(CounterStateFull, 1)
-			cfg.Counters.SetFlag(FlagStateFull, true)
+	stateFullReported := false
+	reportStateFull := func() {
+		if stateFullReported {
+			return
+		}
+		stateFullReported = true
+		full = true
+		cfg.Counters.AddCount(CounterStateFull, 1)
+		cfg.Counters.SetFlag(FlagStateFull, true)
+	}
+	// Form (2), the damaged marker, never creates ledger-driven decisions or
+	// same-price no-ops, so the cap has nothing to stop there.
+	capApplies := mode == modeOn || mode == modeOffWithMarker
+	maybeReportStateFull := func() {
+		if capApplies && !full && decisionCapReached(cfg) {
+			reportStateFull()
 		}
 	}
+	maybeReportStateFull()
 
 	deliveredCache := map[string]map[string]bool{}
 	deliveredFor := func(date string) map[string]bool {
@@ -185,8 +215,6 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		if len(entries) > 0 {
 			o.hadPreRound = true
 			chosen, conflict := chooseBookedDecision(entries, deliveredFor(class.UsageDate))
-			o.decision = chosen
-			o.hasDecision = true
 			o.finalDisplay = chosen.Display
 			resolved[i] = resolvedOf(chosen)
 			if conflict {
@@ -197,6 +225,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 					cfg.State.SetDecision(cfg.Endpoint, class.UsageDate, id, chosen)
 				}
 			}
+			maybeReportStateFull()
 			continue
 		}
 
@@ -216,6 +245,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 			continue
 		}
 
+		maybeReportStateFull()
 		if mode == modeDamaged || !cfg.LedgerAvailable || full || cfg.Candidates == nil {
 			continue
 		}
@@ -226,24 +256,16 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 			if c.Model == class.RawModel {
 				continue
 			}
-			target, priced := pickTargetSafe(cfg.Corpus, c.Model, c.Served, class.TimestampMs)
-			var row nativepricing.CorpusModel
-			if priced {
-				if r, ok := corpusRow(cfg.Corpus, target, class.TimestampMs); ok {
-					row = r
-				} else {
-					priced = false
-				}
-			}
+			target, priced, row := pickTargetRow(cfg.Corpus, c.Model, c.Served, class.TimestampMs)
 			remaining = append(remaining, weightedCandidate{cand: c, target: target, priced: priced, row: row})
 		}
 		if len(remaining) == 0 {
 			continue
 		}
 
-		var target string
+		var chosen weightedCandidate
 		if len(remaining) == 1 {
-			target = remaining[0].target
+			chosen = remaining[0]
 		} else {
 			pricedCount := 0
 			for _, w := range remaining {
@@ -254,7 +276,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 			switch {
 			case pricedCount == 0:
 				// Both sides miss: not a conflict, take the magpie member id.
-				target = preferredCandidate(remaining).target
+				chosen = preferredCandidate(remaining)
 			case pricedCount == len(remaining):
 				allSame := true
 				for k := 1; k < len(remaining); k++ {
@@ -270,26 +292,33 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 					}
 					continue
 				}
-				target = preferredCandidate(remaining).target
+				chosen = preferredCandidate(remaining)
 			default:
-				target = preferredPricedCandidate(remaining).target
+				chosen = preferredPricedCandidate(remaining)
 			}
 		}
 
-		trimmedTarget, ok := ValidModelName(target)
+		trimmedTarget, ok := ValidModelName(chosen.target)
 		if !ok {
 			continue
 		}
-		target = trimmedTarget
-		same, lhsHit, rhsHit := samePriceSafe(cfg.Corpus, class.RawModel, target, class.TimestampMs, class.Fast)
+		target := trimmedTarget
+		// lhs row is looked up once; the chosen candidate already carries its row,
+		// so the same-price verdict costs no extra lookup on the target side.
+		lhsRow, lhsHit := findRow(cfg.Corpus, class.RawModel, class.TimestampMs)
+		rhsHit := chosen.priced
+		same := lhsHit && rhsHit && sameRates(lhsRow, chosen.row, class.Fast)
 		if !IsGroupName(class.RawModel) && same {
 			if _, ok := ValidModelName(class.DisplayName); !ok {
 				continue
 			}
+			if !hasDecisionRoom(cfg, class.UsageDate, ids) {
+				reportStateFull()
+				continue
+			}
 			decision := Decision{Model: class.RawModel, Display: class.DisplayName}
 			bookDecision(cfg, class, ids, decision)
-			o.decision = decision
-			o.hasDecision = true
+			maybeReportStateFull()
 			o.newNoop = true
 			o.finalDisplay = class.DisplayName
 			resolved[i] = resolvedOf(decision)
@@ -309,10 +338,13 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		if !ok {
 			continue
 		}
+		if !hasDecisionRoom(cfg, class.UsageDate, ids) {
+			reportStateFull()
+			continue
+		}
 		decision := Decision{Model: target, Display: trimmedDisplay}
 		bookDecision(cfg, class, ids, decision)
-		o.decision = decision
-		o.hasDecision = true
+		maybeReportStateFull()
 		o.newRename = true
 		o.groupName = IsGroupName(class.RawModel)
 		o.finalDisplay = trimmedDisplay
@@ -403,8 +435,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 				cfg.State.SetDecision(cfg.Endpoint, key.date, id, rewrite)
 			}
 		}
-		o.decision = rewrite
-		o.hasDecision = true
+		maybeReportStateFull()
 		o.finalDisplay = key.alias
 		o.pinned = true
 		resolved[chosenIdx] = resolvedOf(rewrite)
@@ -476,8 +507,6 @@ type classOutcome struct {
 	sortKey      string
 	rewritable   bool
 	hadPreRound  bool
-	hasDecision  bool
-	decision     Decision
 	finalDisplay string
 	newNoop      bool
 	newRename    bool
@@ -649,41 +678,67 @@ func stateHasDecisionEntries(state *State) bool {
 	return false
 }
 
-func decisionCapReached(cfg RoundConfig) bool {
-	count := 0
-	if cfg.State != nil {
-		count = cfg.State.DecisionCount()
-	}
-	limit := cfg.DecisionsMax
+// decisionUsage reports how many decisions the state already holds and the cap
+// this round runs under.
+func decisionUsage(cfg RoundConfig) (count, limit int) {
+	limit = cfg.DecisionsMax
 	if limit <= 0 {
 		limit = DecisionsLimit(nil)
 	}
+	if cfg.State != nil {
+		count = cfg.State.DecisionCount()
+	}
+	return count, limit
+}
+
+func decisionCapReached(cfg RoundConfig) bool {
+	count, limit := decisionUsage(cfg)
 	return count >= limit
+}
+
+// hasDecisionRoom reports whether a new decision for these member identities fits
+// inside the cap. The check runs per class just before the decision is booked, not
+// once per round: a round with many classes would otherwise cross the cap by one
+// entry per class. Entries the identity already holds are not counted again, and a
+// nil state persists nothing. Key-preserving actions never ask this question.
+func hasDecisionRoom(cfg RoundConfig, date string, ids []string) bool {
+	if cfg.State == nil {
+		return true
+	}
+	count, limit := decisionUsage(cfg)
+	existing := cfg.State.DecisionsByEndpoint[cfg.Endpoint][date]
+	seen := make(map[string]struct{}, len(ids))
+	added := 0
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, exists := existing[id]; !exists {
+			added++
+		}
+	}
+	return count+added <= limit
 }
 
 func belowBound(frozenThrough, date string) bool {
 	return frozenThrough != "" && date != "" && date <= frozenThrough
 }
 
-func pickTargetSafe(corpus *nativepricing.Corpus, model, served string, atMillis int64) (string, bool) {
-	if corpus == nil {
-		return model, false
+// pickTargetRow is PickTarget with the chosen row handed back so the same lookup
+// feeds both the chain-rate comparison and the same-price verdict. It follows
+// findRow's convention: a nil corpus is a wiring bug and panics.
+func pickTargetRow(corpus *nativepricing.Corpus, model, served string, atMillis int64) (target string, priced bool, row nativepricing.CorpusModel) {
+	if r, ok := findRow(corpus, model, atMillis); ok {
+		return model, true, r
 	}
-	return PickTarget(corpus, model, served, atMillis)
-}
-
-func samePriceSafe(corpus *nativepricing.Corpus, lhs, rhs string, atMillis int64, fast bool) (bool, bool, bool) {
-	if corpus == nil {
-		return false, false, false
+	if r, ok := findRow(corpus, served, atMillis); ok {
+		return served, true, r
 	}
-	return SamePrice(corpus, lhs, rhs, atMillis, fast)
-}
-
-func corpusRow(corpus *nativepricing.Corpus, name string, atMillis int64) (nativepricing.CorpusModel, bool) {
-	if corpus == nil {
-		return nativepricing.CorpusModel{}, false
-	}
-	return findRow(corpus, name, atMillis)
+	return model, false, nativepricing.CorpusModel{}
 }
 
 func preferredCandidate(list []weightedCandidate) weightedCandidate {

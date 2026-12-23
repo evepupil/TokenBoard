@@ -965,8 +965,9 @@ func TestResolveRoundStateFullStopsNewDecisionsKeepsKeyActions(t *testing.T) {
 		got := routing.ResolveRound([]routing.Class{
 			rClass(t, "msg_holder", "s1", rAlias), rClass(t, "msg_move", "s1", rAlias)}, rDisplayOf, cfg)
 
-		// msg_holder is not a bearer of the alias (it delivers rIdle), msg_move holds an
-		// undelivered key and is the smaller sort key, so it is pinned back.
+		// msg_holder holds rIdle, a delivered key no other class in the group carries,
+		// so it is not a safe candidate; msg_move holds the undelivered rUnpriced and is
+		// the only safe class, so it is pinned back onto the alias.
 		rWant(t, got[0], rIdle, rIdle)
 		rWant(t, got[1], rAlias, rAlias)
 		rCount(t, cfg.Counters, routing.CounterPinnedOrphan, 1)
@@ -992,6 +993,100 @@ func TestResolveRoundStateFullStopsNewDecisionsKeepsKeyActions(t *testing.T) {
 			t.Fatalf("decision count = %d, want the back-fill to cross the cap", state.DecisionCount())
 		}
 	})
+}
+
+// TestResolveRoundCapStopsWithinARound: the cap is checked before every new
+// decision, not once at the top of the round. A round that starts below the cap and
+// has more classes than room must stop exactly when the state reaches the limit,
+// report state-full once, and still run the key-preserving pin that follows.
+func TestResolveRoundCapStopsWithinARound(t *testing.T) {
+	state := rState()
+	rDeliver(state, rDate, rAlias)
+	rBook(t, state, rDate, rIdentity(t, "msg_old", "s9"), rDecision(rOther, rOther))
+	answers := &rAnswers{byID: map[string][]routing.Candidate{
+		"msg_a1": rOne(rMemberCandidate(rOther)),
+		"msg_a2": rOne(rMemberCandidate(rUnpriced)),
+		"msg_b":  rOne(rMemberCandidate(rOther)),
+	}}
+	cfg := rConfig(t, state, answers)
+	cfg.DecisionsMax = 3
+	before := state.DecisionCount()
+
+	got := routing.ResolveRound([]routing.Class{
+		rClass(t, "msg_a1", "s1", rAlias),
+		rClass(t, "msg_a2", "s1", rAlias),
+		rClass(t, "msg_b", "s1", rUnpriced),
+	}, rDisplayOf, cfg)
+
+	// msg_a1 and msg_a2 fill the cap (1 old + 2 new = 3); msg_b is refused.
+	if before != 1 {
+		t.Fatalf("fixture start count = %d, want 1 below the cap", before)
+	}
+	rWant(t, got[0], rAlias, rAlias) // pinned back onto the delivered alias
+	rWant(t, got[1], rUnpriced, rUnpriced)
+	rWantAlias(t, got[2])
+	if gotCount := state.DecisionCount(); gotCount != 3 {
+		t.Fatalf("decision count = %d, want the cap of 3", gotCount)
+	}
+	rCount(t, cfg.Counters, routing.CounterStateFull, 1)
+	if !cfg.Counters.Flags[routing.FlagStateFull] {
+		t.Fatalf("state-full flag not set: %v", cfg.Counters.Flags)
+	}
+	rCount(t, cfg.Counters, routing.CounterPinned, 1)
+	rCount(t, cfg.Counters, routing.CounterRenamed, 1)
+	if answers.Calls != 2 {
+		t.Fatalf("ledger lookups = %d, want only the two classes above the cap", answers.Calls)
+	}
+	rWantBucket(t, state, rDate, map[string]routing.Decision{
+		rIdentity(t, "msg_old", "s9"): rDecision(rOther, rOther),
+		rIdentity(t, "msg_a1", "s1"):  rDecision(rAlias, rAlias),
+		rIdentity(t, "msg_a2", "s1"):  rDecision(rUnpriced, rUnpriced),
+	})
+}
+
+// TestResolveRoundCapCountsEveryMemberEntry: the cap is over (endpoint, date,
+// identity) entries, so a class that would add more than the remaining room is
+// refused as a whole before anything is booked.
+func TestResolveRoundCapCountsEveryMemberEntry(t *testing.T) {
+	state := rState()
+	rBook(t, state, rDate, rIdentity(t, "msg_old", "s9"), rDecision(rOther, rOther))
+	answers := &rAnswers{byID: map[string][]routing.Candidate{
+		"msg_wide": rOne(rMemberCandidate(rOther)),
+	}}
+	cfg := rConfig(t, state, answers)
+	cfg.DecisionsMax = 2 // room for one more entry; the class has three members
+
+	got := routing.ResolveRound([]routing.Class{rClassWith(t, rAlias, "msg_wide", "s1", "s2", "s3")}, rDisplayOf, cfg)
+
+	rWantAlias(t, got[0])
+	rCount(t, cfg.Counters, routing.CounterStateFull, 1)
+	if !cfg.Counters.Flags[routing.FlagStateFull] {
+		t.Fatalf("state-full flag not set: %v", cfg.Counters.Flags)
+	}
+	if state.DecisionCount() != 1 {
+		t.Fatalf("decision count = %d, want only the pre-existing entry", state.DecisionCount())
+	}
+	rNoCounts(t, cfg.Counters, routing.CounterRenamed, routing.CounterNoopSamePrice)
+}
+
+func TestResolveRoundNilCorpusPanics(t *testing.T) {
+	state := rState()
+	answers := &rAnswers{byID: map[string][]routing.Candidate{
+		"msg_nilcorpus": rOne(rMemberCandidate(rOther)),
+	}}
+	cfg := rConfig(t, state, answers)
+	cfg.Corpus = nil
+
+	defer func() {
+		if recovered := recover(); recovered == nil {
+			t.Fatalf("nil corpus did not panic")
+		}
+		if state.DecisionCount() != 0 {
+			t.Fatalf("nil corpus booked decisions: %d", state.DecisionCount())
+		}
+		rWantBucket(t, state, rDate, map[string]routing.Decision{})
+	}()
+	routing.ResolveRound([]routing.Class{rClass(t, "msg_nilcorpus", "s1", rAlias)}, rDisplayOf, cfg)
 }
 
 // TestResolveRoundLedgerUnavailable is the budget shape: the ledger could not be read
@@ -1054,9 +1149,8 @@ func TestResolveRoundNeverEnabledOff(t *testing.T) {
 		rClass(t, "msg_dup", "s1", rAlias), rClass(t, "msg_dup", "s2", rAlias),
 	}, rDisplayOf, cfg)
 
-	for i, resolved := range got {
+	for _, resolved := range got {
 		rWantAlias(t, resolved)
-		_ = i
 	}
 	if answers.Calls != 0 {
 		t.Fatalf("a never-enabled round read the ledger %d times", answers.Calls)
@@ -1195,7 +1289,8 @@ func TestResolveRoundReadOnly(t *testing.T) {
 	state := rState()
 	rDeliver(state, rDate, rAlias, rIdle)
 	rBook(t, state, rDate, member, rDecision(rIdle, rIdle))
-	rBook(t, state, rDate, rIdentity(t, "msg_conflictro", "s1"), rDecision(rUnpriced, rUnpriced))
+	rBook(t, state, rDate, rIdentity(t, "msg_conflictro", "s1"), rDecision(rUnpriced, rIdle))
+	rBook(t, state, rDate, rIdentity(t, "msg_conflictro", "s2"), rDecision(rMember, rOther))
 	answers := &rAnswers{byID: map[string][]routing.Candidate{
 		"msg_readonly":   rOne(rMemberCandidate(rOther)),
 		"msg_ro":         rOne(rMemberCandidate(rOther)),
@@ -1226,9 +1321,9 @@ func TestResolveRoundReadOnly(t *testing.T) {
 	rWantAlias(t, got[1])          // nothing new is decided
 	rWantAlias(t, got[2])
 	rWantAlias(t, got[3])
-	if got[4].Display == nil {
-		t.Fatalf("a conflicting booked class must still pick one display for the report")
-	}
+	// The two members disagree; only rIdle is in delivered[D], so mechanism 3 picks
+	// that member's decision for the report without writing or counting anything.
+	rWant(t, got[4], rUnpriced, rIdle)
 	if answers.Calls != 0 {
 		t.Fatalf("the read-only path read the ledger %d times", answers.Calls)
 	}
@@ -1313,14 +1408,11 @@ func TestResolveRoundSkippableIsBearerOnly(t *testing.T) {
 		state := rState()
 		rDeliver(state, rDate, rAlias)
 		class := routing.Class{RawModel: rAlias, DisplayName: rAlias, UsageDate: rDate, TimestampMs: rStamp}
-		cfg := rConfig(t, state, &rAnswers{})
 		renamed := rClass(t, "msg_move", "s1", rAlias)
 		answers := &rAnswers{byID: map[string][]routing.Candidate{"msg_move": rOne(rMemberCandidate(rUnpriced))}}
+		cfg := rConfig(t, state, answers)
 
-		got := routing.ResolveRound([]routing.Class{class, renamed}, rDisplayOf, func() routing.RoundConfig {
-			c := rConfig(t, state, answers)
-			return c
-		}())
+		got := routing.ResolveRound([]routing.Class{class, renamed}, rDisplayOf, cfg)
 
 		rWantAlias(t, got[0])
 		rWant(t, got[1], rUnpriced, rUnpriced)
