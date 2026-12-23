@@ -292,6 +292,10 @@ func LoadState(stateDir, endpointOrigin string) (State, EnabledMarker, StateRead
 	}
 
 	outcome := StateReadOutcome{}
+	// The reconstruction flag mirrors the marker, so it stays set for every later round:
+	// status.mjs reads the diagnostics mirror of this fact, and "this machine's bound was
+	// rebuilt from evidence" does not become false once the marker is back.
+	outcome.BoundsReconstructed = marker.BoundsReconstructed
 	if marker.FrozenThrough != "" {
 		outcome.Class = StateOK
 		outcome.FrozenThrough = marker.FrozenThrough
@@ -346,11 +350,15 @@ func (m *EnabledMarker) Activate(now time.Time, location *time.Location) {
 	if m == nil {
 		return
 	}
+	if now.IsZero() {
+		// No silent read of the wall clock: the bound is the collection timezone's day of
+		// the round, and a caller that does not have that instant must not get a date that
+		// looks valid. Both fields stay empty, so WriteStateAtomic refuses the marker with
+		// ErrMarkerNotActivated instead of persisting a guess.
+		return
+	}
 	if m.Version == 0 {
 		m.Version = MarkerVersion
-	}
-	if now.IsZero() {
-		now = time.Now()
 	}
 	if location == nil {
 		location = time.UTC
@@ -371,17 +379,59 @@ func (m *EnabledMarker) Activate(now time.Time, location *time.Location) {
 // marker first would leave a machine that delivered nothing permanently looking like a
 // machine that lost its main table.
 //
-// Both files are merge-on-write: the copy on disk is re-read and this round's additions
-// are unioned into it before the rename. The re-read is only for merging - it never
-// re-opens the classification, which the caller already made from one snapshot, so a
-// mid-round change cannot make two halves of a round disagree. On a conflict the disk
-// wins for decisions (a recorded display must not be walked back), and the same-day
-// ledger position keeps whichever value is later.
+// Both files are merge-on-write: the copy on disk is re-read and this round's work is
+// folded into it before the rename. The re-read is only for merging - it never re-opens
+// the classification, which the caller already made from one snapshot, so a mid-round
+// change cannot make two halves of a round disagree. The policy per part of the file:
+//
+//   - delivered keys and shared ids: union. They are monotone sets, so merging only ever
+//     adds; nothing is dropped for being absent from this round.
+//   - decisions: this round owns every (endpoint, day, identity) it carries and its value
+//     is written. The key-preserving rewrites - a pinned orphan replacing the alias on
+//     disk, a class conflict converging every member onto one display, a late member
+//     back-filled onto its class - are overwrites by nature, and this round's payload is
+//     already being delivered under that value, so dropping it would put the file at odds
+//     with the rows on the server. An identity this round does not carry is left exactly as
+//     found, which is what keeps another endpoint's bucket, another day, and anything an
+//     external edit added after this round loaded intact.
+//   - ledger positions: another day is kept, the same day keeps whichever position is later.
+//   - marker: frozenThrough and activatedAt are first-write-wins forever, endpoints[] only
+//     grows, boundsReconstructed is sticky.
+//
+// Pruning is not part of that merge, because a merge only adds. A round that pruned its
+// in-memory copy must use WriteStateAtomicWithPrune, or the dates it deleted come back from
+// the disk copy on the next read.
 //
 // It reports whether anything was written. A false with a nil error means the sets were
 // equal and neither file was touched; the caller must still commit its cursors, because
 // "no new routing keys" and "nothing changed in the scan state" are different facts.
 func WriteStateAtomic(stateDir string, s State, m *EnabledMarker) (bool, error) {
+	return writeStateFiles(stateDir, s, m, "", PruneDatesAndLedger)
+}
+
+// WriteStateAtomicWithPrune writes the state and applies the bound-driven prune to the
+// merged copy in the same atomic write, so a load -> prune -> write round really removes
+// the day: this is the only public path that deletes from routing.json.
+//
+// The prune runs on the merged file rather than on this round's additions, because the rule
+// is about the file: every usage date at or inside `through` goes out of both tables in
+// every endpoint bucket together with that day's ledger position, and an emptied bucket
+// keeps its endpoint key. That also makes it idempotent - a second round with the same
+// bound finds nothing left to cut and reports no change.
+//
+// `through` is the bound the caller classified this round (the marker's frozenThrough, or
+// the rebuilt R). An empty value prunes nothing, and a value that is not a calendar date is
+// refused rather than compared as a string. mode selects whether the ledger positions go
+// with the dates: a state-full round passes PruneEntriesOnly, because hitting the cap
+// entitles it to stop new renaming and nothing else.
+func WriteStateAtomicWithPrune(stateDir string, s State, m *EnabledMarker, through string, mode PruneMode) (bool, error) {
+	if through != "" && !validDate(through) {
+		return false, errors.New("routing state: prune bound is not a calendar date")
+	}
+	return writeStateFiles(stateDir, s, m, through, mode)
+}
+
+func writeStateFiles(stateDir string, s State, m *EnabledMarker, through string, mode PruneMode) (bool, error) {
 	if stateDir == "" {
 		return false, errors.New("routing state: no state directory")
 	}
@@ -401,8 +451,11 @@ func WriteStateAtomic(stateDir string, s State, m *EnabledMarker) (bool, error) 
 		// shape, and rewriting it would erase the evidence instead of repairing it.
 		return false, fmt.Errorf("routing state: %s is present but not readable", StateFileName)
 	}
-	merged, added := mergeState(disk, s)
-	if added {
+	merged, changed := mergeState(disk, s)
+	if through != "" && merged.Prune(through, mode) > 0 {
+		changed = true
+	}
+	if changed {
 		merged.Version = StateVersion
 		if err := writePrivateJSON(stateDir, StateFileName, merged); err != nil {
 			return false, err
@@ -411,7 +464,7 @@ func WriteStateAtomic(stateDir string, s State, m *EnabledMarker) (bool, error) 
 	if m == nil {
 		// The never-enabled `off` round records delivered keys and touches neither the
 		// marker nor endpoints[].
-		return added, nil
+		return changed, nil
 	}
 
 	// --- marker, second ---
@@ -419,7 +472,7 @@ func WriteStateAtomic(stateDir string, s State, m *EnabledMarker) (bool, error) 
 	if markerStatus == fileUnreadable {
 		// The main table landed, so this is a marker write failure: claude-code still
 		// uploads and the next round rebuilds the bound from the decisions on disk.
-		return added, fmt.Errorf("routing state: %w: %s is not readable", ErrMarkerWrite, MarkerFileName)
+		return changed, fmt.Errorf("routing state: %w: %s is not readable", ErrMarkerWrite, MarkerFileName)
 	}
 	markerMerged, markerAdded := mergeMarker(diskMarker, *m)
 	if markerAdded {
@@ -428,7 +481,7 @@ func WriteStateAtomic(stateDir string, s State, m *EnabledMarker) (bool, error) 
 			return true, fmt.Errorf("routing state: %w", ErrMarkerWrite)
 		}
 	}
-	return added || markerAdded, nil
+	return changed || markerAdded, nil
 }
 
 // EnsureBucket creates the missing half of an endpoint's bucket pair. An existing but
@@ -590,8 +643,15 @@ func DecisionsLimit(env func(string) string) int {
 }
 
 // Prune removes every usage date at or inside `through` from all endpoint buckets, and
-// with it that date's ledger position, per the mode. It returns the number of distinct
-// dates removed.
+// with it that date's ledger position, per the mode. A ledger position is cut whether or
+// not the day still has a table entry, because the bound is what decides it and an
+// orphaned position would otherwise be unreachable forever. It returns the number of
+// distinct dates removed.
+//
+// Prune edits the in-memory copy only. A round that prunes must write through
+// WriteStateAtomicWithPrune carrying the same `through`: the ordinary additive write
+// merges into the disk copy, which still holds the day, so it would silently put every
+// pruned date back.
 //
 // A date is the unit and it is deleted whole: dropping only the decision would turn a
 // delivered new name into an unreproducible one, and dropping only the delivered side
@@ -625,10 +685,15 @@ func (s *State) Prune(through string, mode PruneMode) int {
 			}
 		}
 	}
-	if mode == PruneDatesAndLedger && len(removed) > 0 && s.LedgerState.Dates != nil {
+	if mode == PruneDatesAndLedger && s.LedgerState.Dates != nil {
+		// Cut every position inside the bound, not only the ones that still have a table
+		// entry: a day at or inside the bound never renames again, so its position is dead
+		// weight either way, and leaving it behind would mean it can never be reclaimed (the
+		// day's entries are already gone, so the loop below would never name it).
 		for date := range s.LedgerState.Dates {
-			if removed[date] {
+			if date <= through {
 				delete(s.LedgerState.Dates, date)
+				removed[date] = true
 			}
 		}
 	}
@@ -707,10 +772,13 @@ func readMarkerFile(stateDir string) (EnabledMarker, fileStatus) {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return EnabledMarker{}, fileUnreadable
 	}
-	// An empty object with nothing in it is "no marker", which is the shape a
-	// hand-created file and a killed first write both leave. Anything that carries a
-	// fact must declare the shape it is in.
-	if parsed.Version == 0 && parsed.FrozenThrough == "" && len(parsed.Endpoints) == 0 {
+	// A file that holds no fact at all is "no marker": that is the shape a hand-created
+	// file and a killed first write leave, and treating it as damage would fail every
+	// source on a machine that never enabled anything. Anything that does carry a fact -
+	// a bound, a registration, an activation stamp, a reconstruction mark - has to declare
+	// which shape it is in, or the write path would overwrite it blindly.
+	if parsed.Version == 0 && parsed.FrozenThrough == "" && len(parsed.Endpoints) == 0 &&
+		parsed.ActivatedAt == "" && !parsed.BoundsReconstructed {
 		return EnabledMarker{}, fileAbsent
 	}
 	if parsed.Version != MarkerVersion {
@@ -749,16 +817,14 @@ func checkConsistency(main *State, marker *EnabledMarker) string {
 			// A key on neither side cannot be placed at all.
 			return "bucketpair"
 		case delivered == nil:
-			// Decisions without delivered evidence. An empty decisions bucket is a
-			// different thing: it holds nothing, so nothing was lost, and it is what a
-			// whole-day prune leaves behind. A bucket with entries must not be "repaired"
-			// by inventing an empty delivered side - that establishes a library whose
-			// renamed rows are unrecorded, and the next round would rename freely beside
-			// the rows the server already has.
-			if hasDecisionEntries(decisions) {
-				return "bucketpair"
-			}
-			main.DeliveredByEndpoint[endpoint] = map[string]DeliveredDay{}
+			// A decisions key with no delivered side is damage, whatever it holds. Inventing
+			// the delivered half would "repair" the file by establishing a library whose
+			// renamed rows are unrecorded, and the next round would then rename freely beside
+			// the rows the server already has. Only the opposite direction is a normal shape
+			// (delivered without decisions is what an `off` record looks like), and pruning
+			// cannot produce this one: a pruned day loses its entries from both tables and
+			// keeps both endpoint keys.
+			return "bucketpair"
 		case decisions == nil:
 			// Delivered without decisions is the ordinary `off` shape: the evidence is
 			// real and no name was ever booked.
@@ -822,7 +888,7 @@ func rebuildBound(main State) (string, bool) {
 	return parsed.AddDate(0, 0, -1).Format(dateLayout), true
 }
 
-// mergeState unions this round's additions into the copy on disk. added reports whether
+// mergeState unions this round's additions into the copy on disk. changed reports whether
 // the disk copy changed; the disk never loses an entry and never adopts a different
 // value for one it already has, except a ledger position that moved forward.
 func mergeState(disk, ours State) (State, bool) {
@@ -836,7 +902,7 @@ func mergeState(disk, ours State) (State, bool) {
 	if merged.LedgerState.Dates == nil {
 		merged.LedgerState.Dates = map[string]LedgerPosition{}
 	}
-	added := false
+	changed := false
 
 	for endpoint, days := range ours.DeliveredByEndpoint {
 		// The bucket key itself is content: a pair materialized for an endpoint the disk
@@ -844,17 +910,17 @@ func mergeState(disk, ours State) (State, bool) {
 		// does not" and fails the source forever.
 		if merged.DeliveredByEndpoint[endpoint] == nil {
 			merged.DeliveredByEndpoint[endpoint] = map[string]DeliveredDay{}
-			added = true
+			changed = true
 		}
 		if merged.DecisionsByEndpoint[endpoint] == nil {
 			merged.DecisionsByEndpoint[endpoint] = map[string]map[string]Decision{}
-			added = true
+			changed = true
 		}
 		for date, day := range days {
 			for source, models := range day.Sources {
 				for _, model := range models {
 					if merged.AddDelivered(endpoint, date, source, model) {
-						added = true
+						changed = true
 					}
 				}
 			}
@@ -862,54 +928,65 @@ func mergeState(disk, ours State) (State, bool) {
 			// re-read would judge the bucket missing.
 			if _, ok := merged.DeliveredByEndpoint[endpoint][date]; !ok {
 				merged.DeliveredByEndpoint[endpoint][date] = DeliveredDay{}
-				added = true
+				changed = true
 			}
 		}
 	}
 	for endpoint, days := range ours.DecisionsByEndpoint {
 		if merged.DeliveredByEndpoint[endpoint] == nil {
 			merged.DeliveredByEndpoint[endpoint] = map[string]DeliveredDay{}
-			added = true
+			changed = true
 		}
 		if merged.DecisionsByEndpoint[endpoint] == nil {
 			merged.DecisionsByEndpoint[endpoint] = map[string]map[string]Decision{}
-			added = true
+			changed = true
 		}
 		for date, entries := range days {
 			if _, ok := merged.DecisionsByEndpoint[endpoint][date]; !ok {
 				merged.DecisionsByEndpoint[endpoint][date] = map[string]Decision{}
-				added = true
+				changed = true
 			}
 			for identity, decision := range entries {
-				if _, exists := merged.DecisionsByEndpoint[endpoint][date][identity]; exists {
-					// Disk wins: rewriting a booked display is the direction that makes a
-					// delivered key vanish from the next payload.
-					continue
-				}
+				// This round owns every identity it carries. The key-preserving rewrites
+				// are exactly overwrites of a booked decision - a pinned orphan replaces
+				// the alias the server already has, a class conflict converges every member
+				// of the class onto one display, a late member is back-filled onto the
+				// class's decision - and the payload of this very round is being delivered
+				// under that new value. Dropping it here would leave the file disagreeing
+				// with the rows on the server, which is the double-counting direction, and it
+				// would also report an unchanged write for a round that did write.
+				//
+				// Disk still wins by omission rather than by comparison: every identity this
+				// round does not carry is left exactly as found, so another endpoint's bucket,
+				// another day, an entry an external edit added after this round loaded, and a
+				// delivered key list that only exists on disk are all preserved. The run lock
+				// is what makes two live writers impossible (routing does not add a second
+				// lock); merge-on-write is the guard against the file being changed by
+				// something that is not a collector.
 				if merged.SetDecision(endpoint, date, identity, decision) {
-					added = true
+					changed = true
 				}
 			}
 		}
 	}
 	for _, id := range ours.SharedIDs {
 		if merged.AddSharedID(id) {
-			added = true
+			changed = true
 		}
 	}
 	for date, position := range ours.LedgerState.Dates {
 		existing, ok := merged.LedgerState.Dates[date]
 		if !ok {
 			merged.LedgerState.Dates[date] = position
-			added = true
+			changed = true
 			continue
 		}
 		if positionLaterThan(position, existing) {
 			merged.LedgerState.Dates[date] = position
-			added = true
+			changed = true
 		}
 	}
-	return merged, added
+	return merged, changed
 }
 
 // mergeMarker unions the activation record. The bound and the activation stamp are
@@ -1002,17 +1079,33 @@ func normalizeEndpointOrigin(endpoint string) (string, error) {
 	return urlorigin.Origin(parsed)
 }
 
-// hasDecisionEntries reports whether a decisions bucket holds any booked decision. The
-// distinction is what makes "judged by entries, not by structural keys" work: a bucket
-// that was only materialized is empty content, and reading it as evidence would turn
-// every machine that ever went through a first enable into a permanent reconstruction.
-func hasDecisionEntries(days map[string]map[string]Decision) bool {
-	for _, entries := range days {
-		if len(entries) > 0 {
-			return true
-		}
+// staleTempAge is how long a write's temp file may sit before the next writer treats it as
+// wreckage. It is comfortably longer than a sync round's serialization plus marshal, so a
+// file that is still young belongs to a write in flight and is left alone.
+const staleTempAge = time.Hour
+
+// sweepStaleTemps removes the leftovers of an interrupted write. A crash or a SIGKILL
+// between CreateTemp and the rename strands a full-size copy of the state under
+// `<name>.tmp-*`, and nothing else ever deletes it: routing.json is small enough that nobody
+// notices for months, then a machine that crashes on a schedule accumulates a megabyte per
+// crash in the directory the collector itself refuses to grow.
+//
+// The sweep is scoped to this file's own prefix inside the state directory this package
+// created, it only unlinks single files, and it skips anything younger than staleTempAge, so
+// it cannot reach a live write, another package's lock, or anything a user put there.
+func sweepStaleTemps(stateDir, name string) {
+	matches, err := filepath.Glob(filepath.Join(stateDir, name+".tmp-*"))
+	if err != nil {
+		return
 	}
-	return false
+	cutoff := time.Now().Add(-staleTempAge)
+	for _, path := range matches {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.Remove(path)
+	}
 }
 
 func bucketKeys(s State) []string {
@@ -1032,6 +1125,7 @@ func bucketKeys(s State) []string {
 }
 
 func writePrivateJSON(stateDir, name string, payload any) error {
+	sweepStaleTemps(stateDir, name)
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return fmt.Errorf("routing state: encode %s", name)
