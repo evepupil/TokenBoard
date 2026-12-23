@@ -36,11 +36,11 @@ import (
 // providers/claudecode/native.go passes it to claude.Collect - because that is the
 // table the row will actually be billed from.
 //
-// A name that is blank or all whitespace is a miss rather than a lookup:
-// Corpus.Find reads the empty string as contained in an `@`-prefixed models.dev
-// key, and the prepared corpus has those, so an unnamed candidate would otherwise
-// be priced from an arbitrary row. Ledger names are trimmed by ValidModelName
-// before they reach here, so this only closes the empty case.
+// Each name is trimmed before it is judged and looked up (see findRow). A name that
+// is blank or all whitespace is a miss rather than a lookup: Corpus.Find reads the
+// empty string as contained in an `@`-prefixed models.dev key, and the prepared
+// corpus has those, so an unnamed candidate would otherwise be priced from an
+// arbitrary row.
 //
 // A caller that has to know which side moved from priced to unpriced (the
 // diagnostic counters) reads lhsHit and rhsHit; they report the lookup outcome and
@@ -81,17 +81,26 @@ func PickTarget(corpus *nativepricing.Corpus, model, served string, atMillis int
 	return model, false
 }
 
-// findRow looks one name up at one instant. A nil corpus is a wiring bug, not
-// runtime data, so it panics rather than reporting every name as unpriced - a
-// silent miss here would turn priced rows into `unpriced` ones.
+// findRow looks one name up at one instant. The name is trimmed once and that value
+// is both tested for emptiness and handed to the lookup, so a padded spelling and a
+// clean one always mean the same request: the scheduled DeepSeek ids are picked by an
+// exact normalized name, where whitespace is not a price-key boundary the fuzzy stage
+// can absorb. Names arrive padded because the ledger stores them that way, and
+// ValidModelName hands back a trimmed value the loaders keep, so the trim here is the
+// last line of the convention rather than a routine repair.
+//
+// A nil corpus is a wiring bug, not runtime data, so it panics rather than reporting
+// every name as unpriced - a silent miss here would turn priced rows into `unpriced`
+// ones.
 func findRow(corpus *nativepricing.Corpus, name string, atMillis int64) (nativepricing.CorpusModel, bool) {
 	if corpus == nil {
 		panic("routing: nil pricing corpus")
 	}
-	if strings.TrimSpace(name) == "" {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
 		return nativepricing.CorpusModel{}, false
 	}
-	return corpus.FindAt(name, atMillis)
+	return corpus.FindAt(trimmed, atMillis)
 }
 
 // sameRates compares two directory rows by the rates a claude request is billed

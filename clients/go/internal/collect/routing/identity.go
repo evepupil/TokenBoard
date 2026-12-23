@@ -26,18 +26,33 @@ import (
 // composite-key convention the cursor layer already uses
 // (sessioncursor/merge.go:55, sessionfile/parser.go:482). Unlike the dedupe key,
 // which is a Go struct compared by value, this one is serialized because it is
-// stored as a JSON object key in the routing state file. A NUL cannot appear in a
-// message, request or session id, so no two distinct field tuples serialize to the
-// same string.
+// stored as a JSON object key in the routing state file.
+//
+// Components are joined without escaping, so two distinct field tuples are only
+// guaranteed distinct while no component carries a NUL. Nothing in the transcript
+// or ledger parsers produces one, but an id that did could make two unrelated
+// calls share an identity; if such a value ever shows up, the components have to be
+// sanitized upstream or escaped here.
 const identitySeparator = "\x00"
 
-// GroupPrefixes are the model-name namespaces a gateway uses for a routed group
-// rather than a single model: magpie writes `group/<id>` for an explicit group and
-// `auto/<id>` for its auto-route member (magpie internal/provider/group.go:43,
-// internal/provider/autoref.go:36). A name in one of them never describes the
-// model that answered, so the rename rule for it skips the same-price no-op. One
-// exported list keeps the decision and the diagnostics counting the same names.
-var GroupPrefixes = []string{"group/", "auto/"}
+// The namespaces a gateway uses for a routed group rather than a single model:
+// magpie writes `group/<id>` for an explicit group and `auto/<id>` for its
+// auto-route member (magpie internal/provider/group.go:43,
+// internal/provider/autoref.go:36). The trailing slash is part of the namespace.
+const (
+	groupNamespace = "group/"
+	autoNamespace  = "auto/"
+)
+
+// IsGroupName reports whether a model name sits in one of the gateway's routed
+// namespaces. Such a name never describes the model that actually answered, so the
+// rename rule for it skips the same-price no-op and goes straight to the rename
+// (spec L96, L92's prefix exception). The namespaces are constants rather than an
+// exported slice so no caller can widen or reorder them, and the predicate is the
+// single definition every call site shares.
+func IsGroupName(name string) bool {
+	return strings.HasPrefix(name, groupNamespace) || strings.HasPrefix(name, autoNamespace)
+}
 
 // ExactIdentity returns the canonical string that names one Claude API response,
 // shaped exactly like the dedupe exact key (adapters/claude/dedupe.go:276-285):
@@ -76,32 +91,37 @@ func IsAnthropicMessageID(messageID string) bool {
 	return strings.HasPrefix(messageID, "msg_")
 }
 
-// ValidModelName reports whether a name read out of a gateway ledger may be used
-// as a model name. The wire schema bounds it at 1..160 UTF-16 units, which is
-// what the server's Zod check counts, and an over-long or empty name is not a
-// dropped row but a whole-source failure, so the guard runs before indexing.
+// ValidModelName checks a name read out of a gateway ledger and returns the value
+// to store, so the judged spelling and the kept spelling are the same string by
+// construction rather than by convention: the caller assigns the result instead of
+// re-deriving it.
+//
+// The bound is the wire schema's 1..160 UTF-16 units (contract.MaxUsageModelNameLength,
+// what usage-core's usageModelSchema counts), applied to the trimmed name. Failing it
+// is not one rejected row but a whole-source error, which is why the check runs before
+// indexing: the full chain returns the error out of the entry walk
+// (sessionusage/sessionusage.go:166-168) and the hook chain does the same
+// (sessionfile/parser.go:196-198). One bad ledger name therefore drops claude-code for
+// the whole round, which is what `name-invalid` at the index is there to prevent.
 //
 // On top of the wire bound it rejects control characters and the Unicode line and
 // paragraph separators. That part is this design's own guard rather than the
-// schema's: these names reach SVG, JSON, CSV and daily-report text, and one
-// embedded newline forges a line in the sync log. The character set matches the
-// repo's existing sanitizer (cli/cli.go sanitizeLogValue), so a name that passes
-// here also prints verbatim wherever it lands.
-//
-// The bounds are applied to the trimmed name, so a caller that accepts a name has
-// to store the trimmed value; that is the value this predicate judged.
-func ValidModelName(name string) bool {
+// schema's: these names reach SVG, JSON, CSV and daily-report text, and one embedded
+// newline forges a line in the sync log. The character set matches the repo's
+// existing sanitizer (cli/cli.go sanitizeLogValue), so a name that passes here also
+// prints verbatim wherever it lands.
+func ValidModelName(name string) (string, bool) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
-		return false
+		return "", false
 	}
 	if contract.UTF16Length(trimmed) > contract.MaxUsageModelNameLength {
-		return false
+		return "", false
 	}
 	for _, character := range trimmed {
 		if unicode.IsControl(character) || character == '\u2028' || character == '\u2029' {
-			return false
+			return "", false
 		}
 	}
-	return true
+	return trimmed, true
 }

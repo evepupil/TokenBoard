@@ -235,6 +235,17 @@ func TestSamePriceTrivalent(t *testing.T) {
 			lhs: emptyName, rhs: atPrefixed,
 			wantSame: false, wantLhsHit: false, wantRhsHit: true,
 		},
+		{
+			// A name that is only whitespace is a miss, judged on the same trimmed
+			// value the lookup uses, so the two can never disagree about what counts
+			// as a name.
+			name: "a whitespace-only name is not a lookup",
+			mutate: func(rows map[string]nativepricing.CorpusModel) {
+				rows[atPrefixed] = base()
+			},
+			lhs: " \t", rhs: atPrefixed,
+			wantSame: false, wantLhsHit: false, wantRhsHit: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -286,6 +297,17 @@ func TestSamePriceUsesTheEventTimestamp(t *testing.T) {
 	}
 	if same, _, _ := routing.SamePrice(corpus, "deepseek-v4-flash", "flash-peak-copy", offPeak, false); same {
 		t.Fatal("the scheduled row moved at the off-peak instant, so the pair is no longer same-price")
+	}
+
+	// The same name surrounded by whitespace has to reach the scheduled identity
+	// rather than the static row: the schedule is picked by an exact normalized
+	// name, not by a price-key boundary, so an untrimmed spelling would quietly
+	// price a different set of rates.
+	if same, lhsHit, rhsHit := routing.SamePrice(corpus, " deepseek-v4-flash ", "flash-peak-copy", peak, false); !same || !lhsHit || !rhsHit {
+		t.Fatalf("padded name at the peak instant = (%v, %v, %v), want true for all", same, lhsHit, rhsHit)
+	}
+	if same, _, _ := routing.SamePrice(corpus, " deepseek-v4-flash ", "flash-peak-copy", offPeak, false); same {
+		t.Fatal("the padded name did not follow the schedule, so the lookup skipped the trim")
 	}
 }
 

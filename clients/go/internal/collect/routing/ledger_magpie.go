@@ -728,13 +728,13 @@ func (l *magpieLoader) rowTime(row ledgerRow) (time.Time, bool) {
 // over-long or empty model name is not one rejected row but a whole-source failure on
 // both collector chains, so it must never reach a snapshot.
 func (l *magpieLoader) candidate(row ledgerRow, at time.Time, date string) (MagpieCandidate, bool) {
-	model := strings.TrimSpace(row.Model)
-	served := strings.TrimSpace(row.Served)
-	if !ValidModelName(model) {
+	model, ok := ValidModelName(row.Model)
+	if !ok {
 		l.index.Counts[CounterNameInvalid]++
 		return MagpieCandidate{}, false
 	}
-	if served != "" && !ValidModelName(served) {
+	served, servedOK := ValidModelName(row.Served)
+	if !servedOK && strings.TrimSpace(row.Served) != "" {
 		// The fallback name is unusable while the member id is not: keep the row and
 		// lose only the fallback.
 		l.index.Counts[CounterNameInvalid]++

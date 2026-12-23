@@ -277,8 +277,8 @@ func (d Diagnostics) models() []string {
 	}
 	out := make([]string, 0, maxPersistedModels)
 	for _, name := range d.TopModels {
-		trimmed := strings.TrimSpace(name)
-		if !ValidModelName(trimmed) {
+		trimmed, ok := ValidModelName(name)
+		if !ok {
 			continue
 		}
 		out = append(out, trimmed)

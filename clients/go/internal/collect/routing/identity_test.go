@@ -297,7 +297,13 @@ func TestValidModelName(t *testing.T) {
 		{name: "non-ascii letters", model: "模型-flash", valid: true, contractAccepts: true},
 		{name: "surrounded by spaces", model: "  claude-fable-5  ", valid: true, contractAccepts: true},
 		{name: "exactly at the bound", model: long, valid: true, contractAccepts: true},
+		// The bound is judged on the trimmed name, so padding a ledger stored does
+		// not by itself turn an otherwise legal name into a whole-source failure.
+		// The wire schema counts the padded spelling and refuses it, which is exactly
+		// why the validator hands back the trimmed name it judged.
+		{name: "padded at the bound", model: " \t" + long + "\n", valid: true, contractAccepts: false},
 		{name: "one over the bound", model: overLong, valid: false, contractAccepts: false},
+		{name: "padded over the bound", model: " " + overLong + " ", valid: false, contractAccepts: false},
 		{name: "non-ascii at the bound", model: cjk, valid: true, contractAccepts: true},
 		{name: "non-ascii over the bound", model: cjkOverLong, valid: false, contractAccepts: false},
 		{name: "astral at the bound", model: emoji, valid: true, contractAccepts: true},
@@ -313,63 +319,70 @@ func TestValidModelName(t *testing.T) {
 		{name: "paragraph separator", model: "claude\u2029fable", valid: false, contractAccepts: true},
 	}
 	for _, tc := range tests {
-		if got := routing.ValidModelName(tc.model); got != tc.valid {
-			t.Errorf("ValidModelName(%q) = %v, want %v", tc.model, got, tc.valid)
+		trimmed, ok := routing.ValidModelName(tc.model)
+		if ok != tc.valid {
+			t.Errorf("ValidModelName(%q) accepted = %v, want %v", tc.model, ok, tc.valid)
 		}
-		snapshot := contract.Snapshot{
-			Source:      contract.SourceClaudeCode,
-			UsageDate:   "2026-12-20",
-			Timezone:    "UTC",
-			Model:       tc.model,
-			InputTokens: 1,
-			TotalTokens: 1,
-			CollectedAt: "2026-12-20T00:00:00Z",
+		// The name the predicate judged is the name it hands back, so a caller
+		// cannot store one spelling while another was validated.
+		wantTrimmed := ""
+		if tc.valid {
+			wantTrimmed = strings.TrimSpace(tc.model)
 		}
-		accepted := snapshot.Validate() == nil
+		if trimmed != wantTrimmed {
+			t.Errorf("ValidModelName(%q) = (%q, %v), want (%q, %v)",
+				tc.model, trimmed, ok, wantTrimmed, tc.valid)
+		}
+		accepted := snapshotPriced(tc.model).Validate() == nil
 		if accepted != tc.contractAccepts {
 			t.Errorf("contract accepts %q = %v, want %v", tc.model, accepted, tc.contractAccepts)
 		}
-		if routing.ValidModelName(tc.model) && !accepted {
-			t.Errorf("ValidModelName accepted %q, which the upload contract would reject", tc.model)
+		if !ok {
+			continue
+		}
+		// The value the validator returns is the value the upload path stores, so it
+		// has to satisfy the wire schema on its own, not merely alongside the input.
+		if err := snapshotPriced(trimmed).Validate(); err != nil {
+			t.Errorf("ValidModelName returned %q for %q, which the upload contract rejects: %v",
+				trimmed, tc.model, err)
 		}
 	}
 }
 
-func TestGroupPrefixesMatchTheGatewayContract(t *testing.T) {
-	// magpie spells the two namespaces exactly this way: internal/provider/
-	// group.go:43 and internal/provider/autoref.go:36.
-	want := []string{"group/", "auto/"}
-	if len(routing.GroupPrefixes) != len(want) {
-		t.Fatalf("GroupPrefixes = %v, want %v", routing.GroupPrefixes, want)
+// snapshotPriced is a snapshot that differs from a valid one only in its model name,
+// so Validate's verdict on it is the wire schema's verdict on that name.
+func snapshotPriced(model string) contract.Snapshot {
+	return contract.Snapshot{
+		Source:      contract.SourceClaudeCode,
+		UsageDate:   "2026-12-20",
+		Timezone:    "UTC",
+		Model:       model,
+		InputTokens: 1,
+		TotalTokens: 1,
+		CollectedAt: "2026-12-20T00:00:00Z",
 	}
-	for i := range want {
-		if routing.GroupPrefixes[i] != want[i] {
-			t.Fatalf("GroupPrefixes = %v, want %v", routing.GroupPrefixes, want)
-		}
-	}
+}
 
-	prefixed := []string{"group/auto-dfmodel", "auto/efficient", "group/", "auto/"}
-	for _, name := range prefixed {
-		if !hasGroupPrefix(name) {
+func TestIsGroupNameMatchesTheGatewayContract(t *testing.T) {
+	// magpie spells the two namespaces exactly this way, with the trailing slash
+	// part of the namespace: internal/provider/group.go:43 and
+	// internal/provider/autoref.go:36.
+	grouped := []string{"group/auto-dfmodel", "auto/efficient", "group/", "auto/", "group/a/b", "auto/deep/nested"}
+	for _, name := range grouped {
+		if !routing.IsGroupName(name) {
 			t.Errorf("%q should read as a group or auto route name", name)
 		}
 	}
-	plain := []string{"group", "auto", "groupd/x", "auto-x", "Group/auto", "claude-fable-5", ""}
+	// Anything outside those two namespaces stays a plain model name, so a wider or
+	// narrower set cannot slip in unnoticed.
+	plain := []string{
+		"group", "auto", "groupd/x", "auto-x", "Group/auto", "Auto/", " claude-fable-5",
+		"claude-fable-5", "", "x/group/", "members/auto", "route/x", "pool/deep",
+		"swarm/fast", "vendor/model", "group-x/y", "auto-y", "groups/deep", "automatic/x",
+	}
 	for _, name := range plain {
-		if hasGroupPrefix(name) {
+		if routing.IsGroupName(name) {
 			t.Errorf("%q should not read as a group or auto route name", name)
 		}
 	}
-}
-
-// hasGroupPrefix is the check a caller applies to routing.GroupPrefixes; it is
-// spelled out here so the test also pins that iterating the exported slice is
-// enough to reproduce the rule.
-func hasGroupPrefix(name string) bool {
-	for _, prefix := range routing.GroupPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
 }

@@ -148,8 +148,10 @@ func TestWriteDiagnosticsTopModelsAreValidatedAndCapped(t *testing.T) {
 		t.Fatalf("top 20 truncation: got %d entries: %+v", len(stored.TopModels), stored.TopModels)
 	}
 	for _, name := range stored.TopModels {
-		if !routing.ValidModelName(name) {
-			t.Errorf("an invalid name was persisted: %q", name)
+		// What was persisted is what validation judged: the stored spelling is the
+		// trimmed value the predicate returned.
+		if trimmed, ok := routing.ValidModelName(name); !ok || trimmed != name {
+			t.Errorf("an invalid or untrimmed name was persisted: %q", name)
 		}
 	}
 	if strings.Contains(raw, "two\\nlines") || strings.Contains(raw, "magpie") {
