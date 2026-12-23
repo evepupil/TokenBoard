@@ -1,0 +1,615 @@
+package routing
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
+)
+
+// Stage 1 is a pure read-only bypass: it joins the two gateway ledgers against
+// the Claude entries a caller hands it, prices every hypothetical rename with
+// the same catalogue helpers stage 2 uses, and emits counters plus the
+// terminal-only fields. These tests pin the counter units (entry vs message id
+// vs class), the three-state presence words, the terminal block shape and the
+// fact that nothing except the diagnostics writer ever touches disk.
+
+func detectFlatRates(input, output, cacheRead, cacheCreate float64) nativepricing.CorpusModel {
+	return nativepricing.CorpusModel{
+		Input:       input,
+		Output:      output,
+		CacheRead:   cacheRead,
+		CacheCreate: cacheCreate,
+	}
+}
+
+func detectCorpus(rows map[string]nativepricing.CorpusModel) *nativepricing.Corpus {
+	return &nativepricing.Corpus{
+		Models:         rows,
+		ExactOnlyNames: map[string]bool{},
+		ContextLimits:  map[string]int64{},
+	}
+}
+
+func detectEnv(xdg string) func(string) string {
+	return func(key string) string {
+		if key == "XDG_CONFIG_HOME" {
+			return xdg
+		}
+		return ""
+	}
+}
+
+// detectMagpieRow is one magpie ledger record. req == "" omits the req key so a
+// test can exercise the req-missing branch instead of writing an empty string.
+func detectMagpieRow(at time.Time, responseID, req, model, served, agent string) map[string]any {
+	row := map[string]any{
+		"t":           at.Format(time.RFC3339Nano),
+		"agent":       agent,
+		"provider":    "uplink",
+		"model":       model,
+		"served":      served,
+		"response_id": responseID,
+		"in":          1000,
+		"out":         200,
+		"cache_read":  4000,
+		"cache_write": 500,
+		"status":      200,
+	}
+	if req != "" {
+		row["req"] = req
+	}
+	return row
+}
+
+func detectWriteMagpie(t *testing.T, dir string, rows []map[string]any) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir magpie: %v", err)
+	}
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			t.Fatalf("marshal magpie row: %v", err)
+		}
+		lines = append(lines, string(encoded))
+	}
+	path := filepath.Join(dir, "usage.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("write magpie ledger: %v", err)
+	}
+	return path
+}
+
+func detectWriteCCSwitch(t *testing.T, home string, rows []ccSwitchRow) string {
+	t.Helper()
+	dir := filepath.Join(home, ".cc-switch")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir cc-switch: %v", err)
+	}
+	path := filepath.Join(dir, CCSwitchDatabaseName)
+	writeCCSwitchDB(t, path, everyColumn(), rows)
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod cc-switch: %v", err)
+	}
+	return path
+}
+
+func detectLoadOptions(home, xdg string) LoadOptions {
+	return LoadOptions{
+		HomeDir: home,
+		Env:     detectEnv(xdg),
+		Since:   ccSwitchDay.Add(-6 * time.Hour),
+		Now:     ccSwitchDay,
+	}
+}
+
+func detectEntry(messageID, model string) DetectEntry {
+	return DetectEntry{
+		MessageID:   messageID,
+		Model:       model,
+		UsageDate:   "2026-12-20",
+		TimestampMs: ccSwitchDay.Add(-2 * time.Hour).UnixMilli(),
+	}
+}
+
+type detectExample struct {
+	home   string
+	xdg    string
+	opts   DetectOptions
+	corpus *nativepricing.Corpus
+}
+
+func detectExampleFixture(t *testing.T) detectExample {
+	t.Helper()
+	t.Setenv(nativepricing.ModelAliasesEnv, "")
+	anchor := ccSwitchDay.Add(-2 * time.Hour)
+	home := t.TempDir()
+	xdg := t.TempDir()
+
+	magpieRows := []map[string]any{
+		detectMagpieRow(anchor, "msg_rename", "alias-rename", "real-target", "served-low", "claude"),
+		detectMagpieRow(anchor, "msg_noop", "alias-twin", "twin-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_p2u", "alias-priced", "unpriced-member", "", "claude"),
+		detectMagpieRow(anchor, "msg_u2p", "unpriced-alias", "real-target", "", "claude-code"),
+		detectMagpieRow(anchor, "msg_group", "group/g1", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_reqmissing", "", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_conflict", "alias-conflict", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_ambiguous", "alias-rename", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_ambiguous", "alias-rename", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_invalid", "alias-invalid", strings.Repeat("x", 161), "", "claude"),
+	}
+	detectWriteMagpie(t, filepath.Join(xdg, "magpie"), magpieRows)
+
+	ccRows := []ccSwitchRow{
+		proxyRow("session:msg_conflict", "cc-target", at(-2*time.Hour)),
+		proxyRow("session:msg_cc", "real-target", at(-2*time.Hour)),
+	}
+	badSemantics := proxyRow("session:msg_bad_sem", "real-target", at(-2*time.Hour))
+	badSemantics["input_token_semantics"] = int64(1)
+	ccRows = append(ccRows,
+		badSemantics,
+		proxyRow("session:msg_col:collision:x", "real-target", at(-2*time.Hour)),
+		proxyRow("session:claude:anthropic:msg_scoped", "real-target", at(-2*time.Hour)),
+	)
+	detectWriteCCSwitch(t, home, ccRows)
+
+	corpus := detectCorpus(map[string]nativepricing.CorpusModel{
+		"alias-rename":   detectFlatRates(4e-5, 4e-5, 0, 0),
+		"real-target":    detectFlatRates(1e-5, 1e-5, 0, 0),
+		"served-low":     detectFlatRates(5e-6, 5e-6, 0, 0),
+		"alias-twin":     detectFlatRates(2.5e-5, 2.5e-5, 0, 0),
+		"twin-target":    detectFlatRates(2.5e-5, 2.5e-5, 0, 0),
+		"alias-priced":   detectFlatRates(3e-5, 3e-5, 0, 0),
+		"alias-req":      detectFlatRates(3.5e-5, 3.5e-5, 0, 0),
+		"alias-conflict": detectFlatRates(4.5e-5, 4.5e-5, 0, 0),
+		"cc-target":      detectFlatRates(3e-6, 3e-6, 0, 0),
+		"alias-cc":       detectFlatRates(1.5e-5, 1.5e-5, 0, 0),
+		"group/g1":       detectFlatRates(1e-5, 1e-5, 0, 0),
+		"alias-invalid":  detectFlatRates(5e-5, 5e-5, 0, 0),
+	})
+
+	entries := []DetectEntry{
+		detectEntry("msg_rename", "alias-rename"),
+		detectEntry("msg_noop", "alias-twin"),
+		detectEntry("msg_p2u", "alias-priced"),
+		detectEntry("msg_u2p", "unpriced-alias"),
+		detectEntry("msg_group", "group/g1"),
+		detectEntry("", "alias-rename"),
+		detectEntry("msg_reqmissing", "alias-req"),
+		detectEntry("msg_conflict", "alias-conflict"),
+		detectEntry("msg_conflict", "alias-conflict"),
+		detectEntry("msg_ambiguous", "alias-rename"),
+		{MessageID: "msg_advisor", Model: "alias-rename", UsageDate: "2026-12-20", TimestampMs: anchor.UnixMilli(), Skippable: true},
+		detectEntry("msg_cc", "alias-cc"),
+		detectEntry("msg_invalid", "alias-invalid"),
+	}
+
+	return detectExample{
+		home: home,
+		xdg:  xdg,
+		opts: DetectOptions{
+			LoadOptions:    detectLoadOptions(home, xdg),
+			DetectTerminal: true,
+			Entries:        entries,
+			Corpus:         corpus,
+		},
+		corpus: corpus,
+	}
+}
+
+// TestDetectExampleCountersUnitsAndTerminalFields is the stage-1 example block:
+// every counter lives on the right line with the right unit, the terminal-only
+// fields (ids, proxy-rows, agent distribution, roots, top-unpriced) are
+// present only where the design puts them, and the stage-2-only counters have
+// no place in a stage-1 report.
+func TestDetectExampleCountersUnitsAndTerminalFields(t *testing.T) {
+	fixture := detectExampleFixture(t)
+	diag, term, err := Detect(t.Context(), fixture.opts)
+	if err != nil {
+		t.Fatalf("Detect error = %v, want nil (ledger problems belong in diagnostics)", err)
+	}
+
+	wantCounts := map[string]int{
+		CounterScanned:           13,
+		CounterJoinHit:           9,
+		CounterAmbiguous:         1,
+		CounterNoMsgID:           1,
+		CounterNameInvalid:       1,
+		CounterReqMissing:        1,
+		CounterNoopSamePrice:     1,
+		CounterRenamed:           6,
+		CounterPricedToUnpriced:  1,
+		CounterUnpricedToPriced:  1,
+		CounterGroupName:         1,
+		CounterConflict:          1,
+		CounterSemanticsMismatch: 1,
+		CounterCollisionSkipped:  1,
+		CounterScopedSkipped:     1,
+	}
+	for name, want := range wantCounts {
+		if got := diag.Counts[name]; got != want {
+			t.Errorf("count %s = %d, want %d (all: %v)", name, got, want, diag.Counts)
+		}
+	}
+	for _, name := range []string{CounterLockBusy, CounterPinned, CounterPinnedOrphan, CounterOrphanSkipped, CounterRetired, CounterBelowBound, CounterClassConflict, CounterSharedID, CounterStateMissing, CounterStateLost, CounterStateUnreadable, CounterStateUnwritable, CounterStateFull} {
+		if got := diag.Counts[name]; got != 0 {
+			t.Errorf("stage-1 report must not carry stage-2 counter %s, got %d", name, got)
+		}
+	}
+	if diag.Presence[LedgerMagpie] != PresenceOK || diag.Presence[LedgerCCSwitch] != PresenceOK {
+		t.Errorf("presence = %v, want both ok", diag.Presence)
+	}
+	if len(diag.Errors) != 0 {
+		t.Errorf("unexpected diagnostics errors: %v", diag.Errors)
+	}
+
+	wantTerminal := strings.Join([]string{
+		"magpie=ok(xdg-config) ids=8 cc-switch=ok(default) proxy-rows=5",
+		"  claude scanned 13 | join-hit 9 | ambiguous 1 | no-msgid 1 | req-missing 1",
+		"  renamed 6 | noop-same-price 1 | priced-to-unpriced 1 | unpriced-to-priced 1 | group-name 1",
+		"  conflict 1 | ledger-truncated 0 | target-choice-price-delta 1 (avg 2.0x)",
+		"  [仅终端，不落盘] agent=[claude:6,claude-code:1] · roots=magpie:xdg-config,cc-switch:default",
+		"  [仅终端，不落盘] top-unpriced=[unpriced-member:1]",
+	}, "\n") + "\n"
+	if got := term.Format(); got != wantTerminal {
+		t.Errorf("terminal output mismatch\n got:\n%s\nwant:\n%s", got, wantTerminal)
+	}
+	for _, forbidden := range []string{"would-rename", "priced->unpriced", "rows sampled", "installed-ok", "found("} {
+		if strings.Contains(term.Format(), forbidden) {
+			t.Errorf("terminal contains forbidden spelling %q:\n%s", forbidden, term.Format())
+		}
+	}
+	if term.IDs != 8 || term.ProxyRows != 5 {
+		t.Errorf("terminal ids/proxy-rows = %d/%d, want 8/5", term.IDs, term.ProxyRows)
+	}
+	if len(term.TopUnpriced) != 1 || term.TopUnpriced[0].Model != "unpriced-member" || term.TopUnpriced[0].Count != 1 {
+		t.Errorf("top-unpriced = %+v", term.TopUnpriced)
+	}
+	if len(diag.TopModels) != 1 || diag.TopModels[0] != "unpriced-member" {
+		t.Errorf("diagnostics top models = %v", diag.TopModels)
+	}
+}
+
+// TestDetectThreeStates pins the three presence words and the CC Switch
+// proxy-rows terminal field, including the enable_logging=0 shape: an empty
+// table is ok, not absent and not unreadable.
+func TestDetectThreeStates(t *testing.T) {
+	t.Run("absent", func(t *testing.T) {
+		home := t.TempDir()
+		opts := DetectOptions{
+			LoadOptions:    detectLoadOptions(home, ""),
+			DetectTerminal: true,
+			Corpus:         detectCorpus(map[string]nativepricing.CorpusModel{}),
+		}
+		diag, term, err := Detect(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("Detect error = %v", err)
+		}
+		if diag.Presence[LedgerMagpie] != PresenceAbsent || diag.Presence[LedgerCCSwitch] != PresenceAbsent {
+			t.Fatalf("presence = %v, want both absent", diag.Presence)
+		}
+		if diag.Counts[CounterLedgerAbsent] != 2 || diag.Counts[CounterLedgerUnreadable] != 0 {
+			t.Errorf("ledger absent/unreadable = %d/%d, want 2/0", diag.Counts[CounterLedgerAbsent], diag.Counts[CounterLedgerUnreadable])
+		}
+		want := strings.Join([]string{
+			"magpie=absent ids=0 cc-switch=absent",
+			"  claude scanned 0 | join-hit 0 | ambiguous 0 | no-msgid 0 | req-missing 0",
+			"  renamed 0 | noop-same-price 0 | priced-to-unpriced 0 | unpriced-to-priced 0 | group-name 0",
+			"  conflict 0 | ledger-truncated 0 | target-choice-price-delta 0",
+			"  [仅终端，不落盘] agent=[] · roots=none",
+		}, "\n") + "\n"
+		if got := term.Format(); got != want {
+			t.Errorf("absent terminal mismatch\n got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("ok with logging disabled", func(t *testing.T) {
+		t.Setenv(nativepricing.ModelAliasesEnv, "")
+		home := t.TempDir()
+		detectWriteCCSwitch(t, home, nil)
+		opts := DetectOptions{
+			LoadOptions:    detectLoadOptions(home, ""),
+			DetectTerminal: true,
+			Corpus:         detectCorpus(map[string]nativepricing.CorpusModel{}),
+		}
+		diag, term, err := Detect(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("Detect error = %v", err)
+		}
+		if diag.Presence[LedgerCCSwitch] != PresenceOK {
+			t.Fatalf("cc-switch presence = %q, want ok", diag.Presence[LedgerCCSwitch])
+		}
+		if diag.Presence[LedgerMagpie] != PresenceAbsent {
+			t.Fatalf("magpie presence = %q, want absent", diag.Presence[LedgerMagpie])
+		}
+		if term.ProxyRows != 0 {
+			t.Errorf("proxy-rows = %d, want 0", term.ProxyRows)
+		}
+		if diag.Counts[CounterLedgerAbsent] != 1 || diag.Counts[CounterLedgerUnreadable] != 0 || diag.Counts[CounterLedgerTruncated] != 0 {
+			t.Errorf("absent/unreadable/truncated = %v", diag.Counts)
+		}
+		if got := term.Format(); !strings.Contains(got, "cc-switch=ok(default) proxy-rows=0") {
+			t.Errorf("terminal missing ok/proxy-rows=0 line:\n%s", got)
+		}
+		if got := strings.Join(term.Roots, ","); got != "cc-switch:default" {
+			t.Errorf("roots = %q, want cc-switch:default", got)
+		}
+	})
+
+	t.Run("unreadable", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("owner/mode guard is not expressible on Windows")
+		}
+		t.Setenv(nativepricing.ModelAliasesEnv, "")
+		home := t.TempDir()
+		dbPath := detectWriteCCSwitch(t, home, []ccSwitchRow{
+			proxyRow("session:msg_any", "real-target", at(-time.Hour)),
+		})
+		if err := os.Chmod(dbPath, 0o644); err != nil {
+			t.Fatalf("chmod cc-switch: %v", err)
+		}
+		opts := DetectOptions{
+			LoadOptions:    detectLoadOptions(home, ""),
+			DetectTerminal: true,
+			Corpus:         detectCorpus(map[string]nativepricing.CorpusModel{}),
+		}
+		diag, term, err := Detect(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("Detect error = %v, want nil", err)
+		}
+		if diag.Presence[LedgerCCSwitch] != PresenceUnreadable {
+			t.Fatalf("cc-switch presence = %q, want unreadable", diag.Presence[LedgerCCSwitch])
+		}
+		if diag.Counts[CounterLedgerUnreadable] != 1 || diag.Counts[CounterLedgerOwnerMismatch] != 1 {
+			t.Errorf("unreadable/owner-mismatch = %v", diag.Counts)
+		}
+		if len(diag.Errors) != 1 || ErrorCategory(diag.Errors[0]) != CategoryPermission {
+			t.Errorf("errors = %v (categories %v), want one permission error", diag.Errors, errorCategories(diag.Errors))
+		}
+		if got := term.Format(); !strings.Contains(got, "cc-switch=unreadable(default)") {
+			t.Errorf("terminal missing unreadable presence:\n%s", got)
+		}
+	})
+}
+
+func errorCategories(errs []error) []string {
+	out := make([]string, 0, len(errs))
+	for _, err := range errs {
+		out = append(out, ErrorCategory(err))
+	}
+	return out
+}
+
+// TestDetectInjectedLedgerFailureKeepsReporting pins the failure isolation
+// boundary: a loader error is a diagnostic, never a return error, and the
+// loader's counters (ledger-truncated, semantics-mismatch, collision-skipped,
+// scoped-skipped, ...) travel intact. req-missing is an entry-level counter in
+// the join, so the loader's row-level count must not double it.
+func TestDetectInjectedLedgerFailureKeepsReporting(t *testing.T) {
+	t.Setenv(nativepricing.ModelAliasesEnv, "")
+	corpus := detectCorpus(map[string]nativepricing.CorpusModel{
+		"alias-rename": detectFlatRates(4e-5, 4e-5, 0, 0),
+		"real-target":  detectFlatRates(1e-5, 1e-5, 0, 0),
+	})
+	secretPath := "/Users/alice/secret/.config/magpie/usage.jsonl"
+	opts := DetectOptions{
+		LoadOptions:    LoadOptions{Now: ccSwitchDay},
+		DetectTerminal: true,
+		Entries: []DetectEntry{
+			detectEntry("msg_req", "alias-rename"),
+			detectEntry("msg_req", "alias-rename"),
+		},
+		Corpus: corpus,
+		loadMagpie: func(LoadOptions) (MagpieIndex, error) {
+			return MagpieIndex{
+				ByResponseID: map[string][]MagpieCandidate{
+					"msg_req": {{ResponseID: "msg_req", Model: "real-target", Agent: "claude"}},
+				},
+				RootName: "xdg-config",
+				Presence: PresenceUnreadable,
+				Counts: map[string]int{
+					CounterLedgerUnreadable:    1,
+					CounterLedgerOwnerMismatch: 1,
+					CounterLedgerTruncated:     1,
+					CounterNameInvalid:         2,
+					CounterReqMissing:          99,
+					CounterColumnsMissing:      1,
+					CounterSemanticsMismatch:   1,
+					CounterCollisionSkipped:    1,
+					CounterScopedSkipped:       1,
+					CounterLedgerBudget:        1,
+					CounterAmbiguous:           2,
+				},
+			}, errors.New("open " + secretPath + ": permission denied")
+		},
+		loadCCSwitch: func(LoadOptions) (CCSwitchIndex, error) {
+			return CCSwitchIndex{
+				ByRequestID: map[string]string{},
+				Alias:       map[string]string{},
+				RootName:    "default",
+				Presence:    PresenceAbsent,
+				Counts:      map[string]int{CounterLedgerAbsent: 1},
+			}, nil
+		},
+	}
+	diag, term, err := Detect(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Detect error = %v, want nil: ledger damage must only become diagnostics", err)
+	}
+	wantCounts := map[string]int{
+		CounterLedgerUnreadable:    1,
+		CounterLedgerOwnerMismatch: 1,
+		CounterLedgerTruncated:     1,
+		CounterNameInvalid:         2,
+		CounterReqMissing:          2,
+		CounterColumnsMissing:      1,
+		CounterSemanticsMismatch:   1,
+		CounterCollisionSkipped:    1,
+		CounterScopedSkipped:       1,
+		CounterLedgerBudget:        1,
+		CounterAmbiguous:           2,
+		CounterLedgerAbsent:        1,
+		CounterScanned:             2,
+		CounterJoinHit:             2,
+		CounterRenamed:             2,
+	}
+	for name, want := range wantCounts {
+		if got := diag.Counts[name]; got != want {
+			t.Errorf("count %s = %d, want %d (all: %v)", name, got, want, diag.Counts)
+		}
+	}
+	if len(diag.Errors) != 1 || ErrorCategory(diag.Errors[0]) != CategoryPermission {
+		t.Errorf("errors = %v, categories = %v", diag.Errors, errorCategories(diag.Errors))
+	}
+	if got := term.Format(); strings.Contains(got, secretPath) || strings.Contains(got, "/Users/") {
+		t.Errorf("terminal leaked a path:\n%s", got)
+	}
+	stateDir := t.TempDir()
+	if err := WriteDiagnostics(stateDir, "https://tokenboard.example", diag, false, ccSwitchDay); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, diagnosticsFileName))
+	if err != nil {
+		t.Fatalf("read diagnostics: %v", err)
+	}
+	if strings.Contains(string(raw), secretPath) || strings.Contains(string(raw), "alice") {
+		t.Errorf("diagnostics file leaked a path: %s", raw)
+	}
+}
+
+// TestDetectTopUnpricedFullInTerminalCappedOnDisk pins the two channels: the
+// terminal gets the full list, while the persisted file keeps at most twenty
+// validated model names and none of the terminal-only fields.
+func TestDetectTopUnpricedFullInTerminalCappedOnDisk(t *testing.T) {
+	t.Setenv(nativepricing.ModelAliasesEnv, "")
+	anchor := ccSwitchDay.Add(-2 * time.Hour)
+	home := t.TempDir()
+	xdg := t.TempDir()
+
+	rows := make([]map[string]any, 0, 25)
+	entries := make([]DetectEntry, 0, 25)
+	for index := 0; index < 25; index++ {
+		target := "unpriced-" + string(rune('a'+index/26)) + string(rune('a'+index%26))
+		rows = append(rows, detectMagpieRow(anchor, "msg_"+target, "alias-expensive", target, "", "claude"))
+		entries = append(entries, detectEntry("msg_"+target, "alias-expensive"))
+	}
+	detectWriteMagpie(t, filepath.Join(xdg, "magpie"), rows)
+	corpus := detectCorpus(map[string]nativepricing.CorpusModel{
+		"alias-expensive": detectFlatRates(5e-5, 5e-5, 0, 0),
+	})
+	opts := DetectOptions{
+		LoadOptions:    detectLoadOptions(home, xdg),
+		DetectTerminal: true,
+		Entries:        entries,
+		Corpus:         corpus,
+	}
+	diag, term, err := Detect(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Detect error = %v", err)
+	}
+	if diag.Counts[CounterRenamed] != 25 || diag.Counts[CounterPricedToUnpriced] != 25 {
+		t.Fatalf("renamed/priced-to-unpriced = %v", diag.Counts)
+	}
+	if len(term.TopUnpriced) != 25 || len(diag.TopModels) != 25 {
+		t.Fatalf("top-unpriced terminal=%d diag=%d, want 25/25", len(term.TopUnpriced), len(diag.TopModels))
+	}
+	formatted := term.Format()
+	if !strings.Contains(formatted, "unpriced-aa:1") || !strings.Contains(formatted, "unpriced-ay:1") {
+		t.Errorf("terminal does not carry the full top-unpriced list:\n%s", formatted)
+	}
+	stateDir := t.TempDir()
+	if err := WriteDiagnostics(stateDir, "https://tokenboard.example", diag, false, ccSwitchDay); err != nil {
+		t.Fatalf("WriteDiagnostics: %v", err)
+	}
+	var file persistedFile
+	raw, err := os.ReadFile(filepath.Join(stateDir, diagnosticsFileName))
+	if err != nil {
+		t.Fatalf("read diagnostics: %v", err)
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("decode diagnostics: %v", err)
+	}
+	bucket := file.Endpoints["https://tokenboard.example"]["2026-12-20"]
+	if len(bucket.TopModels) != 20 {
+		t.Fatalf("persisted topModels = %d, want 20", len(bucket.TopModels))
+	}
+	text := string(raw)
+	for _, onlyTerminal := range []string{"proxy-rows", "agent=", "roots=", "xdg-config", "unpriced-aa:1"} {
+		if strings.Contains(text, onlyTerminal) {
+			t.Errorf("diagnostics file leaked terminal-only field %q: %s", onlyTerminal, text)
+		}
+	}
+}
+
+// TestDetectTerminalDisabledStillReturnsDiagnostics pins the explicit opt-in:
+// callers that only want the counters get the same diagnostics and a zero
+// DetectTerminal.
+func TestDetectTerminalDisabledStillReturnsDiagnostics(t *testing.T) {
+	fixture := detectExampleFixture(t)
+	fixture.opts.DetectTerminal = false
+	diag, term, err := Detect(t.Context(), fixture.opts)
+	if err != nil {
+		t.Fatalf("Detect error = %v", err)
+	}
+	if diag.Counts[CounterRenamed] != 6 {
+		t.Errorf("renamed = %d, want 6", diag.Counts[CounterRenamed])
+	}
+	if term.IDs != 0 || term.ProxyRows != 0 || len(term.Roots) != 0 || len(term.Agent) != 0 || len(term.TopUnpriced) != 0 {
+		t.Errorf("terminal fields populated although DetectTerminal=false: %+v", term)
+	}
+	if term.Format() != "" {
+		t.Errorf("zero terminal Format = %q, want empty", term.Format())
+	}
+}
+
+// TestDetectWritesNothing pins the read-only contract: Detect may read both
+// ledgers and the session data, but it must not create a state directory or
+// modify a ledger byte.
+func TestDetectReadOnlyLeavesStateAndLedgersUntouched(t *testing.T) {
+	fixture := detectExampleFixture(t)
+	stateDir := filepath.Join(fixture.home, "never-created-state")
+	magpiePath := filepath.Join(fixture.xdg, "magpie", "usage.jsonl")
+	dbPath := filepath.Join(fixture.home, ".cc-switch", CCSwitchDatabaseName)
+	beforeMagpie, err := os.ReadFile(magpiePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.opts.LoadOptions.StateDir = stateDir
+	if _, _, err := Detect(t.Context(), fixture.opts); err != nil {
+		t.Fatalf("Detect error = %v", err)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Errorf("Detect created the state directory %s (err=%v)", stateDir, err)
+	}
+	for _, name := range []string{"routing.json", "routing.enabled", diagnosticsFileName} {
+		if _, err := os.Stat(filepath.Join(stateDir, name)); !os.IsNotExist(err) {
+			t.Errorf("Detect left %s behind", name)
+		}
+	}
+	afterMagpie, err := os.ReadFile(magpiePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterMagpie) != string(beforeMagpie) {
+		t.Errorf("magpie ledger changed during Detect")
+	}
+	afterDB, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterDB) != string(beforeDB) {
+		t.Errorf("CC Switch database changed during Detect")
+	}
+}
