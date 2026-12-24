@@ -1675,3 +1675,114 @@ func TestStateReadIsPathFree(t *testing.T) {
 		}
 	}
 }
+
+// TestRotatedLedgerPositionReplacesTheActiveOneOnDisk is I1: routing.json is where a
+// position has to survive, and "active" used to rank above every volume number, so the
+// merge refused to let a relocated position land. Here the round does find the day in the
+// volume it was rotated into - the archived volume is read because another day still
+// claims it - and the write is what loses the answer. A position that names a volume is a
+// generation, not a rank: volume N was frozen by rotation N, so it is later than any active
+// observation that counted fewer than N volumes, and a round after this one would otherwise
+// resume in a live file that no longer holds those bytes.
+func TestRotatedLedgerPositionReplacesTheActiveOneOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	f := newFixture(t)
+	reference := time.Now().UTC()
+	dayOne := reference.Add(-72 * time.Hour)
+	dayTwo := reference.Add(-48 * time.Hour)
+
+	// Round A: day one lives in volume 1, day two in the live file, so day two is
+	// positioned as "active" with the volume count of that moment.
+	// The prefix blocks are dated before the window, or they would become the day's own
+	// start at offset zero and the round would have nothing to resume behind.
+	f.volumes["usage-000001.jsonl"] = append(fillerRows(reference.Add(-200*time.Hour), 40),
+		lines(baseRow(dayOne, "msg_day_one", "alias/1", "model-1", "served-1"))...)
+	f.active = append(fillerRows(reference.Add(-200*time.Hour), 40),
+		lines(baseRow(dayTwo, "msg_day_two", "alias/2", "model-2", "served-2"))...)
+	f.write(t)
+
+	options := loadOptions(f)
+	options.Now = reference
+	options.Since = dayOne
+	options.Until = reference
+	options.LedgerBudget = time.Minute
+	first, err := routing.LoadMagpie(options)
+	if err != nil {
+		t.Fatalf("round A: %v", err)
+	}
+	seeded := first.State.Dates[dateKey(dayTwo)]
+	if seeded.Volume != routing.MagpieVolumeActive || seeded.Base != 1 || seeded.Offset <= 0 {
+		t.Fatalf("round A must position day two in the live file above its prefix: %+v", first.State.Dates)
+	}
+
+	st := pairedState()
+	st.LedgerState = cloneLedger(first.State)
+	marker := routing.EnabledMarker{Endpoints: []string{epA}}
+	marker.Activate(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), time.UTC)
+	if _, err := routing.WriteStateAtomicWithPrune(dir, st, &marker, "", routing.PruneDatesAndLedger); err != nil {
+		t.Fatalf("round A write: %v", err)
+	}
+
+	// magpie rotates: the live file becomes volume 2 and a new one starts behind it.
+	if err := os.Rename(filepath.Join(f.root, "usage.jsonl"),
+		filepath.Join(f.root, "usage-archive", "usage-000002.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "usage.jsonl"),
+		stagedPayload(t, lines(baseRow(reference.Add(-time.Hour), "msg_today",
+			"alias/t", "model-t", "served-t")), true), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round B resumes from the persisted positions and writes the state the way a sync
+	// round does, through the prune-carrying path the scheduler uses.
+	persisted, _, _, err := routing.LoadState(dir, epA)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	secondOptions := options
+	secondOptions.PriorPositions = persisted.LedgerState
+	second, err := routing.LoadMagpie(secondOptions)
+	if err != nil {
+		t.Fatalf("round B: %v", err)
+	}
+	relocated, ok := second.State.Position(dateKey(dayTwo))
+	if !ok || relocated.Volume != "2" {
+		t.Fatalf("round B must read the rotated volume (volume 1 is still claimed) and position the day there: %+v ok=%v",
+			second.State.Dates, ok)
+	}
+
+	out := pairedState()
+	out.LedgerState = cloneLedger(second.State)
+	if _, err := routing.WriteStateAtomicWithPrune(dir, out, &marker, "", routing.PruneDatesAndLedger); err != nil {
+		t.Fatalf("round B write: %v", err)
+	}
+
+	file := loadStateFile(t, dir)
+	if got := file.LedgerState.Dates[dateKey(dayTwo)]; got != stateLedgerPosition(relocated) {
+		t.Errorf("the rotated day kept the pre-rotation position on disk: got %+v, want %+v", got, stateLedgerPosition(relocated))
+	}
+	reread, _, _, err := routing.LoadState(dir, epA)
+	if err != nil {
+		t.Fatalf("LoadState after rotation: %v", err)
+	}
+	if got := reread.LedgerState.Dates[dateKey(dayTwo)]; got.Volume == routing.MagpieVolumeActive {
+		t.Errorf("a round after this one would resume in the live file again: %+v", got)
+	}
+	// Volume 1 is untouched by the rotation, so its position must not move either way.
+	if got := file.LedgerState.Dates[dateKey(dayOne)]; got.Volume != "1" {
+		t.Errorf("day one was repositioned off the volume it is on: %+v", got)
+	}
+}
+
+func cloneLedger(in routing.LedgerState) routing.LedgerState {
+	out := routing.LedgerState{Dates: map[string]routing.LedgerPosition{}}
+	for date, position := range in.Dates {
+		out.Dates[date] = position
+	}
+	return out
+}
+
+func stateLedgerPosition(p routing.LedgerPosition) ledgerPosShape {
+	return ledgerPosShape{Volume: p.Volume, Offset: p.Offset, Base: p.Base, PrefixHash: p.PrefixHash}
+}

@@ -153,12 +153,9 @@ type ccSwitchWindow struct {
 // stores in created_at happens here.
 func (o LoadOptions) ledgerBounds() ccSwitchWindow {
 	var window ccSwitchWindow
+	// windowBounds already clamps the upper end to the round's own day (spec L265), which is
+	// the rule this loader used to apply here; it lives in one place now.
 	sinceDate, untilDate := o.windowBounds()
-	if !o.Now.IsZero() {
-		if today := o.Now.In(o.location()).Format(dateLayout); untilDate == "" || today < untilDate {
-			untilDate = today
-		}
-	}
 	location := o.location()
 	// windowBounds formats in o.location() with dateLayout, so each parse sees its
 	// own zone and its own output; the err guard is there only so an unexpected

@@ -145,13 +145,24 @@ func (o LoadOptions) budget() time.Duration {
 // Judging the formatted date closes that gap in both directions and is what makes
 // "the ledger window is a subset of the claude window" (spec L265) assertable.
 //
-// A zero bound is unbounded.
+// A zero bound is unbounded, except at the top: spec L265 clamps the upper end to
+// min(opts.Until, the round's own day), because a window that reaches past today has no
+// rows to answer for - and, on the magpie side, because a date past the round day must not
+// get a position, a row in the index, or a rename. The collector round applies the same
+// clamp to its own window, so keeping the ledger inside it is what makes "the ledger window
+// is a subset of the claude window" assertable rather than a hope. It happens here, once, so
+// both ledger loaders read the same window instead of keeping two copies of the rule.
 func (o LoadOptions) windowBounds() (since, until string) {
 	if !o.Since.IsZero() {
 		since = o.Since.In(o.location()).Format("2006-01-02")
 	}
 	if !o.Until.IsZero() {
 		until = o.Until.In(o.location()).Format("2006-01-02")
+	}
+	if !o.Now.IsZero() {
+		if today := o.Now.In(o.location()).Format(dateLayout); until == "" || today < until {
+			until = today
+		}
 	}
 	return since, until
 }
@@ -599,9 +610,16 @@ func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
 	sort.Ints(numbers)
 
 	floor, bounded := l.volumeMTimeFloor()
+	// A position the round still needs outranks the mtime rule: the file was modified before
+	// the window opens, yet a recorded start says a date this round is looking for begins
+	// inside it. Dropping that volume would make the position unresolvable, and silently
+	// agreeing to disagree with the state on disk is how rows go missing without an error.
+	// Re-reading one frozen volume is the cheaper answer.
+	claimed := l.claimedVolumes()
 	streams := make([]ledgerStream, 0, len(numbers)+1)
 	for _, number := range numbers {
-		if bounded && !unknownMTime[number] && newest[number].Before(floor) {
+		volumeName := strconv.Itoa(number)
+		if bounded && !unknownMTime[number] && newest[number].Before(floor) && !claimed[volumeName] {
 			continue
 		}
 		name := byNumber[number]
@@ -632,48 +650,183 @@ type ledgerStream struct {
 	gzipped bool
 }
 
-// resumePoint is where a stream may start being *parsed* this round: the earliest row
-// start on disk for a date the round still needs, plus the prefix hash that proves the
-// bytes in front of it are the bytes the position was taken from. The third result says
-// whether any date the round needs claims this stream at all, which is what lets
-// planReads leave whole earlier volumes unopened.
-//
-// Zero with needed=true means "read this stream from its head", the design's relocation
-// branch and its conservative direction. It is returned for the whole stream, not just
-// the offending date, because skipping bytes is only safe when every needed date that
-// could sit in them is accounted for: one voided start here says the positions describing
-// this stream are stale, so none of them may be trusted to skip anything.
-func (l *magpieLoader) resumePoint(stream ledgerStream) (int64, string, bool) {
-	best, bestHash := int64(0), ""
-	needed := false
-	for date, position := range l.options.PriorPositions.Dates {
-		if !l.neededDate(date) || position.Volume != stream.volume {
-			continue
-		}
-		needed = true
-		if stream.volume == MagpieVolumeActive && position.Base != stream.base {
-			return 0, "", needed
-		}
-		if position.Offset <= 0 {
-			return 0, "", needed
-		}
-		if best == 0 || position.Offset < best {
-			best, bestHash = position.Offset, position.PrefixHash
-		}
-	}
-	return best, bestHash, needed
+// ledgerStart is one needed date's row start for this round, after spec L267's
+// invalidation predicates have been applied to it: which stream to enter, at what byte
+// offset, carrying the prefix hash that must still describe the bytes in front of it.
+type ledgerStart struct {
+	stream int
+	offset int64
+	hash   string
 }
 
-// positionsCoverWindow reports whether the recorded starts may be used to leave whole
-// archived volumes unopened (spec L287: 「不重扫起点之前的分卷」). Skipping a volume is
-// only sound when no needed date can have its first row inside it, and the one shape
-// where that is provably unknown is a window that reaches further back than anything the
-// state has ever seen - a machine catching up after being offline. An unbounded window is
-// the same case in the other direction, so both disable the skip; a window starting at or
-// after the state's earliest date does not, because rows appended since the last scan can
-// only have landed in its newest stream.
+// dateClaim is a needed date's start as the state handed it over, plus whether the
+// predicates still accept it. The volume name and base are carried alongside the resolved
+// stream index because a start that failed validation has no index - its volume may not be
+// on disk any more - and relocation still has to know where it claimed to be.
+type dateClaim struct {
+	volume   string
+	base     int
+	start    ledgerStart
+	verified bool
+}
+
+// resolveStarts turns the persisted positions into the starts this round may honour, and
+// reports whether any skipping is licensed at all.
+//
+// The predicates are L267's, applied to each row start: the volume is not there, the offset
+// is out of range, an active start's base no longer matches the live file, or the prefix
+// hash does not describe the bytes (that last one can only be judged while reading, and
+// scanStream handles it by falling back to that stream's head). A start that fails is
+// relocated per the same line - 「从最近的已验证起点回退，否则从头读」- which is what makes a
+// rotation recoverable instead of merely cheap: after a rotation the day's rows sit in a
+// volume no position names any more, and honouring the *other* dates' starts while dropping
+// that volume would lose them silently and then freeze the wrong name in routing.json.
+//
+// The whole round loses its licence when the window reaches further back than anything the
+// state has ever positioned (positionsCoverWindow), or when no needed date is positioned at
+// all: then there is nothing to skip behind, and the honest plan is a head read of every
+// stream.
+func (l *magpieLoader) resolveStarts(streams []ledgerStream) ([]ledgerStart, bool) {
+	if len(streams) == 0 || !l.positionsCoverWindow() {
+		return nil, false
+	}
+	byVolume := make(map[string]int, len(streams))
+	for index, stream := range streams {
+		byVolume[stream.volume] = index
+	}
+	claims := make([]dateClaim, 0, len(l.options.PriorPositions.Dates))
+	for date, position := range l.options.PriorPositions.Dates {
+		if !l.neededDate(date) {
+			continue
+		}
+		index, present := byVolume[position.Volume]
+		claim := dateClaim{volume: position.Volume, base: position.Base,
+			start: ledgerStart{offset: position.Offset, hash: position.PrefixHash}}
+		switch {
+		case !present:
+			// L267's first predicate: 卷不存在. Nothing can be skipped on the strength of a
+			// pointer into a file that is gone.
+			claim.verified = false
+		case position.Offset < 0:
+			claim.verified = false
+		case streams[index].volume == MagpieVolumeActive && position.Base != streams[index].base:
+			// L267's third predicate: the live file was rotated after this start was taken,
+			// so those bytes now belong to a new archived volume.
+			claim.verified = false
+		default:
+			claim.verified = true
+			claim.start.stream = index
+		}
+		claims = append(claims, claim)
+	}
+	if len(claims) == 0 {
+		return nil, false
+	}
+	starts := make([]ledgerStart, 0, len(claims))
+	for _, claim := range claims {
+		if claim.verified {
+			starts = append(starts, claim.start)
+			continue
+		}
+		starts = append(starts, relocateStart(streams, claims, claim))
+	}
+	return starts, true
+}
+
+// relocateStart is the design's fallback for one voided start: the nearest verified start
+// that begins earlier than it, else the head of the ledger. Streams are listed oldest first,
+// so "earlier" is (lower volume order, then lower offset) and the head of the first stream
+// is the conservative answer.
+func relocateStart(streams []ledgerStream, claims []dateClaim, failed dateClaim) ledgerStart {
+	head := ledgerStart{stream: 0, offset: 0}
+	failedOrder := volumeOrder(failed.volume, failed.base)
+	best := head
+	found := false
+	for _, claim := range claims {
+		if !claim.verified {
+			continue
+		}
+		order := volumeOrder(claim.volume, claim.base)
+		if order > failedOrder || (order == failedOrder && claim.start.offset >= failed.start.offset) {
+			continue
+		}
+		bestOrder := volumeOrder(streams[best.stream].volume, streams[best.stream].base)
+		if !found || order > bestOrder || (order == bestOrder && claim.start.offset > best.offset) {
+			best, found = claim.start, true
+		}
+	}
+	return best
+}
+
+// ledgerOrder places a recorded start on the ledger's timeline as a generation, and says
+// whether the name could be placed at all. Archived volumes are frozen in number order, and
+// volume N was created by rotation N; an "active" start was taken while the ledger had
+// `base` frozen volumes behind it, so it belongs to the interval before rotation base+1.
+// Doubling the numbers and giving the live observation the odd slot in front of it makes
+// volume N later than an active start exactly when N > base, which is the rotation case -
+// and it is the same comparison the state merge needs to decide which position to keep.
+//
+// A name that is neither the live marker nor a non-negative number cannot be placed, so it is
+// reported as unplaceable rather than ranked: a merge must not let it win, and a relocation
+// must not use it as a fallback point.
+func ledgerOrder(volume string, base int) (int, bool) {
+	if volume == MagpieVolumeActive {
+		if base < 0 {
+			return 0, false
+		}
+		return 2*base + 1, true
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(volume))
+	if err != nil || number < 0 {
+		return 0, false
+	}
+	return 2 * number, true
+}
+
+// volumeOrder is ledgerOrder with the unplaceable case folded to the head of the timeline, so
+// a pointer nobody can locate sorts before every real start and forces a head read instead of
+// pretending to know where the rows went.
+func volumeOrder(volume string, base int) int {
+	order, ok := ledgerOrder(volume, base)
+	if !ok {
+		return -1
+	}
+	return order
+}
+
+// claimedVolumes is the set of streams some date this round still needs points at. It is
+// what keeps the cost rules from arguing with the state: the mtime bound must not hide a
+// volume a position names, because a hidden volume is an unresolvable pointer that costs the
+// round its whole skipping licence rather than one stream.
+func (l *magpieLoader) claimedVolumes() map[string]bool {
+	claimed := map[string]bool{}
+	for date, position := range l.options.PriorPositions.Dates {
+		if l.neededDate(date) {
+			claimed[position.Volume] = true
+		}
+	}
+	return claimed
+}
+
+// positionsCoverWindow reports whether the recorded starts reach far enough back to justify
+// skipping anything at all (spec L287: 「不重扫起点之前的分卷」). Skipping is only sound when
+// every date the round could still care about was classified by an earlier round, and the one
+// shape where that is provably false is a window that reaches further back than anything the
+// state has ever seen - a machine catching up after being offline, or a back-dated re-scan.
+// An unbounded window is the same case in the other direction, so both refuse to skip. The
+// lower end is the *effective* one: dates at or inside frozenThrough are never needed, so a
+// state whose earliest position is the bound still covers the round's real work.
 func (l *magpieLoader) positionsCoverWindow() bool {
-	if l.sinceDate == "" || len(l.options.PriorPositions.Dates) == 0 {
+	if len(l.options.PriorPositions.Dates) == 0 {
+		return false
+	}
+	lower := l.sinceDate
+	if lower == "" {
+		lower = l.skipThrough
+	} else if l.skipThrough != "" && l.skipThrough > lower {
+		lower = l.skipThrough
+	}
+	if lower == "" {
 		return false
 	}
 	earliest := ""
@@ -682,44 +835,68 @@ func (l *magpieLoader) positionsCoverWindow() bool {
 			earliest = date
 		}
 	}
-	return earliest <= l.sinceDate
+	return earliest <= lower
 }
 
-// planReads turns the listed streams into the reads this pass will actually perform:
-// streams whose recorded starts say no needed date begins in them are dropped, and each
-// surviving stream keeps the offset it may resume from.
+// planReads turns the listed streams into the reads this pass will actually perform: streams
+// older than every honoured start are dropped, and each surviving stream keeps the offset it
+// may resume from - zero, i.e. its head, whenever a start was voided or nothing is positioned
+// in it.
 func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
-	reads := make([]streamRead, 0, len(streams))
-	for _, stream := range streams {
-		resumeAt, wantHash, needed := l.resumePoint(stream)
-		reads = append(reads, streamRead{stream: stream, resumeAt: resumeAt, hash: wantHash, needed: needed})
-	}
-	if !l.positionsCoverWindow() {
+	headReads := func() []streamRead {
+		reads := make([]streamRead, 0, len(streams))
+		for _, stream := range streams {
+			reads = append(reads, streamRead{stream: stream})
+		}
 		return reads
+	}
+	starts, licensed := l.resolveStarts(streams)
+	if !licensed {
+		// Either the window is not covered or nothing is positioned: no volume is dropped and
+		// no stream is entered behind its own head. The scan still records fresh starts for
+		// every date it finds, so the next round has positions to honour.
+		return headReads()
 	}
 	first := -1
-	for index, read := range reads {
-		if read.needed {
-			first = index
-			break
+	resume := make([]int64, len(streams))
+	hashes := make([]string, len(streams))
+	for index := range resume {
+		resume[index] = -1
+	}
+	for _, start := range starts {
+		if first < 0 || start.stream < first {
+			first = start.stream
+		}
+		if resume[start.stream] < 0 || start.offset < resume[start.stream] {
+			resume[start.stream] = start.offset
+			hashes[start.stream] = start.hash
 		}
 	}
-	if first <= 0 {
-		// Either nothing is located (so every stream needs a head read to find the dates
-		// it may hold), or the first stream is needed and there is nothing before it.
-		return reads
+	reads := make([]streamRead, 0, len(streams)-first)
+	for index := first; index < len(streams); index++ {
+		at := resume[index]
+		if at < 0 {
+			// No needed date is positioned in this stream, but it is newer than one that is,
+			// and an appended row can land in any of them: read it from its head. Skipping it
+			// would be the same loss the dropped-volume rule above exists to avoid.
+			at = 0
+			hashes[index] = ""
+		}
+		reads = append(reads, streamRead{stream: streams[index], resumeAt: at, hash: hashes[index]})
 	}
-	return reads[first:]
+	return reads
 }
 
 // streamRead is one stream as this pass intends to read it.
 type streamRead struct {
-	stream   ledgerStream
+	stream ledgerStream
+	// resumeAt is the byte offset parsing may start from. It is zero for a stream no honoured
+	// start lies in: entering a stream behind a point the round cannot prove would be the same
+	// loss as dropping the volume whole, just harder to see.
 	resumeAt int64
-	hash     string
-	// needed marks that some date this round still needs claims this stream, whether or
-	// not its start survives validation. It is what bounds the skipped range above.
-	needed bool
+	// hash is the prefix the recorded start was taken from, verified before the first byte
+	// is parsed. Empty means "read from the head, nothing to verify".
+	hash string
 }
 
 // readStream walks one ledger stream, starting from the previous round's row start where
