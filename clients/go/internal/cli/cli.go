@@ -191,9 +191,9 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 			// (spec L204, 17th round P3).
 			gated := false
 			endpointOrigin := routingEndpointOrigin(options)
-			if containsSourceName(sources, string(contract.SourceClaudeCode)) &&
+			if contains(sources, string(contract.SourceClaudeCode)) &&
 				claudeYieldsForUnverifiedLock(options, runEnv, stateDir, endpointOrigin) {
-				sources = withoutSourceName(sources, string(contract.SourceClaudeCode))
+				sources = without(sources, string(contract.SourceClaudeCode))
 				recordLockBusyDiagnostics(stateDir, options, endpointOrigin)
 				fmt.Fprintln(stderr, "TokenBoard routing: claude-code warm skipped, this run does not hold the collector lock")
 				gated = true
@@ -343,6 +343,14 @@ func routingEverEnabled(stateDir, endpointOrigin string) bool {
 // read-only surfaces and must keep their claude output (spec L204, 16th round P3).
 // A machine that never enabled renaming keeps the current passthrough meaning of
 // TOKENBOARD_COLLECTOR_LOCK_HELD, so no existing install starts deferring.
+//
+// "Enabled" has two shapes, and both need the lock. A machine with routing state
+// on disk (marker or decisions) has renaming to protect. A machine with the switch
+// on but no state yet is in its first-enable round: routingEverEnabled reads it as
+// first-enable, and that is exactly the round that would produce this machine's
+// first renames — spec L204 wants every rename under collector-run.lock, the first
+// one included. The switch read passes no warn: warning about a typo is the
+// provider's job (collect.RoutingEnabled with a warn func), not the gate's.
 func claudeYieldsForUnverifiedLock(options Options, env Env, stateDir, endpointOrigin string) bool {
 	switch options.Command {
 	case "sync", "warm-hooks":
@@ -352,7 +360,7 @@ func claudeYieldsForUnverifiedLock(options Options, env Env, stateDir, endpointO
 	if verifiedCollectorLock(stateDir, env) {
 		return false
 	}
-	return routingEverEnabled(stateDir, endpointOrigin)
+	return collect.RoutingEnabled(env, nil) || routingEverEnabled(stateDir, endpointOrigin)
 }
 
 // routingEndpointOrigin is the routing bucket key for a run: the origin the caller
@@ -509,6 +517,14 @@ func syncLocked(
 	// name the server has no record of (spec L154, L203). A failed write yields
 	// claude-code alone, and a failed cursor commit drops the whole round.
 	if abortUpload := writeRoutingStateBeforeUpload(stateDir, options, &outcome, time.Now(), stderr); abortUpload {
+		// A failure the run was asked to fail on still wins over the abort, the same
+		// ordering the paused branch, the empty-payload yield and the tail use: the
+		// planned sync sets TOKENBOARD_FAIL_ON_SOURCE_ERROR=1 and must not see a
+		// transient code in place of the failure it asked to be told about.
+		if shouldFailForSourceErrors {
+			fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
+			return ExitFailure
+		}
 		return ExitTransient
 	}
 	if len(outcome.snapshots) == 0 && len(outcome.yielded) > 0 {
@@ -1258,7 +1274,7 @@ func yieldClaudeSource(outcome *collection) {
 		kept = append(kept, snapshot)
 	}
 	outcome.snapshots = kept
-	outcome.collectedSources = withoutSource(outcome.collectedSources, contract.SourceClaudeCode)
+	outcome.collectedSources = without(outcome.collectedSources, contract.SourceClaudeCode)
 	outcome.yielded = append(outcome.yielded, contract.SourceClaudeCode)
 }
 
@@ -1287,39 +1303,19 @@ func recordRoundDiagnostics(
 	_ = routing.WriteDiagnostics(stateDir, key, *diagnostics, hook, now)
 }
 
-func containsSource(sources []contract.Source, source contract.Source) bool {
+func contains[T comparable](sources []T, target T) bool {
 	for _, candidate := range sources {
-		if candidate == source {
+		if candidate == target {
 			return true
 		}
 	}
 	return false
 }
 
-func withoutSource(sources []contract.Source, source contract.Source) []contract.Source {
-	kept := make([]contract.Source, 0, len(sources))
+func without[T comparable](sources []T, target T) []T {
+	kept := make([]T, 0, len(sources))
 	for _, candidate := range sources {
-		if candidate == source {
-			continue
-		}
-		kept = append(kept, candidate)
-	}
-	return kept
-}
-
-func containsSourceName(sources []string, name string) bool {
-	for _, candidate := range sources {
-		if candidate == name {
-			return true
-		}
-	}
-	return false
-}
-
-func withoutSourceName(sources []string, name string) []string {
-	kept := make([]string, 0, len(sources))
-	for _, candidate := range sources {
-		if candidate == name {
+		if candidate == target {
 			continue
 		}
 		kept = append(kept, candidate)
@@ -1604,9 +1600,9 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 	// no rename, no cursor write and no pending entry, so the holder's bytes stay
 	// untouched and the next lock-owning round names them normally. It is a yield,
 	// not a failure, and the other twenty sources still collect and upload.
-	if containsSource(sources, contract.SourceClaudeCode) &&
+	if contains(sources, contract.SourceClaudeCode) &&
 		claudeYieldsForUnverifiedLock(options, env, stateDir, endpointOrigin) {
-		sources = withoutSource(sources, contract.SourceClaudeCode)
+		sources = without(sources, contract.SourceClaudeCode)
 		outcome.yielded = append(outcome.yielded, contract.SourceClaudeCode)
 		recordLockBusyDiagnostics(stateDir, options, endpointOrigin)
 		fmt.Fprintln(stderr, "TokenBoard routing: claude-code yielded, this run does not hold the collector lock")

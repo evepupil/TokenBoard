@@ -28,6 +28,21 @@ import (
 // Every assertion here reads the real files back from the state directory — the
 // fake providers only stand in for the scan, so a write point that never
 // reaches the disk cannot pass.
+//
+// The plan's Review Focus names two cases; they live here as:
+//   - TestKeyPreservationUnderStateFullAndLedgerBudget → the state-full half is
+//     TestRoutingSyncStateFullRoundKeepsLedger (the round prunes entries and keeps
+//     its ledger positions, routing.PruneEntriesOnly, and the payload keeps its
+//     claude keys). The ledger-budget half of key preservation never reaches this
+//     package's write point — the resolver decides it — and is covered at that
+//     layer by TestResolveRoundLedgerUnavailable and
+//     TestResolveRoundStateFullStopsNewDecisionsKeepsKeyActions in
+//     internal/collect/routing/resolve_test.go.
+//   - TestWriteFailureAndLockTokenYield → TestRoutingSyncMainWriteFailureYieldsClaudeCode,
+//     TestRoutingSyncMarkerWriteFailureStillUploads,
+//     TestRoutingSyncCursorCommitFailureAbortsUploadAsTransient,
+//     TestRoutingSyncYieldOnEmptyPayloadSkipsUpload and the five
+//     TestLockTokenGate... cases.
 
 // recordedUpload is an ingest stub that keeps every posted batch, so a test can
 // tell "claude-code was dropped from the payload" apart from "the payload never
@@ -851,6 +866,102 @@ func TestRoutingSyncCursorCommitFailureAbortsUploadAsTransient(t *testing.T) {
 	assertAbsent(t, filepath.Join(fixture.stateDir, "upload-backoff.json"), "upload-backoff.json")
 }
 
+// TestRoutingSyncCommitFailureReportsSourceFailuresFirst pins the exit precedence
+// when a cursor commit aborts the round while another source failed: the run still
+// reports the failure it was asked to fail on (the planned sync sets
+// TOKENBOARD_FAIL_ON_SOURCE_ERROR=1), instead of masking it behind the transient
+// code. The paused branch and the empty-payload yield already order it this way,
+// and so does the tail: a failure wins over a yield.
+func TestRoutingSyncCommitFailureReportsSourceFailuresFirst(t *testing.T) {
+	fixture := newRoutingSyncFixture(t)
+	fixture.env["TOKENBOARD_FAIL_ON_SOURCE_ERROR"] = "1"
+	stubSource(t, contract.SourceCodex, &captureProvider{err: errors.New("codex session scan failed")})
+	// An unnamed handle: Commit returns its error, which aborts the upload.
+	fixture.handRound(enabledRound(fixture.origin), true, false)
+
+	code, stdout, stderr := run(t, fixture.env, "sync", "--source", "all")
+	if code != ExitFailure {
+		t.Fatalf("code = %d, want %d; stdout=%q stderr=%q", code, ExitFailure, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "One or more sources failed") || !strings.Contains(stderr, "codex") {
+		t.Errorf("stderr %q lacks the failure summary the run was asked to fail on", stderr)
+	}
+	if fixture.upload.ingestsSeen() != 0 {
+		t.Fatalf("a failed cursor commit must not upload, saw %d ingest batches", fixture.upload.ingestsSeen())
+	}
+	// The routing state written before the commit stays (same as the transient case).
+	if !strings.Contains(readStateJSONString(t, fixture.stateDir), "renamed-model") {
+		t.Errorf("the routing state written before the commit must stay on disk")
+	}
+}
+
+// TestRoutingSyncUnchangedWriteStillCommitsCursor pins the writer's short circuit:
+// when the sets on disk already equal this round's, no routing file is touched, and
+// the deferred cursor must be committed anyway — "no new routing keys" and "nothing
+// changed in the scan state" are different facts (routing.WriteStateAtomic).
+func TestRoutingSyncUnchangedWriteStillCommitsCursor(t *testing.T) {
+	fixture := newRoutingSyncFixture(t)
+	round := enabledRound(fixture.origin)
+	// Seed exactly what this round will produce, spelled as indented JSON so a
+	// rewrite by the writer (which marshals compactly) would change the bytes and
+	// the no-touch assertion below could not pass by coincidence.
+	mainBody, err := json.MarshalIndent(map[string]any{
+		"version": routing.StateVersion,
+		"deliveredByEndpoint": map[string]any{fixture.origin: map[string]any{
+			"2026-12-20": map[string]any{"sources": map[string]any{"claude-code": []string{"renamed-model"}}},
+		}},
+		"decisionsByEndpoint": map[string]any{fixture.origin: map[string]any{}},
+		"ledgerState":         map[string]any{"dates": map[string]any{}},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerBody, err := json.MarshalIndent(map[string]any{
+		"version":       routing.MarkerVersion,
+		"activatedAt":   round.Marker.ActivatedAt,
+		"frozenThrough": round.Marker.FrozenThrough,
+		"endpoints":     round.Marker.Endpoints,
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture.stateDir, routing.StateFileName), mainBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture.stateDir, routing.MarkerFileName), markerBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.handRound(round, true, true)
+
+	code, stdout, stderr := run(t, fixture.env, "sync", "--source", "all")
+	if code != ExitOK {
+		t.Fatalf("code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+	}
+	after, err := os.ReadFile(filepath.Join(fixture.stateDir, routing.StateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(mainBody) {
+		t.Errorf("an equal round rewrote routing.json:\n%s\n%s", mainBody, after)
+	}
+	afterMarker, err := os.ReadFile(filepath.Join(fixture.stateDir, routing.MarkerFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterMarker) != string(markerBody) {
+		t.Errorf("an equal round rewrote routing.enabled:\n%s\n%s", markerBody, afterMarker)
+	}
+	cursor, err := sessioncursor.Read(fixture.cursor, "claude-code")
+	if err != nil {
+		t.Fatalf("the cursor was not committed after an unchanged write: %v", err)
+	}
+	entry := cursor.Files["project-a/session.jsonl"]
+	if len(entry.Snapshots) != 1 || entry.Snapshots[0].Model != "renamed-model" {
+		t.Fatalf("cursor entry = %+v, want the named snapshot", entry)
+	}
+	assertAbsent(t, fixture.cursor+".lock", "the cursor lock")
+}
+
 // TestRoutingSyncCollectAbortWritesNoRoutingState pins that a run which never
 // reaches the write point never touches the routing files: the collect abort is
 // the early return the write order was designed around.
@@ -895,6 +1006,8 @@ func TestRoutingSyncPausedRunWritesNoRoutingState(t *testing.T) {
 	assertAbsent(t, filepath.Join(fixture.stateDir, routing.StateFileName), "routing.json")
 	assertAbsent(t, filepath.Join(fixture.stateDir, routing.MarkerFileName), "routing.enabled")
 	assertAbsent(t, fixture.cursor, "the hook cursor")
+	// The deferred handle was closed, not committed: its scan lock is released too.
+	assertAbsent(t, fixture.cursor+".lock", "the cursor lock")
 }
 
 // TestRoutingSyncProviderFailureLeavesRoutingFilesIntact pins that a non-fatal
@@ -1010,6 +1123,58 @@ func TestLockTokenGateYieldsClaudeWithoutValidToken(t *testing.T) {
 	}
 }
 
+// TestLockTokenGateYieldsFirstEnableRoundWhenSwitchIsOn pins the second half of
+// the gate's condition: TOKENBOARD_ROUTING=on is itself enough to require a
+// proven lock. A first enable has no marker, no decisions and no main table yet
+// — routing.LoadState's first-enable class — and it is exactly the round that
+// would produce this machine's first renames, which spec L204 wants under
+// collector-run.lock like any other rename. The switch-off shape stays a
+// passthrough (TestLockTokenGateIgnoresMachinesThatNeverEnabledRouting).
+func TestLockTokenGateYieldsFirstEnableRoundWhenSwitchIsOn(t *testing.T) {
+	fixture := newRoutingSyncFixture(t)
+	location, err := time.LoadLocation(fixture.env["TOKENBOARD_TIMEZONE"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().In(location)
+	round := enabledRound(fixture.origin)
+	round.Now = now
+	round.Outcome = routing.StateReadOutcome{Class: routing.StateFirstEnable, NeedsActivation: true}
+	round.NeedsActivation = true
+	round.Marker = routing.EnabledMarker{
+		Version:       routing.MarkerVersion,
+		ActivatedAt:   now.Format(time.RFC3339Nano),
+		FrozenThrough: now.Format("2006-01-02"),
+		Endpoints:     []string{fixture.origin},
+	}
+	fixture.handRound(round, true, true)
+	fixture.env["TOKENBOARD_COLLECTOR_LOCK_HELD"] = "1"
+	// Fail-on-source-error is what tells a yield apart from a source failure:
+	// a failure would exit 1 here, a yield must still exit 75.
+	fixture.env["TOKENBOARD_FAIL_ON_SOURCE_ERROR"] = "1"
+
+	code, stdout, stderr := run(t, fixture.env, "sync", "--source", "all")
+	if code != ExitTransient {
+		t.Fatalf("code = %d, want %d; stdout=%q stderr=%q", code, ExitTransient, stdout, stderr)
+	}
+	if len(fixture.claude.options) != 0 {
+		t.Fatalf("the provider must never run, saw %d calls", len(fixture.claude.options))
+	}
+	if fixture.upload.snapshotCounts(contract.SourceClaudeCode) != 0 {
+		t.Fatalf("claude rows must not reach the payload: %v", fixture.upload.models(contract.SourceClaudeCode))
+	}
+	if fixture.upload.snapshotCounts(contract.SourceCodex) != 1 {
+		t.Fatalf("the other sources must upload, got %v", fixture.upload.models(contract.SourceCodex))
+	}
+	// The gated round never reached the write point: nothing new was activated.
+	assertAbsent(t, filepath.Join(fixture.stateDir, routing.StateFileName), "routing.json")
+	assertAbsent(t, filepath.Join(fixture.stateDir, routing.MarkerFileName), "routing.enabled")
+	assertAbsent(t, fixture.cursor, "the hook cursor")
+	if got := diagnosticsCount(t, fixture.stateDir, routing.CounterLockBusy); got != 1 {
+		t.Fatalf("%s count = %d, want 1", routing.CounterLockBusy, got)
+	}
+}
+
 // TestLockTokenGateAcceptsTheMatchingOwnerToken pins the recursion the gate
 // exists to allow: an outer holder that hands its own lock token through may
 // still run claude-code.
@@ -1041,9 +1206,13 @@ func TestLockTokenGateAcceptsTheMatchingOwnerToken(t *testing.T) {
 }
 
 // TestLockTokenGateIgnoresMachinesThatNeverEnabledRouting pins the passthrough:
-// no marker and no decisions means an inherited lock keeps its current meaning.
+// no marker, no decisions and the switch off means an inherited lock keeps its
+// current meaning. The switch-on half of the gate — the first-enable round, which
+// would produce this machine's first renames — is pinned by
+// TestLockTokenGateYieldsFirstEnableRoundWhenSwitchIsOn.
 func TestLockTokenGateIgnoresMachinesThatNeverEnabledRouting(t *testing.T) {
 	fixture := newRoutingSyncFixture(t)
+	fixture.env["TOKENBOARD_ROUTING"] = "off"
 	fixture.handRound(enabledRound(fixture.origin), false, false)
 	fixture.env["TOKENBOARD_COLLECTOR_LOCK_HELD"] = "1"
 
