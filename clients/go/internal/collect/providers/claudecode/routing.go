@@ -57,14 +57,24 @@ type claudeRoutingRound struct {
 	joinHit func(messageID string) bool
 }
 
-// inPlay reports whether routing has anything to do this round: the switch is
-// on, or an enabled marker is already on disk (so booked decisions must still be
-// replayed). A round that is not in play runs the resolver's form one: no
-// decision is produced or replayed, so there is no routing state to persist and
-// the hook cursor must keep its inline commit. Gating the handoff here is what
-// keeps this branch's default-off shape identical to the pre-routing client.
+// inPlay reports whether this round has routing work that must reach the disk.
+//
+// The only shape that has none is spec form one: never enabled, so the state read
+// found no marker and no decision entries, and the resolver returns before it
+// touches anything. Every other round is in play even when TOKENBOARD_ROUTING is
+// off, because a round that replays booked decisions also writes them back
+// (resolve.go's back-fill onto late class members, its sharedIds merge on a
+// collision) and those writes would otherwise be computed, delivered under, and
+// silently thrown away - which is the double-count direction, since a later run
+// with a narrower window re-decides the member that lost its record.
+//
+// spec L180 says exactly this ("any round that is not a never-enabled off round
+// must merge an observed collision into sharedIds and persist it with the round"),
+// and spec L211 separates the two writes it is easy to conflate: an off round may
+// persist the main table, it must not create or rebuild the enabled marker.
+// Enabling stays gated on the switch (see needsActivation below).
 func (r *claudeRoutingRound) inPlay() bool {
-	return r.enabled || r.markerPresent
+	return r.enabled || r.outcome.Class != routing.StateFirstEnable
 }
 
 // countRoundEntries records the round's entry-level counters from the daily
@@ -147,7 +157,14 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 	enabled := collect.RoutingEnabled(options.env, options.stderr)
 	diagnostics := routing.NewDiagnostics()
 	state, marker, outcome, err := routing.LoadState(options.stateDir, options.endpointOrigin)
-	if counter := outcome.Counter(); counter != "" {
+	// The state read's own diagnostic counter, with one exception: resolve.go
+	// reports state-missing itself when it enters the damaged mode (switch off,
+	// marker missing, decisions on disk), so counting it here as well would make
+	// the fact appear twice in one round. Every other class has no other source -
+	// a first enable runs the live mode, and a rebuild under an on switch does too.
+	// A ReadOnly round never reaches the resolver's mode switch, so it reports here.
+	if counter := outcome.Counter(); counter != "" &&
+		!(outcome.Class == routing.StateRebuilt && !enabled && !options.readOnly) {
 		diagnostics.AddCount(counter, 1)
 	}
 	if outcome.BoundsReconstructed {
@@ -168,13 +185,18 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 	}
 
 	markerPresent := outcome.Class == routing.StateOK
-	needsActivation := outcome.NeedsActivation
 	// carriedFrozenThrough is what the round hands to RoundConfig: the on-disk
 	// bound, or the one this round computed. outcome.FrozenThrough also holds the
 	// on-disk value for an already-activated marker, so it cannot be used to tell
 	// "this round activated" apart from "the marker was already there".
 	carriedFrozenThrough := outcome.FrozenThrough
-	if enabled && outcome.NeedsActivation && !options.readOnly {
+	// needsActivation is "this round activated the marker", not the state read's
+	// "the marker record is missing": outcome.NeedsActivation is also true for
+	// StateRebuilt under an off switch, and spec L211 forbids an off round from
+	// writing frozenThrough or creating the marker. Carrying the raw value here
+	// would make the write point enable routing on a machine whose switch is off.
+	needsActivation := enabled && outcome.NeedsActivation && !options.readOnly
+	if needsActivation {
 		marker.Activate(now, location)
 		carriedFrozenThrough = marker.FrozenThrough
 	}

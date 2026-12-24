@@ -56,10 +56,11 @@ type Options struct {
 	// RoutingCommit receives the deferred hook cursor handle once the provider
 	// has successfully built its snapshots. The caller owns the handle from
 	// there and must Commit it after the routing state write landed or Close it
-	// to release the cursor lock without writing. A provider only defers when
-	// routing is in play this round (enabled, or a marker already on disk); with
-	// no routing to persist it commits the cursor inline instead, so a run on a
-	// machine that never enabled routing behaves exactly as before.
+	// to release the cursor lock without writing. A provider only defers when the
+	// round has routing work to persist (the switch is on, or the state read found
+	// a marker or booked decisions); the never-enabled round has none, so it
+	// commits the cursor inline and a machine that never turned routing on behaves
+	// exactly as it did before this feature.
 	RoutingCommit func(handle *sessioncursor.HookIncrementalHandle)
 	// RoutingResult receives the claude-code routing round (its mutated State,
 	// activated marker, outcome and diagnostics) for the CLI's pre-upload write
@@ -79,11 +80,13 @@ type RoutingRound struct {
 	Outcome        routing.StateReadOutcome
 	Diagnostics    *routing.Diagnostics
 	RoutingEnabled bool
-	// NeedsActivation is the state read's verdict that the enabled marker must
-	// be written this round (first enable or a rebuilt lower bound). The write
-	// point must not infer it from Marker.FrozenThrough: an already-activated
-	// marker also carries that value, and a round that never wrote one leaves it
-	// empty for the same reason it is not in play.
+	// NeedsActivation says this round activated the enabled marker, so the write
+	// point must persist it: the switch is on, the marker record was missing its
+	// bound (first enable or a rebuilt one), and the round is not read-only. It is
+	// deliberately false for an off round even when the state read reported a
+	// missing record, because spec L211 forbids an off round from writing
+	// frozenThrough or creating the marker. Do not pair it with Marker.FrozenThrough:
+	// an already-activated marker carries that value on a round that wrote nothing.
 	NeedsActivation bool
 	ReadOnly        bool
 	Now             time.Time

@@ -647,3 +647,167 @@ func TestHookRoutingRoundCarriesNeedsActivation(t *testing.T) {
 		}
 	})
 }
+
+// writeRoutingStateWithoutMarker writes only routing.json, leaving the enabled
+// marker absent - the shape of a machine whose marker was lost while its booked
+// decisions survived (spec L211's rebuild branch).
+func writeRoutingStateWithoutMarker(t *testing.T, stateDir, endpointOrigin string,
+	decisions map[string]map[string]map[string]routing.Decision,
+	delivered map[string]map[string]routing.DeliveredDay,
+) {
+	t.Helper()
+	state := routing.State{
+		Version:             routing.StateVersion,
+		DeliveredByEndpoint: map[string]map[string]routing.DeliveredDay{},
+		DecisionsByEndpoint: map[string]map[string]map[string]routing.Decision{},
+	}
+	for endpoint, days := range delivered {
+		state.DeliveredByEndpoint[endpoint] = days
+	}
+	for endpoint, byDate := range decisions {
+		bucket, ok := state.DeliveredByEndpoint[endpoint]
+		if !ok {
+			bucket = map[string]routing.DeliveredDay{}
+			state.DeliveredByEndpoint[endpoint] = bucket
+		}
+		for date := range byDate {
+			if _, ok := bucket[date]; !ok {
+				bucket[date] = routing.DeliveredDay{Sources: map[string][]string{}}
+			}
+		}
+		state.DecisionsByEndpoint[endpoint] = byDate
+	}
+	if _, err := routing.WriteStateAtomic(stateDir, state, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, routing.MarkerFileName)); !os.IsNotExist(err) {
+		t.Fatalf("the fixture must leave the enabled marker absent: stat err = %v", err)
+	}
+}
+
+// TestHookRoutingDamagedOffRoundStillPersists pins spec L180 and L211 together: a
+// round with no marker but decisions on disk replays booked renames, back-fills the
+// late members of each class and merges colliding ids, so its writes must reach the
+// main table even while the switch is off - the cursor must stay deferred and the
+// round must be reported. What an off round must NOT do is activate the marker.
+func TestHookRoutingDamagedOffRoundStillPersists(t *testing.T) {
+	t.Run("replayed decision back-fills members and defers the cursor", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		const origin = "https://tokenboard.example"
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRow(t, "msg_rebuilt_pair", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2),
+			routingProviderRawRow(t, "msg_rebuilt_pair", "alias-model-x", "2026-05-22T02:00:00.000Z", 4, 1,
+				map[string]any{"requestId": "req_rebuilt", "isSidechain": true}))
+		parent := routing.ExactIdentity("msg_rebuilt_pair", "", "session", 0)
+		replay := routing.ExactIdentity("msg_rebuilt_pair", "req_rebuilt", "session", 0)
+		// Only the parent's identity is booked: the class must carry the replay too.
+		writeRoutingStateWithoutMarker(t, stateDir, origin,
+			map[string]map[string]map[string]routing.Decision{
+				origin: {"2026-05-22": {parent: {Model: "member-model-y", Display: "member-model-y"}}},
+			},
+			map[string]map[string]routing.DeliveredDay{
+				origin: {"2026-05-22": {Sources: map[string][]string{"claude-code": {"member-model-y"}}}},
+			})
+
+		round, handle, snapshots, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR": claudeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshots) != 1 || snapshots[0].Model != "member-model-y" {
+			t.Fatalf("snapshots = %+v, want the booked decision replayed", snapshots)
+		}
+		if round == nil {
+			t.Fatal("a damaged (marker-missing, decisions-present) off round must still report its routing round")
+		}
+		if round.Outcome.Class != routing.StateRebuilt {
+			t.Fatalf("state class = %q, want %q", round.Outcome.Class, routing.StateRebuilt)
+		}
+		if round.RoutingEnabled || round.NeedsActivation {
+			t.Fatalf("round flags = enabled %v needsActivation %v, want an off round that never writes the marker",
+				round.RoutingEnabled, round.NeedsActivation)
+		}
+		if round.Outcome.FrozenThrough == "" {
+			t.Fatal("the rebuilt lower bound did not reach the round")
+		}
+		if got := round.Diagnostics.Counts[routing.CounterStateMissing]; got != 1 {
+			t.Errorf("state-missing = %d, want 1 (the read and the resolver must not both record it)", got)
+		}
+		// The entries still count once per round under the new gate: two merged
+		// members, one daily chain, one report.
+		if got := round.Diagnostics.Counts[routing.CounterScanned]; got != 2 {
+			t.Errorf("scanned = %d, want 2", got)
+		}
+		// The damaged mode never reads the ledgers, so join-hit stays absent
+		// rather than reporting zero hits: "not judged" and "no gateway traffic"
+		// must not look the same in the diagnostics file.
+		if got, ok := round.Diagnostics.Counts[routing.CounterJoinHit]; ok {
+			t.Errorf("join-hit = %d, want the key absent on a round that read no ledger", got)
+		}
+		if !round.Diagnostics.Flags[routing.FlagBoundsReconstructed] {
+			t.Errorf("bounds-reconstructed flag not reported: %+v", round.Diagnostics.Flags)
+		}
+		if decision, ok := round.State.Decision(origin, "2026-05-22", replay); !ok || decision.Display != "member-model-y" {
+			t.Fatalf("late member was not back-filled: decision = %+v ok=%v", decision, ok)
+		}
+		if handle == nil {
+			t.Fatal("the damaged off round must defer the hook cursor until the state write lands")
+		}
+		cursorPath := filepath.Join(stateDir, CursorName)
+		if _, statErr := os.Stat(cursorPath); !os.IsNotExist(statErr) {
+			t.Fatalf("the deferred cursor was written inside the provider: %v", statErr)
+		}
+		if err := handle.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		cursor, readErr := sessioncursor.Read(cursorPath, "claude-code")
+		if readErr != nil {
+			t.Fatalf("cursor missing after commit: %v", readErr)
+		}
+		entry, ok := cursor.Files["project-a/session.jsonl"]
+		if !ok || len(entry.Snapshots) != 1 || entry.Snapshots[0].Model != "member-model-y" {
+			t.Fatalf("cursor entry = %+v, want the replayed rename", entry)
+		}
+	})
+
+	t.Run("collision merges shared ids", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		const origin = "https://tokenboard.example"
+		// One message id across two dedupe classes: the resolver must record it as
+		// shared so a later narrower window cannot rename just one side of it.
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRawRow(t, "msg_shared_id", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2,
+				map[string]any{"requestId": "req_first"}),
+			routingProviderRawRow(t, "msg_shared_id", "alias-model-x", "2026-05-22T03:00:00.000Z", 4, 1,
+				map[string]any{"requestId": "req_second"}))
+		unrelated := routing.ExactIdentity("msg_unrelated", "", "session", 0)
+		writeRoutingStateWithoutMarker(t, stateDir, origin,
+			map[string]map[string]map[string]routing.Decision{
+				origin: {"2026-05-20": {unrelated: {Model: "member-model-y", Display: "member-model-y"}}},
+			},
+			map[string]map[string]routing.DeliveredDay{
+				origin: {"2026-05-20": {Sources: map[string][]string{"claude-code": {"member-model-y"}}}},
+			})
+
+		round, handle, _, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR": claudeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if handle != nil {
+			_ = handle.Commit()
+		}
+		if round == nil {
+			t.Fatal("a damaged off round that merged shared ids must still report its routing round")
+		}
+		if !round.State.HasSharedID("msg_shared_id") {
+			t.Fatalf("shared ids = %+v, want msg_shared_id merged this round", round.State.SharedIDs)
+		}
+	})
+}
