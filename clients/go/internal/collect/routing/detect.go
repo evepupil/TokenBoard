@@ -434,6 +434,12 @@ func detectMatchedRoots(magpiePresence Presence, magpieRoot string, ccSwitchPres
 // Format renders the terminal block. Stage 1 prints counters in the fixed
 // order of the design's example and appends the terminal-only fields; none of
 // this output is persisted.
+//
+// ledger-budget sits on the same line as ledger-truncated because both answer the
+// one question a zero join-hit raises on a large ledger: the pass ran out of the
+// shared 2s budget (spec L267) rather than finding nothing. status.mjs already
+// prints the counter, so a terminal block that hid it would read as "no routing"
+// on exactly the machines where the budget is the cause.
 func (t DetectTerminal) Format() string {
 	if !t.rendered {
 		return ""
@@ -457,8 +463,8 @@ func (t DetectTerminal) Format() string {
 		count(CounterScanned), count(CounterJoinHit), count(CounterAmbiguous), count(CounterNoMsgID), count(CounterReqMissing))
 	fmt.Fprintf(&builder, "  renamed %d | noop-same-price %d | priced-to-unpriced %d | unpriced-to-priced %d | group-name %d\n",
 		count(CounterRenamed), count(CounterNoopSamePrice), count(CounterPricedToUnpriced), count(CounterUnpricedToPriced), count(CounterGroupName))
-	fmt.Fprintf(&builder, "  conflict %d | ledger-truncated %d | target-choice-price-delta %d",
-		count(CounterConflict), count(CounterLedgerTruncated), count(CounterTargetPriceDelta))
+	fmt.Fprintf(&builder, "  conflict %d | ledger-truncated %d | ledger-budget %d | target-choice-price-delta %d",
+		count(CounterConflict), count(CounterLedgerTruncated), count(CounterLedgerBudget), count(CounterTargetPriceDelta))
 	if delta := count(CounterTargetPriceDelta); delta > 0 && t.TargetChoiceDeltaAvg > 0 {
 		fmt.Fprintf(&builder, " (avg %.1fx)", t.TargetChoiceDeltaAvg)
 	}

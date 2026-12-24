@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1007,5 +1008,114 @@ func TestHookRoutingCachedOnlyRoundReportsStateMissing(t *testing.T) {
 	}
 	if captured.Marker.FrozenThrough != "" || len(captured.Marker.Endpoints) != 0 {
 		t.Errorf("marker = %+v, want the zero value", captured.Marker)
+	}
+}
+
+// TestNativeRoutingConsumesPersistedLedgerPositions is the rename path's half of spec
+// L267: the positions routing.json already holds must be what the round reads from, not
+// just what it writes back. The ledger's prefix - the days frozenThrough has already
+// settled - is seeded with a repeated response id and a line that is not an object, so a
+// round that parses it says so in its own diagnostics: join-hit is then only proof of the
+// rename, and the two silent counters are the proof that the resume was used.
+func TestNativeRoutingConsumesPersistedLedgerPositions(t *testing.T) {
+	home := t.TempDir()
+	claudeHome := filepath.Join(home, ".claude")
+	stateDir := t.TempDir()
+	const origin = "https://tokenboard.example"
+	writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+		routingProviderRow(t, "msg_route_resume", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+	// 2026-05-20 is inside the bound, so it can produce no rename; 2026-05-22 is beyond it.
+	writeRoutingFixtureState(t, stateDir, origin, "2026-05-21", nil, nil)
+
+	dir := filepath.Join(home, ".config", "magpie")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var ledger strings.Builder
+	for index := 0; index < 8000; index++ {
+		ledger.WriteString(fmt.Sprintf(
+			`{"t":"2026-05-20T10:00:00Z","agent":"claude","provider":"uplink","req":"alias/f",`+
+				`"model":"model-f","served":"served-f","response_id":"msg_filler_%d","in":1000,`+
+				`"out":200,"status":200}`+"\n", index))
+	}
+	ledger.WriteString(`{"t":"2026-05-20T11:00:00Z","agent":"claude","provider":"uplink","req":"alias/d",` +
+		`"model":"model-d","served":"served-d","response_id":"msg_twice","in":1000,"out":200,"status":200}` + "\n")
+	ledger.WriteString(`{"t":"2026-05-20T11:30:00Z","agent":"claude","provider":"uplink","req":"alias/d",` +
+		`"model":"model-d2","served":"served-d","response_id":"msg_twice","in":1000,"out":200,"status":200}` + "\n")
+	ledger.WriteString("this line is not a ledger object\n")
+	ledger.WriteString(`{"t":"2026-05-22T02:00:00Z","agent":"claude","provider":"uplink","req":"alias-model-x",` +
+		`"model":"member-model-y","served":"served-y","response_id":"msg_route_resume","in":1000,"out":200,` +
+		`"status":200}` + "\n")
+	if err := os.WriteFile(filepath.Join(dir, "usage.jsonl"), []byte(ledger.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// What a round that had nothing on disk would have recorded, filed where the next
+	// round is supposed to find it.
+	full, err := routing.LoadMagpie(routing.LoadOptions{
+		HomeDir:      home,
+		Env:          func(string) string { return "" },
+		Now:          time.Date(2026, 5, 22, 12, 0, 0, 0, time.UTC),
+		Since:        time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC),
+		LedgerBudget: time.Minute,
+	})
+	if err == nil {
+		t.Fatal("the positionless scan must report the seeded damage")
+	}
+	resumeStart, ok := full.State.Position("2026-05-22")
+	if !ok || resumeStart.Offset <= 0 {
+		t.Fatalf("the joinable date needs a start behind the prefix: %+v ok=%v", resumeStart, ok)
+	}
+	state, marker, _, err := routing.LoadState(stateDir, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.LedgerState = full.State
+	if _, err := routing.WriteStateAtomic(stateDir, state, &marker); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured *collect.RoutingRound
+	snapshots, err := provider{}.Collect(context.Background(), collect.Options{
+		Timezone:       "UTC",
+		Since:          "2026-05-22",
+		Until:          "2026-05-22",
+		StateDir:       stateDir,
+		HomeDir:        home,
+		EndpointOrigin: origin,
+		Env: testEnv(hookNativeEnv(map[string]string{
+			"CLAUDE_CONFIG_DIR":  claudeHome,
+			"TOKENBOARD_ROUTING": "on",
+		})),
+		RoutingResult: func(round collect.RoutingRound) {
+			copied := round
+			captured = &copied
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].Model != "member-model-y" {
+		t.Fatalf("snapshots = %+v, want the rename the ledger answers", snapshots)
+	}
+	if captured == nil {
+		t.Fatal("provider did not hand back the routing round")
+	}
+	if got := captured.Diagnostics.Counts[routing.CounterJoinHit]; got != 1 {
+		t.Errorf("join-hit = %d, want 1", got)
+	}
+	if got := captured.Diagnostics.Counts[routing.CounterAmbiguous]; got != 0 {
+		t.Errorf("ambiguous = %d, want 0: msg_twice sits before the recorded start", got)
+	}
+	if got := captured.Diagnostics.Counts[routing.CounterLedgerBudget]; got != 0 {
+		t.Errorf("ledger-budget = %d, want 0", got)
+	}
+	for _, failure := range captured.Diagnostics.Errors {
+		if strings.Contains(failure.Error(), "could not be parsed") {
+			t.Errorf("the round parsed the frozen prefix it should have skipped: %v", failure)
+		}
+	}
+	if written, ok := captured.State.LedgerState.Dates["2026-05-22"]; !ok || written != resumeStart {
+		t.Errorf("the consumed start must be the one written back: %+v vs %+v", written, resumeStart)
 	}
 }

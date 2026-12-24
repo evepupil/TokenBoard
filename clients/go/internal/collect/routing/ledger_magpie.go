@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/fnv"
 	"io"
 	"io/fs"
@@ -21,7 +22,9 @@ import (
 
 // The magpie ledger is a plain append-only JSONL stream: usage.jsonl, plus
 // numbered volumes under usage-archive/. Nothing here opens a socket, a database,
-// or any of magpie's credential files; the whole design reads two filenames.
+// or any of magpie's credential files; the whole design reads two filenames and
+// takes one file attribute (a volume's mtime, from the archive directory listing)
+// to decide whether a volume is worth opening at all.
 //
 // Two properties of that stream shape the code below. Volumes are renamed to
 // .jsonl and later gzipped, so the plaintext and the .gz of one number are the
@@ -60,6 +63,20 @@ const (
 	// leaves three orders of magnitude of headroom; past it a line is damage, and
 	// buffering it would let a corrupt stream make the collector allocate freely.
 	maxLedgerLineBytes = 1 << 20
+	// volumeMTimeMargin is the slack on a volume's mtime, and it is the claude
+	// adapter's own number: mtimePruneMarginMs (adapters/claude/paths.go:33) is one
+	// day, for the gap between a timezone-resolved bound and wall-clock mtimes plus
+	// rows flushed after the instant they record. Sharing the margin is what makes
+	// the two prune paths answer the same question the same way.
+	//
+	// The inference it guards is about file attributes, not prior state, so it also
+	// holds on a machine with no recorded positions: the ledger is append-only, a
+	// rotation is a rename (which leaves mtime alone) and gzip writes a new file
+	// later than the rows it packed. A volume's mtime is therefore the last moment it
+	// could have gained a row, so a volume older than the window's first day minus
+	// this margin cannot contain one inside the window. The margin only ever makes the
+	// bound earlier, so the rule reads too much rather than too little.
+	volumeMTimeMargin = 24 * time.Hour
 )
 
 // volumePattern matches an archived volume name, capturing its number and whether
@@ -79,11 +96,21 @@ type LoadOptions struct {
 	HomeDir        string
 	Env            func(string) string
 	EndpointOrigin string
-	StateDir       string
 	Since          time.Time
 	Until          time.Time
 	Now            time.Time
 	LedgerBudget   time.Duration
+	// PriorPositions is the ledgerState the caller already holds: the previous
+	// round's per-date row starts, read from routing.json. It is the consumption
+	// side of spec L267 - recording positions without passing them back would leave
+	// every round scanning from each volume head. An empty map is a cold start, which
+	// the volume mtime bound (see planStreams) is there to make affordable.
+	PriorPositions LedgerState
+	// SkipThrough is the round's frozenThrough. A date at or before it can produce no
+	// new rename, so it is not indexed, gets no position, and its bytes are not parsed
+	// (spec L267: "不需要位置、不计预算"). Empty means "no bound", which is the stage-1
+	// read-only mount on a machine that never enabled routing.
+	SkipThrough string
 }
 
 // location is the zone a ledger row is attributed to. Every date key in this
@@ -388,15 +415,22 @@ func LoadMagpie(opts LoadOptions) (MagpieIndex, error) {
 
 	sinceDate, untilDate := opts.windowBounds()
 	loader := &magpieLoader{options: opts, index: &index, deadline: time.Now().Add(opts.budget()),
-		sinceDate: sinceDate, untilDate: untilDate}
+		sinceDate: sinceDate, untilDate: untilDate, skipThrough: strings.TrimSpace(opts.SkipThrough)}
+	if !loader.indexesAnything() {
+		// The whole window sits at or below the round's bound, so no date in it can
+		// produce a new rename. spec L267 says such dates are skipped outright - no
+		// index, no position, no budget - and the ledger is not opened at all. This is
+		// the branch that keeps an enabled machine's round out of its own archive.
+		return index, nil
+	}
 	streams, err := loader.planStreams(root)
 	if err != nil {
 		index.Presence = PresenceUnreadable
 		index.Counts[CounterLedgerUnreadable]++
 		return index, err
 	}
-	for _, stream := range streams {
-		if err := loader.readStream(stream); err != nil {
+	for _, read := range loader.planReads(streams) {
+		if err := loader.readStream(read); err != nil {
 			index.Presence = PresenceUnreadable
 			index.Counts[CounterLedgerUnreadable]++
 			return index, err
@@ -449,8 +483,12 @@ type magpieLoader struct {
 	// rather than per row; a 260k-row scan should not format two dates per line.
 	sinceDate string
 	untilDate string
-	deadline  time.Time
-	stopped   bool
+	// skipThrough is the round's frozenThrough, empty for "no bound". Dates at or
+	// before it are not needed at all, so they neither enter the index nor decide where
+	// a stream starts being read.
+	skipThrough string
+	deadline    time.Time
+	stopped     bool
 	// volumes is the highest archived volume number seen, which becomes Base for a
 	// position recorded in the active file.
 	volumes int
@@ -463,11 +501,48 @@ type magpieLoader struct {
 	firstDamage error
 }
 
+// indexesAnything reports whether the window still has a date this round may index.
+// With no bound that is always true; with one, a window whose last day is at or inside
+// the bound can produce no rename, and the pass reads nothing at all.
+func (l *magpieLoader) indexesAnything() bool {
+	if l.skipThrough == "" || l.untilDate == "" {
+		return true
+	}
+	return l.untilDate > l.skipThrough
+}
+
+// volumeMTimeFloor is the instant a numbered volume must have been touched at least once
+// after to be worth opening, and it is the window's first day minus volumeMTimeMargin.
+// It reports false when no volume may be ruled out: an unbounded window, a window that
+// starts in the future (an mtime cannot exclude a row that has not happened yet), or a
+// window bound that will not parse.
+//
+// The active file is never judged by this, because it is still being written: its mtime
+// says nothing about where its oldest row sits.
+func (l *magpieLoader) volumeMTimeFloor() (time.Time, bool) {
+	if l.sinceDate == "" {
+		return time.Time{}, false
+	}
+	start, err := time.ParseInLocation("2006-01-02", l.sinceDate, l.options.location())
+	if err != nil {
+		return time.Time{}, false
+	}
+	if start.UnixMilli() > time.Now().UnixMilli() {
+		return time.Time{}, false
+	}
+	return start.Add(-volumeMTimeMargin), true
+}
+
 // planStreams lists the streams to read in the design's order: archived volumes by
 // number, then the active file. Two names for one number are the same batch, and the
 // plaintext one is authoritative while it exists - gzip runs after the rename and
 // only removes the plaintext when it succeeds - so a .gz twin is skipped whenever a
 // plaintext sibling is there.
+//
+// A number whose newest file predates volumeMTimeFloor is left out of the list entirely:
+// not opened, not decompressed, not charged to the budget. l.volumes still counts every
+// number on disk, because Base is the volume count and a skipped volume has not stopped
+// existing.
 func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
 	archive := filepath.Join(root, magpieArchiveDir)
 	entries, err := os.ReadDir(archive)
@@ -478,7 +553,13 @@ func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
 			return nil, LedgerError("ledger archive", err)
 		}
 	}
+	// byNumber picks the name to read; newest and unknownMTime carry the mtime verdict
+	// for the whole batch, so a stale plaintext cannot be replaced by a fresher .gz of
+	// the same rows (the compression runs after the last write, so its mtime is later
+	// and the pair must be judged on the later of the two).
 	byNumber := map[int]string{}
+	newest := map[int]time.Time{}
+	unknownMTime := map[int]bool{}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -491,6 +572,12 @@ func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
 		number, convErr := strconv.Atoi(match[1])
 		if convErr != nil {
 			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			unknownMTime[number] = true
+		} else if at, ok := newest[number]; !ok || info.ModTime().After(at) {
+			newest[number] = info.ModTime()
 		}
 		if match[2] == "" {
 			byNumber[number] = name
@@ -511,12 +598,17 @@ func (l *magpieLoader) planStreams(root string) ([]ledgerStream, error) {
 	}
 	sort.Ints(numbers)
 
+	floor, bounded := l.volumeMTimeFloor()
 	streams := make([]ledgerStream, 0, len(numbers)+1)
 	for _, number := range numbers {
+		if bounded && !unknownMTime[number] && newest[number].Before(floor) {
+			continue
+		}
+		name := byNumber[number]
 		streams = append(streams, ledgerStream{
-			path:    filepath.Join(archive, byNumber[number]),
+			path:    filepath.Join(archive, name),
 			volume:  strconv.Itoa(number),
-			gzipped: strings.HasSuffix(byNumber[number], ".gz"),
+			gzipped: strings.HasSuffix(name, ".gz"),
 		})
 	}
 	l.volumes = 0
@@ -540,13 +632,126 @@ type ledgerStream struct {
 	gzipped bool
 }
 
-// readStream walks one ledger stream a line at a time. The offset and the running
-// prefix hash advance only over bytes the pass accounted for, so a recorded
-// position always sits on a line boundary the next round can resume from.
-func (l *magpieLoader) readStream(stream ledgerStream) error {
+// resumePoint is where a stream may start being *parsed* this round: the earliest row
+// start on disk for a date the round still needs, plus the prefix hash that proves the
+// bytes in front of it are the bytes the position was taken from. The third result says
+// whether any date the round needs claims this stream at all, which is what lets
+// planReads leave whole earlier volumes unopened.
+//
+// Zero with needed=true means "read this stream from its head", the design's relocation
+// branch and its conservative direction. It is returned for the whole stream, not just
+// the offending date, because skipping bytes is only safe when every needed date that
+// could sit in them is accounted for: one voided start here says the positions describing
+// this stream are stale, so none of them may be trusted to skip anything.
+func (l *magpieLoader) resumePoint(stream ledgerStream) (int64, string, bool) {
+	best, bestHash := int64(0), ""
+	needed := false
+	for date, position := range l.options.PriorPositions.Dates {
+		if !l.neededDate(date) || position.Volume != stream.volume {
+			continue
+		}
+		needed = true
+		if stream.volume == MagpieVolumeActive && position.Base != stream.base {
+			return 0, "", needed
+		}
+		if position.Offset <= 0 {
+			return 0, "", needed
+		}
+		if best == 0 || position.Offset < best {
+			best, bestHash = position.Offset, position.PrefixHash
+		}
+	}
+	return best, bestHash, needed
+}
+
+// positionsCoverWindow reports whether the recorded starts may be used to leave whole
+// archived volumes unopened (spec L287: 「不重扫起点之前的分卷」). Skipping a volume is
+// only sound when no needed date can have its first row inside it, and the one shape
+// where that is provably unknown is a window that reaches further back than anything the
+// state has ever seen - a machine catching up after being offline. An unbounded window is
+// the same case in the other direction, so both disable the skip; a window starting at or
+// after the state's earliest date does not, because rows appended since the last scan can
+// only have landed in its newest stream.
+func (l *magpieLoader) positionsCoverWindow() bool {
+	if l.sinceDate == "" || len(l.options.PriorPositions.Dates) == 0 {
+		return false
+	}
+	earliest := ""
+	for date := range l.options.PriorPositions.Dates {
+		if earliest == "" || date < earliest {
+			earliest = date
+		}
+	}
+	return earliest <= l.sinceDate
+}
+
+// planReads turns the listed streams into the reads this pass will actually perform:
+// streams whose recorded starts say no needed date begins in them are dropped, and each
+// surviving stream keeps the offset it may resume from.
+func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
+	reads := make([]streamRead, 0, len(streams))
+	for _, stream := range streams {
+		resumeAt, wantHash, needed := l.resumePoint(stream)
+		reads = append(reads, streamRead{stream: stream, resumeAt: resumeAt, hash: wantHash, needed: needed})
+	}
+	if !l.positionsCoverWindow() {
+		return reads
+	}
+	first := -1
+	for index, read := range reads {
+		if read.needed {
+			first = index
+			break
+		}
+	}
+	if first <= 0 {
+		// Either nothing is located (so every stream needs a head read to find the dates
+		// it may hold), or the first stream is needed and there is nothing before it.
+		return reads
+	}
+	return reads[first:]
+}
+
+// streamRead is one stream as this pass intends to read it.
+type streamRead struct {
+	stream   ledgerStream
+	resumeAt int64
+	hash     string
+	// needed marks that some date this round still needs claims this stream, whether or
+	// not its start survives validation. It is what bounds the skipped range above.
+	needed bool
+}
+
+// readStream walks one ledger stream, starting from the previous round's row start where
+// one still describes the bytes, and to the current end of stream (spec L267: the resume
+// is to the row start, never past it, so a row that arrived before its transcript is
+// still joined).
+func (l *magpieLoader) readStream(read streamRead) error {
+	voided, err := l.scanStream(read.stream, read.resumeAt, read.hash)
+	if err != nil || l.stopped {
+		return err
+	}
+	if voided {
+		// The recorded start no longer matches its own prefix hash, or the stream is
+		// shorter than it claims. Relocate by re-reading from the head, which is the
+		// only start this pass can prove: an unverified earlier position would be
+		// guessing which rows it skipped.
+		_, err = l.scanStream(read.stream, 0, "")
+	}
+	return err
+}
+
+// scanStream reads one stream from resumeAt, or from the head when it is zero.
+//
+// resumeAt is a byte count the pass still has to account for: the prefix is hashed so the
+// recorded position can be checked, but it is never parsed, since every date that could
+// begin inside it either produced no rename or was already accounted for. A prefix that
+// cannot be verified - short stream, unreadable bytes, hash mismatch - returns voided and
+// costs the caller one re-read from the head rather than a wrong index.
+func (l *magpieLoader) scanStream(stream ledgerStream, resumeAt int64, wantHash string) (bool, error) {
 	file, err := os.Open(stream.path)
 	if err != nil {
-		return LedgerError("ledger open", err)
+		return false, LedgerError("ledger open", err)
 	}
 	defer file.Close()
 
@@ -557,7 +762,7 @@ func (l *magpieLoader) readStream(stream ledgerStream) error {
 		// missing comment would call an intact ledger unreadable.
 		reader, err := gzip.NewReader(file)
 		if err != nil {
-			return LedgerError("ledger gzip", err)
+			return false, LedgerError("ledger gzip", err)
 		}
 		defer reader.Close()
 		source = reader
@@ -566,6 +771,19 @@ func (l *magpieLoader) readStream(stream ledgerStream) error {
 	buffered := bufio.NewReaderSize(source, 64*1024)
 	hash := fnv.New64a()
 	var offset int64
+	if resumeAt > 0 {
+		hashed, expired := l.hashPrefix(buffered, hash, resumeAt)
+		if expired {
+			// Same degradation as the row loop below: over budget is not a failure.
+			l.index.Counts[CounterLedgerBudget]++
+			l.stopped = true
+			return false, nil
+		}
+		if hashed != resumeAt || formatPrefixHash(hash.Sum64()) != wantHash {
+			return true, nil
+		}
+		offset = hashed
+	}
 	for {
 		if !time.Now().Before(l.deadline) {
 			// Over budget is a degradation, not a failure: the pass says so and
@@ -573,7 +791,7 @@ func (l *magpieLoader) readStream(stream ledgerStream) error {
 			// failing the source would turn a slow disk into lost usage.
 			l.index.Counts[CounterLedgerBudget]++
 			l.stopped = true
-			return nil
+			return false, nil
 		}
 		line, readErr := readLedgerLine(buffered)
 		if line.content != nil {
@@ -588,11 +806,52 @@ func (l *magpieLoader) readStream(stream ledgerStream) error {
 		}
 		if readErr != nil {
 			if readErr == io.EOF {
-				return nil
+				return false, nil
 			}
-			return LedgerError("ledger read", readErr)
+			return false, LedgerError("ledger read", readErr)
 		}
 	}
+}
+
+// hashPrefix advances hash over exactly the next limit decompressed bytes, without
+// parsing them, and reports whether the shared deadline passed first. It is the cost the
+// design accepts for a resume: "gzip 分卷从卷头解到起点，代价按分卷计" (spec L267).
+//
+// A read error ends the hash short rather than failing the pass: the caller cannot verify
+// a position it could not read, so it voids the resume and the head re-read reports the
+// error once, with the stream it came from.
+func (l *magpieLoader) hashPrefix(reader io.Reader, hash hash.Hash64, limit int64) (int64, bool) {
+	scratch := make([]byte, 64*1024)
+	var hashed int64
+	for hashed < limit {
+		if !time.Now().Before(l.deadline) {
+			return hashed, true
+		}
+		want := limit - hashed
+		if want > int64(len(scratch)) {
+			want = int64(len(scratch))
+		}
+		read, err := reader.Read(scratch[:want])
+		if read > 0 {
+			_, _ = hash.Write(scratch[:read])
+			hashed += int64(read)
+		}
+		if err != nil {
+			return hashed, false
+		}
+	}
+	return hashed, false
+}
+
+// neededDate is the row filter of spec L267: inside the window, and beyond the round's
+// bound. A date at or below frozenThrough produces no new rename, so it is not indexed,
+// gets no position, and - the part that makes a wide window affordable - its bytes do not
+// decide where a stream starts being read.
+func (l *magpieLoader) neededDate(date string) bool {
+	if !l.inWindowDate(date) {
+		return false
+	}
+	return l.skipThrough == "" || date > l.skipThrough
 }
 
 // inWindowDate compares a row's calendar date to the window's calendar days.
@@ -601,7 +860,8 @@ func (l *magpieLoader) readStream(stream ledgerStream) error {
 // ordered by `t` (concurrent requests flush as they finish), so a first out-of-window
 // row says nothing about the rows after it. The lower bound cannot skip bytes either:
 // a position's prefix hash is defined over everything before it in the stream, so the
-// leading rows still have to be read. LedgerBudget is what bounds that work.
+// leading rows still have to be read. What does skip bytes is the resume (resumePoint)
+// and the archived volume's mtime (volumeMTimeFloor); LedgerBudget bounds the rest.
 func (l *magpieLoader) inWindowDate(date string) bool {
 	if l.sinceDate != "" && date < l.sinceDate {
 		return false
@@ -646,7 +906,7 @@ func (l *magpieLoader) record(line []byte, stream ledgerStream, offset int64, pr
 		return
 	}
 	date := at.In(l.options.location()).Format("2006-01-02")
-	if !l.inWindowDate(date) {
+	if !l.neededDate(date) {
 		return
 	}
 	candidate, indexed := l.candidate(row, at, date)

@@ -244,10 +244,16 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 			HomeDir:        options.homeDir,
 			Env:            options.env,
 			EndpointOrigin: options.endpointOrigin,
-			StateDir:       options.stateDir,
 			Since:          since,
 			Until:          until,
 			Now:            now,
+			// The two consumption sides of spec L267. state.LedgerState is what the last
+			// round filed (or what this round's marker activation carries), so the ledger
+			// read starts at a recorded row start instead of at every volume head;
+			// carriedFrozenThrough is the bound under which a date can never rename
+			// again, so its bytes are not indexed, not positioned and not read.
+			PriorPositions: state.LedgerState,
+			SkipThrough:    carriedFrozenThrough,
 		}
 		magpieIndex, magpieErr := routing.LoadMagpie(loadOptions)
 		ccSwitchIndex, ccSwitchErr := routing.LoadCCSwitch(loadOptions)

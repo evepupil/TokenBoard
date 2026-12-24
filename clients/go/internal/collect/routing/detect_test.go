@@ -255,7 +255,7 @@ func TestDetectExampleCountersUnitsAndTerminalFields(t *testing.T) {
 		"magpie=ok(xdg-config) ids=8 cc-switch=ok(default) proxy-rows=5",
 		"  claude scanned 13 | join-hit 9 | ambiguous 1 | no-msgid 1 | req-missing 1",
 		"  renamed 6 | noop-same-price 1 | priced-to-unpriced 1 | unpriced-to-priced 1 | group-name 1",
-		"  conflict 1 | ledger-truncated 0 | target-choice-price-delta 1 (avg 2.0x)",
+		"  conflict 1 | ledger-truncated 0 | ledger-budget 0 | target-choice-price-delta 1 (avg 2.0x)",
 		"  [仅终端，不落盘] agent=[claude:6,claude-code:1] · roots=magpie:xdg-config,cc-switch:default",
 		"  [仅终端，不落盘] top-unpriced=[unpriced-member:1]",
 	}, "\n") + "\n"
@@ -303,7 +303,7 @@ func TestDetectThreeStates(t *testing.T) {
 			"magpie=absent ids=0 cc-switch=absent",
 			"  claude scanned 0 | join-hit 0 | ambiguous 0 | no-msgid 0 | req-missing 0",
 			"  renamed 0 | noop-same-price 0 | priced-to-unpriced 0 | unpriced-to-priced 0 | group-name 0",
-			"  conflict 0 | ledger-truncated 0 | target-choice-price-delta 0",
+			"  conflict 0 | ledger-truncated 0 | ledger-budget 0 | target-choice-price-delta 0",
 			"  [仅终端，不落盘] agent=[] · roots=none",
 		}, "\n") + "\n"
 		if got := term.Format(); got != want {
@@ -472,6 +472,13 @@ func TestDetectInjectedLedgerFailureKeepsReporting(t *testing.T) {
 	if got := term.Format(); strings.Contains(got, secretPath) || strings.Contains(got, "/Users/") {
 		t.Errorf("terminal leaked a path:\n%s", got)
 	}
+	// ledger-budget is the number that explains a zero join-hit on a big ledger, and
+	// status.mjs already prints it, so the terminal block has to carry it as well.
+	// Asserted on a non-zero value: a Format that drops the field turns this red
+	// instead of quietly matching a zero snapshot elsewhere.
+	if !strings.Contains(term.Format(), "ledger-budget 1") {
+		t.Errorf("terminal does not report the ledger budget degradation:\n%s", term.Format())
+	}
 	stateDir := t.TempDir()
 	if err := WriteDiagnostics(stateDir, "https://tokenboard.example", diag, false, ccSwitchDay); err != nil {
 		t.Fatalf("WriteDiagnostics: %v", err)
@@ -586,7 +593,6 @@ func TestDetectReadOnlyLeavesStateAndLedgersUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.opts.LoadOptions.StateDir = stateDir
 	if _, _, err := Detect(t.Context(), fixture.opts); err != nil {
 		t.Fatalf("Detect error = %v", err)
 	}

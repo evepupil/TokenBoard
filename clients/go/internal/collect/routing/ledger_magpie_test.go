@@ -3,6 +3,7 @@ package routing_test
 import (
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -162,7 +163,6 @@ func loadOptions(f *magpieFixture) routing.LoadOptions {
 		HomeDir:        f.home,
 		Env:            func(string) string { return "" },
 		EndpointOrigin: "https://tokenboard.example",
-		StateDir:       filepath.Join(f.home, ".tokenboard"),
 		Now:            time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC),
 		LedgerBudget:   5 * time.Second,
 	}
@@ -1233,4 +1233,627 @@ func assertNoSentinels(t *testing.T, index routing.MagpieIndex, sentinels ...str
 			}
 		}
 	}
+}
+
+// --- consuming the recorded positions (spec L267, L287) -------------------------
+//
+// Task 11's acceptance matrix could not be run anywhere on a real machine, because a
+// round recorded row starts and then never read them: every pass walked each volume from
+// its head, so the 2s budget died in archived volumes and never reached the date the
+// window actually needed. The four tests below are that cost mechanism: a recorded start
+// is honored (resume), voided starts relocate, dates at or below frozenThrough are not
+// read at all, and a cold machine does not open archived volumes the window cannot
+// contain.
+
+// dateKey is the calendar day an instant is attributed to in the fixture's zone, which is
+// the key the loader stores positions under.
+func dateKey(at time.Time) string { return at.Format("2006-01-02") }
+
+// fillerRows builds count complete, joinable rows that all fall on one day. Their only
+// job is to put parseable bytes in front of a later date's recorded start.
+func fillerRows(at time.Time, count int) []string {
+	out := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		out = append(out, fmt.Sprintf(
+			`{"t":%q,"agent":"claude","provider":"uplink","req":"alias/filler",`+
+				`"model":"model-filler","served":"served-filler","response_id":"msg_filler_%d",`+
+				`"in":1000,"out":200,"status":200}`, ledgerTime(at), index))
+	}
+	return out
+}
+
+// unparseablePrefix is the pair of facts that can only surface if a byte range is parsed:
+// one response id recorded twice retires itself as ambiguous, and one non-object line is
+// damage. A round that resumes past the range reports neither, so "the recorded start was
+// used" is decided by the index rather than inferred from a counter.
+func unparseablePrefix(at time.Time) []string {
+	seeded := lines(
+		baseRow(at, "msg_twice", "alias/one", "model-one", "served-one"),
+		baseRow(at, "msg_twice", "alias/two", "model-two", "served-two"))
+	return append(seeded, "this line is not a ledger object")
+}
+
+// quarterBudget turns the wall clock a from-head scan just measured into a budget that
+// the same scan cannot meet while a resumed one clears it. A measured ratio travels
+// between machines and under -race; a hand-picked constant does not.
+func quarterBudget(elapsed time.Duration) time.Duration {
+	return elapsed / 4
+}
+
+// indexedEquals compares the usable response ids two passes produced, so "the join result
+// matches a full re-read" is one assertion instead of a list.
+func indexedEquals(a, b routing.MagpieIndex) bool {
+	if len(a.ByResponseID) != len(b.ByResponseID) {
+		return false
+	}
+	for id, candidates := range a.ByResponseID {
+		other, ok := b.ByResponseID[id]
+		if !ok || len(other) != len(candidates) {
+			return false
+		}
+		for index, candidate := range candidates {
+			if other[index].Model != candidate.Model || other[index].UsageDate != candidate.UsageDate {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// TestLoadMagpieResumesFromRecordedPositions is spec L287's cross-process entry: the
+// second round reads from the persisted row start and does not re-scan what precedes it.
+func TestLoadMagpieResumesFromRecordedPositions(t *testing.T) {
+	f := newFixture(t)
+	reference := time.Now().UTC()
+	older := reference.Add(-48 * time.Hour)
+	current := reference.Add(-time.Hour)
+
+	f.active = append(fillerRows(older, 20000), unparseablePrefix(older)...)
+	f.active = append(f.active, lines(
+		baseRow(current, "msg_now_a", "alias/a", "model-a", "served-a"),
+		baseRow(current, "msg_now_b", "alias/b", "model-b", "served-b"))...)
+	f.write(t)
+
+	options := loadOptions(f)
+	options.Now = reference
+	options.Since = reference.Add(-72 * time.Hour)
+	// The calibration pass must finish, so it gets a budget no fixture here can reach;
+	// the passes under test then get a fraction of the wall clock this one measured.
+	options.LedgerBudget = time.Minute
+
+	// Round one has no positions to consume, so it is the full scan: it must see the
+	// ambiguity and the damage, and it must record where each date starts.
+	begins := time.Now()
+	full, err := routing.LoadMagpie(options)
+	elapsed := time.Since(begins)
+	if err == nil {
+		t.Fatalf("the seeded non-object line must surface as damage on a full scan")
+	}
+	if full.Counts[routing.CounterAmbiguous] != 1 {
+		t.Fatalf("ambiguous on the full scan = %v, want 1", full.Counts)
+	}
+	olderStart, ok := full.State.Position(dateKey(older))
+	if !ok {
+		t.Fatalf("no position for %s: %+v", dateKey(older), full.State)
+	}
+	currentStart, ok := full.State.Position(dateKey(current))
+	if !ok {
+		t.Fatalf("no position for %s: %+v", dateKey(current), full.State)
+	}
+	if currentStart.Offset <= olderStart.Offset {
+		t.Fatalf("the current date must start behind the prefix: %+v then %+v", olderStart, currentStart)
+	}
+
+	// The calibration case: the same full scan under a budget a quarter of its own
+	// measured length cannot finish. If this trips nothing, the assertion below about
+	// the resumed round proves nothing either.
+	coldOptions := options
+	coldOptions.LedgerBudget = quarterBudget(elapsed)
+	cold, _ := routing.LoadMagpie(coldOptions)
+	if cold.Counts[routing.CounterLedgerBudget] == 0 {
+		t.Fatalf("a budget of %v over a %v scan did not bound the full read; the fixture is too small to prove anything (counts: %v)",
+			coldOptions.LedgerBudget, elapsed, cold.Counts)
+	}
+
+	// Round two: the window narrowed to the current date only, and the positions from
+	// round one are handed back. The prefix must now be skipped.
+	resumeOptions := coldOptions
+	resumeOptions.Since = current
+	resumeOptions.PriorPositions = full.State
+	resumed, resumedErr := routing.LoadMagpie(resumeOptions)
+	if resumedErr != nil {
+		t.Errorf("a resumed pass must not report the skipped prefix as damage: %v", resumedErr)
+	}
+	if resumed.Counts[routing.CounterLedgerBudget] != 0 {
+		t.Errorf("ledger-budget = %v, want 0 (the recorded start should make this round cheap)", resumed.Counts)
+	}
+	if resumed.Counts[routing.CounterAmbiguous] != 0 {
+		t.Errorf("ambiguous = %v, want 0 (msg_twice sits before the recorded start)", resumed.Counts)
+	}
+	for _, want := range []string{"msg_now_a", "msg_now_b"} {
+		if _, ok := resumed.Usable(want); !ok {
+			t.Errorf("%s was lost by resuming: %v", want, indexedIDs(resumed))
+		}
+	}
+	if _, ok := resumed.Usable("msg_twice"); ok {
+		t.Errorf("msg_twice must stay retired even when re-read from its start")
+	}
+	if _, ok := resumed.State.Position(dateKey(older)); ok {
+		t.Errorf("an out-of-window date must not get a position: %+v", resumed.State)
+	}
+	if again, ok := resumed.State.Position(dateKey(current)); !ok || again != currentStart {
+		t.Errorf("resuming must re-record the same start: %+v vs %+v", again, currentStart)
+	}
+}
+
+// TestLoadMagpieRelocatesAVoidedPosition covers the invalidation branch of spec L267 and
+// its acceptance half in L287: a start that no longer describes the bytes in front of it
+// is voided and the date is found again, with the same join as a read that never had a
+// position at all.
+func TestLoadMagpieRelocatesAVoidedPosition(t *testing.T) {
+	t.Run("rotation moves the active file", func(t *testing.T) {
+		f := newFixture(t)
+		reference := time.Now().UTC()
+		archived := reference.Add(-72 * time.Hour)
+		middle := reference.Add(-24 * time.Hour)
+		current := reference.Add(-time.Hour)
+		// Volume 1 holds an old day, the seeded prefix, and the first row of a day that
+		// stays in scope. usage.jsonl holds a day that is about to be rotated.
+		f.volumes["usage-000001.jsonl"] = append(
+			append(fillerRows(archived, 8000), unparseablePrefix(archived)...),
+			lines(baseRow(middle, "msg_v1_middle", "alias/m", "model-m", "served-m"))...)
+		f.active = lines(baseRow(current, "msg_live", "alias/n", "model-n", "served-n"))
+		f.write(t)
+
+		options := loadOptions(f)
+		options.Now = reference
+		options.Since = reference.Add(-96 * time.Hour)
+		options.LedgerBudget = time.Minute
+		first, err := routing.LoadMagpie(options)
+		if err == nil {
+			t.Fatalf("the first pass reads the seeded prefix and must report it")
+		}
+		if first.Counts[routing.CounterAmbiguous] != 1 {
+			t.Fatalf("ambiguous on the first pass = %v, want 1", first.Counts)
+		}
+		middleStart, ok := first.State.Position(dateKey(middle))
+		if !ok || middleStart.Volume != "1" || middleStart.Offset <= 0 {
+			t.Fatalf("the surviving date needs a start behind the prefix: %+v ok=%v", middleStart, ok)
+		}
+		liveStart, ok := first.State.Position(dateKey(current))
+		if !ok {
+			t.Fatalf("no position for the active date: %+v", first.State)
+		}
+		if liveStart.Volume != routing.MagpieVolumeActive || liveStart.Base != 1 {
+			t.Fatalf("the active start should carry the volume count: %+v", liveStart)
+		}
+
+		// magpie's rotation: usage.jsonl is renamed into the archive and a fresh empty
+		// file takes its place, so base moves and the recorded active start is void.
+		rotated := filepath.Join(f.root, "usage-archive", "usage-000002.jsonl")
+		if err := os.Rename(filepath.Join(f.root, "usage.jsonl"), rotated); err != nil {
+			t.Fatalf("rotate the active file: %v", err)
+		}
+		followUp := lines(baseRow(reference.Add(-30*time.Minute), "msg_live_next", "alias/q", "model-q", "served-q"))
+		if err := os.WriteFile(filepath.Join(f.root, "usage.jsonl"),
+			stagedPayload(t, followUp, true), 0o600); err != nil {
+			t.Fatalf("write the new active file: %v", err)
+		}
+
+		secondOptions := options
+		secondOptions.Since = middle
+		secondOptions.PriorPositions = first.State
+		second, err := routing.LoadMagpie(secondOptions)
+		if err != nil {
+			t.Fatalf("LoadMagpie after rotation: %v", err)
+		}
+		// Volume 1's surviving start is honored, so its damaged prefix is not parsed.
+		if second.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous = %v, want 0 (volume 1 should resume, not re-scan)", second.Counts)
+		}
+		if second.Counts[routing.CounterLedgerBudget] != 0 {
+			t.Errorf("ledger-budget = %v, want 0", second.Counts)
+		}
+		// The rotated date relocates: its start now sits in the volume it moved into.
+		relocated, ok := second.State.Position(dateKey(current))
+		if !ok {
+			t.Fatalf("the rotated date lost its position: %+v", second.State)
+		}
+		if relocated.Volume != "2" || relocated.PrefixHash != routing.PrefixHashOf(nil) {
+			t.Errorf("the voided active start was not re-recorded behind the rotation: %+v", relocated)
+		}
+		if again, ok := second.State.Position(dateKey(middle)); !ok || again != middleStart {
+			t.Errorf("a date that stayed put must keep its start: %+v vs %+v", again, middleStart)
+		}
+		// The join must be exactly what a reader with no positions at all produces.
+		cleanOptions := secondOptions
+		cleanOptions.PriorPositions = routing.LedgerState{}
+		clean, cleanErr := routing.LoadMagpie(cleanOptions)
+		if cleanErr == nil {
+			t.Fatalf("the positionless pass reads volume 1's damaged prefix and must say so")
+		}
+		if !indexedEquals(second, clean) {
+			t.Errorf("relocated join differs from a full re-read: %v vs %v", indexedIDs(second), indexedIDs(clean))
+		}
+		for _, want := range []string{"msg_v1_middle", "msg_live", "msg_live_next"} {
+			if _, ok := second.Usable(want); !ok {
+				t.Errorf("%s missing after relocation: %v", want, indexedIDs(second))
+			}
+		}
+		if _, ok := second.ByResponseID["msg_filler_0"]; ok {
+			t.Errorf("a date outside the window must not be indexed: %+v", second.State)
+		}
+	})
+
+	t.Run("gzip rewrite keeps a start valid", func(t *testing.T) {
+		f := newFixture(t)
+		reference := time.Now().UTC()
+		older := reference.Add(-48 * time.Hour)
+		current := reference.Add(-time.Hour)
+		volumeLines := append(fillerRows(older, 8000), unparseablePrefix(older)...)
+		volumeLines = append(volumeLines, lines(baseRow(current, "msg_after", "alias/z", "model-z", "served-z"))...)
+		f.volumes["usage-000001.jsonl"] = volumeLines
+		f.omitActive = true
+		f.write(t)
+
+		options := loadOptions(f)
+		options.Now = reference
+		options.Since = reference.Add(-72 * time.Hour)
+		options.LedgerBudget = time.Minute
+		full, err := routing.LoadMagpie(options)
+		if err == nil {
+			t.Fatalf("the plaintext volume's non-object line should be damage on the first pass")
+		}
+		start, ok := full.State.Position(dateKey(current))
+		if !ok || start.Volume != "1" || start.Offset <= 0 {
+			t.Fatalf("expected a start behind the prefix: %+v ok=%v", start, ok)
+		}
+
+		// Same batch, compressed: the decompressed stream is byte-identical, so the
+		// recorded start stays valid (spec L267 spells this out).
+		plain := filepath.Join(f.root, "usage-archive", "usage-000001.jsonl")
+		raw, readErr := os.ReadFile(plain)
+		if readErr != nil {
+			t.Fatalf("read the plaintext volume: %v", readErr)
+		}
+		if err := os.Remove(plain); err != nil {
+			t.Fatalf("remove the plaintext volume: %v", err)
+		}
+		file, err := os.Create(plain + ".gz")
+		if err != nil {
+			t.Fatalf("create the gz volume: %v", err)
+		}
+		writer := gzip.NewWriter(file)
+		if _, err := writer.Write(raw); err != nil {
+			t.Fatalf("write the gz volume: %v", err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatalf("close the gz volume: %v", err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatalf("close the gz file: %v", err)
+		}
+
+		resumeOptions := options
+		resumeOptions.Since = current
+		resumeOptions.PriorPositions = full.State
+		resumed, resumedErr := routing.LoadMagpie(resumeOptions)
+		if resumedErr != nil {
+			t.Errorf("a gzipped twin of the same batch must not void the start: %v", resumedErr)
+		}
+		if resumed.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous = %v, want 0 (the prefix was skipped, not re-read)", resumed.Counts)
+		}
+		if _, ok := resumed.Usable("msg_after"); !ok {
+			t.Errorf("msg_after was lost across the gzip rewrite: %v", indexedIDs(resumed))
+		}
+		if again, ok := resumed.State.Position(dateKey(current)); !ok || again.Offset != start.Offset ||
+			again.PrefixHash != start.PrefixHash {
+			t.Errorf("the start moved across the rewrite: %+v vs %+v", again, start)
+		}
+	})
+}
+
+// TestLoadMagpieSkipsDatesAtOrBelowTheBound is spec L267's other half: a date at or
+// inside frozenThrough produces no rename, so it needs no index, no position and no
+// share of the budget.
+func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
+	reference := time.Now().UTC()
+	frozen := reference.Add(-48 * time.Hour)
+	current := reference.Add(-time.Hour)
+
+	t.Run("at or below the bound is not indexed, positioned or parsed", func(t *testing.T) {
+		f := newFixture(t)
+		body := append(fillerRows(frozen, 8000), unparseablePrefix(frozen)...)
+		body = append(body, lines(baseRow(current, "msg_live", "alias/n", "model-n", "served-n"))...)
+		f.active = body
+		f.write(t)
+
+		options := loadOptions(f)
+		options.Now = reference
+		options.Since = reference.Add(-72 * time.Hour)
+		options.LedgerBudget = time.Minute
+		full, err := routing.LoadMagpie(options)
+		if err == nil {
+			t.Fatalf("the unbounded round should report the seeded damage")
+		}
+		liveStart, ok := full.State.Position(dateKey(current))
+		if !ok || liveStart.Offset <= 0 {
+			t.Fatalf("the current date needs a start behind the frozen block: %+v ok=%v", liveStart, ok)
+		}
+
+		bounded := loadOptions(f)
+		bounded.Now = reference
+		bounded.Since = options.Since
+		bounded.PriorPositions = full.State
+		bounded.SkipThrough = dateKey(frozen)
+		round, roundErr := routing.LoadMagpie(bounded)
+		if roundErr != nil {
+			t.Errorf("frozen bytes must not be parsed: %v", roundErr)
+		}
+		if round.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous = %v, want 0 (the frozen block was skipped)", round.Counts)
+		}
+		if _, ok := round.Usable("msg_live"); !ok {
+			t.Errorf("the date beyond the bound must still join: %v", indexedIDs(round))
+		}
+		for _, id := range []string{"msg_twice", "msg_filler_0"} {
+			if _, ok := round.ByResponseID[id]; ok {
+				t.Errorf("%s sits at or below the bound and must not be indexed", id)
+			}
+		}
+		if _, ok := round.State.Position(dateKey(frozen)); ok {
+			t.Errorf("a date at or below the bound must not be positioned: %+v", round.State)
+		}
+		if again, ok := round.State.Position(dateKey(current)); !ok || again != liveStart {
+			t.Errorf("the bound must not move a date that is still in scope: %+v vs %+v", again, liveStart)
+		}
+	})
+
+	t.Run("a fully frozen window opens no volume", func(t *testing.T) {
+		f := newFixture(t)
+		f.volumes["usage-000001.jsonl"] = fillerRows(frozen, 500)
+		f.active = lines(baseRow(current, "msg_live", "alias/n", "model-n", "served-n"))
+		f.omitActive = true
+		f.write(t)
+
+		options := loadOptions(f)
+		options.Now = reference
+		options.Since = frozen
+		options.Until = frozen
+		options.LedgerBudget = time.Nanosecond
+		// Without a bound this window is fully in scope and the first line trips the
+		// budget: that is the shape the assertions below must turn red on.
+		unbounded, _ := routing.LoadMagpie(options)
+		if unbounded.Counts[routing.CounterLedgerBudget] == 0 {
+			t.Fatalf("the calibration pass should trip a nanosecond budget: %v", unbounded.Counts)
+		}
+
+		bounded := options
+		bounded.SkipThrough = dateKey(frozen)
+		round, roundErr := routing.LoadMagpie(bounded)
+		if roundErr != nil {
+			t.Errorf("an all-frozen window must not fail the source: %v", roundErr)
+		}
+		if round.Counts[routing.CounterLedgerBudget] != 0 {
+			t.Errorf("ledger-budget = %v, want 0: dates at or below the bound cost nothing (spec L267)", round.Counts)
+		}
+		if len(round.ByResponseID) != 0 {
+			t.Errorf("an all-frozen window indexed %v", indexedIDs(round))
+		}
+
+		// The stronger claim: the volume is never opened. A mode that refuses reads
+		// would make the pass unreadable if it tried.
+		if err := os.Chmod(filepath.Join(f.root, "usage-archive", "usage-000001.jsonl"), 0o000); err != nil {
+			t.Fatalf("chmod the volume: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(filepath.Join(f.root, "usage-archive", "usage-000001.jsonl"), 0o600)
+		})
+		unopened, unopenedErr := routing.LoadMagpie(bounded)
+		if unopenedErr != nil {
+			t.Errorf("the frozen window still opened the archive: %v", unopenedErr)
+		}
+		if unopened.Presence != routing.PresenceOK {
+			t.Errorf("presence = %q, want ok", unopened.Presence)
+		}
+		if unopened.Counts[routing.CounterLedgerUnreadable] != 0 {
+			t.Errorf("ledger-unreadable = %v, want 0", unopened.Counts)
+		}
+	})
+}
+
+// TestLoadMagpieColdStartSkipsVolumesOlderThanTheWindow is the machine that has never
+// routed: it has no positions at all, so the only thing that can keep a round out of the
+// archive is the volume's own mtime.
+func TestLoadMagpieColdStartSkipsVolumesOlderThanTheWindow(t *testing.T) {
+	f := newFixture(t)
+	reference := time.Now().UTC()
+	stale := reference.Add(-30 * 24 * time.Hour)
+	current := reference.Add(-time.Hour)
+	body := append(fillerRows(stale, 20000), unparseablePrefix(stale)...)
+	f.volumes["usage-000001.jsonl"] = body
+	f.active = lines(baseRow(current, "msg_today", "alias/t", "model-t", "served-t"))
+	f.write(t)
+
+	staleVolume := filepath.Join(f.root, "usage-archive", "usage-000001.jsonl")
+	// An append-only volume's mtime is its last row's write; the rename into the
+	// archive keeps it and gzip only moves it later.
+	if err := os.Chtimes(staleVolume, reference, stale); err != nil {
+		t.Fatalf("age the stale volume: %v", err)
+	}
+
+	options := loadOptions(f)
+	options.Now = reference
+
+	// Calibration: with the window widened over the stale day the volume is in scope,
+	// so measure what reading it costs on this machine.
+	wide := options
+	wide.Since = reference.Add(-40 * 24 * time.Hour)
+	wide.LedgerBudget = time.Minute
+	begins := time.Now()
+	scanned, scanErr := routing.LoadMagpie(wide)
+	elapsed := time.Since(begins)
+	if scanErr == nil {
+		t.Fatalf("the wide-window pass should have read the stale volume's damage")
+	}
+	if scanned.Counts[routing.CounterLedgerBudget] != 0 {
+		t.Fatalf("the calibration pass should have finished within its budget: %v", scanned.Counts)
+	}
+
+	// The real window: two days wide, so a volume last written thirty days ago cannot
+	// hold a row inside it. Same budget, same ledger, nothing read from the archive.
+	narrow := options
+	narrow.Since = reference.Add(-6 * time.Hour)
+	narrow.LedgerBudget = quarterBudget(elapsed)
+	round, roundErr := routing.LoadMagpie(narrow)
+	if roundErr != nil {
+		t.Errorf("skipping an out-of-window volume must not report damage: %v", roundErr)
+	}
+	if round.Counts[routing.CounterLedgerBudget] != 0 {
+		t.Errorf("ledger-budget = %v, want 0 (counts: %v)", round.Counts, round.Counts)
+	}
+	if _, ok := round.Usable("msg_today"); !ok {
+		t.Errorf("the active file's row was lost: %v", indexedIDs(round))
+	}
+	if round.Counts[routing.CounterAmbiguous] != 0 {
+		t.Errorf("ambiguous = %v, want 0 (the stale volume was never parsed)", round.Counts)
+	}
+
+	// Control: the same fixture with a fresh mtime on the stale volume must burn the
+	// budget, which proves the mtime bound - not the row dates - is what saved the round.
+	if err := os.Chtimes(staleVolume, reference, reference); err != nil {
+		t.Fatalf("refresh the volume mtime: %v", err)
+	}
+	unaged, _ := routing.LoadMagpie(narrow)
+	if unaged.Counts[routing.CounterLedgerBudget] == 0 {
+		t.Fatalf("with a recent mtime the volume must be read and the budget trip: %v", unaged.Counts)
+	}
+
+	// And it is really never opened: refuse reads on it and the round still reports ok.
+	if err := os.Chtimes(staleVolume, reference, stale); err != nil {
+		t.Fatalf("age the volume again: %v", err)
+	}
+	if err := os.Chmod(staleVolume, 0o000); err != nil {
+		t.Fatalf("chmod the volume: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(staleVolume, 0o600) })
+	unopened, unopenedErr := routing.LoadMagpie(narrow)
+	if unopenedErr != nil {
+		t.Errorf("an out-of-window volume was opened anyway: %v", unopenedErr)
+	}
+	if unopened.Presence != routing.PresenceOK || unopened.Counts[routing.CounterLedgerUnreadable] != 0 {
+		t.Errorf("presence/ledger-unreadable = %q/%v, want ok/0", unopened.Presence, unopened.Counts)
+	}
+}
+
+// TestLoadMagpieDoesNotRescanVolumesBehindTheRecordedStart is spec L287's other clause:
+// the round must not re-scan the volumes that sit before the start it resumes from. The
+// control half of the test is the guard that keeps that skip honest: when the window
+// reaches back further than anything the recorded starts have ever seen - the shape of a
+// machine catching up after being offline - the earlier volumes stay in the read, because
+// an unrecorded date could have its first row inside them.
+func TestLoadMagpieDoesNotRescanVolumesBehindTheRecordedStart(t *testing.T) {
+	reference := time.Now().UTC()
+	earliest := reference.Add(-72 * time.Hour)
+	needed := reference.Add(-24 * time.Hour)
+
+	build := func(t *testing.T) (*magpieFixture, routing.LedgerState, time.Duration) {
+		t.Helper()
+		f := newFixture(t)
+		f.volumes["usage-000001.jsonl"] = append(
+			append(fillerRows(earliest, 4000), unparseablePrefix(earliest)...),
+			lines(baseRow(earliest, "msg_early", "alias/e", "model-e", "served-e"))...)
+		f.volumes["usage-000002.jsonl"] = lines(baseRow(needed, "msg_late", "alias/l", "model-l", "served-l"))
+		f.omitActive = true
+		f.write(t)
+
+		options := loadOptions(f)
+		options.Now = reference
+		options.Since = reference.Add(-96 * time.Hour)
+		options.LedgerBudget = time.Minute
+		begins := time.Now()
+		wide, err := routing.LoadMagpie(options)
+		elapsed := time.Since(begins)
+		if err == nil {
+			t.Fatal("the reference pass reads volume 1 and must report its damaged line")
+		}
+		if wide.Counts[routing.CounterAmbiguous] != 1 {
+			t.Fatalf("reference ambiguous = %v, want 1", wide.Counts)
+		}
+		if _, ok := wide.State.Position(dateKey(needed)); !ok {
+			t.Fatalf("the reference pass recorded no start for %s: %+v", dateKey(needed), wide.State)
+		}
+		return f, wide.State, elapsed
+	}
+
+	t.Run("volumes behind the start are not opened", func(t *testing.T) {
+		f, positions, elapsed := build(t)
+		options := loadOptions(f)
+		options.Now = reference
+		options.Since = needed
+		options.Until = needed
+		options.LedgerBudget = quarterBudget(elapsed)
+		options.PriorPositions = positions
+
+		// The budget is a quarter of what reading both volumes took, so a round that
+		// still walks volume 1's 4000 rows and damaged bytes cannot clear it while a
+		// round that opens only volume 2 does.
+		coldOptions := options
+		coldOptions.PriorPositions = routing.LedgerState{}
+		if cold, _ := routing.LoadMagpie(coldOptions); cold.Counts[routing.CounterLedgerBudget] == 0 {
+			t.Fatalf("the calibration budget did not bound a full read (%v over %v); nothing below proves anything",
+				options.LedgerBudget, elapsed)
+		}
+		round, err := routing.LoadMagpie(options)
+		if err != nil {
+			t.Errorf("volume 1's damaged prefix was read: %v", err)
+		}
+		if round.Counts[routing.CounterLedgerBudget] != 0 {
+			t.Errorf("ledger-budget = %v, want 0 (spec L287: 不重扫起点之前的分卷)", round.Counts)
+		}
+		if round.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous = %v, want 0", round.Counts)
+		}
+		if _, ok := round.Usable("msg_late"); !ok {
+			t.Errorf("the needed date's row was lost: %v", indexedIDs(round))
+		}
+		if _, ok := round.ByResponseID["msg_early"]; ok {
+			t.Errorf("an out-of-window date was indexed: %+v", round.State)
+		}
+		// And volume 1 is never opened at all, not merely not parsed.
+		if err := os.Chmod(filepath.Join(f.root, "usage-archive", "usage-000001.jsonl"), 0o000); err != nil {
+			t.Fatalf("chmod volume 1: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(filepath.Join(f.root, "usage-archive", "usage-000001.jsonl"), 0o600)
+		})
+		unopened, unopenedErr := routing.LoadMagpie(options)
+		if unopenedErr != nil {
+			t.Errorf("volume 1 was opened anyway: %v", unopenedErr)
+		}
+		if unopened.Presence != routing.PresenceOK || unopened.Counts[routing.CounterLedgerUnreadable] != 0 {
+			t.Errorf("presence/ledger-unreadable = %q/%v, want ok/0", unopened.Presence, unopened.Counts)
+		}
+	})
+
+	t.Run("a window reaching behind the starts keeps them in the read", func(t *testing.T) {
+		f, positions, _ := build(t)
+		options := loadOptions(f)
+		options.Now = reference
+		// One day before the earliest recorded start: msg_early's day is needed and has no
+		// recorded start, so volume 1 cannot be excluded.
+		options.Since = earliest
+		options.Until = needed
+		options.PriorPositions = routing.LedgerState{
+			Dates: map[string]routing.LedgerPosition{dateKey(needed): positions.Dates[dateKey(needed)]},
+		}
+		round, err := routing.LoadMagpie(options)
+		if err == nil {
+			t.Error("a back-dated window must still read volume 1 and report its damage")
+		}
+		if _, ok := round.Usable("msg_early"); !ok {
+			t.Errorf("the back-dated date was skipped: %v", indexedIDs(round))
+		}
+	})
 }

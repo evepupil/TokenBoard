@@ -305,6 +305,17 @@ CC Switch（读 SQLite，HEAD 4e9fb30，下列均为读源码所得）：
 
 阶段 1 现场实测（本机 magpie，脱敏）见本 PR 描述：`routing-status` 报 `magpie=ok ids=0 join-hit 0`，而账本里确有可 join 行——原因是默认 2s 账本预算（`ledger_magpie.go` 的 `defaultLedgerBudget`）在本机 3 个轮转 gz 分卷（单卷解压后 208 MB）上就耗尽，分卷按卷号升序先于活动文件读，终端块又不打印 `ledger-budget` 计数。这是阶段 2 go/no-go 数字的可观测性问题，另开跟进项处理，不在本次验收里改设计。
 
+### 账本续读落地与一条裁定扩展（2026-12-24，L267 与 L287 的成本机制）
+
+上面 L267 与 L287 写的成本机制这一轮才真正接上：位置此前**只写不读**——`LedgerState.Position` 在生产代码里零调用方，`LoadOptions.StateDir` 在非测试代码里零读取点，于是每一轮仍从各卷卷头正向全扫。本机实测形状就是这条缺失的直接后果：四个轮转 gz 卷（24.4 MB / 3.30 MB / 3.12 MB / 3.31 MB，首卷解压后约 208 MB，全账本 39 个日期约 23.8 万行）按卷号升序先于活动文件被读，2s 预算死在归档卷里，永远到不了装着窗口日期的行，`join-hit` 恒 0，开启后每轮 `ledger-budget`、永不改名。
+
+1. **位置接回两条路径，输入显式化**。`routing.LoadOptions` 新增 `PriorPositions`（上一轮落盘的 `ledgerState`）与 `SkipThrough`（本轮 `frozenThrough`）。改名路径（`providers/claudecode/routing.go`）两个都传；阶段 1 只读挂载（`cli.go` 的 `routingLedgerPositions`）**只传盘上位置、不传下界**——它要报的是整个窗口能 join 到什么，不是一个带下界的轮次会改什么，且它照旧一个字节都不写（`TestDetectRoutingConsumesPersistedLedgerPositions` 断言 `routing.json` 逐字节不变、不生成 `routing.enabled` 与诊断文件）。原 `StateDir` 字段**删除而不是启用**：让 `LoadMagpie` 自己去 `<stateDir>/routing.json` 取位置会推翻「只读两个文件名」这条隐私边界，并与调用点已有的 `LoadState` 形成两个真相源；而留一个无人读取的字段，正是「让人以为续读已经接好」的那个误导。状态文件的 JSON 结构一字未动（`ledgerState` 段原样），所以这条协议变更仍是 Go 侧自洽。落点：`ledger_magpie.go` 的 `resumePoint` / `planReads` / `scanStream` / `hashPrefix`。
+2. **失效判据按 L267 实现**（卷不存在、offset 越界、`active` 记录的 `base` ≠ 当前分卷数、前缀哈希与记录不符）。一处收紧：同一条码流里只要有**任一**需要日期的位置作废，整条码流就从流头重扫，而不照原文取「最近的校验通过的更早日期起点」——前缀哈希能证明「这段字节没变」，证不了「这段字节里没有别的需要日期的行」，取两者里更小的起点才是保守方向；代价是一次重扫，收益是不跳过任何需要日期的首行。gzip 不分卷的重写（明文与 gz 解压字节相同）仍通过前缀校验。用例 `TestLoadMagpieRelocatesAVoidedPosition` 两个子例分别钉住「轮转后重定位」与「gz 后位置仍有效」。
+3. **整卷跳过按 L287 的「不重扫起点之前的分卷」落地，并加一道覆盖守卫**：本轮仍需要的日期里，最早那条已记录起点所在的码流，它之前的归档卷整条不开（`planReads` + `streamRead.needed`）。这条只在盘上位置**覆盖窗口左端**时启用（`positionsCoverWindow`）——位置里最早的日期若已晚于窗口首日，说明窗口被向前放宽了（长期离线后补采的形状），那些更早的日期从未被记录过、它们的行可能正好落在这些卷里，此时一律不跳。这与下一条同源：位置能给出「哪些日期在这里出现过」，给不出「这里没有别的需要日期的行」，所以放宽窗口的那一轮必须照旧全扫。用例 `TestLoadMagpieDoesNotRescanVolumesBehindTheRecordedStart` 的第二个子例就是这条守卫。
+4. **裁定扩展（控制者 2026-12-24 拍板；不是 L267 原文，是对它的补充）**：冷启动按归档卷 mtime 整卷跳过。L267/L287 的机制都只在「已经有一份位置」时省成本，而从没跑过路由的机器一个位置都没有，仍会在归档卷里烧光预算，并且因为窗口外的行不记位置而**永不累积进度**——这正是本机当时的状态。补充判据只看文件属性，不靠先验位置：账本 append-only、轮转是 rename（不改 mtime）、gzip 在打包之后才写（`.gz` 的 mtime 只会更晚），所以一个归档卷的 mtime 就是它**最后一行被写入的时刻**；mtime 早于「窗口首日前推 24 小时」的卷不可能含窗口内的行，整卷跳过、不打开、不占预算。24 小时余量与 `claude.PruneByMTime` 同口径（`adapters/claude/paths.go:33` 的 `mtimePruneMarginMs`，上游 `paths.rs:84`）。**活动文件永不因 mtime 跳过**——它还在被写，mtime 说不出最旧行的位置。方向偏保守：只会多读，不会少读。落点 `volumeMTimeFloor` 与 `planStreams`，用例 `TestLoadMagpieColdStartSkipsVolumesOlderThanTheWindow`（含「同一卷把 mtime 改回刚刚就必须 trips」的对照项，证明省下成本的是 mtime 而不是行日期）。
+5. **前提与残留（写清，不掩盖）**：2、3、4 都建立在「账本只追加，且新行只写进当时最新的那条码流」上。在这个前提下，一个**没有被记录过**的日期必然只在更新的码流里出现，所以整卷跳过与流内续读只会造成**少一次校正**（该日期本轮 join 不中、继续留别名），不会造成错误改名。越过的那段字节里若有某个 `response_id` 的另一行，本轮只见一行，`ambiguous` 的「两行即作废」判据不会触发——但要做到这一点必须违反上面的前提（同一 id 的两行分处一个已被跳过/排除的更早区段），实测形状（含第 2 轮记录的跨卷重复）由 `TestLoadMagpieAmbiguousAcrossVolumeAndActive` 在没有位置时照常全扫的路径钉住。窗口向前放宽是这条最容易命中的形状，而它正是第 3 条守卫要挡住的输入。
+6. **`ledger-budget` 进终端块**（与 `ledger-truncated` 同一行打印）。此前只有 `status.mjs` 打印它，`routing-status` 报 `ids=0 join-hit 0` 时分不清「没有可 join 的行」和「预算花在归档卷里」——上面那条本机实测记录缺的正是这个数字。落点 `detect.go` 的 `Format`，用例 `TestDetectExampleCountersUnitsAndTerminalFields`、`TestDetectThreeStates/absent`，以及 `TestDetectInjectedLedgerFailureKeepsReporting`（后者断言**非零**值，去掉打印即红）。未新增任何落盘计数器，`status.mjs` 未改。
+
 ## 未决 / 后续
 
 - 锚点那条按别名计价的记录要彻底消掉，只有两条路，都需要服务端配合，另起 spec：
