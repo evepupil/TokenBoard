@@ -90,6 +90,14 @@ type Options struct {
 	// the same "-fast" suffix and environment alias rule as displayModel. nil
 	// uses claudedisplay.RawDisplayName.
 	RoutingDisplayOf func(raw string, fast bool) string
+	// RoutingClasses, when non-nil, is called once on the DAILY chain after
+	// the round resolves with the in-window classes and their per-class
+	// resolutions (decisions already booked and step-2 pinning applied). It is
+	// a read-only observer: it must not mutate the slices or the round state.
+	// The hook provider uses it to name its incremental rows from the same
+	// class mapping the recompute produced. The session chain never calls it
+	// because it is read-only and its survivors are a subset of the daily one.
+	RoutingClasses func(classes []routing.Class, resolved []routing.Resolved)
 	// Stderr receives progress lines such as the --since prune report. nil
 	// discards them.
 	Stderr func(string)
@@ -229,11 +237,11 @@ func Collect(ctx context.Context, opts Options) (dailyJSON, sessionsJSON []byte,
 		// bearer is invisible here and overwrite the daily decision (spec L174).
 		dailyConfig := *opts.Routing
 		dailyEntries = applyRouting(dailyEntries, dailyIndex, cost, displayOf,
-			opts.Timezone, sinceBound, untilBound, dailyConfig)
+			opts.Timezone, sinceBound, untilBound, dailyConfig, opts.RoutingClasses)
 		sessionConfig := *opts.Routing
 		sessionConfig.ReadOnly = true
 		sessionEntries = applyRouting(sessionEntries, sessionIndex, sessionCost, displayOf,
-			opts.Timezone, sinceBound, untilBound, sessionConfig)
+			opts.Timezone, sinceBound, untilBound, sessionConfig, nil)
 	}
 
 	dailyJSON = BuildDaily(dailyEntries, DailyOptions{
@@ -281,7 +289,8 @@ var resolveRound = routing.ResolveRound
 // neither book a decision nor count as a carrier. streamChain itself is
 // untouched - dedupe and its pricing happen before the rename.
 func applyRouting(entries []Entry, index *Dedupe, cost CostFunc, displayOf func(raw string, fast bool) string,
-	timezone, since, until string, cfg routing.RoundConfig) []Entry {
+	timezone, since, until string, cfg routing.RoundConfig,
+	observe func(classes []routing.Class, resolved []routing.Resolved)) []Entry {
 	inWindow := func(date string) bool { return dateInRange(date, since, until) }
 	cfg.InWindow = inWindow
 
@@ -316,6 +325,15 @@ func applyRouting(entries []Entry, index *Dedupe, cost CostFunc, displayOf func(
 	}
 
 	resolved := resolveRound(classes, displayOf, cfg)
+	if !cfg.ReadOnly && len(classes) > 0 {
+		// The calling chain counts the in-window classes it hands to the
+		// resolver. The session chain is forced ReadOnly, so this counts the
+		// daily chain's window once per class and never in preview/ReadOnly.
+		cfg.Counters.AddCount(routing.CounterScanned, len(classes))
+	}
+	if observe != nil {
+		observe(classes, resolved)
+	}
 	for classIndex, result := range resolved {
 		if classIndex >= len(positions) || result.Display == nil {
 			continue

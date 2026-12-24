@@ -21,6 +21,7 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/ccusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/adapters/claude"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
@@ -62,13 +63,17 @@ func (nativeProvider) Collect(ctx context.Context, options collect.Options) ([]c
 	}
 	return nativeCollect(ctx, nativeInput{
 		options: Options{
-			Timezone: options.Timezone,
-			Since:    options.Since,
-			Until:    options.Until,
-			StateDir: options.StateDir,
-			HomeDir:  options.HomeDir,
-			Stderr:   stderr,
-			Env:      env,
+			Timezone:        options.Timezone,
+			Since:           options.Since,
+			Until:           options.Until,
+			StateDir:        options.StateDir,
+			HomeDir:         options.HomeDir,
+			Stderr:          stderr,
+			Env:             env,
+			EndpointOrigin:  options.EndpointOrigin,
+			RoutingReadOnly: options.RoutingReadOnly,
+			RoutingResult:   options.RoutingResult,
+			RoutingCommit:   options.RoutingCommit,
 		},
 		env:    env,
 		stderr: stderr,
@@ -239,7 +244,8 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 	// dates below, which resolve against the same timezone string. Fail closed
 	// instead: the ccusage path passes the same string to ccusage, which would
 	// fail outright.
-	if _, err := contract.LoadLocation(timezone); err != nil {
+	location, err := contract.LoadLocation(timezone)
+	if err != nil {
 		return nil, fmt.Errorf("claudecode: native timezone %q: %w", timezone, err)
 	}
 
@@ -258,6 +264,11 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 			sessionOverrides:   sessionScope.Overrides,
 			sessionMode:        sessionMode,
 			covered:            covered,
+			location:           location,
+			endpointOrigin:     input.options.EndpointOrigin,
+			readOnly:           input.options.RoutingReadOnly,
+			routingResult:      input.options.RoutingResult,
+			routingCommit:      input.options.RoutingCommit,
 		})
 	}
 
@@ -266,10 +277,34 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 	// records. The adapter then validates and normalizes it (including the "all"
 	// lower bound); no rule is duplicated here.
 	sinceBound, untilBound := resolveWindowEnv(input.options.Since, input.options.Until, env)
+	normalizedSince, normalizedUntil, err := sessionusage.AssertValidDateFilterRange(
+		sinceBound, untilBound, "Claude since date", "Claude until date")
+	if err != nil {
+		return nil, err
+	}
+	round, err := buildClaudeRoutingRound(claudeRoutingOptions{
+		env:            env,
+		stderr:         stderr,
+		stateDir:       stateDir,
+		homeDir:        input.options.HomeDir,
+		endpointOrigin: input.options.EndpointOrigin,
+		hookMode:       false,
+		readOnly:       input.options.RoutingReadOnly,
+		since:          normalizedSince,
+		until:          normalizedUntil,
+		overrides:      scope.Overrides,
+		exactOnly:      prepared.CatalogueExactOnlyModelIDs,
+		location:       location,
+		now:            time.Now().In(location),
+		loadLedgers:    true,
+	})
+	if err != nil {
+		return nil, err
+	}
 	dailyJSON, sessionsJSON, err := claude.Collect(ctx, claude.Options{
 		Timezone:           timezone,
-		Since:              sinceBound,
-		Until:              untilBound,
+		Since:              normalizedSince,
+		Until:              normalizedUntil,
 		Roots:              roots,
 		Overrides:          scope.Overrides,
 		ExactOnlyOverrides: prepared.CatalogueExactOnlyModelIDs,
@@ -277,6 +312,7 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 		SessionOverrides:   sessionScope.Overrides,
 		SessionMode:        sessionMode,
 		HasSessionScope:    true,
+		Routing:            round.config,
 		Stderr:             stderr,
 	})
 	if err != nil {
@@ -309,6 +345,9 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 		return nil, err
 	}
 	reportUnpriced(snapshots, prepared.CoveredModelIDs, stderr)
+	if !input.options.RoutingReadOnly && input.options.RoutingResult != nil {
+		input.options.RoutingResult(round.collectRound())
+	}
 	return snapshots, nil
 }
 
@@ -391,6 +430,11 @@ type nativeHookInput struct {
 	sessionOverrides map[string]any
 	sessionMode      nativepricing.CostMode
 	covered          map[string]bool
+	location         *time.Location
+	endpointOrigin   string
+	readOnly         bool
+	routingResult    func(collect.RoutingRound)
+	routingCommit    func(*sessioncursor.HookIncrementalHandle)
 }
 
 // nativeCollectHook is the hook-mode half of the native path.
@@ -441,7 +485,7 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 	for _, dir := range input.roots.Dirs {
 		sessionDirs = append(sessionDirs, filepath.Join(dir, "projects"))
 	}
-	incremental, err := sessioncursor.CollectHookIncremental(sessioncursor.HookInput{
+	handle, err := sessioncursor.CollectHookRoutingIncremental(sessioncursor.HookInput{
 		Source:      contract.SourceClaudeCode,
 		SessionsDir: filepath.Join(readClaudeHome(input.env, input.homeDir), "projects"),
 		SessionDirs: sessionDirs,
@@ -454,10 +498,24 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 	if err != nil {
 		return nil, err
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			_ = handle.Close()
+		}
+	}()
+	incremental := handle.Result()
 	if !incremental.Changed {
+		if err := handle.Commit(); err != nil {
+			return nil, err
+		}
 		return []contract.Snapshot{}, nil
 	}
 
+	location := input.location
+	if location == nil {
+		location = time.UTC
+	}
 	var snapshots []contract.Snapshot
 	// The decision lives in hookRecomputeWindow so the "dates changed but the
 	// args are malformed" shape can be tested directly: sessioncursor produces
@@ -468,6 +526,26 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 		return nil, err
 	}
 	if recompute {
+		round, err := buildClaudeRoutingRound(claudeRoutingOptions{
+			env:            input.env,
+			stderr:         input.stderr,
+			stateDir:       input.stateDir,
+			homeDir:        input.homeDir,
+			endpointOrigin: input.endpointOrigin,
+			hookMode:       true,
+			readOnly:       input.readOnly,
+			since:          since,
+			until:          until,
+			overrides:      input.overrides,
+			exactOnly:      input.exactOnlyOverrides,
+			location:       location,
+			now:            time.Now().In(location),
+			loadLedgers:    true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		var classMap map[string]sessioncursor.HookRoutingClassTarget
 		dailyJSON, sessionsJSON, err := claude.Collect(ctx, claude.Options{
 			Timezone:           input.timezone,
 			Since:              since,
@@ -480,6 +558,10 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 			SessionMode:        input.sessionMode,
 			HasSessionScope:    true,
 			Stderr:             input.stderr,
+			Routing:            round.config,
+			RoutingClasses: func(classes []routing.Class, resolved []routing.Resolved) {
+				classMap = hookRoutingClassMap(classes, resolved)
+			},
 		})
 		if err != nil {
 			return nil, err
@@ -502,11 +584,66 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 		if err != nil {
 			return nil, err
 		}
+		// Name the captured rows from the round's class map before the
+		// reconciliation assertion: the keys the assertion checks are the
+		// final delivery keys, not the alias names the parser saw.
+		if err := handle.NameRows(classMap); err != nil {
+			return nil, err
+		}
+		named := handle.Result()
 		// Not relaxed, not wrapped: the strings the parser proved exist must all
 		// be in the recompute's answer.
 		if err := sessioncursor.AssertHookReconciliationSnapshots(
-			"Claude", incremental.ChangedDates, incremental.ChangedKeys, snapshots); err != nil {
+			"Claude", named.ChangedDates, named.ChangedKeys, snapshots); err != nil {
 			return nil, err
+		}
+		if input.readOnly {
+			// ReadOnly preview keeps the inline cursor commit (the golden test
+			// pins the cursor file) and never writes routing state.
+			if err := handle.Commit(); err != nil {
+				return nil, err
+			}
+		} else if input.routingCommit != nil {
+			if input.routingResult != nil {
+				input.routingResult(round.collectRound())
+			}
+			input.routingCommit(&handle)
+			handedOff = true
+		} else {
+			if err := handle.Commit(); err != nil {
+				return nil, err
+			}
+			if input.routingResult != nil {
+				input.routingResult(round.collectRound())
+			}
+		}
+	} else if !input.readOnly && (input.routingResult != nil || input.routingCommit != nil) {
+		// Cached-only uploads have no recompute to book decisions, but the
+		// routing state is still loaded so the CLI write point can record the
+		// delivered keys. The cursor was committed inline by the exception
+		// path, so the handle handed over below is already finished.
+		round, err := buildClaudeRoutingRound(claudeRoutingOptions{
+			env:            input.env,
+			stderr:         input.stderr,
+			stateDir:       input.stateDir,
+			homeDir:        input.homeDir,
+			endpointOrigin: input.endpointOrigin,
+			hookMode:       true,
+			readOnly:       input.readOnly,
+			overrides:      input.overrides,
+			exactOnly:      input.exactOnlyOverrides,
+			location:       location,
+			now:            time.Now().In(location),
+			loadLedgers:    false,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if input.routingResult != nil {
+			input.routingResult(round.collectRound())
+		}
+		if input.routingCommit != nil {
+			input.routingCommit(&handle)
 		}
 	}
 	cached := sessioncursor.SnapshotsOf(incremental.CachedSnapshots, input.collectedAt)

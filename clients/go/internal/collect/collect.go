@@ -7,8 +7,10 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
@@ -43,6 +45,39 @@ type Options struct {
 	// snapshots with a symbol; Go threads it out of band because the snapshot
 	// type is shared with the upload contract. Nil discards it.
 	HookAcknowledgement func([]CursorScopeFiles)
+	// EndpointOrigin is the normalized origin of the configured endpoint
+	// (urlorigin.Origin; empty when no endpoint is configured). It is the
+	// routing state's endpoint bucket key.
+	EndpointOrigin string
+	// RoutingReadOnly marks preview/routing-status runs: the resolver only
+	// replays booked decisions, no routing state or diagnostics is written, and
+	// hook runs commit their cursor inline instead of deferring it.
+	RoutingReadOnly bool
+	// RoutingCommit receives the deferred hook cursor handle once the provider
+	// has successfully built its snapshots. The caller owns the handle from
+	// there and must Commit it after the routing state write landed or Close it
+	// to release the cursor lock without writing.
+	RoutingCommit func(handle *sessioncursor.HookIncrementalHandle)
+	// RoutingResult receives the claude-code routing round (its mutated State,
+	// activated marker, outcome and diagnostics) for the CLI's pre-upload write
+	// point. Nil discards it.
+	RoutingResult func(RoutingRound)
+}
+
+// RoutingRound is one provider's completed routing round handed to the CLI's
+// pre-upload write point. State and Diagnostics are shared pointers/maps: the
+// resolver mutated State in place during collection, so the write point must
+// persist this same value rather than reloading from disk.
+type RoutingRound struct {
+	EndpointOrigin string
+	State          routing.State
+	Marker         routing.EnabledMarker
+	Outcome        routing.StateReadOutcome
+	Diagnostics    *routing.Diagnostics
+	RoutingEnabled bool
+	ReadOnly       bool
+	Now            time.Time
+	Location       *time.Location
 }
 
 // CursorScopeFiles is the Codex hook acknowledgement: the session files one
