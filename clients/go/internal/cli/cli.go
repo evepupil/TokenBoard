@@ -1084,14 +1084,33 @@ func runRoutingStatus(ctx context.Context, options Options, env Env, stateDir st
 	return ExitOK
 }
 
-// recordRoutingDiagnostics is the daily sync-tail mount. It never fails the
-// sync: the switch's warning and the diagnostics writer's own failure line are
-// the only stderr output, and a detection error is reduced to a category.
+// recordRoutingDiagnostics is the daily sync-tail mount (spec L63). It never
+// fails the sync: the switch's warning and the diagnostics writer's own failure
+// line are the only stderr output, and a detection error is reduced to a
+// category.
+//
+// "Daily" is enforced here, not by the caller: scheduled syncs run four times a
+// day (and every manual sync arrives on its own schedule), so one endpoint's
+// current run date gets a full detection at most once - the mount checks today's
+// diagnostics bucket first and stays home when it already carries evidence on
+// either ledger (final review C1). The all-absent day is the exception: those
+// rounds are cheap directory probes behind the C2 short circuit, so they repeat,
+// which is how a gateway installed mid-day is found on the same day's next
+// sync. The evidence read is fail-open - a missing, damaged or unrecognised
+// file re-runs detection rather than silencing the surface. The gate lives on
+// this mount only: routing-status is the on-demand human surface and never
+// gated, and the stage-2 rename rounds ride their own path. A gated skip is
+// silent - this mount speaks only to report failures.
 func recordRoutingDiagnostics(ctx context.Context, options Options, env Env, stateDir string, now time.Time, stderr io.Writer) {
 	if options.HookMode {
 		return
 	}
 	if !routingDiagnosticsEnabled(env, stderr) {
+		return
+	}
+	// The bucket was filed under options.Endpoint; look the evidence up under
+	// the same value so gate and writer share one partition key by construction.
+	if evidence, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, options.Endpoint, now); evidence {
 		return
 	}
 	diag, _, err := detectRouting(ctx, options, env, stateDir, now, false)

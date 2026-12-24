@@ -458,6 +458,16 @@ func (d Diagnostics) toBucket(now time.Time) persistedBucket {
 	}
 }
 
+// diagnosticsRunDate folds a round's instant onto the bucket date it is filed
+// under. Writer and gate must share this folding: the day gate reads back the
+// bucket the writer wrote, and a divergence (say, folding on the user's
+// timezone on one side) makes the gate look up a bucket the writer could never
+// produce - the gate would silently always miss and the day rule would exist
+// only in the comments.
+func diagnosticsRunDate(now time.Time) string {
+	return now.UTC().Format("2006-01-02")
+}
+
 // diagnosticsPartitionKey reduces the caller's endpoint to the origin used as the
 // file's first-level key. The design says the partition key carries no token, but
 // nothing else in the repo enforces that on this value: the CLI's own gate
@@ -486,6 +496,52 @@ func diagnosticsPartitionKey(endpoint string) (string, error) {
 		return "", errors.New("routing diagnostics: endpoint partition key has an unusable host")
 	}
 	return origin, nil
+}
+
+// DiagnosticsHasLedgerEvidence answers the stage-1 day gate's question (spec
+// L63, final review C1): does the (endpoint, run date) bucket already carry
+// evidence on at least one ledger family? Evidence is a presence of `ok` or
+// `unreadable` - the gateway is there and its shape is on record, so a second
+// full detection the same day would refine nothing. A bucket that saw both
+// families `absent` is NOT evidence: with the C2 short circuit those rounds
+// are cheap directory probes, and re-running them is how a gateway installed
+// mid-day shows up on the very next sync.
+//
+// The read is deliberately fail-open. A missing file, an unparseable one, a
+// version this reader does not know, an unusable partition value, or a bucket
+// that names no known ledger family all answer false - no evidence, run the
+// detection - because the observability surface losing one extra round is
+// smaller than it going silent for a retention window on a damaged file. The
+// error is returned for callers that want to tell "no bucket" from "unreadable
+// file"; it is never a skip signal, and a (false, error) answer must not
+// suppress detection. Values outside the writer's three presence words (an
+// edited file) do not count as evidence either: re-detecting is cheap, trusting
+// hand-edited bytes is not.
+//
+// The endpoint goes through the writer's own partition key, never its raw
+// text: buckets are keyed by origin, so `https://user:tok@host/ingest` and
+// `https://host/ingest` look up the same bucket - the same rule that keeps a
+// credential out of this file in the first place.
+func DiagnosticsHasLedgerEvidence(stateDir, endpoint string, now time.Time) (bool, error) {
+	file, err := loadDiagnosticsFile(stateDir)
+	if err != nil {
+		return false, err
+	}
+	origin, err := diagnosticsPartitionKey(endpoint)
+	if err != nil {
+		return false, err
+	}
+	bucket, ok := file.Endpoints[origin][diagnosticsRunDate(now)]
+	if !ok {
+		return false, nil
+	}
+	for _, ledger := range []string{LedgerMagpie, LedgerCCSwitch} {
+		switch Presence(bucket.Presence[ledger]) {
+		case PresenceOK, PresenceUnreadable:
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // WriteDiagnostics persists one round into routing-diagnostics.json. It is the
@@ -543,7 +599,7 @@ func WriteDiagnostics(stateDir, endpoint string, d Diagnostics, hook bool, now t
 		// numbers are worth more than the last round's.
 		file = &persistedFile{Version: diagnosticsVersion}
 	}
-	date := now.UTC().Format("2006-01-02")
+	date := diagnosticsRunDate(now)
 	previous := file.Endpoints[origin][date]
 	if bucketsEqual(previous.withoutTimestamp(), newBucket.withoutTimestamp()) {
 		return nil

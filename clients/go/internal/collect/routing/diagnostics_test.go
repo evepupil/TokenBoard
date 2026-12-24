@@ -768,3 +768,138 @@ func TestErrorCategory(t *testing.T) {
 		}
 	}
 }
+
+// TestDiagnosticsHasLedgerEvidence pins the stage-1 day gate's reader (final
+// review C1): evidence means `ok` or `unreadable` for either ledger family on
+// this endpoint's bucket for this run date; both-`absent` is not evidence; every
+// uncertain read answers "no evidence" so the mount re-detects instead of going
+// silent. The endpoint arrives through the writer's partition key, so the same
+// server with and without userinfo resolves to the same bucket.
+func TestDiagnosticsHasLedgerEvidence(t *testing.T) {
+	endpoint := "https://tokenboard.example"
+	now := time.Date(2026, 12, 24, 16, 30, 0, 0, time.UTC)
+
+	writeRound := func(t *testing.T, stateDir string, at time.Time, magpie, ccSwitch routing.Presence) {
+		t.Helper()
+		d := routing.NewDiagnostics()
+		d.SetPresence(routing.LedgerMagpie, magpie)
+		d.SetPresence(routing.LedgerCCSwitch, ccSwitch)
+		if err := routing.WriteDiagnostics(stateDir, endpoint, *d, false, at); err != nil {
+			t.Fatalf("seed round: %v", err)
+		}
+	}
+
+	t.Run("no file is no evidence", func(t *testing.T) {
+		got, err := routing.DiagnosticsHasLedgerEvidence(t.TempDir(), endpoint, now)
+		if got {
+			t.Fatal("a machine that never detected must not look evidenced")
+		}
+		if err == nil {
+			t.Error("the error should still tell the caller the file was missing (the gate ignores it by design)")
+		}
+	})
+
+	t.Run("damaged file is no evidence", func(t *testing.T) {
+		stateDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stateDir, diagnosticsFileName), []byte("{ not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now); got {
+			t.Fatal("a file that will not parse must re-run detection, not gate on it")
+		}
+	})
+
+	t.Run("unknown version is no evidence", func(t *testing.T) {
+		stateDir := t.TempDir()
+		payload := []byte(`{"version":2,"lastWriteAt":"2026-12-24T16:30:00Z","endpoints":{}}` + "\n")
+		if err := os.WriteFile(filepath.Join(stateDir, diagnosticsFileName), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now); got {
+			t.Fatal("a version this reader does not know must not silence the mount")
+		}
+	})
+
+	t.Run("both absent is no evidence", func(t *testing.T) {
+		stateDir := t.TempDir()
+		writeRound(t, stateDir, now, routing.PresenceAbsent, routing.PresenceAbsent)
+		got, err := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now)
+		if got {
+			t.Fatal("the absent-exception day must stay re-runnable (spec L63 + C1 rule)")
+		}
+		if err != nil {
+			t.Errorf("a readable evidenced-free file must not report an error: %v", err)
+		}
+	})
+
+	t.Run("ok evidence on either family", func(t *testing.T) {
+		for _, pair := range [][2]routing.Presence{
+			{routing.PresenceOK, routing.PresenceAbsent},
+			{routing.PresenceAbsent, routing.PresenceOK},
+			{routing.PresenceUnreadable, routing.PresenceAbsent},
+			{routing.PresenceAbsent, routing.PresenceUnreadable},
+		} {
+			stateDir := t.TempDir()
+			writeRound(t, stateDir, now, pair[0], pair[1])
+			if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now); !got {
+				t.Errorf("presence magpie=%s cc-switch=%s must count as evidence", pair[0], pair[1])
+			}
+		}
+	})
+
+	t.Run("evidence is keyed to the run date", func(t *testing.T) {
+		stateDir := t.TempDir()
+		writeRound(t, stateDir, now.AddDate(0, 0, -1), routing.PresenceOK, routing.PresenceOK)
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now); got {
+			t.Fatal("yesterday's evidence must not gate today")
+		}
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now.AddDate(0, 0, -1)); !got {
+			t.Fatal("the day that holds the evidence must be the day that gates")
+		}
+	})
+
+	t.Run("other endpoint does not gate", func(t *testing.T) {
+		stateDir := t.TempDir()
+		writeRound(t, stateDir, now, routing.PresenceOK, routing.PresenceOK)
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, "https://other.example", now); got {
+			t.Fatal("evidence for one server must not silence detection for another")
+		}
+	})
+
+	t.Run("userinfo folds onto the same bucket", func(t *testing.T) {
+		stateDir := t.TempDir()
+		writeRound(t, stateDir, now, routing.PresenceOK, routing.PresenceAbsent)
+		// The writer filed this under the bare origin; the gate must find the
+		// same bucket for a spelling that carries credentials, exactly the way
+		// WriteDiagnostics merges them (and never stores the token).
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, "https://user:tok@tokenboard.example/ingest", now); !got {
+			t.Fatal("the gate must read through the writer's partition key, not the raw endpoint")
+		}
+	})
+
+	t.Run("presence outside the writer's words is no evidence", func(t *testing.T) {
+		stateDir := t.TempDir()
+		payload := []byte(`{"version":1,"lastWriteAt":"2026-12-24T16:30:00Z","endpoints":{"https://tokenboard.example":{"2026-12-24":{"updatedAt":"2026-12-24T16:30:00Z","presence":{"magpie":"installed-ok","cc-switch":""}}}}}` + "\n")
+		if err := os.WriteFile(filepath.Join(stateDir, diagnosticsFileName), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now); got {
+			t.Fatal("hand-edited presence words must not gate the mount")
+		}
+	})
+
+	t.Run("run date folds exactly like the writer", func(t *testing.T) {
+		// One instant, two calendars: Asia/Shanghai is already the next day. The
+		// bucket lives under the writer's UTC date, and the gate must find it at
+		// the same instant no matter where the caller's clock sits.
+		stateDir := t.TempDir()
+		writeRound(t, stateDir, now, routing.PresenceOK, routing.PresenceAbsent)
+		shanghai, err := time.LoadLocation("Asia/Shanghai")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now.In(shanghai)); !got {
+			t.Fatal("the gate must use the writer's run-date folding, not the caller's zone")
+		}
+	})
+}
