@@ -492,3 +492,47 @@ Expected: PASS；且 Windows 真机推送前跑一次 `node --test skills/tokenb
 git add clients/go docs/specs/go-client-spec.md docs/superpowers/specs/2026-12-22-gateway-routing-attribution-design.md
 git commit -m "test(routing): complete phase 1/2 acceptance matrix and seal golden env"
 ```
+
+---
+
+## Task 12: magpie 账本按 `ledgerState` 续读与冷启动跳过窗口外卷
+
+补录原因（控制者裁定，2026-12-24）：设计 L267 的续读机制在 Task 1–10 的任何 brief 里都没有落点——`ledger_magpie.go` 只**记录**行起点（`MagpieIndex.State`），`providers/claudecode/routing.go:268-275` 只把它**写进** `routing.json`，下一轮从不带回；`LoadOptions.StateDir` 在生产代码里没有读取点，`LedgerState.Position()` 没有生产调用方。后果是每轮从最旧归档卷正向全扫，2s 预算死在窗口外的归档卷里，永远读不到装着窗口日期的活动文件：大账本机器上阶段 1 的 `join-hit` 恒 0、阶段 2 一旦开启就每轮 `ledger-budget` 且永不改名。Task 11 的验收条目（`ledgerState` 跨进程持久、第二次不重扫起点之前的分卷）因此无处可断。
+
+**Files:**
+- Modify: `clients/go/internal/collect/routing/ledger_magpie.go`, `clients/go/internal/collect/routing/detect.go`, `clients/go/internal/collect/providers/claudecode/routing.go`, `clients/go/internal/cli/cli.go`（`detectRouting` 构造 `LoadOptions` 处）
+- Test: `clients/go/internal/collect/routing/ledger_magpie_test.go`, `clients/go/internal/collect/routing/detect_test.go`, `clients/go/internal/collect/providers/claudecode` 与 `internal/cli` 的相关用例
+- Docs: `docs/superpowers/specs/2026-12-22-gateway-routing-attribution-design.md`（补记：续读落地 + 冷启动 mtime 跳过属控制者裁定的扩展）、`docs/specs/go-client-spec.md`
+
+**Interfaces:**
+- Consumes: 既有 `LedgerPosition{Volume, Offset, Base, PrefixHash}`、`LedgerState.Position`、`state.LedgerState`、`carriedFrozenThrough`、`routing.LoadState`
+- Produces: `LoadOptions` 的续读输入（先前位置 + 可跳过下界）被两侧调用点真正使用；`routing-status` 终端块含 `ledger-budget`
+
+- [ ] **Step 1: Write the failing tests**
+
+六条：续读真的被用（第二轮把预算压到「全扫必超、续读不超」，断 `ledger-budget == 0` 且 `join-hit` 与首轮同值）；轮转/gzip 重写后位置失效并成功重定位（结果与全量重读一致）；`≤ frozenThrough` 的日期不建索引、不写位置、不占预算；冷启动按卷 mtime 整卷跳过窗口外归档卷（无位置也能在第二轮之前读到窗口内行）；`ledger-budget` 进终端块；`routing-status`/preview 仍逐字节只读。
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `cd clients/go && go test ./internal/collect/routing/... -count=1`
+Expected: FAIL（缺续读行为，不是编译错）
+
+- [ ] **Step 3: Implement resume, bound skip and cold-start skip**
+
+按设计 L267 消费位置（含失效判据：卷不存在、offset 越界、`active.base` ≠ 当前分卷数、前缀哈希不符 → 从最近的更早有效起点或流头重定位）、续读与重定位共用同一 deadline、`≤ frozenThrough` 整段跳过；冷启动按归档卷 mtime（含 24h 余量，同 `claude.PruneByMTime` 口径）整卷跳过窗口外卷，活动文件永不跳过；`LoadOptions.StateDir` 要么被用上要么删除。不新增环境变量、不新增落盘计数器、不改状态文件格式、不动 CC Switch 侧与 resolver 判据。
+
+- [ ] **Step 4: Run verification**
+
+Run: `cd clients/go && go build ./... && GOOS=windows go build ./... && gofmt -l . && go test ./internal/collect/routing/... -race -count=1 && go test ./internal/cli ./internal/collect/providers/claudecode -count=1 && go test ./... -count=1`
+Expected: PASS 且 `gofmt -l .` 为空
+
+- [ ] **Step 5: Real-machine evidence**
+
+用临时状态目录跑 `tokenboard routing-status --since <今天> --until <今天>`，记录 `ids=`、`join-hit`、`ledger-budget`、`claude scanned` 与墙钟。claude 语料全量重扫的耗时属另一条跟进项，不计入本任务成果。
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add clients/go docs/superpowers/specs/2026-12-22-gateway-routing-attribution-design.md docs/specs/go-client-spec.md
+git commit -m "fix(routing): resume magpie ledger scans from persisted row starts"
+```
