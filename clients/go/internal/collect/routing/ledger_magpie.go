@@ -917,8 +917,15 @@ type skipLicence struct {
 // supports. When a needed date's own start reaches back to the window's effective left end,
 // that date is the authority on what lies behind it: the drop is unclamped and every honoured
 // start may be resumed at. When only the bound day's entry licenses the round, it knows where
-// the *frozen* era begins and nothing else: streams behind it may be dropped whole (no date
-// this round needs can precede the era's entrance), but no in-stream resume is licensed - a
+// the *frozen* era begins and nothing else: streams behind it may be dropped whole, but only
+// conditionally - the claim "no date this round needs can precede the era's entrance" holds
+// under design addendum 5's premises ((1) the ledger appends, (2) one date occupies one
+// contiguous run of that order, (3) a row's usage date is not later than the mtime of the
+// stream holding it) plus inter-volume mtime monotonicity under a normal clock. (3) with that
+// monotonicity is what bears the weight: (1)(2) alone do not forbid the date order from
+// entering a foreign segment, so a clock rollback or a copy-restored volume with rewritten
+// mtimes can leave a needed date's rows behind this floor - the same breach family the open
+// item N7 records for the mtime floor. No in-stream resume is licensed either way - a
 // needed day that was never positioned can hold its first rows between that entrance and
 // another date's recorded start, and skipping them turns response ids a full scan retires as
 // ambiguous into candidates this round would trust. The honoured starts of such a round are

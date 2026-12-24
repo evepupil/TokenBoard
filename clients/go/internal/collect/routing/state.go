@@ -899,9 +899,17 @@ func rebuildBound(main State) (string, bool) {
 	return parsed.AddDate(0, 0, -1).Format(dateLayout), true
 }
 
-// mergeState unions this round's additions into the copy on disk. changed reports whether
-// the disk copy changed; the disk never loses an entry and never adopts a different
-// value for one it already has, except a ledger position that moved forward.
+// mergeState folds this round's additions into the copy on disk. changed reports whether
+// the disk copy changed. The policy is the one WriteStateAtomic documents, per part:
+// delivered keys and shared ids are unioned only - the disk never loses one and never
+// adopts a different value, they are monotone sets. decisions are NOT: this round owns
+// every (endpoint, day, identity) it carries and its value overwrites the disk's, because
+// the key-preserving rewrites - a pinned orphan replacing the alias, a class conflict
+// converging every member, a late member back-filled onto its class - are overwrites by
+// nature and this round's payload is being delivered under that value; an identity this
+// round does not carry stays exactly as found. ledger positions take the later
+// generation. Do not "fix" the decisions overwrite toward disk-wins: that is the
+// split between the file and the rows on the server, the double-counting direction.
 func mergeState(disk, ours State) (State, bool) {
 	merged := disk
 	if merged.DeliveredByEndpoint == nil {
