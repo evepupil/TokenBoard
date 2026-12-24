@@ -304,7 +304,11 @@ func TestStage1MountGateFailsOpen(t *testing.T) {
 
 // TestRoutingStatusIsNeverGated pins C1's boundary from the other side: the
 // on-demand surface runs the full detection every invocation and still writes
-// nothing, twice in a row on a day with evidence.
+// nothing. The discriminating step is appending a ledger row between the two
+// runs: a genuine re-detection sees one more usable id, so a same-day cache or
+// replay of the first block would report the old number and turn red. The third
+// run over the unchanged fixture restores the determinism claim (byte-equal to
+// the second), and the read-only assertions stay as they were.
 func TestRoutingStatusIsNeverGated(t *testing.T) {
 	home := t.TempDir()
 	claudeHome := filepath.Join(home, "claude-config")
@@ -327,16 +331,45 @@ func TestRoutingStatusIsNeverGated(t *testing.T) {
 	if firstCode != ExitOK || strings.Contains(firstErr, "routing status failed") {
 		t.Fatalf("first routing-status exit=%d err=%q", firstCode, firstErr)
 	}
-	if !strings.Contains(firstOut, "magpie=ok") {
-		t.Fatalf("first routing-status did not report the present ledger: %q", firstOut)
+	if !strings.Contains(firstOut, "magpie=ok") || !strings.Contains(firstOut, "ids=1") {
+		t.Fatalf("first routing-status did not report the present ledger with its one id: %q", firstOut)
 	}
+
+	// Grow the ledger between invocations: only a fresh detection can see it.
+	row := `{"t":"2026-05-22T11:30:00Z","agent":"claude","provider":"uplink",` +
+		`"model":"` + routingPricedByConfigOnly + `","served":"",` +
+		`"response_id":"msg_status_second","req":"` + routingUnpricedAlias + `",` +
+		`"in":1000,"out":200,"cache_read":4000,"cache_write":500,"status":200}` + "\n"
+	handle, err := os.OpenFile(filepath.Join(xdg, "magpie", "usage.jsonl"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle.WriteString(row); err != nil {
+		handle.Close()
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	secondCode, secondOut, secondErr := run(t, env, "routing-status")
 	if secondCode != ExitOK || strings.Contains(secondErr, "routing status failed") {
 		t.Fatalf("second routing-status exit=%d err=%q", secondCode, secondErr)
 	}
-	if secondOut != firstOut {
-		t.Errorf("the second invocation must detect again, not replay a gate decision:\nfirst:  %q\nsecond: %q", firstOut, secondOut)
+	if !strings.Contains(secondOut, "ids=2") {
+		t.Errorf("the second invocation must detect again and see the appended row, got: %q (first: %q)", secondOut, firstOut)
 	}
+
+	// Determinism, on the unchanged fixture this time: two runs over the same
+	// ledgers print the same block.
+	thirdCode, thirdOut, thirdErr := run(t, env, "routing-status")
+	if thirdCode != ExitOK || strings.Contains(thirdErr, "routing status failed") {
+		t.Fatalf("third routing-status exit=%d err=%q", thirdCode, thirdErr)
+	}
+	if thirdOut != secondOut {
+		t.Errorf("runs over an unchanged fixture must agree:\nsecond: %q\nthird:  %q", secondOut, thirdOut)
+	}
+
 	if _, err := os.Stat(stateDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("routing-status created %s (stat error %v); it must stay read-only", stateDir, err)
 	}
