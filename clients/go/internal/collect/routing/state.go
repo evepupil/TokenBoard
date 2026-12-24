@@ -468,8 +468,13 @@ func writeStateFiles(stateDir string, s State, m *EnabledMarker, through string,
 		}
 	}
 	if m == nil {
-		// The never-enabled `off` round records delivered keys and touches neither the
-		// marker nor endpoints[].
+		// The write point passes no marker when round.WriteMarker is false, which is an
+		// off round whose marker is missing: the delivered keys, the back-filled
+		// decisions and the merged shared ids still land, and routing.enabled is not
+		// created - a machine the operator never turned on must not gain an activation
+		// record. The never-enabled round with nothing on disk is not this branch: it
+		// reports no round at all and never reaches a write (see Options.RoutingCommit
+		// in internal/collect/collect.go).
 		return changed, nil
 	}
 

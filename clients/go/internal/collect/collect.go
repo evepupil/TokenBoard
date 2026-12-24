@@ -65,7 +65,11 @@ type Options struct {
 	// that, because the activation bound is the day routing is turned on, so no
 	// delivered date before it can ever be consulted for a rename or a pin, and writing
 	// a megabyte-scale routing.json every 15 minutes on machines that never enabled the
-	// feature is pure cost. Enabling later rebuilds what it needs from the watermark.
+	// feature is pure cost. Turning the switch on later needs nothing back: the
+	// activation bound is that day, so every earlier date stays below it and is never
+	// renamed. The delivery watermark is read only as a hint on that round (it sets
+	// StateReadOutcome.WatermarkHint so the terminal can say "old deliveries exist,
+	// state is empty") and never changes the first-enable judgement.
 	RoutingCommit func(handle *sessioncursor.HookIncrementalHandle)
 	// RoutingResult receives the claude-code routing round (its mutated State,
 	// activated marker, outcome and diagnostics) for the CLI's pre-upload write

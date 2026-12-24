@@ -293,6 +293,18 @@ CC Switch（读 SQLite，HEAD 4e9fb30，下列均为读源码所得）：
 - 真机验收：本机 magpie 上开启前后各跑一次 preview，逐 `(usageDate, model)` 对比键集合与合计；再连跑两次 sync，确认第二次的键集合与合计不因改名而新增（同一次调用不可能有两份键）。改名条目的合计等于对应别名键里被移走的部分，且服务端 `/api/public/<slug>.json` 的当日总 token 不变。
 - 开关行为（第 17 轮一致性 P2）：`TOKENBOARD_ROUTING=ON`/拼错按 `off` 且 stderr 一行 warning；`TOKENBOARD_ROUTING_DIAGNOSTICS=off` 停采（计划同步不写诊断）、默认 `on` 时写；`TOKENBOARD_ROUTING_DECISIONS_MAX` 非默认值生效（先触顶）；链式网关两候选都 miss / 费率不同两例（`renamed` 不记 `conflict` / 计 `conflict` 不改名）；`TOKENBOARD_ROUTING_DIAGNOSTICS` 未知值按默认 `on` 处理并打一行 warning；`watermark-hint` 在「主表空、watermark 有记录」时置真，且仍按首次启用写下标记与空桶（不因旁证改判 `state-lost`）。
 
+### 验收落地与三条裁定补记（2026-12-24，阶段 2 收口）
+
+只记事实与已裁定的口径，不改上面的设计。
+
+1. **形态①（从未启用的 off 轮）不并 `delivered` 是对本节的有意偏离，不是漏实现**。L211 的字面口径是「off 轮继续并 delivered」；实现把这一条收窄到「盘上已有标记或已有决定条目」的 off 轮（形态②③），从未启用（无 `routing.enabled`、`decisions` 无条目）的轮次整轮不参与路由——不读账本、不写 `sharedIds`、不写任何表，游标照常内联提交。理由两条：启用下界就是打开当天，下界以内的 delivered 永不会被查；这些机器每 15 分钟写一份 MB 级 `routing.json` 是纯成本。落点：`internal/collect/collect.go` 的 `Options.RoutingCommit` 注释、`internal/collect/routing/state.go` 写点的 `m == nil` 分支注释，用例 `TestHookRoutingProviderOutOfPlayCommitsInline`（provider 侧）与 `TestResolveRoundNeverEnabledOff`（resolver 侧）。打开开关后的首轮因此是干净的 first-enable，不需要任何回填。
+2. **`TOKENBOARD_ROUTING_DIAGNOSTICS` 只管阶段 1**。它控制的是「阶段 1 旁路检测是否在计划同步里跑」（L227 原句）；阶段 2 的轮次诊断与 lock-busy 落盘不受该开关控制，因为 L214 要求损坏态每轮可见——把它延伸到阶段 2 会让一个已损坏的机器看起来干净。`internal/cli/cli.go` 的 `recordRoundDiagnostics` 注释写了这条边界，用例 `TestAcceptanceDiagnosticsSwitchGatesOnlyStageOne` 只断言阶段 1 挂载，另由 `TestRoutingSyncWritesStateMarkerAndCommitsCursorBeforeUpload`（开关 off 仍落轮次计数）钉住另一半。
+3. **锁闸在 `TOKENBOARD_ROUTING=on` 时同样生效**。L204 要「每次改名都在 collector-run.lock 下」，首次启用轮（无标记、无决定、无主表）正是会产出本机第一批改名的那一轮，所以闸的条件是 `TOKENBOARD_ROUTING=on` **或** 盘上已启用过，而不是只看盘上状态；`on` + 未证明持锁 → claude provider 根本不运行（不扫、不改名、不写游标、不推水位线），其余 20 源照传、退出码 75。用例 `TestLockTokenGateYieldsFirstEnableRoundWhenSwitchIsOn`；`off` + 从未启用的机器仍是原直通语义（`TestLockTokenGateIgnoresMachinesThatNeverEnabledRouting`）。
+
+阶段 2 验收矩阵的落点（逐条对应上面 L287–L294）：新增 `clients/go/internal/collect/routing/acceptance_test.go`（账本清空→复现同一名字、账本恢复→不产生第二个名字；两 endpoint 桶各自复现自己的名字、任何一轮不消对方的已交付键）与 `clients/go/internal/cli/routing_sync_test.go` 的 `TestAcceptance*`（两链 parity 含 fast 档与 `CCUSAGE_MODEL_ALIASES`、改 env 后两链复现首轮 `display`；开关拼错形态；`TOKENBOARD_ROUTING_DIAGNOSTICS` 三态；`TOKENBOARD_ROUTING_DECISIONS_MAX` 非默认值端到端生效；上传批次失败后仍不改名；`preview` 与 hook `preview` 之后 `routing.json`/`routing.enabled`/诊断文件字节不变）。其余条目由阶段 1/2 既有用例钉住，见各轮评审台账。金样本封存按 L231 落地：`preview_goldens_test.go` 的 `sealed` 加入四个键，claude-code 用例注入临时 `Options.HomeDir` 并同步封 `HOME`/`USERPROFILE`，金样本一字节未变。
+
+阶段 1 现场实测（本机 magpie，脱敏）见本 PR 描述：`routing-status` 报 `magpie=ok ids=0 join-hit 0`，而账本里确有可 join 行——原因是默认 2s 账本预算（`ledger_magpie.go` 的 `defaultLedgerBudget`）在本机 3 个轮转 gz 分卷（单卷解压后 208 MB）上就耗尽，分卷按卷号升序先于活动文件读，终端块又不打印 `ledger-budget` 计数。这是阶段 2 go/no-go 数字的可观测性问题，另开跟进项处理，不在本次验收里改设计。
+
 ## 未决 / 后续
 
 - 锚点那条按别名计价的记录要彻底消掉，只有两条路，都需要服务端配合，另起 spec：

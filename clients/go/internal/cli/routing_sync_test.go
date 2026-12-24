@@ -41,8 +41,9 @@ import (
 //   - TestWriteFailureAndLockTokenYield → TestRoutingSyncMainWriteFailureYieldsClaudeCode,
 //     TestRoutingSyncMarkerWriteFailureStillUploads,
 //     TestRoutingSyncCursorCommitFailureAbortsUploadAsTransient,
-//     TestRoutingSyncYieldOnEmptyPayloadSkipsUpload and the five
-//     TestLockTokenGate... cases.
+//     TestRoutingSyncYieldOnEmptyPayloadSkipsUpload and every
+//     TestLockTokenGate... case (the set grows; nothing here counts it, and
+//     TestAcceptance... covers the phase-2 matrix on the real provider).
 
 // recordedUpload is an ingest stub that keeps every posted batch, so a test can
 // tell "claude-code was dropped from the payload" apart from "the payload never
@@ -1297,5 +1298,670 @@ func TestLockTokenGateHoldsTheClaudeWarmWatermark(t *testing.T) {
 	}
 	if got := diagnosticsCount(t, fixture.stateDir, routing.CounterLockBusy); got != 1 {
 		t.Fatalf("%s count = %d, want 1", routing.CounterLockBusy, got)
+	}
+}
+
+// --- phase 2 acceptance matrix (spec L287-L294) ---
+
+// These cases drive the real claude-code provider over a corpus the test owns: a
+// Claude home with usage rows plus a magpie ledger whose `model` names a gateway
+// member the transcript never mentions. CLAUDE_CONFIG_DIR and XDG_CONFIG_HOME both
+// point inside the temp home, so neither the developer's own sessions nor their own
+// gateway ledger can rename a row or move a golden.
+
+const (
+	// The transcript spelling and the gateway spelling of one call. None of these is a
+	// pricing key in the bundled catalogue, so each rename is judged unpriced-vs-unpriced
+	// - still a rename, never a same-price no-op.
+	acceptanceAlias       = "tba-alias-x"
+	acceptanceMember      = "tba-member-y"
+	acceptanceFastAlias   = "tba-alias-fast"
+	acceptanceFastMember  = "tba-member-fast"
+	acceptanceOtherMember = "tba-member-late"
+	// acceptanceBound sits before every usage date below, so the activation bound never
+	// suppresses a rename: these cases test naming, not the first-enable gate.
+	acceptanceBound = "2026-01-01"
+	acceptanceStamp = "2026-12-10T02:00:00.000Z"
+	acceptanceDate  = "2026-12-10"
+)
+
+type acceptanceHarness struct {
+	t        *testing.T
+	home     string
+	stateDir string
+	endpoint string
+	origin   string
+	env      map[string]string
+	upload   *recordedUpload
+	sessions string
+	ledger   string
+
+	mu             sync.Mutex
+	ingestsRefused bool
+}
+
+func newAcceptanceHarness(t *testing.T) *acceptanceHarness {
+	t.Helper()
+	harness := &acceptanceHarness{t: t}
+	server := httptest.NewServer(http.HandlerFunc(harness.serve))
+	t.Cleanup(server.Close)
+
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origin, err := cursorScopeFromEndpoint(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness.upload = &recordedUpload{}
+	harness.home = home
+	harness.stateDir = stateDir
+	harness.endpoint = server.URL
+	harness.origin = origin
+	harness.sessions = filepath.Join(home, "claude-config", "projects")
+	harness.ledger = filepath.Join(home, "xdg", "magpie")
+	if err := os.MkdirAll(filepath.Join(harness.sessions, "project-a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(harness.ledger, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	harness.env = map[string]string{
+		"HOME":                    home,
+		"TOKENBOARD_TIMEZONE":     "UTC",
+		"TOKENBOARD_STATE_DIR":    stateDir,
+		"TOKENBOARD_ENDPOINT":     server.URL,
+		"TOKENBOARD_UPLOAD_TOKEN": "tb_acceptance_token",
+		"TOKENBOARD_ROUTING":      "on",
+		"CLAUDE_CONFIG_DIR":       filepath.Join(home, "claude-config"),
+		"XDG_CONFIG_HOME":         filepath.Join(home, "xdg"),
+		// TOKENBOARD_CCUSAGE_CONFIG is deliberately absent: this env is a closed map,
+		// so an unset key means "no explicit config" rather than the maintainer's own,
+		// and every rate these rounds judge comes from the bundled catalogue.
+	}
+	return harness
+}
+
+// serve answers the /check probe and the ingest batches like recordedUpload, and can
+// refuse every ingest so a test can drive an upload that dies after the routing state
+// was already filed.
+func (h *acceptanceHarness) serve(w http.ResponseWriter, r *http.Request) {
+	// recordedUpload treats anything that is not the /check probe as an ingest
+	// batch, and the harness has to fail the same request it records.
+	if r.Method == http.MethodPost && !strings.HasSuffix(r.URL.Path, "/check") {
+		h.mu.Lock()
+		refuse := h.ingestsRefused
+		h.mu.Unlock()
+		if refuse {
+			// Every attempt fails, so the uploader's three-try chain exhausts and the
+			// batch really is not delivered.
+			http.Error(w, "acceptance stub failure", http.StatusInternalServerError)
+			return
+		}
+	}
+	h.upload.handler(w, r)
+}
+
+// refuseIngests makes the stub answer every /ingest with a 500, which is how a test
+// drives "the routing state landed and the upload did not".
+func (h *acceptanceHarness) refuseIngests(refuse bool) {
+	h.mu.Lock()
+	h.ingestsRefused = refuse
+	h.mu.Unlock()
+}
+
+// resetUploads forgets the recorded payload, so a later round's key set can be read
+// on its own instead of as a sum over every round.
+func (h *acceptanceHarness) resetUploads() {
+	h.upload.mu.Lock()
+	h.upload.batches = nil
+	h.upload.mu.Unlock()
+}
+
+// usageRow appends one assistant transcript row; fast marks the fast service tier.
+func (h *acceptanceHarness) usageRow(messageID, model string, input, output int, fast bool) {
+	h.t.Helper()
+	usage := map[string]any{"input_tokens": input, "output_tokens": output}
+	if fast {
+		usage["speed"] = "fast"
+	}
+	row, err := json.Marshal(map[string]any{
+		"type":      "assistant",
+		"timestamp": acceptanceStamp,
+		"message":   map[string]any{"id": messageID, "model": model, "usage": usage},
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.append(filepath.Join(h.sessions, "project-a", "session.jsonl"), row)
+}
+
+// ledgerRow appends the gateway's record of the same call: `requested` is what the
+// client asked for and `served` is the member that answered.
+func (h *acceptanceHarness) ledgerRow(messageID, requested, served string) {
+	h.t.Helper()
+	row, err := json.Marshal(map[string]any{
+		"t": acceptanceStamp, "agent": "claude", "provider": "uplink",
+		"req": requested, "model": served, "served": served,
+		"response_id": messageID, "in": 1000, "out": 200,
+		"cache_read": 4000, "cache_write": 500, "status": 200,
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.append(filepath.Join(h.ledger, "usage.jsonl"), row)
+}
+
+func (h *acceptanceHarness) append(path string, row []byte) {
+	h.t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(body, append(row, '\n')...), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// clearLedger removes the gateway ledger, which is what a rotated magpie volume or
+// CC Switch's 30-day detail rollup leaves behind.
+func (h *acceptanceHarness) clearLedger() {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(h.ledger, "usage.jsonl")); err != nil && !os.IsNotExist(err) {
+		h.t.Fatal(err)
+	}
+}
+
+// activate files routing.json plus routing.enabled with a bound old enough that
+// every corpus date is renameable - the steady state a machine reaches the day
+// after it turns the switch on.
+func (h *acceptanceHarness) activate() {
+	h.t.Helper()
+	state := routing.State{
+		Version: routing.StateVersion,
+		DeliveredByEndpoint: map[string]map[string]routing.DeliveredDay{
+			h.origin: {},
+		},
+		DecisionsByEndpoint: map[string]map[string]map[string]routing.Decision{
+			h.origin: {},
+		},
+		LedgerState: routing.LedgerState{Dates: map[string]routing.LedgerPosition{}},
+	}
+	marker := routing.EnabledMarker{
+		Version:       routing.MarkerVersion,
+		ActivatedAt:   "2026-01-01T00:00:00Z",
+		FrozenThrough: acceptanceBound,
+		Endpoints:     []string{h.origin},
+	}
+	if _, err := routing.WriteStateAtomic(h.stateDir, state, &marker); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// sync runs `tokenboard sync --source claude-code` over this harness and returns the
+// claude payload keys with their token totals. Which chain runs is the env's business:
+// TOKENBOARD_HOOK_MODE=1 selects the incremental hook path, its absence the full one.
+func (h *acceptanceHarness) sync(args ...string) map[string]int64 {
+	h.t.Helper()
+	if _, ok := h.env["TOKENBOARD_ROUTING_DIAGNOSTICS"]; !ok {
+		// The stage-1 bypass mount is its own acceptance subject; leaving it on
+		// here would add a diagnostics bucket that has nothing to do with the
+		// round under test.
+		h.env["TOKENBOARD_ROUTING_DIAGNOSTICS"] = "off"
+	}
+	code, stdout, stderr := run(h.t, h.env, append([]string{"sync", "--source", "claude-code"}, args...)...)
+	if code != ExitOK {
+		h.t.Fatalf("sync code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+	}
+	return h.claudeKeys()
+}
+
+func (h *acceptanceHarness) claudeKeys() map[string]int64 {
+	h.t.Helper()
+	keys := map[string]int64{}
+	h.upload.mu.Lock()
+	defer h.upload.mu.Unlock()
+	for _, batch := range h.upload.batches {
+		for _, snapshot := range batch {
+			if snapshot.Source != contract.SourceClaudeCode {
+				continue
+			}
+			keys[snapshot.UsageDate+"/"+snapshot.Model] += snapshot.TotalTokens
+		}
+	}
+	return keys
+}
+
+func (h *acceptanceHarness) decisions() map[string]map[string]routing.Decision {
+	h.t.Helper()
+	body, err := os.ReadFile(filepath.Join(h.stateDir, routing.StateFileName))
+	if err != nil {
+		h.t.Fatalf("read %s: %v", routing.StateFileName, err)
+	}
+	var parsed struct {
+		DecisionsByEndpoint map[string]map[string]map[string]routing.Decision `json:"decisionsByEndpoint"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		h.t.Fatalf("%s is not JSON: %v", routing.StateFileName, err)
+	}
+	return parsed.DecisionsByEndpoint[h.origin]
+}
+
+// displays flattens a day bucket into the names it files. Counting displays rather
+// than identities is what lets a test say "one class, one name" without pinning the
+// identity string's spelling.
+func displays(bucket map[string]routing.Decision) map[string]int {
+	counts := map[string]int{}
+	for _, decision := range bucket {
+		counts[decision.Display]++
+	}
+	return counts
+}
+
+// TestAcceptanceTwoChainParityNamesTheSameRows is spec L291: the full chain and the
+// hook chain must land on the same (usageDate, model) keys over one ledger corpus, and
+// the rename must actually have happened - the assertions name the target spellings,
+// because a key-set comparison alone would stay green on a corpus that renamed nothing.
+//
+// Two separate state directories, not one shared: each chain has to derive the names
+// from the ledger itself, so a routing.json written by the other chain could not hide a
+// chain that never renamed anything.
+//
+// The corpus carries a fast-tier class beside a plain one, and CCUSAGE_MODEL_ALIASES is
+// set for the whole first round, because the fast suffix is the shape most likely to
+// diverge: it is applied by the display function and then stored in the decision, so a
+// chain that re-normalized on replay would deliver the name with "-fast" twice.
+func TestAcceptanceTwoChainParityNamesTheSameRows(t *testing.T) {
+	fullChain := newAcceptanceHarness(t)
+	hookChain := newAcceptanceHarness(t)
+	for _, chain := range []*acceptanceHarness{fullChain, hookChain} {
+		chain.usageRow("msg_parity_plain", acceptanceAlias, 10, 2, false)
+		chain.usageRow("msg_parity_fast", acceptanceFastAlias, 6, 1, true)
+		chain.ledgerRow("msg_parity_plain", acceptanceAlias, acceptanceMember)
+		chain.ledgerRow("msg_parity_fast", acceptanceFastAlias, acceptanceFastMember)
+		chain.activate()
+	}
+	hookChain.env["TOKENBOARD_HOOK_MODE"] = "1"
+
+	t.Setenv("CCUSAGE_MODEL_ALIASES",
+		acceptanceMember+"=Parity One,"+acceptanceFastMember+"=Parity Two")
+	fullFirst := fullChain.sync()
+	hookFirst := hookChain.sync()
+
+	want := map[string]int64{
+		acceptanceDate + "/Parity One":      12,
+		acceptanceDate + "/Parity Two-fast": 7,
+	}
+	for name, keys := range map[string]map[string]int64{"full chain": fullFirst, "hook chain": hookFirst} {
+		if len(keys) == 0 {
+			t.Fatalf("%s delivered no claude rows at all", name)
+		}
+		if len(keys) != len(want) {
+			t.Fatalf("%s keys = %v, want exactly %v", name, keys, want)
+		}
+		for key, tokens := range want {
+			if keys[key] != tokens {
+				t.Errorf("%s key %q = %d tokens, want %d (all: %v)", name, key, keys[key], tokens, keys)
+			}
+		}
+		// The alias and both raw member ids must be gone: a chain that renamed nothing
+		// still delivers the alias, and one that skipped the display step delivers the
+		// raw member id.
+		for _, unwrapped := range []string{acceptanceAlias, acceptanceFastAlias, acceptanceMember, acceptanceFastMember} {
+			for key := range keys {
+				if strings.HasSuffix(key, "/"+unwrapped) {
+					t.Errorf("%s still delivered %q, want only the renamed displays", name, key)
+				}
+			}
+		}
+	}
+
+	// Round 2 with the alias map rewritten. Both chains must reproduce the round-1
+	// displays for the classes they booked; nothing new is decided, so a chain that
+	// re-derived names here would upload keys no library has ever received.
+	t.Setenv("CCUSAGE_MODEL_ALIASES",
+		acceptanceMember+"=Rewritten One,"+acceptanceFastMember+"=Rewritten Two")
+	for name, keys := range map[string]map[string]int64{
+		"full chain": fullChain.sync(), "hook chain": hookChain.sync(),
+	} {
+		for _, moved := range []string{"Rewritten One", "Rewritten Two", "Rewritten Two-fast"} {
+			for key := range keys {
+				if strings.HasSuffix(key, "/"+moved) {
+					t.Errorf("%s moved a booked class onto the new alias map: %q", name, key)
+				}
+			}
+		}
+	}
+	for name, chain := range map[string]*acceptanceHarness{"full": fullChain, "hook": hookChain} {
+		if got := displays(chain.decisions()[acceptanceDate]); len(got) != 2 ||
+			got["Parity One"] != 1 || got["Parity Two-fast"] != 1 {
+			t.Fatalf("%s chain decisions = %v, want exactly Parity One and Parity Two-fast", name, got)
+		}
+	}
+}
+
+// TestAcceptanceRoutingSwitchTypoStaysOffWithOneWarning is spec L294 and L227: any
+// spelling but the exact lowercase "on" - here "ON" - leaves renaming off and prints
+// exactly one warning line that does not echo the value. The safe direction is the
+// whole point: a typo must not silently start renaming, and it must not start
+// *reporting* a rename either, so the payload keeps the alias the machine was already
+// delivering.
+func TestAcceptanceRoutingSwitchTypoStaysOffWithOneWarning(t *testing.T) {
+	for _, value := range []string{"ON", "yes"} {
+		t.Run(value, func(t *testing.T) {
+			chain := newAcceptanceHarness(t)
+			chain.usageRow("msg_switch_typo", acceptanceAlias, 10, 2, false)
+			chain.ledgerRow("msg_switch_typo", acceptanceAlias, acceptanceMember)
+			chain.activate()
+			chain.env["TOKENBOARD_ROUTING"] = value
+			// The diagnostics switch has its own acceptance case; turning it off here
+			// keeps "exactly one warning line" a claim about the routing switch and
+			// nothing else in the run.
+			chain.env["TOKENBOARD_ROUTING_DIAGNOSTICS"] = "off"
+
+			code, stdout, stderr := run(t, chain.env, "sync", "--source", "claude-code")
+			if code != ExitOK {
+				t.Fatalf("code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+			}
+			lines := 0
+			for _, line := range strings.Split(stderr, "\n") {
+				if strings.Contains(line, "TOKENBOARD_ROUTING") {
+					lines++
+				}
+			}
+			if lines != 1 {
+				t.Fatalf("warning lines = %d, want exactly 1; stderr=%q", lines, stderr)
+			}
+			if strings.Contains(stderr, value) {
+				t.Errorf("stderr echoes the raw switch value %q: %q", value, stderr)
+			}
+			keys := chain.claudeKeys()
+			if keys[acceptanceDate+"/"+acceptanceAlias] != 12 {
+				t.Fatalf("payload keys = %v, want the alias row undelivered-by-rename", keys)
+			}
+			// The bound the machine already has is untouched: a typo must not activate a
+			// new round or move the bound forward.
+			marker := readRoutingMarker(t, chain.stateDir)
+			if marker["frozenThrough"] != acceptanceBound {
+				t.Fatalf("frozenThrough = %v, want %q untouched", marker["frozenThrough"], acceptanceBound)
+			}
+			if got := chain.decisions()[acceptanceDate]; len(got) != 0 {
+				t.Fatalf("decisions = %v, want none while the switch reads off", got)
+			}
+		})
+	}
+}
+
+// TestAcceptanceDiagnosticsSwitchGatesOnlyStageOne is spec L294's pair for
+// TOKENBOARD_ROUTING_DIAGNOSTICS: an explicit "off" stops the stage-1 bypass mount
+// (the planned sync writes no diagnostics), an unrecognized value keeps the default
+// "on" and says so once.
+//
+// It deliberately says nothing about stage-2: the round report and the lock-busy
+// report are not gated by this switch (spec L214 wants the damaged-state counters
+// visible on every round), and TestRoutingSyncWritesStateMarkerAndCommitsCursorBeforeUpload
+// pins a stage-2 round landing with the switch off.
+func TestAcceptanceDiagnosticsSwitchGatesOnlyStageOne(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		value    string
+		unset    bool
+		wantFile bool
+		wantWarn bool
+	}{
+		{name: "explicit off", value: "off"},
+		{name: "default unset", unset: true, wantFile: true},
+		{name: "unknown value", value: "yes", wantFile: true, wantWarn: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			chain := newAcceptanceHarness(t)
+			chain.usageRow("msg_diag_switch", acceptanceAlias, 10, 2, false)
+			chain.ledgerRow("msg_diag_switch", acceptanceAlias, acceptanceMember)
+			// Renaming stays off and the machine is never activated, so no stage-2
+			// round exists: whatever lands in routing-diagnostics.json came from the
+			// stage-1 mount and nothing else.
+			chain.env["TOKENBOARD_ROUTING"] = "off"
+			if testCase.unset {
+				delete(chain.env, "TOKENBOARD_ROUTING_DIAGNOSTICS")
+			} else {
+				chain.env["TOKENBOARD_ROUTING_DIAGNOSTICS"] = testCase.value
+			}
+
+			code, stdout, stderr := run(t, chain.env, "sync", "--source", "claude-code")
+			if code != ExitOK {
+				t.Fatalf("code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+			}
+			warned := strings.Contains(stderr, "TOKENBOARD_ROUTING_DIAGNOSTICS")
+			if warned != testCase.wantWarn {
+				t.Errorf("warning present = %v, want %v; stderr=%q", warned, testCase.wantWarn, stderr)
+			}
+			if warned && strings.Contains(stderr, testCase.value) {
+				t.Errorf("stderr echoes the raw diagnostics value: %q", stderr)
+			}
+			_, err := os.Stat(filepath.Join(chain.stateDir, "routing-diagnostics.json"))
+			if testCase.wantFile && err != nil {
+				t.Fatalf("stage-1 diagnostics were not written: %v", err)
+			}
+			if !testCase.wantFile && !os.IsNotExist(err) {
+				t.Fatalf("routing-diagnostics.json exists although the switch is off: err=%v", err)
+			}
+			// Neither shape may have activated the machine: the switch only reports.
+			assertAbsent(t, filepath.Join(chain.stateDir, routing.MarkerFileName), "routing.enabled")
+		})
+	}
+}
+
+// TestAcceptanceDecisionsMaxEnvIsHonoured is spec L294's "TOKENBOARD_ROUTING_DECISIONS_MAX
+// 非默认值生效（先触顶）" end to end. routing.DecisionsLimit parses the value and
+// ResolveRound honours a cap it is handed, but nothing pinned the wire between them - the
+// provider hands routing.DecisionsLimit(options.env) to the round - so every round could
+// read the default cap whatever the operator set.
+//
+// The shape is a machine that has already booked two names, told to stop at one, and then
+// shown a new alias class with a ledger row: the booked names must reproduce, the new class
+// must keep its alias, state-full must be reported, and the run must still upload and exit
+// normally (stopping new renaming entitles nothing else). Without the override the same
+// round renames the new class, which is what makes the first case able to fail.
+func TestAcceptanceDecisionsMaxEnvIsHonoured(t *testing.T) {
+	const (
+		lateAlias  = "tba-alias-late"
+		lateMember = "tba-member-late"
+	)
+	// rounds builds the machine, runs the booking round, then runs the round the cap is
+	// about, and returns that round's payload keys plus the harness.
+	rounds := func(t *testing.T, cap string) (*acceptanceHarness, map[string]int64) {
+		t.Helper()
+		chain := newAcceptanceHarness(t)
+		chain.usageRow("msg_cap_first", acceptanceAlias, 10, 2, false)
+		chain.usageRow("msg_cap_second", acceptanceFastAlias, 6, 1, true)
+		chain.ledgerRow("msg_cap_first", acceptanceAlias, acceptanceMember)
+		chain.ledgerRow("msg_cap_second", acceptanceFastAlias, acceptanceFastMember)
+		chain.activate()
+		chain.sync()
+		chain.resetUploads()
+		if len(chain.decisions()[acceptanceDate]) != 2 {
+			t.Fatalf("round 1 booked %v, want the two renames", displays(chain.decisions()[acceptanceDate]))
+		}
+		if cap == "" {
+			delete(chain.env, "TOKENBOARD_ROUTING_DECISIONS_MAX")
+		} else {
+			chain.env["TOKENBOARD_ROUTING_DECISIONS_MAX"] = cap
+		}
+		chain.usageRow("msg_cap_third", lateAlias, 3, 1, false)
+		chain.ledgerRow("msg_cap_third", lateAlias, lateMember)
+		return chain, chain.sync()
+	}
+
+	t.Run("cap reached stops only new renaming", func(t *testing.T) {
+		chain, keys := rounds(t, "1")
+		// The two booked classes reproduce their round-1 spellings (the fast one keeps
+		// its single "-fast" suffix), and the new class stays on its alias.
+		want := map[string]int64{
+			acceptanceDate + "/" + acceptanceMember:               12,
+			acceptanceDate + "/" + acceptanceFastMember + "-fast": 7,
+			acceptanceDate + "/" + lateAlias:                      4,
+		}
+		if len(keys) != len(want) {
+			t.Fatalf("payload keys = %v, want exactly %v", keys, want)
+		}
+		for key, tokens := range want {
+			if keys[key] != tokens {
+				t.Fatalf("payload keys = %v, want %q = %d", keys, key, tokens)
+			}
+		}
+		if got := displays(chain.decisions()[acceptanceDate]); len(got) != 2 {
+			t.Fatalf("booked displays = %v, want the two round-1 names only", got)
+		}
+		if got := diagnosticsCount(t, chain.stateDir, routing.CounterStateFull); got != 1 {
+			t.Fatalf("%s count = %d, want 1", routing.CounterStateFull, got)
+		}
+		// A capped round is not a failed round: the payload went out (the keys above),
+		// and no upload backoff was recorded.
+		assertAbsent(t, filepath.Join(chain.stateDir, "upload-backoff.json"), "upload-backoff.json")
+	})
+
+	t.Run("without the override the same round renames", func(t *testing.T) {
+		chain, keys := rounds(t, "")
+		if keys[acceptanceDate+"/"+lateMember] != 4 {
+			t.Fatalf("payload keys = %v, want the third class renamed without a cap", keys)
+		}
+		if got := displays(chain.decisions()[acceptanceDate]); len(got) != 3 {
+			t.Fatalf("booked displays = %v, want three", got)
+		}
+		if got := diagnosticsCount(t, chain.stateDir, routing.CounterStateFull); got != 0 {
+			t.Fatalf("%s count = %d, want 0 under the default cap", routing.CounterStateFull, got)
+		}
+	})
+}
+
+// TestAcceptanceFailedUploadBatchKeepsTheDeliveredName is spec L287's "上传中某批失败
+// …时，因 pre-upload 已记账，下一轮仍不改名". The routing write lands before any batch
+// reaches the server, so a delivery that failed halfway still left its evidence: the next
+// round must reproduce the name it already filed and must not book a second one for the
+// same class (which would move an already delivered key).
+//
+// One batch is enough to drive the invariant - the pre-upload accounting covers the whole
+// payload before the first byte goes out, so a failure in the middle of a multi-batch run
+// and a failure of the only batch leave the same state behind.
+func TestAcceptanceFailedUploadKeepsTheDeliveredName(t *testing.T) {
+	chain := newAcceptanceHarness(t)
+	chain.usageRow("msg_upload_fail", acceptanceAlias, 10, 2, false)
+	chain.ledgerRow("msg_upload_fail", acceptanceAlias, acceptanceMember)
+	chain.activate()
+
+	// Round 1: the state lands, the upload does not.
+	chain.refuseIngests(true)
+	code, stdout, stderr := run(t, chain.env, "sync", "--source", "claude-code")
+	chain.refuseIngests(false)
+	if code == ExitOK {
+		t.Fatalf("a rejected upload must not report success; stdout=%q stderr=%q", stdout, stderr)
+	}
+	if chain.upload.snapshotCounts(contract.SourceClaudeCode) != 0 {
+		t.Fatal("the stub recorded an ingest it was told to refuse")
+	}
+	// The optimistic record is on disk anyway: that is the whole design, and the
+	// direction it protects is "uploaded but no state", which would double count.
+	booked := chain.decisions()[acceptanceDate]
+	if got := displays(booked); len(got) != 1 || got[acceptanceMember] != 1 {
+		t.Fatalf("decisions after the failed upload = %v, want the one booked name", got)
+	}
+	stateBody, err := os.ReadFile(filepath.Join(chain.stateDir, routing.StateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stateBody), acceptanceMember) {
+		t.Fatalf("routing.json = %s, want the delivered key filed pre-upload", stateBody)
+	}
+
+	// Round 2: the server answers, and the same class must go out under the same name -
+	// not a second one, and not back on the alias.
+	chain.resetUploads()
+	retryCode, _, retryStderr := run(t, chain.env, "sync", "--source", "claude-code")
+	if retryCode != ExitOK {
+		t.Fatalf("retry code = %d, want %d; stderr=%q", retryCode, ExitOK, retryStderr)
+	}
+	keys := chain.claudeKeys()
+	if keys[acceptanceDate+"/"+acceptanceMember] != 12 {
+		t.Fatalf("retry payload = %v, want the round-1 name redelivered", keys)
+	}
+	if _, moved := keys[acceptanceDate+"/"+acceptanceAlias]; moved {
+		t.Fatalf("retry fell back to the alias after a failed upload: %v", keys)
+	}
+	if got := displays(chain.decisions()[acceptanceDate]); len(got) != 1 {
+		t.Fatalf("decisions after the retry = %v, want exactly one name for the class", got)
+	}
+}
+
+// TestAcceptancePreviewLeavesRoutingFilesByteIdentical is spec L288's preview half: a
+// preview reuses the same collectAll as sync, so without the read-only gate it would book
+// decisions and file delivered keys for rows nobody uploaded. routing-status's equivalent
+// is TestRoutingStatusLeavesTheStateDirectoryUntouched; this is the preview one, on a
+// machine that is activated and has a ledger that would rename.
+func TestAcceptancePreviewLeavesRoutingFilesByteIdentical(t *testing.T) {
+	chain := newAcceptanceHarness(t)
+	chain.usageRow("msg_preview_bytes", acceptanceAlias, 10, 2, false)
+	chain.ledgerRow("msg_preview_bytes", acceptanceAlias, acceptanceMember)
+	chain.activate()
+	// A diagnostics bucket already on disk, so "unchanged" is a real claim about a
+	// non-empty file rather than about two absences.
+	chain.sync()
+
+	paths := []string{
+		filepath.Join(chain.stateDir, routing.StateFileName),
+		filepath.Join(chain.stateDir, routing.MarkerFileName),
+		filepath.Join(chain.stateDir, "routing-diagnostics.json"),
+	}
+	before := make([]string, len(paths))
+	for index, path := range paths {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", filepath.Base(path), err)
+		}
+		before[index] = string(body)
+	}
+
+	code, stdout, stderr := run(t, chain.env, "preview", "--source", "claude-code")
+	if code != ExitOK {
+		t.Fatalf("preview code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+	}
+	for index, path := range paths {
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("re-read %s: %v", filepath.Base(path), err)
+		}
+		if string(after) != before[index] {
+			t.Errorf("%s changed across a preview:\n%s\n%s", filepath.Base(path), before[index], after)
+		}
+	}
+	// The preview must still show the rename it would have made - read-only means it
+	// does not *file* it, not that it hides it.
+	if !strings.Contains(stdout, acceptanceMember) {
+		t.Errorf("preview output %q does not carry the renamed model", stdout)
+	}
+
+	// The hook leg is the half that can actually fail: a read-only round is what makes
+	// the provider commit its cursor inline instead of handing a deferred handle to a
+	// write point that preview never reaches. Drop the gate and a preview leaves the
+	// cursor unwritten while claiming it collected.
+	chain.env["TOKENBOARD_HOOK_MODE"] = "1"
+	code, stdout, stderr = run(t, chain.env, "preview", "--source", "claude-code")
+	if code != ExitOK {
+		t.Fatalf("hook preview code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+	}
+	cursorPath := filepath.Join(chain.stateDir, "claude-code-cursor.json")
+	if _, statErr := os.Stat(cursorPath); statErr != nil {
+		t.Fatalf("hook preview did not write its cursor inline: %v", statErr)
+	}
+	assertAbsent(t, cursorPath+".lock", "the cursor lock after a preview")
+	for index, path := range paths {
+		after, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("re-read %s: %v", filepath.Base(path), readErr)
+		}
+		if string(after) != before[index] {
+			t.Errorf("%s changed across a hook preview:\n%s\n%s", filepath.Base(path), before[index], after)
+		}
 	}
 }

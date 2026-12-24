@@ -74,6 +74,15 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 		"TOKENBOARD_SQLITE_BIN", "TOKENBOARD_CONFIG_DIR", "TOKENBOARD_STATE_DIR",
 		"TOKENBOARD_COLLECTOR_DIAGNOSTICS",
 		"TOKENBOARD_ANTIGRAVITY_LANGUAGE_SERVER", "TOKENBOARD_ANTIGRAVITY_READY_TIMEOUT_MS",
+		// The four routing knobs, because they are part of the configuration surface
+		// the claude provider reads (spec L231): the switch turns renaming on, the
+		// diagnostics switch mounts the stage-1 scan, the decisions cap decides when
+		// renaming stops, and the lock token decides whether claude-code runs at all.
+		// Listing them keeps the inventory honest - and the leak they cannot seal is
+		// the home directory, which no env key controls, so that one gets an injected
+		// Options.HomeDir below.
+		"TOKENBOARD_ROUTING", "TOKENBOARD_ROUTING_DIAGNOSTICS",
+		"TOKENBOARD_ROUTING_DECISIONS_MAX", "TOKENBOARD_COLLECTOR_LOCK_TOKEN",
 	} {
 		sealed[key] = ""
 	}
@@ -125,6 +134,22 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 			}
 			env := func(key string) string { return envValues[key] }
 			options := Options{Source: testCase.source, Since: "all", Timezone: "UTC", HookMode: testCase.hook}
+			if testCase.source == "claude-code" {
+				// Claude is the one source whose plumbing reaches the operator's home:
+				// the gateway ledger roots the routing loader probes are
+				// $XDG_CONFIG_HOME/magpie and ~/.config/magpie, and no fixture
+				// assignment points them anywhere (spec L231). Sealing
+				// TOKENBOARD_ROUTING is what keeps this round from consulting a
+				// ledger at all, so the injection is a boundary rather than an
+				// observable difference today - and it is the boundary that has to
+				// hold the day a home-read is added ahead of the switch. HOME is
+				// sealed to the same directory so nothing resolves the real one
+				// beside Options.HomeDir.
+				home := t.TempDir()
+				options.HomeDir = home
+				t.Setenv("HOME", home)
+				t.Setenv("USERPROFILE", home)
+			}
 			stateDir := t.TempDir()
 			outcome, err := collectAll(context.Background(), options, env, stateDir, "", io.Discard)
 			if err != nil {
