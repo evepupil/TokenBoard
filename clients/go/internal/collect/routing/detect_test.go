@@ -820,6 +820,23 @@ func TestLedgerOrderGenerations(t *testing.T) {
 			wantLater: false,
 		},
 		{
+			// The same-name branch is a choice, not an L267 requirement (see the design
+			// addendum item 7): a live file whose volume count grew but whose recorded start moved
+			// backwards keeps the deeper pointer. Losing the higher base is safe because the base
+			// predicate voids it on the next read anyway - a re-scan, not a dropped row - while an
+			// offset regression would resume past rows the date still needs.
+			name:      "same name, higher base but lower offset keeps the deeper offset",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 7, Offset: 100},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 3, Offset: 900},
+			wantLater: false,
+		},
+		{
+			name:      "same name, lower base but deeper offset wins",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 3, Offset: 900},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 7, Offset: 100},
+			wantLater: true,
+		},
+		{
 			name:      "volume 0 predates any active pointer",
 			next:      LedgerPosition{Volume: "0", Offset: 900},
 			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 0, Offset: 0},

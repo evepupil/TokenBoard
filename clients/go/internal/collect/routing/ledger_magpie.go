@@ -683,11 +683,12 @@ type dateClaim struct {
 // that volume would lose them silently and then freeze the wrong name in routing.json.
 //
 // The whole round loses its licence when the window reaches further back than anything the
-// state has ever positioned (positionsCoverWindow), or when no needed date is positioned at
-// all: then there is nothing to skip behind, and the honest plan is a head read of every
-// stream.
-func (l *magpieLoader) resolveStarts(streams []ledgerStream) ([]ledgerStart, bool) {
-	if len(streams) == 0 || !l.positionsCoverWindow() {
+// state has ever positioned, or when no needed date is positioned at all (skippingLicence /
+// positionsCoverWindow): then there is nothing to skip behind, and the honest plan is a head
+// read of every stream. A licence granted only by the bound day's entry is narrower still and
+// is turned into a drop floor there, not here.
+func (l *magpieLoader) resolveStarts(streams []ledgerStream, licensed bool) ([]ledgerStart, bool) {
+	if len(streams) == 0 || !licensed {
 		return nil, false
 	}
 	byVolume := make(map[string]int, len(streams))
@@ -823,14 +824,18 @@ func (l *magpieLoader) claimedVolumes() map[string]bool {
 // they are never read, no later round writes their start either, so the drop repeats and the
 // join is taken from an incomplete ambiguous set.
 //
-// A state that still carries positions inside the bound - the entry-cap round writes with
-// PruneEntriesOnly, and the activation day's own rows are positioned before the first prune -
-// is witnessed instead by the bound day's recorded start, provided nothing older sits beside
-// it. Normal rounds license through the filter above: Prune removes positions at or inside
-// frozenThrough, so the earliest needed start is the one that has to reach back.
-func (l *magpieLoader) positionsCoverWindow() bool {
+// A state that still carries a position for the bound day itself is witnessed by that entry,
+// provided nothing older sits beside it. That shape is reachable after a bound rebuild
+// (rebuildBound returns "earliest decision date minus one", which can be later than the bound
+// the positions were written against) and on a machine whose state hit the entry cap, since
+// such a round prunes tables with PruneEntriesOnly and leaves positions alone. It is *not*
+// reachable on the activation day: marker.Activate and SkipThrough take effect in the same
+// round, so that day is already inside the bound and never gets a position written. Normal
+// rounds license through the filter above: Prune removes positions at or inside frozenThrough,
+// so the earliest needed start is the one that has to reach back.
+func (l *magpieLoader) positionsCoverWindow() (licensed, byBoundDay bool) {
 	if len(l.options.PriorPositions.Dates) == 0 {
-		return false
+		return false, false
 	}
 	lower := l.sinceDate
 	if lower == "" {
@@ -839,7 +844,7 @@ func (l *magpieLoader) positionsCoverWindow() bool {
 		lower = l.skipThrough
 	}
 	if lower == "" {
-		return false
+		return false, false
 	}
 	earliestNeeded := ""
 	earliestAny := ""
@@ -852,21 +857,64 @@ func (l *magpieLoader) positionsCoverWindow() bool {
 		}
 	}
 	if earliestNeeded != "" && earliestNeeded <= lower {
-		return true
+		return true, false
 	}
 	// A round carrying a bound has no needed date at or behind the effective left end by
-	// construction, so the bound day's own recorded start may witness it - but only when the
-	// state holds nothing older than it. An older leftover entry is N1's shape: it proves the
-	// state was maintained across a window this round does not classify, and says nothing about
-	// whether the days between the bound and the first needed start were ever read.
+	// construction, so the bound day's own recorded start may license *resuming inside* a
+	// stream - but only when the state holds nothing older than it. An older leftover entry is
+	// N1's shape: it proves the state was maintained across a window this round does not
+	// classify. It is not a certificate that everything behind that day can stay unopened,
+	// which is N1': skippingLicence turns it into a floor on the drop instead, because a needed
+	// day between the bound and the first needed start may have its rows in exactly the streams
+	// this witness would have discarded.
 	_, onBound := l.options.PriorPositions.Dates[l.skipThrough]
-	return l.skipThrough != "" && onBound && earliestAny == l.skipThrough
+	return l.skipThrough != "" && onBound && earliestAny == l.skipThrough, true
 }
 
 // planReads turns the listed streams into the reads this pass will actually perform: streams
 // older than every honoured start are dropped, and each surviving stream keeps the offset it
 // may resume from - zero, i.e. its head, whenever a start was voided or nothing is positioned
 // in it.
+// dropUnclamped marks a round whose licence came from a needed date's own start, where the
+// oldest stream may be chosen freely.
+const dropUnclamped = -1
+
+// skipLicence is what the round may leave unread: whether any stream may be entered behind its
+// head, and the oldest stream index that may be dropped entirely.
+type skipLicence struct {
+	licensed  bool
+	dropFloor int
+}
+
+// skippingLicence turns positionsCoverWindow's answer into the two separate permissions it
+// actually supports. When a needed date's own start reaches back to the window's effective left
+// end, that date is the authority on what lies behind it and the drop is unclamped. When only
+// the bound day's start licenses the round, it knows where the *frozen* era begins and nothing
+// else: streams at or after that one have to stay in the read, because a needed day with no
+// recorded start could hold its first rows there (N1'), while resuming inside them is still
+// allowed since every needed start that is honoured was recorded by a scan that passed over the
+// bytes in front of it.
+func (l *magpieLoader) skippingLicence(streams []ledgerStream) skipLicence {
+	licensed, byBoundDay := l.positionsCoverWindow()
+	if !licensed {
+		return skipLicence{licensed: false}
+	}
+	if !byBoundDay {
+		return skipLicence{licensed: true, dropFloor: dropUnclamped}
+	}
+	position, ok := l.options.PriorPositions.Dates[l.skipThrough]
+	if !ok {
+		return skipLicence{licensed: true, dropFloor: 0}
+	}
+	for index, stream := range streams {
+		if stream.volume == position.Volume {
+			return skipLicence{licensed: true, dropFloor: index}
+		}
+	}
+	// The witness names a volume that is not on disk: nothing may be dropped this round.
+	return skipLicence{licensed: true, dropFloor: 0}
+}
+
 func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 	headReads := func() []streamRead {
 		reads := make([]streamRead, 0, len(streams))
@@ -875,7 +923,8 @@ func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 		}
 		return reads
 	}
-	starts, licensed := l.resolveStarts(streams)
+	licence := l.skippingLicence(streams)
+	starts, licensed := l.resolveStarts(streams, licence.licensed)
 	if !licensed {
 		// Either the window is not covered or nothing is positioned: no volume is dropped and
 		// no stream is entered behind its own head. The scan still records fresh starts for
@@ -896,6 +945,11 @@ func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 			resume[start.stream] = start.offset
 			hashes[start.stream] = start.hash
 		}
+	}
+	if licence.dropFloor >= 0 && licence.dropFloor < first {
+		// The bound day's start limits how far back the drop may reach; it is never itself a
+		// resume point, because entering the frozen era at that offset would parse it.
+		first = licence.dropFloor
 	}
 	reads := make([]streamRead, 0, len(streams)-first)
 	for index := first; index < len(streams); index++ {

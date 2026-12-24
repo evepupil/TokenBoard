@@ -2545,3 +2545,146 @@ func TestLoadMagpieStaleOldPositionDoesNotLicenseSkipping(t *testing.T) {
 			indexedIDs(licensed), indexedIDs(clean))
 	}
 }
+
+// TestLoadMagpieBoundDayPositionOnlyFloorsTheDrop is N1' from the fix-2 re-review: the bound
+// day's recorded start says where the frozen era begins, and nothing more. Reading it as a
+// licence for the whole round let `first` land on the stream of a later needed date, which
+// dropped every stream in between - including one holding a needed day that has never been
+// positioned, whose rows are therefore never read and whose start is therefore never written,
+// so the loss repeats on each later round. The bound position may only bound how far the drop
+// reaches; it is never a resume point, because resuming there would parse frozen bytes.
+func TestLoadMagpieBoundDayPositionOnlyFloorsTheDrop(t *testing.T) {
+	reference := time.Now().UTC()
+	bound := reference.Add(-6 * 24 * time.Hour)
+	middle := reference.Add(-4 * 24 * time.Hour)
+	latest := reference.Add(-2 * 24 * time.Hour)
+
+	// The bound era sits in volume 1, an unpositioned needed day in volume 2, and the newest
+	// needed day in the live file: exactly the shape where honouring only the last start drops
+	// the volume in between.
+	build := func(t *testing.T) *magpieFixture {
+		t.Helper()
+		f := newFixture(t)
+		f.volumes["usage-000001.jsonl"] = append(fillerRows(bound, 40),
+			lines(baseRow(bound, "msg_bound", "alias/b", "model-b", "served-b"))...)
+		f.volumes["usage-000002.jsonl"] = lines(
+			baseRow(middle, "msg_middle", "alias/m", "model-m", "served-m"))
+		f.active = lines(baseRow(latest, "msg_latest", "alias/l", "model-l", "served-l"))
+		f.write(t)
+		return f
+	}
+	options := func(f *magpieFixture) routing.LoadOptions {
+		o := loadOptions(f)
+		o.Now = reference
+		o.Since = middle
+		o.LedgerBudget = time.Minute
+		o.SkipThrough = dateKey(bound)
+		return o
+	}
+	// The state holds the bound day's start and the newest day's start, and nothing for the
+	// day between them. That is what an earlier round truncated inside the bound era leaves.
+	// The state this shape comes from: a round that classified the bound era and the newest day
+	// and never wrote a start for the day between them. The seed pass runs without a bound, or
+	// it would not position the bound day at all and the fixture would prove nothing.
+	seed := func(t *testing.T, f *magpieFixture) routing.LedgerState {
+		t.Helper()
+		broad := loadOptions(f)
+		broad.Now = reference
+		broad.Since = bound
+		broad.LedgerBudget = time.Minute
+		full, err := routing.LoadMagpie(broad)
+		if err != nil {
+			t.Fatalf("seed pass: %v", err)
+		}
+		boundStart, okBound := full.State.Position(dateKey(bound))
+		latestStart, okLatest := full.State.Position(dateKey(latest))
+		if !okBound || !okLatest {
+			t.Fatalf("the seed pass positioned neither end: %+v", full.State)
+		}
+		if boundStart.Volume != "1" || latestStart.Volume != routing.MagpieVolumeActive {
+			t.Fatalf("the fixture must straddle three streams: %+v", full.State)
+		}
+		if _, ok := full.State.Position(dateKey(middle)); !ok {
+			t.Fatalf("the seed pass must have seen the middle day (the state below drops it): %+v", full.State)
+		}
+		return routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+			dateKey(bound):  boundStart,
+			dateKey(latest): latestStart,
+		}}
+	}
+
+	t.Run("the streams between the bound and the first start stay in the read", func(t *testing.T) {
+		f := build(t)
+		resumedOptions := options(f)
+		resumedOptions.PriorPositions = seed(t, f)
+		resumed, err := routing.LoadMagpie(resumedOptions)
+		if err != nil {
+			t.Fatalf("resumed pass: %v", err)
+		}
+		cleanOptions := resumedOptions
+		cleanOptions.PriorPositions = routing.LedgerState{}
+		clean, cleanErr := routing.LoadMagpie(cleanOptions)
+		if cleanErr != nil {
+			t.Fatalf("positionless pass: %v", cleanErr)
+		}
+		if _, ok := resumed.Usable("msg_middle"); !ok {
+			t.Errorf("a needed day with no recorded start was dropped whole: %v", indexedIDs(resumed))
+		}
+		if !indexedEquals(resumed, clean) {
+			t.Errorf("join differs from a full re-read: resumed=%v full=%v",
+				indexedIDs(resumed), indexedIDs(clean))
+		}
+		if diff := positionsDiff(resumed.State, clean.State); diff != "" {
+			t.Errorf("the dropped day keeps no start, so every later round repeats the loss: %s", diff)
+		}
+	})
+
+	t.Run("a bound witness into a gone volume drops nothing", func(t *testing.T) {
+		f := build(t)
+		positions := seed(t, f)
+		if err := os.Remove(filepath.Join(f.root, "usage-archive", "usage-000001.jsonl")); err != nil {
+			t.Fatal(err)
+		}
+		resumedOptions := options(f)
+		resumedOptions.PriorPositions = positions
+		resumed, err := routing.LoadMagpie(resumedOptions)
+		if err != nil {
+			t.Fatalf("resumed pass with a missing bound volume: %v", err)
+		}
+		if _, ok := resumed.Usable("msg_middle"); !ok {
+			t.Errorf("an unlocatable bound witness still licensed the drop: %v", indexedIDs(resumed))
+		}
+	})
+
+	t.Run("the same-stream shape still skips the frozen block", func(t *testing.T) {
+		f := newFixture(t)
+		body := append(fillerRows(bound, 60), "this line is not a ledger object")
+		body = append(body, lines(baseRow(latest, "msg_latest", "alias/l", "model-l", "served-l"))...)
+		f.active = body
+		f.write(t)
+		broad := loadOptions(f)
+		broad.Now = reference
+		broad.Since = bound
+		broad.LedgerBudget = time.Minute
+		full, err := routing.LoadMagpie(broad)
+		if err == nil {
+			t.Fatal("the seed pass reads the frozen block and must report its damage")
+		}
+		bounded := broad
+		bounded.PriorPositions = full.State
+		bounded.SkipThrough = dateKey(bound)
+		round, roundErr := routing.LoadMagpie(bounded)
+		if roundErr != nil {
+			t.Errorf("the bound era was parsed again: %v", roundErr)
+		}
+		if round.Counts[routing.CounterLedgerBudget] != 0 {
+			t.Errorf("ledger-budget = %v, want 0 (the bound day's own stream must stay cheap)", round.Counts)
+		}
+		if _, ok := round.Usable("msg_latest"); !ok {
+			t.Errorf("the needed day was lost: %v", indexedIDs(round))
+		}
+		if _, ok := round.ByResponseID["msg_bound"]; ok {
+			t.Errorf("a date inside the bound must not be indexed: %v", indexedIDs(round))
+		}
+	})
+}
