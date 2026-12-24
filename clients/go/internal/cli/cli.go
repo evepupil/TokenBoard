@@ -282,6 +282,13 @@ func withRunLock(stateDir string, stderr io.Writer, env Env, body func(Env) int)
 // writers would race the routing tables (spec L204). A missing token, a lock file
 // that is gone or unreadable, and a token that is not the owner's all mean the
 // same thing: not proven held.
+//
+// Today the skill tree sets TOKENBOARD_COLLECTOR_LOCK_HELD only by forwarding an
+// inherited value it never produces (sync.mjs re-entry), so no real run reaches the
+// mismatch branch and no install starts deferring because of this gate. If a wrapper
+// ever begins to set it, it must pass the owner token in the same call: without the
+// token, every claude-code round on a machine that has ever renamed yields and exits
+// ExitTransient without uploading, which is the fail-safe direction but a loud one.
 func verifiedCollectorLock(stateDir string, env Env) bool {
 	token := env(collectorLockTokenEnv)
 	if token == "" {
@@ -379,6 +386,8 @@ func routingDiagnosticsKey(options Options, endpointOrigin string) string {
 // recordLockBusyDiagnostics files the gate's own yield. There is no round to
 // report — the provider never ran — so the routing package's writer carries the
 // single counter, merged into whatever earlier rounds filed (spec L195, L204).
+// Like the round report it is not gated by TOKENBOARD_ROUTING_DIAGNOSTICS, for the
+// reason written out on recordRoundDiagnostics.
 func recordLockBusyDiagnostics(stateDir string, options Options, endpointOrigin string) {
 	diagnostics := routing.NewDiagnostics()
 	diagnostics.AddCount(routing.CounterLockBusy, 1)
@@ -1143,7 +1152,20 @@ func writeRoutingStateBeforeUpload(
 		// positions stay, because the day they join is still needed (spec L218).
 		mode = routing.PruneEntriesOnly
 	}
-	_, writeErr := routing.WriteStateAtomicWithPrune(stateDir, round.State, marker, round.Outcome.FrozenThrough, mode)
+	// through is the bound this round classified under, and the state read does not
+	// always carry it: LoadState fills outcome.FrozenThrough only for the two classes
+	// whose bound is on disk (ok, rebuilt) and leaves it empty for a first enable,
+	// because that bound is the collection timezone's day, which is what this round's
+	// Activate wrote into the marker (routing/state.go:190-196, :375-377). Spec L162
+	// wants the prune to follow that branch's R, so an empty outcome is not "no bound":
+	// for a round that may write the marker, the marker's value is the bound. A round
+	// that may not write it keeps the provider's zero-valued marker, which is no bound
+	// at all and must not be passed as one.
+	through := round.Outcome.FrozenThrough
+	if through == "" && round.WriteMarker {
+		through = round.Marker.FrozenThrough
+	}
+	_, writeErr := routing.WriteStateAtomicWithPrune(stateDir, round.State, marker, through, mode)
 	if writeErr != nil && !errors.Is(writeErr, routing.ErrMarkerWrite) {
 		fmt.Fprintf(stderr, "TokenBoard routing: claude-code yielded, the routing state could not be written (%s)\n",
 			routing.ErrorCategory(writeErr))
@@ -1245,6 +1267,13 @@ func yieldClaudeSource(outcome *collection) {
 // round's Diagnostics is the same object the resolver mutated, so the counters the
 // provider filed travel with the ones the CLI adds. Diagnostics never gate an
 // upload: a write failure is the writer's own one path-free line and nothing more.
+//
+// These stage-2 writes deliberately do not consult TOKENBOARD_ROUTING_DIAGNOSTICS:
+// that switch's meaning is whether the stage-1 bypass detection runs in the planned
+// sync (spec L227), and the same sentence says TOKENBOARD_ROUTING=off stops renaming
+// without turning reporting off. Extending it here would also hide the damaged-state
+// counters that spec L214 wants visible on every round, and the provider files its
+// own state-lost/state-unreadable report unconditionally for the same reason.
 func recordRoundDiagnostics(
 	stateDir, key string, round *collect.RoutingRound, hook bool, now time.Time, counters ...string,
 ) {

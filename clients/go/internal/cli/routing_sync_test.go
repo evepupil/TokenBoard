@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -440,17 +441,12 @@ func ledgerDates(state map[string]any) map[string]bool {
 
 func TestRoutingSyncWritesStateMarkerAndCommitsCursorBeforeUpload(t *testing.T) {
 	fixture := newRoutingSyncFixture(t)
+	// A steady-state `on` round: the bound is already on disk and this batch's usage
+	// date lies outside it, so the delivered key must survive the write. The
+	// activation-day round, where the bound the read reports is empty, is
+	// TestRoutingSyncFirstEnableRoundPrunesAtTheActivatedBound.
+	seedEnabledMarker(t, fixture)
 	round := enabledRound(fixture.origin)
-	// A first-enable-shaped round: the bound comes from this round's activation,
-	// so the outcome carries none.
-	round.Outcome = routing.StateReadOutcome{Class: routing.StateFirstEnable, NeedsActivation: true}
-	round.NeedsActivation = true
-	round.Marker = routing.EnabledMarker{
-		Version:       routing.MarkerVersion,
-		ActivatedAt:   round.Now.Format(time.RFC3339Nano),
-		FrozenThrough: "2026-12-20",
-		Endpoints:     []string{fixture.origin},
-	}
 	round.Diagnostics.AddCount(routing.CounterRenamed, 1)
 	fixture.handRound(round, true, true)
 
@@ -471,9 +467,17 @@ func TestRoutingSyncWritesStateMarkerAndCommitsCursorBeforeUpload(t *testing.T) 
 	if !strings.Contains(string(body), "renamed-model") {
 		t.Fatalf("routing.json = %s, want the delivered key the payload carries", body)
 	}
+	// The marker is merge-on-write: a bound and activation stamp that already exist
+	// are never moved, and the endpoint stays registered (spec L213).
 	marker := readRoutingMarker(t, fixture.stateDir)
-	if marker["frozenThrough"] != "2026-12-20" || marker["activatedAt"] == "" || marker["activatedAt"] == nil {
-		t.Fatalf("marker = %v, want the activation record", marker)
+	if marker["frozenThrough"] != "2026-12-01" {
+		t.Fatalf("frozenThrough = %v, want the existing bound untouched", marker["frozenThrough"])
+	}
+	if marker["activatedAt"] != "2026-11-01T00:00:00Z" {
+		t.Fatalf("activatedAt = %v, want the existing stamp untouched", marker["activatedAt"])
+	}
+	if !strings.Contains(fmt.Sprint(marker["endpoints"]), fixture.origin) {
+		t.Fatalf("endpoints = %v, want the bucket registered", marker["endpoints"])
 	}
 	// The round's own counters reached the diagnostics file.
 	if got := diagnosticsCount(t, fixture.stateDir, routing.CounterRenamed); got != 1 {
@@ -529,6 +533,101 @@ func readStateJSONString(t *testing.T, stateDir string) string {
 		t.Fatalf("read %s: %v", routing.StateFileName, err)
 	}
 	return string(body)
+}
+
+// TestRoutingSyncFirstEnableRoundPrunesAtTheActivatedBound pins the bound the
+// write point prunes against when the state read classified the machine as a
+// first enable. LoadState leaves outcome.FrozenThrough empty for that class
+// (routing/state.go:190-196) because the day comes from the activation this
+// round performs, so a write point that reads only the outcome prunes nothing on
+// the round that sets the bound (spec L162: 裁剪按该分支定出的 R 执行).
+//
+// The shape is a machine that ran `off` for a while and is now turning renaming
+// on: routing.json has delivered keys for an old day and no decisions, and there
+// is no routing.enabled yet. Real dates (today and a day 400 back), not a frozen
+// clock, so the assertion is about the bound the round actually computed.
+func TestRoutingSyncFirstEnableRoundPrunesAtTheActivatedBound(t *testing.T) {
+	fixture := newRoutingSyncFixture(t)
+	location, err := time.LoadLocation(fixture.env["TOKENBOARD_TIMEZONE"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().In(location)
+	today := now.Format("2006-01-02")
+	ancient := now.AddDate(0, 0, -400).Format("2006-01-02")
+	writeRoutingFilesRaw(t, fixture.stateDir, map[string]any{
+		"version": routing.StateVersion,
+		"deliveredByEndpoint": map[string]any{fixture.origin: map[string]any{
+			ancient: map[string]any{"sources": map[string]any{"claude-code": []string{"alias-name"}}},
+		}},
+		"decisionsByEndpoint": map[string]any{},
+		"ledgerState": map[string]any{"dates": map[string]any{
+			ancient: map[string]any{"volume": "1", "offset": 10, "prefixHash": "h1"},
+		}},
+	}, nil)
+
+	round := enabledRound(fixture.origin)
+	// The provider's first-enable shape: no bound from the read, the marker carries
+	// the one this round activated, and the round may write it.
+	round.Now = now
+	round.Outcome = routing.StateReadOutcome{Class: routing.StateFirstEnable, NeedsActivation: true}
+	round.NeedsActivation = true
+	round.Marker = routing.EnabledMarker{
+		Version:       routing.MarkerVersion,
+		ActivatedAt:   now.Format(time.RFC3339Nano),
+		FrozenThrough: today,
+		Endpoints:     []string{fixture.origin},
+	}
+	fixture.handRound(round, false, false)
+	fixture.claude.snap[0].UsageDate = today
+
+	code, stdout, stderr := run(t, fixture.env, "sync", "--source", "all")
+	if code != ExitOK {
+		t.Fatalf("code = %d, want %d; stdout=%q stderr=%q", code, ExitOK, stdout, stderr)
+	}
+	state := readRoutingState(t, fixture.stateDir)
+	delivered := bucketDates(state, "deliveredByEndpoint", fixture.origin)
+	if delivered[ancient] {
+		t.Fatalf("the day inside the activated bound survived the first-enable prune: %v", delivered)
+	}
+	if positions := ledgerDates(state); positions[ancient] {
+		t.Errorf("the pruned day's ledger position survived: %v", positions)
+	}
+	// An emptied bucket keeps its endpoint key as `{}` on both tables: dropping it
+	// would make the next round read "endpoints[] has it, table does not" and fail
+	// the source forever (spec L161).
+	buckets, ok := state["deliveredByEndpoint"].(map[string]any)
+	if !ok {
+		t.Fatalf("deliveredByEndpoint = %v, want the endpoint map", state["deliveredByEndpoint"])
+	}
+	if _, ok := buckets[fixture.origin].(map[string]any); !ok {
+		t.Errorf("deliveredByEndpoint lost the endpoint key: %v", buckets)
+	}
+	decisions, ok := state["decisionsByEndpoint"].(map[string]any)
+	if !ok {
+		t.Fatalf("decisionsByEndpoint = %v, want the endpoint map", state["decisionsByEndpoint"])
+	}
+	if _, ok := decisions[fixture.origin].(map[string]any); !ok {
+		t.Errorf("decisionsByEndpoint lost the endpoint key: %v", decisions)
+	}
+	// The activated bound is today in the collection timezone, and a first enable
+	// does not claim a reconstructed bound.
+	marker := readRoutingMarker(t, fixture.stateDir)
+	if marker["frozenThrough"] != today {
+		t.Fatalf("frozenThrough = %v, want the collection day %q", marker["frozenThrough"], today)
+	}
+	if marker["boundsReconstructed"] == true {
+		t.Errorf("a first enable must not set boundsReconstructed: %v", marker)
+	}
+	// This batch's own delivered key sits at the bound, so the same write prunes it
+	// as well: inside the bound no rename is ever produced, so the record is not
+	// consulted (spec L162). The rows still upload.
+	if delivered[today] {
+		t.Errorf("the activation day's delivered key survived, want it pruned with the bound: %v", delivered)
+	}
+	if fixture.upload.snapshotCounts(contract.SourceClaudeCode) != 1 {
+		t.Fatalf("claude rows = %v, want the batch uploaded", fixture.upload.models(contract.SourceClaudeCode))
+	}
 }
 
 // TestRoutingSyncPrunesInsideBoundAndDropsLedger pins the normal prune mode:
