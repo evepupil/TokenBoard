@@ -891,3 +891,122 @@ func TestLedgerOrderGenerations(t *testing.T) {
 		t.Errorf("volumeOrder(unknown, 0) = %d, want -1 (relocation folds it to the head)", got)
 	}
 }
+
+// TestDetectLazyEntriesSkippedWhenBothAbsent is C2's tooth at the package seam:
+// on a both-absent machine the entry closure must not be called AT ALL - not
+// called-and-returned-nothing. The eager Entries the options also carry are
+// shadowed: a lazy caller cannot half-defer the pass and price one round from
+// two corpora. Asserting the call count (not scanned=0) is what keeps a
+// closure that short-circuits internally from self-proving the skip.
+func TestDetectLazyEntriesSkippedWhenBothAbsent(t *testing.T) {
+	home := t.TempDir()
+	var loaderCalls int
+	opts := DetectOptions{
+		LoadOptions:    detectLoadOptions(home, ""),
+		DetectTerminal: true,
+		Entries:        []DetectEntry{detectEntry("msg_lazy", "alias-rename")},
+		Corpus:         detectCorpus(map[string]nativepricing.CorpusModel{"alias-rename": detectFlatRates(1, 1, 0, 0)}),
+		LoadEntries: func() ([]DetectEntry, *nativepricing.Corpus, error) {
+			loaderCalls++
+			return nil, nil, nil
+		},
+	}
+	diag, term, err := Detect(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Detect error = %v", err)
+	}
+	if loaderCalls != 0 {
+		t.Fatalf("the entry loader ran %d times on a both-absent machine, want 0", loaderCalls)
+	}
+	if diag.Presence[LedgerMagpie] != PresenceAbsent || diag.Presence[LedgerCCSwitch] != PresenceAbsent {
+		t.Fatalf("presence = %v, want both absent", diag.Presence)
+	}
+	if diag.Counts[CounterLedgerAbsent] != 2 {
+		t.Errorf("ledger-absent = %d, want 2 (the ledger-side report must stay whole)", diag.Counts[CounterLedgerAbsent])
+	}
+	if diag.Counts[CounterScanned] != 0 {
+		t.Errorf("scanned = %d, want 0", diag.Counts[CounterScanned])
+	}
+	if diag.Counts[CounterJoinHit] != 0 {
+		t.Errorf("join-hit = %d, want 0", diag.Counts[CounterJoinHit])
+	}
+	if !strings.Contains(term.Format(), "claude scanned 0") {
+		t.Errorf("terminal must show the honest zero, not hide the skip:\n%s", term.Format())
+	}
+}
+
+// TestDetectLazyEntriesMatchesEagerAndLoadsOnce proves the non-short-circuit
+// half of C2: once at least one family is present, the deferred pass is exactly
+// the old eager pass - counters, models, presence and the full terminal block
+// byte for byte - with each ledger still read exactly once (no probe-then-load
+// double read).
+func TestDetectLazyEntriesMatchesEagerAndLoadsOnce(t *testing.T) {
+	fixture := detectExampleFixture(t)
+
+	eagerOpts := fixture.opts
+	eagerDiag, eagerTerm, eagerErr := Detect(t.Context(), eagerOpts)
+	if eagerErr != nil {
+		t.Fatalf("eager Detect: %v", eagerErr)
+	}
+
+	var entriesCalls, magpieCalls, ccSwitchCalls int
+	lazyOpts := fixture.opts
+	lazyOpts.Entries = nil
+	lazyOpts.Corpus = nil
+	lazyOpts.LoadEntries = func() ([]DetectEntry, *nativepricing.Corpus, error) {
+		entriesCalls++
+		return eagerOpts.Entries, eagerOpts.Corpus, nil
+	}
+	lazyOpts.loadMagpie = func(o LoadOptions) (MagpieIndex, error) {
+		magpieCalls++
+		return LoadMagpie(o)
+	}
+	lazyOpts.loadCCSwitch = func(o LoadOptions) (CCSwitchIndex, error) {
+		ccSwitchCalls++
+		return LoadCCSwitch(o)
+	}
+	lazyDiag, lazyTerm, lazyErr := Detect(t.Context(), lazyOpts)
+	if lazyErr != nil {
+		t.Fatalf("lazy Detect: %v", lazyErr)
+	}
+
+	if entriesCalls != 1 {
+		t.Errorf("the entry closure ran %d times, want exactly 1", entriesCalls)
+	}
+	if magpieCalls != 1 || ccSwitchCalls != 1 {
+		t.Errorf("ledger loads magpie=%d cc-switch=%d, want 1 and 1 (no double read)", magpieCalls, ccSwitchCalls)
+	}
+	if len(lazyDiag.Counts) != len(eagerDiag.Counts) {
+		t.Fatalf("lazy counts %v, want the eager set %v", lazyDiag.Counts, eagerDiag.Counts)
+	}
+	for name, want := range eagerDiag.Counts {
+		if got := lazyDiag.Counts[name]; got != want {
+			t.Errorf("lazy count %s = %d, want %d", name, got, want)
+		}
+	}
+	if eagerDiag.Counts[CounterScanned] == 0 {
+		t.Fatal("fixture broken: the eager pass must actually scan entries")
+	}
+	if lazyTerm.Format() != eagerTerm.Format() {
+		t.Errorf("lazy terminal differs from eager:\nlazy:\n%s\neager:\n%s", lazyTerm.Format(), eagerTerm.Format())
+	}
+}
+
+// TestDetectLazyEntriesErrorPropagates pins that a failed entry load still
+// fails the pass the way the old eager order did - the mount turns it into its
+// one category line - and never silently reports the skip-shaped zero that the
+// both-absent path produces.
+func TestDetectLazyEntriesErrorPropagates(t *testing.T) {
+	fixture := detectExampleFixture(t)
+	wantErr := errors.New("transcript scan blew up")
+	opts := fixture.opts
+	opts.Entries = nil
+	opts.Corpus = nil
+	opts.LoadEntries = func() ([]DetectEntry, *nativepricing.Corpus, error) {
+		return nil, nil, wantErr
+	}
+	_, _, err := Detect(t.Context(), opts)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Detect err = %v, want the loader's error to surface", err)
+	}
+}

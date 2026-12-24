@@ -1417,14 +1417,6 @@ func detectRouting(ctx context.Context, options Options, env Env, stateDir strin
 	if err != nil {
 		return routing.Diagnostics{}, routing.DetectTerminal{}, err
 	}
-	prepared, err := detectRoutingPricing(options, env, stateDir, now)
-	if err != nil {
-		return routing.Diagnostics{}, routing.DetectTerminal{}, err
-	}
-	entries, err := collectRoutingEntries(ctx, options, env, now, sinceBound, untilBound, options.Timezone, prepared)
-	if err != nil {
-		return routing.Diagnostics{}, routing.DetectTerminal{}, err
-	}
 	origin := ""
 	if strings.TrimSpace(options.Endpoint) != "" {
 		if value, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
@@ -1445,11 +1437,30 @@ func detectRouting(ctx context.Context, options Options, env Env, stateDir strin
 		// window would join, not only what a round with a bound would rename.
 		PriorPositions: routingLedgerPositions(stateDir, origin),
 	}
+	// The expensive half arrives as a closure (final review C2). Ordering it the
+	// other way - prepare, rescan, then load the ledgers - made every bare
+	// machine pay a full claude transcript rescan (measured ~107s of wall clock
+	// on this one) for a join that is empty by construction; the ledger-side
+	// presence is what decides whether any of it can matter. Detect loads each
+	// ledger exactly once and calls this only when at least one presence is not
+	// absent, so both gateways missing turns the whole round into two directory
+	// probes. Inside the closure the order is the old one verbatim, pricing
+	// preparation first, so a machine that does have a ledger sees the same
+	// failure modes in the same sequence as before.
 	return routing.Detect(ctx, routing.DetectOptions{
 		LoadOptions:    loadOptions,
 		DetectTerminal: detectTerminal,
-		Entries:        entries,
-		Corpus:         prepared.corpus,
+		LoadEntries: func() ([]routing.DetectEntry, *nativepricing.Corpus, error) {
+			prepared, err := detectRoutingPricing(options, env, stateDir, now)
+			if err != nil {
+				return nil, nil, err
+			}
+			entries, err := collectRoutingEntries(ctx, options, env, now, sinceBound, untilBound, options.Timezone, prepared)
+			if err != nil {
+				return nil, nil, err
+			}
+			return entries, prepared.corpus, nil
+		},
 	})
 }
 

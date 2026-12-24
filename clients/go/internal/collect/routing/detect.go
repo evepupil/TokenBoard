@@ -2,10 +2,12 @@ package routing
 
 // Stage 1 detects what a routing-aware rename would do without changing any
 // collected data. It loads both gateway ledgers read-only, joins their usable
-// response ids against the Claude entries a caller hands it, and prices every
-// hypothetical rename with the same catalogue helpers stage 2 uses. Any ledger
-// failure is folded into Diagnostics; Detect itself reports an error only when
-// the caller's context is cancelled.
+// response ids against the Claude entries a caller hands it - eagerly, or
+// deferred through DetectOptions.LoadEntries so a machine with neither ledger
+// pays neither the transcript rescan nor the pricing preparation - and prices
+// every hypothetical rename with the same catalogue helpers stage 2 uses. Any
+// ledger failure is folded into Diagnostics; Detect itself reports an error only
+// when the caller's context is cancelled or a deferred entry load fails.
 //
 // The package cannot import adapters/claude (the adapter imports routing in
 // stage 2), so the Claude-side row crosses the seam as DetectEntry and the
@@ -38,6 +40,22 @@ type DetectEntry struct {
 // Corpus are the Claude rows and prepared pricing directory the CLI collects
 // for the round.
 //
+// LoadEntries is the deferred form of that pair (final review C2). The Claude
+// corpus and the pricing preparation are the expensive half of a detection
+// round - on this machine the rescan measured 107s of wall clock - and they are
+// worthless when neither ledger has anything to join: an absent gateway has no
+// rename candidates no matter how many transcripts are read. A caller that
+// takes this form hands over the whole expensive half as a closure, and Detect
+// calls it only after loading the ledgers, and only when at least one presence
+// is not absent. Both absent: the closure is never called, the join loop runs
+// over no entries, and `scanned` reports 0 - the honest shape of "nothing was
+// rescanned", accepted on record in the design addendum, not a dropped report.
+// One `unreadable` is NOT a skip: the gateway exists there, the counters this
+// round reports describe a real attempt, and skipping would fold it into the
+// same zero as "no gateway installed". When LoadEntries is set it replaces
+// both Entries and Corpus - neither eager field is consulted - so a caller can
+// not half-defer the pass and price one round from two directories.
+//
 // loadMagpie and loadCCSwitch are test-only injection points. Nil selects the
 // real read-only loaders, which is the only path production code takes.
 type DetectOptions struct {
@@ -45,6 +63,7 @@ type DetectOptions struct {
 	DetectTerminal bool
 	Entries        []DetectEntry
 	Corpus         *nativepricing.Corpus
+	LoadEntries    func() ([]DetectEntry, *nativepricing.Corpus, error)
 	loadMagpie     func(LoadOptions) (MagpieIndex, error)
 	loadCCSwitch   func(LoadOptions) (CCSwitchIndex, error)
 }
@@ -130,6 +149,27 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 	diag.AddError(magpieErr)
 	diag.AddError(ccSwitchErr)
 
+	// C2's short circuit, on the presence the loaders just reported: each
+	// ledger is read exactly once above, and the entry closure - the claude
+	// rescan and the pricing preparation - only runs when at least one family
+	// is more than absent. Both absent skips it outright: a lazy caller's
+	// eager Entries/Corpus are never consulted, the loop below runs over no
+	// entries and says so with scanned=0, while the ledger-side counters and
+	// presence still land unchanged.
+	entries := opts.Entries
+	corpus := opts.Corpus
+	if opts.LoadEntries != nil {
+		if magpiePresence == PresenceAbsent && ccSwitchPresence == PresenceAbsent {
+			entries = nil
+		} else {
+			var err error
+			entries, corpus, err = opts.LoadEntries()
+			if err != nil {
+				return *diag, DetectTerminal{}, err
+			}
+		}
+	}
+
 	term := DetectTerminal{
 		MagpiePresence:   magpiePresence,
 		MagpieRoot:       magpie.RootName,
@@ -152,7 +192,7 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 	var deltaSum float64
 	var deltaSamples int
 
-	for _, entry := range opts.Entries {
+	for _, entry := range entries {
 		diag.AddCount(CounterScanned, 1)
 		if entry.Skippable {
 			continue
@@ -209,7 +249,7 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 			}
 			// The target ladder is the stage-2 rule itself (catalogue.go), so a
 			// change to it can never leave stage 1 measuring the old rule.
-			target, priced := PickTarget(opts.Corpus, candidate.model, candidate.served, ts)
+			target, priced := PickTarget(corpus, candidate.model, candidate.served, ts)
 			candidate.target = target
 			candidate.priced = priced
 			remaining = append(remaining, candidate)
@@ -235,7 +275,7 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 			case pricedCount == len(remaining):
 				allSame := true
 				for index := 1; index < len(remaining); index++ {
-					if same, _, _ := SamePrice(opts.Corpus, remaining[0].target, remaining[index].target, ts, entry.Fast); !same {
+					if same, _, _ := SamePrice(corpus, remaining[0].target, remaining[index].target, ts, entry.Fast); !same {
 						allSame = false
 						break
 					}
@@ -263,11 +303,11 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 		// The "different" verdict is the shared comparison; the ratio needs the
 		// two rows themselves.
 		if chosen.ledger == LedgerMagpie && chosen.served != "" {
-			same, modelHit, servedHit := SamePrice(opts.Corpus, chosen.model, chosen.served, ts, entry.Fast)
+			same, modelHit, servedHit := SamePrice(corpus, chosen.model, chosen.served, ts, entry.Fast)
 			if modelHit && servedHit && !same {
 				diag.AddCount(CounterTargetPriceDelta, 1)
-				modelRow, _ := findRow(opts.Corpus, chosen.model, ts)
-				servedRow, _ := findRow(opts.Corpus, chosen.served, ts)
+				modelRow, _ := findRow(corpus, chosen.model, ts)
+				servedRow, _ := findRow(corpus, chosen.served, ts)
 				if ratio, ok := detectPriceRatio(modelRow, servedRow); ok {
 					deltaSum += ratio
 					deltaSamples++
@@ -275,7 +315,7 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 			}
 		}
 
-		same, lhsHit, rhsHit := SamePrice(opts.Corpus, rawModel, target, ts, entry.Fast)
+		same, lhsHit, rhsHit := SamePrice(corpus, rawModel, target, ts, entry.Fast)
 		if !IsGroupName(rawModel) && same {
 			diag.AddCount(CounterNoopSamePrice, 1)
 			continue
