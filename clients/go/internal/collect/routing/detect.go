@@ -52,9 +52,11 @@ type DetectEntry struct {
 // rescanned", accepted on record in the design addendum, not a dropped report.
 // One `unreadable` is NOT a skip: the gateway exists there, the counters this
 // round reports describe a real attempt, and skipping would fold it into the
-// same zero as "no gateway installed". When LoadEntries is set it replaces
-// both Entries and Corpus - neither eager field is consulted - so a caller can
-// not half-defer the pass and price one round from two directories.
+// same zero as "no gateway installed". When LoadEntries is set it owns the
+// pass outright: the both-absent branch drops the eager Entries/Corpus values
+// before anything can read them, and every other branch works from the pair the
+// closure returns - a caller can not half-defer the pass and price one round
+// from two directories.
 //
 // loadMagpie and loadCCSwitch are test-only injection points. Nil selects the
 // real read-only loaders, which is the only path production code takes.
@@ -152,15 +154,15 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 	// C2's short circuit, on the presence the loaders just reported: each
 	// ledger is read exactly once above, and the entry closure - the claude
 	// rescan and the pricing preparation - only runs when at least one family
-	// is more than absent. Both absent skips it outright: a lazy caller's
-	// eager Entries/Corpus are never consulted, the loop below runs over no
-	// entries and says so with scanned=0, while the ledger-side counters and
-	// presence still land unchanged.
+	// is more than absent. Both absent drops both eager locals (corpus is dead
+	// with an empty join, and dropping it keeps the documented claim literal):
+	// the loop below runs over no entries and says so with scanned=0, while the
+	// ledger-side counters and presence still land unchanged.
 	entries := opts.Entries
 	corpus := opts.Corpus
 	if opts.LoadEntries != nil {
 		if magpiePresence == PresenceAbsent && ccSwitchPresence == PresenceAbsent {
-			entries = nil
+			entries, corpus = nil, nil
 		} else {
 			var err error
 			entries, corpus, err = opts.LoadEntries()
