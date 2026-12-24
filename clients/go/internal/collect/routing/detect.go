@@ -478,10 +478,16 @@ func detectMatchedRoots(magpiePresence Presence, magpieRoot string, ccSwitchPres
 // this output is persisted.
 //
 // ledger-budget sits on the same line as ledger-truncated because both answer the
-// one question a zero join-hit raises on a large ledger: the pass ran out of the
-// shared 2s budget (spec L267) rather than finding nothing. status.mjs already
-// prints the counter, so a terminal block that hid it would read as "no routing"
-// on exactly the machines where the budget is the cause.
+// one question a zero join-hit raises on a large ledger: the pass hit a ledger
+// limit rather than finding nothing. The budget is per family, never shared
+// across the two (design addendum 2026-12-25, correcting the final review's
+// "shared 2s" misreading of spec L267): the magpie side spends its 2s on one
+// pass's read-back-to-tail plus start relocation together, while the CC Switch
+// side holds its own opts.budget() and there ledger-budget only REPORTS that the
+// completed query overran it - its hard bound is ccSwitchRowLimit, surfaced as
+// ledger-truncated. status.mjs already prints the counter, so a terminal block
+// that hid it would read as "no routing" on exactly the machines where the
+// budget is the cause.
 func (t DetectTerminal) Format() string {
 	if !t.rendered {
 		return ""
