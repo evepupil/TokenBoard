@@ -185,12 +185,28 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 			// others are reported (the TS JSON lists every expanded source)
 			// but left untouched.
 			sources := expandWarmHookSources(options.Source)
+			// The routing lock gate covers this command too: a high-water mark
+			// claims a scan this run never did, and a later hook would then skip
+			// the very files the lock holder is still writing names for
+			// (spec L204, 17th round P3).
+			gated := false
+			endpointOrigin := routingEndpointOrigin(options)
+			if containsSourceName(sources, string(contract.SourceClaudeCode)) &&
+				claudeYieldsForUnverifiedLock(options, runEnv, stateDir, endpointOrigin) {
+				sources = withoutSourceName(sources, string(contract.SourceClaudeCode))
+				recordLockBusyDiagnostics(stateDir, options, endpointOrigin)
+				fmt.Fprintln(stderr, "TokenBoard routing: claude-code warm skipped, this run does not hold the collector lock")
+				gated = true
+			}
 			if err := warmHookCursors(sources, stateDir, startedAt, options, runEnv, "all", "", stderr); err != nil {
 				fmt.Fprintln(stderr, err.Error())
 				return ExitFailure
 			}
 			payload, _ := json.MarshalIndent(map[string]any{"warmed": sources}, "", "  ")
 			fmt.Fprintln(stdout, string(payload))
+			if gated {
+				return ExitTransient
+			}
 			return ExitOK
 		})
 	case "routing-status":
@@ -255,6 +271,119 @@ func withRunLock(stateDir string, stderr io.Writer, env Env, body func(Env) int)
 		return env(key)
 	}
 	return body(ownedEnv)
+}
+
+// verifiedCollectorLock reports whether this run can prove it holds
+// collector-run.lock. withRunLock overlays the token of the lock it acquired, so a
+// run that took the lock itself always matches. A caller that only *declares* the
+// lock held (TOKENBOARD_COLLECTOR_LOCK_HELD=1 — the skill's sync wrapper re-entry)
+// has to hand the on-disk owner token through as well: the flag alone is an
+// environment claim with no producer behind it, and honouring it blind is how two
+// writers would race the routing tables (spec L204). A missing token, a lock file
+// that is gone or unreadable, and a token that is not the owner's all mean the
+// same thing: not proven held.
+func verifiedCollectorLock(stateDir string, env Env) bool {
+	token := env(collectorLockTokenEnv)
+	if token == "" {
+		return false
+	}
+	owner, err := readCollectorLockOwner(stateDir)
+	if err != nil || owner.Token == "" {
+		return false
+	}
+	return owner.Token == token
+}
+
+// readCollectorLockOwner reads the owner record out of collector-run.lock. The
+// state package owns the lock's lifecycle and exposes no reader for a lock this
+// process did not take, so the CLI decodes the record it was handed; it never
+// writes one. LockOwner is its exported shape, so the field names stay in step.
+func readCollectorLockOwner(stateDir string) (state.LockOwner, error) {
+	var owner state.LockOwner
+	if stateDir == "" {
+		return owner, errors.New("no state directory")
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "collector-run.lock"))
+	if err != nil {
+		return owner, err
+	}
+	if err := json.Unmarshal(data, &owner); err != nil {
+		return owner, err
+	}
+	return owner, nil
+}
+
+// routingEverEnabled reports whether this machine has renaming to protect: the
+// activation marker on disk, or any decision entry in routing.json. It goes
+// through the routing package's own read rather than a hand-parsed file, because
+// "has decisions" is an entry-level question — materialized empty buckets keep the
+// structural keys present forever (spec L204, 16th round P1).
+//
+// A damaged read counts as enabled. state-lost and state-unreadable are exactly the
+// machines whose delivered names must not be rewritten by a second writer, and a
+// gate that skipped them would take the fail-closed read and pair it with the
+// fail-open decision.
+func routingEverEnabled(stateDir, endpointOrigin string) bool {
+	_, _, outcome, err := routing.LoadState(stateDir, endpointOrigin)
+	if err != nil {
+		return true
+	}
+	return outcome.Class != routing.StateFirstEnable
+}
+
+// claudeYieldsForUnverifiedLock is the gate decision for one command. Only the
+// commands that write routing state are gated: preview and routing-status are the
+// read-only surfaces and must keep their claude output (spec L204, 16th round P3).
+// A machine that never enabled renaming keeps the current passthrough meaning of
+// TOKENBOARD_COLLECTOR_LOCK_HELD, so no existing install starts deferring.
+func claudeYieldsForUnverifiedLock(options Options, env Env, stateDir, endpointOrigin string) bool {
+	switch options.Command {
+	case "sync", "warm-hooks":
+	default:
+		return false
+	}
+	if verifiedCollectorLock(stateDir, env) {
+		return false
+	}
+	return routingEverEnabled(stateDir, endpointOrigin)
+}
+
+// routingEndpointOrigin is the routing bucket key for a run: the origin the caller
+// resolved, else the configured endpoint reduced to its origin.
+//
+// syncLocked validates the sync endpoint before it gets here (an invalid URL must
+// abort the run, not collect with an empty routing bucket), so an unparseable
+// endpoint only reaches this from a non-sync command or a direct caller. Those
+// treat it as unset: routing is read-only outside sync anyway, so there is no
+// bucket to key.
+func routingEndpointOrigin(options Options) string {
+	if options.EndpointOrigin != "" {
+		return options.EndpointOrigin
+	}
+	if origin, err := cursorScopeFromEndpoint(options.Endpoint); err == nil {
+		return origin
+	}
+	return ""
+}
+
+// routingDiagnosticsKey picks the bucket a run reports diagnostics under: the
+// endpoint it targets, or the origin already normalized for it when the command
+// resolved no endpoint at all.
+func routingDiagnosticsKey(options Options, endpointOrigin string) string {
+	if endpoint := strings.TrimSpace(options.Endpoint); endpoint != "" {
+		return endpoint
+	}
+	return endpointOrigin
+}
+
+// recordLockBusyDiagnostics files the gate's own yield. There is no round to
+// report — the provider never ran — so the routing package's writer carries the
+// single counter, merged into whatever earlier rounds filed (spec L195, L204).
+func recordLockBusyDiagnostics(stateDir string, options Options, endpointOrigin string) {
+	diagnostics := routing.NewDiagnostics()
+	diagnostics.AddCount(routing.CounterLockBusy, 1)
+	_ = routing.WriteDiagnostics(stateDir, routingDiagnosticsKey(options, endpointOrigin),
+		*diagnostics, options.HookMode, time.Now())
 }
 
 func runSync(
@@ -350,6 +479,12 @@ func syncLocked(
 		if shouldFailForSourceErrors {
 			return ExitFailure
 		}
+		// The pause branch returns before the write point, so the only yields it
+		// can be handed are the ones collect produced (lock-busy). They still mean
+		// "this run did not deliver", which is the transient answer (spec L204).
+		if len(outcome.yielded) > 0 {
+			return ExitTransient
+		}
 		// A hook run's 0 means "this source is covered", and the coordinator
 		// clears its queued signal on that. Nothing was uploaded, so the
 		// transient code is the honest answer: defer, schedule the retry, and
@@ -358,6 +493,24 @@ func syncLocked(
 			return ExitTransient
 		}
 		return ExitOK
+	}
+
+	// The routing state write lands before the upload: a run that delivered rows
+	// whose routing keys were never filed would let a later round rename under a
+	// name the server has no record of (spec L154, L203). A failed write yields
+	// claude-code alone, and a failed cursor commit drops the whole round.
+	if abortUpload := writeRoutingStateBeforeUpload(stateDir, options, &outcome, time.Now(), stderr); abortUpload {
+		return ExitTransient
+	}
+	if len(outcome.snapshots) == 0 && len(outcome.yielded) > 0 {
+		// Nothing is left to send. Uploading anyway would post the empty
+		// keep-alive batch and clear this source's backoff for a run that
+		// delivered nothing (spec L204, 10th round P3).
+		if shouldFailForSourceErrors {
+			fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
+			return ExitFailure
+		}
+		return ExitTransient
 	}
 
 	config := uploadConfigFor(options, env)
@@ -499,6 +652,11 @@ func syncLocked(
 	if shouldFailForSourceErrors {
 		fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
 		return ExitFailure
+	}
+	// A source yielded this run (routing state unwritable): the rows it would have
+	// delivered are still queued, so the retry chain has to run again (spec L217).
+	if len(outcome.yielded) > 0 {
+		return ExitTransient
 	}
 	return ExitOK
 }
@@ -857,6 +1015,14 @@ type collection struct {
 	// produced one, so the caller can persist its state and diagnostics after
 	// a successful pre-upload gate.
 	routingRound *collect.RoutingRound
+	// yielded lists the sources this run dropped for a reason that is not a
+	// failure: the routing lock gate (lock-busy) or a routing state write that
+	// did not land (state-unwritable). It must stay out of failures —
+	// collectionFailed turns any failure into ExitFailure for a run that named
+	// the source or set TOKENBOARD_FAIL_ON_SOURCE_ERROR, and the hook path is
+	// exactly `--source claude-code --hook`, so a yield recorded as a failure
+	// would report a lost source instead of deferring it (spec L204).
+	yielded []contract.Source
 }
 
 // collectionFailed mirrors the TS exit contract: a fatal source failure always
@@ -926,6 +1092,210 @@ func routingDiagnosticsEnabled(env Env, stderr io.Writer) bool {
 		fmt.Fprintln(stderr, "TokenBoard routing diagnostics: unrecognized TOKENBOARD_ROUTING_DIAGNOSTICS value; using default on")
 		return true
 	}
+}
+
+// writeRoutingStateBeforeUpload is the pre-upload routing write. The round the
+// claude provider reported carries the state it decided in memory — decisions,
+// shared ids, ledger positions — and this is the only place that files it, in one
+// atomic pass with the marker after the main table, before any row of this batch
+// reaches the server.
+//
+// The three outcomes are the spec's three failure words (L211, L215-L219):
+//   - the write lands (or has nothing new to land): the deferred hook cursors
+//     commit now, never before, so a cursor never names a row whose decision is
+//     still only in memory;
+//   - only routing.enabled failed (routing.ErrMarkerWrite): the main table is on
+//     disk, so the decisions are reproducible and claude-code uploads as usual —
+//     state-unwritable is filed and the source is NOT yielded;
+//   - the main table failed: claude-code alone yields. Its cursors are not
+//     committed, its rows leave the payload and its source leaves
+//     collectedSources (which is what keeps the acknowledgement and the delivery
+//     watermark from treating it as delivered), and the other sources still go.
+//
+// It returns abortUpload for the one case that ends the whole run: a cursor
+// commit failure. The routing state stays on disk — pre-upload pessimism is the
+// conservative direction, and the next round replays the booked name for the same
+// class — but the rows must not be delivered past a cursor that did not record
+// them (spec L175).
+func writeRoutingStateBeforeUpload(
+	stateDir string, options Options, outcome *collection, now time.Time, stderr io.Writer,
+) (abortUpload bool) {
+	round := outcome.routingRound
+	if round == nil {
+		// A run that never produced a round writes no routing state: the
+		// never-enabled off round, a read-only command, a gated-away claude
+		// source and a run whose provider failed are all in this branch.
+		return false
+	}
+	key := routingDiagnosticsKey(options, round.EndpointOrigin)
+	recordRoundDeliveries(round, outcome.snapshots)
+	// round.WriteMarker is the switch-side gate (spec L211): only an on round, or an
+	// off round whose marker is already on disk, may touch routing.enabled. A round
+	// that may not gets a nil marker — handing it the provider's zero-valued marker
+	// instead would fail the whole write on ErrMarkerNotActivated.
+	var marker *routing.EnabledMarker
+	if round.WriteMarker {
+		marker = &round.Marker
+	}
+	mode := routing.PruneDatesAndLedger
+	if roundHitDecisionsCap(round) {
+		// Hitting the cap stops new renaming and entitles nothing else: the ledger
+		// positions stay, because the day they join is still needed (spec L218).
+		mode = routing.PruneEntriesOnly
+	}
+	_, writeErr := routing.WriteStateAtomicWithPrune(stateDir, round.State, marker, round.Outcome.FrozenThrough, mode)
+	if writeErr != nil && !errors.Is(writeErr, routing.ErrMarkerWrite) {
+		fmt.Fprintf(stderr, "TokenBoard routing: claude-code yielded, the routing state could not be written (%s)\n",
+			routing.ErrorCategory(writeErr))
+		yieldClaudeSource(outcome)
+		recordRoundDiagnostics(stateDir, key, round, options.HookMode, now, routing.CounterStateUnwritable)
+		return false
+	}
+	markerOnlyFailure := writeErr != nil
+	if commitErr := commitRoutingHandles(outcome); commitErr != nil {
+		// The cursor error is printed as written (the same posture as the
+		// acknowledgement and warm failures below): it is the operator's only clue
+		// about which cursor did not land, and the stderr writer already redacts the
+		// account segment of any path in it.
+		fmt.Fprintf(stderr, "TokenBoard routing: hook cursor commit failed: %v; this run defers\n", commitErr)
+		recordRoundDiagnostics(stateDir, key, round, options.HookMode, now)
+		return true
+	}
+	if markerOnlyFailure {
+		fmt.Fprintln(stderr, "TokenBoard routing: routing.enabled could not be written; claude-code uploads as usual")
+		recordRoundDiagnostics(stateDir, key, round, options.HookMode, now, routing.CounterStateUnwritable)
+		return false
+	}
+	recordRoundDiagnostics(stateDir, key, round, options.HookMode, now)
+	return false
+}
+
+// recordRoundDeliveries files the optimistic delivered keys for this batch: every
+// claude-code row the payload carries, under the name the payload actually uses
+// (the renamed display, not the raw alias). Optimistic is the right word — the
+// rows have not reached the server yet, which is exactly why the write is
+// pre-upload: an upload that lands and a state file that does not is the
+// double-count direction (spec L154).
+//
+// An off round records them too: the delivered table is what later rounds anchor
+// renames on, and whether this round renamed anything is a separate question.
+func recordRoundDeliveries(round *collect.RoutingRound, snapshots []contract.Snapshot) {
+	if round.EndpointOrigin == "" {
+		// No bucket key means no bucket to file under; the routing state is
+		// endpoint-partitioned on purpose.
+		return
+	}
+	for _, snapshot := range snapshots {
+		if snapshot.Source != contract.SourceClaudeCode || snapshot.Model == "" {
+			continue
+		}
+		round.State.AddDelivered(round.EndpointOrigin, snapshot.UsageDate,
+			string(snapshot.Source), snapshot.Model)
+	}
+}
+
+// roundHitDecisionsCap reports the resolver's state-full verdict for this round,
+// which is what selects the key-preserving prune mode. Both spellings are checked:
+// the resolver files the fact as a counter and as a status boolean, and the flag is
+// what status.mjs reads.
+func roundHitDecisionsCap(round *collect.RoutingRound) bool {
+	if round == nil || round.Diagnostics == nil {
+		return false
+	}
+	return round.Diagnostics.Counts[routing.CounterStateFull] > 0 ||
+		round.Diagnostics.Flags[routing.FlagStateFull]
+}
+
+// commitRoutingHandles writes the deferred hook cursors now that the routing state
+// they describe is on disk. Every handle is attempted even after one fails, so a
+// single bad cursor cannot leave another run's scan lock held until the stale
+// window; the first error is the one reported.
+//
+// A write that changed nothing still commits: "no new routing keys" and "nothing
+// changed in the scan state" are different facts (routing.WriteStateAtomic).
+func commitRoutingHandles(outcome *collection) error {
+	var first error
+	for _, handle := range outcome.routingHandles {
+		if err := handle.Commit(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// yieldClaudeSource removes claude-code from this batch after its routing state
+// could not be filed: the rows go, the source stops counting as collected, and the
+// reason is recorded as a yield rather than a failure so the run defers instead of
+// reporting a lost source (spec L216).
+func yieldClaudeSource(outcome *collection) {
+	kept := make([]contract.Snapshot, 0, len(outcome.snapshots))
+	for _, snapshot := range outcome.snapshots {
+		if snapshot.Source == contract.SourceClaudeCode {
+			continue
+		}
+		kept = append(kept, snapshot)
+	}
+	outcome.snapshots = kept
+	outcome.collectedSources = withoutSource(outcome.collectedSources, contract.SourceClaudeCode)
+	outcome.yielded = append(outcome.yielded, contract.SourceClaudeCode)
+}
+
+// recordRoundDiagnostics persists the round's own counters, plus the failure words
+// this write point can add, through the routing package's single writer. The
+// round's Diagnostics is the same object the resolver mutated, so the counters the
+// provider filed travel with the ones the CLI adds. Diagnostics never gate an
+// upload: a write failure is the writer's own one path-free line and nothing more.
+func recordRoundDiagnostics(
+	stateDir, key string, round *collect.RoutingRound, hook bool, now time.Time, counters ...string,
+) {
+	diagnostics := routing.NewDiagnostics()
+	if round != nil && round.Diagnostics != nil {
+		diagnostics = round.Diagnostics
+	}
+	for _, counter := range counters {
+		diagnostics.AddCount(counter, 1)
+	}
+	_ = routing.WriteDiagnostics(stateDir, key, *diagnostics, hook, now)
+}
+
+func containsSource(sources []contract.Source, source contract.Source) bool {
+	for _, candidate := range sources {
+		if candidate == source {
+			return true
+		}
+	}
+	return false
+}
+
+func withoutSource(sources []contract.Source, source contract.Source) []contract.Source {
+	kept := make([]contract.Source, 0, len(sources))
+	for _, candidate := range sources {
+		if candidate == source {
+			continue
+		}
+		kept = append(kept, candidate)
+	}
+	return kept
+}
+
+func containsSourceName(sources []string, name string) bool {
+	for _, candidate := range sources {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
+}
+
+func withoutSourceName(sources []string, name string) []string {
+	kept := make([]string, 0, len(sources))
+	for _, candidate := range sources {
+		if candidate == name {
+			continue
+		}
+		kept = append(kept, candidate)
+	}
+	return kept
 }
 
 type routingPricing struct {
@@ -1180,17 +1550,7 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 	// Antigravity sources, so an absent language server is only "not installed
 	// here" while the operator has not asked for a hard failure.
 	ignoreLanguageServerUnavailable := env("TOKENBOARD_FAIL_ON_SOURCE_ERROR") != "1"
-	endpointOrigin := options.EndpointOrigin
-	if endpointOrigin == "" {
-		// syncLocked validates the sync endpoint before it gets here (an invalid
-		// URL must abort the run, not collect with an empty routing bucket), so an
-		// unparseable endpoint only reaches collectAll from a non-sync command or a
-		// direct caller. Those treat it as unset: routing is ReadOnly outside sync
-		// anyway, so there is no bucket to key.
-		if origin, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
-			endpointOrigin = origin
-		}
-	}
+	endpointOrigin := routingEndpointOrigin(options)
 	// preview and every non-sync command reproduce the routing decisions
 	// read-only; only sync may advance state and cursor commits.
 	routingReadOnly := options.Command != "sync"
@@ -1208,6 +1568,20 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 			_ = handle.Close()
 		}
 	}()
+	// The routing concurrency gate, ahead of the provider loop (spec L204): on a
+	// machine that has ever renamed, a run that cannot prove it holds
+	// collector-run.lock does not run the claude provider at all. Dropping the
+	// source here rather than its results later is the point — no scan, no parse,
+	// no rename, no cursor write and no pending entry, so the holder's bytes stay
+	// untouched and the next lock-owning round names them normally. It is a yield,
+	// not a failure, and the other twenty sources still collect and upload.
+	if containsSource(sources, contract.SourceClaudeCode) &&
+		claudeYieldsForUnverifiedLock(options, env, stateDir, endpointOrigin) {
+		sources = withoutSource(sources, contract.SourceClaudeCode)
+		outcome.yielded = append(outcome.yielded, contract.SourceClaudeCode)
+		recordLockBusyDiagnostics(stateDir, options, endpointOrigin)
+		fmt.Fprintln(stderr, "TokenBoard routing: claude-code yielded, this run does not hold the collector lock")
+	}
 	for _, source := range sources {
 		provider, ok := collect.Lookup(source)
 		if !ok {
