@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,6 +10,7 @@ import {
   collectRecentRunSummary,
   readClientStatus,
   readClientVersionNotice,
+  readRoutingDiagnostics,
   readUploadBackoff,
   redactPath,
   tsCollectorDeprecation
@@ -1216,4 +1217,97 @@ test('status reports a legacy checkout as git, matching what sync runs', async (
     ),
     'git'
   )
+})
+
+// The routing diagnostics file is optional: a machine that never ran the
+// stage-1 detection has no file, and status must say so without creating any
+// directory or triggering a collection.
+test('status prints 未检测 without creating a directory when routing diagnostics is absent', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-routing-absent-'))
+  const stateRoot = join(root, 'missing-state')
+  try {
+    writeFileSync(join(root, 'config.json'), '{}\n')
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: {
+        ...process.env,
+        TOKENBOARD_CONFIG_DIR: root,
+        TOKENBOARD_STATE_DIR: stateRoot
+      },
+      encoding: 'utf8'
+    })
+    assert.equal(result.status, 0)
+    const output = JSON.parse(result.stdout)
+    assert.equal(output.routing.status, '未检测')
+    assert.equal(existsSync(stateRoot), false)
+    assert.equal(readRoutingDiagnostics(stateRoot).status, '未检测')
+    assert.equal(existsSync(stateRoot), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// The diagnostics file is pasted into issues: the reader passes only the
+// whitelisted fields, keeps the newest day bucket with data, and never turns a
+// free-text field (or a model-shaped path) into output. The two flag notices
+// have fixed Chinese wording so an operator sees what the state means.
+test('status whitelists routing diagnostics and drops paths from free text', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-routing-whitelist-'))
+  try {
+    writeFileSync(join(root, 'config.json'), '{}\n')
+    const secret = '/Users/alice/private/.cc-switch/cc-switch.db'
+    writeFileSync(
+      join(root, 'routing-diagnostics.json'),
+      JSON.stringify({
+        version: 1,
+        lastWriteAt: '2026-12-20T12:00:00.000Z',
+        endpoints: {
+          'https://tokenboard.example': {
+            '2026-12-19': { updatedAt: '2026-12-19T12:00:00.000Z', counts: { scanned: 1 } },
+            '2026-12-20': {
+              updatedAt: '2026-12-20T12:00:00.000Z',
+              counts: { scanned: 4120, 'would-rename': 7, 'bad-counter': 2 },
+              presence: { magpie: 'ok', 'cc-switch': 'unreadable', bogus: 'nope' },
+              flags: { 'state-full': true, boundsReconstructed: true, bogusFlag: true },
+              topModels: [secret, 'deepseek-v4.1-flash'],
+              errors: [secret, 'permission', 'parse', 'bogus-category'],
+              note: secret,
+              agent: 'claude',
+              roots: 'xdg-config',
+              ids: 123
+            }
+          }
+        }
+      })
+    )
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: {
+        ...process.env,
+        TOKENBOARD_CONFIG_DIR: root,
+        TOKENBOARD_STATE_DIR: root
+      },
+      encoding: 'utf8'
+    })
+    assert.equal(result.status, 0)
+    const output = JSON.parse(result.stdout)
+    assert.equal(output.routing.date, '2026-12-20')
+    assert.equal(output.routing.counts.scanned, 4120)
+    assert.equal('would-rename' in output.routing.counts, false)
+    assert.equal('bad-counter' in output.routing.counts, false)
+    assert.equal(output.routing.presence.magpie, 'ok')
+    assert.equal(output.routing.presence['cc-switch'], 'unreadable')
+    assert.equal('bogus' in output.routing.presence, false)
+    assert.equal(output.routing.flags['state-full'], true)
+    assert.equal(output.routing.flags.boundsReconstructed, true)
+    assert.equal('bogusFlag' in output.routing.flags, false)
+    assert.deepEqual(output.routing.errors, ['permission', 'parse'])
+    assert.deepEqual(output.routing.topModels, ['deepseek-v4.1-flash'])
+    assert.ok(output.routing.notices.includes('改名已因状态触顶停止'))
+    assert.ok(output.routing.notices.includes('下界是重建的'))
+    assert.equal('note' in output.routing, false)
+    const serialized = JSON.stringify(output)
+    assert.equal(serialized.includes(secret), false)
+    assert.equal(serialized.includes('alice'), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -4,11 +4,13 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,13 +21,18 @@ import (
 	"unicode"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/adapters/claude"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
 	_ "github.com/MisonL/TokenBoard/clients/go/internal/collect/providers"
 	antigravityprovider "github.com/MisonL/TokenBoard/clients/go/internal/collect/providers/antigravitycli"
 	antigravityguiprovider "github.com/MisonL/TokenBoard/clients/go/internal/collect/providers/antigravitygui"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/providers/codex"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
+	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/redact"
 	"github.com/MisonL/TokenBoard/clients/go/internal/selfupdate"
 	"github.com/MisonL/TokenBoard/clients/go/internal/state"
@@ -175,6 +182,10 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 			fmt.Fprintln(stdout, string(payload))
 			return ExitOK
 		})
+	case "routing-status":
+		// Read-only: this command prints the stage-1 terminal block and never
+		// takes the collector lock, writes routing state or writes diagnostics.
+		return runRoutingStatus(ctx, options, env, stateDir, stdout, stderr)
 	case "preview":
 		return runLocked(func() int {
 			outcome, abortErr := collectAll(ctx, options, env, stateDir, "", stderr)
@@ -449,6 +460,11 @@ func syncLocked(
 	}
 	payload, _ := json.MarshalIndent(payloadFields, "", "  ")
 	fmt.Fprintln(stdout, string(payload))
+	// Stage-1 routing detection rides the daily sync tail and never the hook
+	// path; its failures are diagnostics only and cannot change this exit code.
+	if !options.HookMode {
+		recordRoutingDiagnostics(ctx, options, env, stateDir, time.Now(), stderr)
+	}
 	if shouldFailForSourceErrors {
 		fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
 		return ExitFailure
@@ -826,6 +842,285 @@ func formatSourceFailures(failures []sourceFailure) string {
 	return strings.Join(messages, "; ")
 }
 
+// runRoutingStatus prints the stage-1 routing detection block. It is a pure
+// read: no collector lock, no cursor/state writes, no diagnostics file.
+func runRoutingStatus(ctx context.Context, options Options, env Env, stateDir string, stdout, stderr io.Writer) int {
+	_, term, err := detectRouting(ctx, options, env, stateDir, time.Now(), true)
+	if err != nil {
+		fmt.Fprintf(stderr, "TokenBoard routing status failed (%s)\n", routing.ErrorCategory(err))
+		return ExitFailure
+	}
+	fmt.Fprint(stdout, term.Format())
+	return ExitOK
+}
+
+// recordRoutingDiagnostics is the daily sync-tail mount. It never fails the
+// sync: the switch's warning and the diagnostics writer's own failure line are
+// the only stderr output, and a detection error is reduced to a category.
+func recordRoutingDiagnostics(ctx context.Context, options Options, env Env, stateDir string, now time.Time, stderr io.Writer) {
+	if options.HookMode {
+		return
+	}
+	if !routingDiagnosticsEnabled(env, stderr) {
+		return
+	}
+	diag, _, err := detectRouting(ctx, options, env, stateDir, now, false)
+	if err != nil {
+		fmt.Fprintf(stderr, "TokenBoard routing diagnostics: detection skipped (%s)\n", routing.ErrorCategory(err))
+		return
+	}
+	// WriteDiagnostics prints its own single path-free failure line and returns
+	// the error; diagnostics are an observability surface, never an upload gate.
+	_ = routing.WriteDiagnostics(stateDir, options.Endpoint, diag, false, now)
+}
+
+// routingDiagnosticsEnabled reads TOKENBOARD_ROUTING_DIAGNOSTICS: default on,
+// only an explicit lowercase off disables it, and an unrecognized value takes
+// the safe default with one warning line that does not echo the value.
+func routingDiagnosticsEnabled(env Env, stderr io.Writer) bool {
+	switch strings.TrimSpace(env("TOKENBOARD_ROUTING_DIAGNOSTICS")) {
+	case "", "on":
+		return true
+	case "off":
+		return false
+	default:
+		fmt.Fprintln(stderr, "TokenBoard routing diagnostics: unrecognized TOKENBOARD_ROUTING_DIAGNOSTICS value; using default on")
+		return true
+	}
+}
+
+type routingPricing struct {
+	corpus    *nativepricing.Corpus
+	overrides map[string]any
+	exactOnly map[string]bool
+	mode      nativepricing.CostMode
+}
+
+// detectRoutingPricing resolves the directory the round is billed from, without
+// writing anything: the same read-only prepare the claude provider runs, then
+// the same per-report scope resolution it bills with. Detection must judge every
+// hypothetical rename with this view and not with a second, catalogue-only load:
+// a rate the user set through TOKENBOARD_CCUSAGE_CONFIG, a non-representable
+// dynamic row and an exact-only mark all change whether a name prices, and
+// priced-to-unpriced / top-unpriced are the numbers that gate turning stage 2
+// on.
+func detectRoutingPricing(options Options, env Env, stateDir string, now time.Time) (routingPricing, error) {
+	endpoint := strings.TrimSpace(options.Endpoint)
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	}
+	prepared, err := pricing.ReadOnlyPrepare(pricing.ReadOnlyPrepareInput{
+		Endpoint:       endpoint,
+		StateDir:       stateDir,
+		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
+		Now:            now,
+	})
+	if err != nil {
+		return routingPricing{}, err
+	}
+	// The claude provider resolves the daily report's scope (native.go:218) and
+	// bills from it, so detection resolves the same scope for the same report.
+	scope := prepared.ResolveScope(pricing.Scope{Agent: "claude", Report: "daily"})
+	corpus, err := nativepricing.LoadEmbeddedCorpus()
+	if err != nil {
+		return routingPricing{}, err
+	}
+	corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
+	if err != nil {
+		return routingPricing{}, err
+	}
+	return routingPricing{
+		corpus:    &corpus,
+		overrides: scope.Overrides,
+		exactOnly: prepared.CatalogueExactOnlyModelIDs,
+		mode:      routingCostMode(scope.Mode),
+	}, nil
+}
+
+// routingCostMode maps a resolved scope's mode onto the pricing ladder with the
+// same rules as the claude provider's claudeCostMode
+// (providers/claudecode/native.go:317). ResolveScope only ever returns the three
+// values ccusage accepts, so the default arm is the safe fallback rather than a
+// guess. The mapping is local because the provider's helper is unexported and
+// this package must not depend on a provider.
+func routingCostMode(mode string) nativepricing.CostMode {
+	switch mode {
+	case "calculate":
+		return nativepricing.ModeCalculate
+	case "display":
+		return nativepricing.ModeDisplay
+	default:
+		return nativepricing.ModeAuto
+	}
+}
+
+func detectRouting(ctx context.Context, options Options, env Env, stateDir string, now time.Time, detectTerminal bool) (routing.Diagnostics, routing.DetectTerminal, error) {
+	if strings.TrimSpace(options.Timezone) == "" {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, errors.New("routing detection requires a timezone")
+	}
+	location, err := contract.LoadLocation(options.Timezone)
+	if err != nil {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, err
+	}
+	sinceBound, untilBound, err := sessionusage.AssertValidDateFilterRange(
+		options.Since, options.Until, "Claude since date", "Claude until date")
+	if err != nil {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, err
+	}
+	prepared, err := detectRoutingPricing(options, env, stateDir, now)
+	if err != nil {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, err
+	}
+	entries, err := collectRoutingEntries(ctx, options, env, now, sinceBound, untilBound, options.Timezone, prepared)
+	if err != nil {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, err
+	}
+	origin := ""
+	if strings.TrimSpace(options.Endpoint) != "" {
+		if value, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
+			origin = value
+		}
+	}
+	loadOptions := routing.LoadOptions{
+		HomeDir:        routingHomeDir(env),
+		Env:            func(key string) string { return env(key) },
+		EndpointOrigin: origin,
+		StateDir:       stateDir,
+		Since:          routingBoundTime(sinceBound, location),
+		Until:          routingBoundTime(untilBound, location),
+		Now:            now.In(location),
+	}
+	return routing.Detect(ctx, routing.DetectOptions{
+		LoadOptions:    loadOptions,
+		DetectTerminal: detectTerminal,
+		Entries:        entries,
+		Corpus:         prepared.corpus,
+	})
+}
+
+func collectRoutingEntries(
+	ctx context.Context, options Options, env Env, now time.Time,
+	sinceBound, untilBound, timezone string, prepared routingPricing,
+) ([]routing.DetectEntry, error) {
+	cost, err := claude.NewCostFunc(prepared.overrides, prepared.exactOnly, prepared.mode)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := claude.ResolveRoots(env, "")
+	if err != nil {
+		return nil, err
+	}
+	files, err := claude.ScanFiles(roots, "")
+	if err != nil {
+		return nil, err
+	}
+	files, err = claude.PruneByMTime(files, strings.ReplaceAll(sinceBound, "-", ""), timezone, now, func(string) {})
+	if err != nil {
+		return nil, err
+	}
+	index := claude.NewDedupe(claude.DedupeDaily)
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := scanClaudeFileForRouting(file, cost, index); err != nil {
+			return nil, err
+		}
+	}
+	survivors := index.Entries()
+	entries := make([]routing.DetectEntry, 0, len(survivors))
+	for _, entry := range survivors {
+		usageDate := sessionusage.FormatDate(entry.Timestamp, timezone)
+		if !routingDateInRange(usageDate, sinceBound, untilBound) {
+			continue
+		}
+		rawModel := strings.TrimSpace(entry.Model)
+		entries = append(entries, routing.DetectEntry{
+			MessageID:   entry.MessageID,
+			Model:       rawModel,
+			Fast:        entry.Usage.Fast || entry.Usage.Speed == "fast",
+			UsageDate:   usageDate,
+			TimestampMs: entry.Timestamp.UnixMilli(),
+			Skippable:   entry.Advisor || entry.IsSynthetic || rawModel == "" || rawModel == "all",
+		})
+	}
+	return entries, nil
+}
+
+// scanClaudeFileForRouting mirrors adapters/claude's streamFile for the daily
+// chain without calling the unexported helper. Only the collected state used by
+// dedupe survives; no transcript content leaves this function.
+func scanClaudeFileForRouting(file claude.SessionFile, cost claude.CostFunc, index *claude.Dedupe) error {
+	handle, err := os.Open(file.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer handle.Close()
+	reader := bufio.NewReaderSize(handle, 256*1024)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			line := strings.TrimSuffix(string(raw), "\n")
+			line = strings.TrimSuffix(line, "\r")
+			line = strings.TrimPrefix(line, "\ufeff")
+			parsed := claude.ParseDailyLineEntries(line)
+			for position := range parsed {
+				parsed[position].PathSessionID = file.SessionID
+				parsed[position].ProjectPath = file.ProjectPath
+				parsed[position].Cost, parsed[position].MissingPricing = cost(
+					parsed[position].Model, parsed[position].Usage, parsed[position].Timestamp)
+				index.Add(parsed[position])
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
+func routingDateInRange(date, since, until string) bool {
+	compact := strings.ReplaceAll(date, "-", "")
+	if since != "" && compact < strings.ReplaceAll(since, "-", "") {
+		return false
+	}
+	if until != "" && compact > strings.ReplaceAll(until, "-", "") {
+		return false
+	}
+	return true
+}
+
+func routingBoundTime(value string, location *time.Location) time.Time {
+	compact := strings.ReplaceAll(strings.TrimSpace(value), "-", "")
+	if compact == "" || compact == "all" {
+		return time.Time{}
+	}
+	parsed, err := time.ParseInLocation("20060102", compact, location)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
+}
+
+func routingHomeDir(env Env) string {
+	if home := strings.TrimSpace(env("HOME")); home != "" {
+		return home
+	}
+	if home := strings.TrimSpace(env("USERPROFILE")); home != "" {
+		return home
+	}
+	drive, path := strings.TrimSpace(env("HOMEDRIVE")), strings.TrimSpace(env("HOMEPATH"))
+	if drive != "" && path != "" {
+		return drive + path
+	}
+	return ""
+}
+
 // collectAll gathers snapshots from the registered providers, mirroring the
 // TS collectCollectOptionalSource semantics. A concrete --source run aborts on
 // any error except a partial result, which still uploads and is reported at
@@ -1184,7 +1479,7 @@ func parseArgs(args []string, env Env) (Options, error) {
 func parseArgsWithLookup(args []string, env Env, lookup lookupFunc) (Options, error) {
 	command := args[0]
 	switch command {
-	case "preview", "sync", "warm-hooks":
+	case "preview", "sync", "warm-hooks", "routing-status":
 	default:
 		return Options{}, errors.New(usageLine())
 	}
@@ -1314,6 +1609,9 @@ func assertSupportedUntil(options Options) error {
 
 // supportsUntil mirrors the TS predicate.
 func supportsUntil(options Options) bool {
+	if options.Command == "routing-status" {
+		return true
+	}
 	return options.Command != "warm-hooks" && !options.HookMode &&
 		(options.Source == string(contract.SourceClaudeCode) || options.Source == string(contract.SourceCodex))
 }
@@ -1691,7 +1989,7 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 }
 
 func usageLine() string {
-	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|self-update|self-update skill> [--source %s]",
+	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|routing-status|self-update|self-update skill> [--source %s]",
 		strings.Join(sourceChoices(), "|"))
 }
 

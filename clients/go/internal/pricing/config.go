@@ -115,13 +115,141 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 	if err != nil {
 		return PreparedConfig{}, err
 	}
-	staticConfig, err := readBundledConfig()
+	core, err := computePreparedCore(catalogue, input.ExplicitConfig)
 	if err != nil {
 		return PreparedConfig{}, err
 	}
-	explicitConfig, err := readOptionalJSONConfig(input.ExplicitConfig)
+
+	stateDir := strings.TrimSpace(input.StateDir)
+	if stateDir == "" {
+		stateDir = defaultStateDir()
+	}
+	// Static fallback already is the bundled file. Materialize the embedded
+	// copy once so ccusage gets a real path without a second generated config.
+	if core.catalogue.Source == "static" && core.explicitConfig == nil {
+		bundledPath := filepath.Join(stateDir, "ccusage.bundled.json")
+		if err := materializeBundledConfig(bundledPath); err != nil {
+			// A read-only state directory must not break collection: point
+			// ccusage at the explicit config when one exists, otherwise keep
+			// going without a config file (ccusage falls back to its built-in
+			// pricing, and the unpriced-model diagnostics still fire).
+			fallback := strings.TrimSpace(input.ExplicitConfig)
+			stderr(fmt.Sprintf(
+				"TokenBoard model pricing: bundled ccusage config write failed (%s); using %s",
+				err.Error(), describeFallback(fallback)))
+			return PreparedConfig{
+				ConfigPath: fallback,
+				Catalogue:  core.catalogue,
+				Overrides:  core.overrides,
+				// The merged file was never written, so ccusage reads either the
+				// explicit file (nil here - this branch requires
+				// explicitConfig == nil) or no config at all. Either way it
+				// loads none of the bundled layer, so neither may the native
+				// path.
+				MergedPricingOverrides:   core.explicitOverrides,
+				CoveredModelIDs:          core.covered,
+				ExplicitOverrideModelIDs: explicitOverrideModelIDs(core.explicitOverrides),
+				ContextPricingModels:     nil,
+				// Nothing was written and there is no explicit file here, so
+				// ccusage reads no config at all.
+				ccusageConfig: nil,
+			}, nil
+		}
+		return PreparedConfig{
+			ConfigPath: bundledPath,
+			Catalogue:  core.catalogue,
+			Overrides:  core.overrides,
+			// No explicit config: merged is the bundled layer plus its own
+			// non-representable filtering, so this is the same pricing view.
+			MergedPricingOverrides:   core.mergedOverrides,
+			CoveredModelIDs:          core.covered,
+			ExplicitOverrideModelIDs: explicitOverrideModelIDs(core.explicitOverrides),
+			ContextPricingModels:     core.catalogue.Models,
+			// ccusage reads the materialized bundled file, which is the parsed
+			// static config.
+			ccusageConfig: core.staticConfig,
+		}, nil
+	}
+
+	configPath := filepath.Join(stateDir, DynamicConfigFileName)
+	if err := writeJSONAtomically(configPath, core.merged, 0o600); err != nil {
+		fallback := strings.TrimSpace(input.ExplicitConfig)
+		stderr(fmt.Sprintf(
+			"TokenBoard model pricing: dynamic ccusage config write failed (%s); using %s config %s",
+			err.Error(), fallbackKind(fallback), fallback))
+		fallbackCovered := map[string]bool{}
+		for modelID := range readPricingOverrides(core.staticConfig) {
+			fallbackCovered[modelID] = true
+		}
+		for modelID := range core.explicitOverrides {
+			fallbackCovered[modelID] = true
+		}
+		return PreparedConfig{
+			ConfigPath: fallback,
+			Catalogue:  core.catalogue,
+			Overrides:  core.overrides,
+			// The merged file was never written. ccusage was pointed at the
+			// explicit file (or at nothing), so it reads only that file's
+			// overrides - the bundled and dynamic layers never load. An
+			// in-process pricer has to see the same set, or it bills rates
+			// ccusage does not apply.
+			MergedPricingOverrides:   core.explicitOverrides,
+			CoveredModelIDs:          fallbackCovered,
+			ExplicitOverrideModelIDs: explicitOverrideModelIDs(core.explicitOverrides),
+			ContextPricingModels:     nil,
+			// ccusage was pointed at the explicit file, or at nothing.
+			ccusageConfig: core.explicitConfig,
+		}, nil
+	}
+	stderr(fmt.Sprintf("TokenBoard model pricing: prepared ccusage config at %s", configPath))
+	return PreparedConfig{
+		ConfigPath:                 configPath,
+		Catalogue:                  core.catalogue,
+		Overrides:                  core.overrides,
+		MergedPricingOverrides:     core.mergedOverrides,
+		CoveredModelIDs:            core.covered,
+		ExplicitOverrideModelIDs:   explicitOverrideModelIDs(core.explicitOverrides),
+		ContextPricingModels:       core.catalogue.Models,
+		CatalogueExactOnlyModelIDs: core.catalogueExactOnlyModelIDs,
+		ccusageConfig:              core.merged,
+	}, nil
+}
+
+// preparedCore is the side-effect-free half of Prepare: the catalogue, the two
+// config documents merged from it, and every derived layer a run bills from.
+// Prepare materializes files from it; ReadOnlyPrepare (readonly.go) answers the
+// same view without touching disk. Both call this one function so a read-only
+// observer can never report rates the collector would not charge.
+type preparedCore struct {
+	catalogue      Catalogue
+	staticConfig   map[string]any
+	explicitConfig map[string]any
+	// explicitOverrides is the root defaults.pricingOverrides block of the
+	// user's own file, which is the layer ccusage reads when the merged file
+	// cannot be written.
+	explicitOverrides map[string]any
+	// overrides is the bundled layer, or the dynamic catalogue layer when one
+	// loaded. It is not what an in-process pricer bills from.
+	overrides       map[string]any
+	merged          map[string]any
+	mergedOverrides map[string]any
+	covered         map[string]bool
+	// catalogueExactOnlyModelIDs is nil on the static fallback, exactly like
+	// PreparedConfig.CatalogueExactOnlyModelIDs.
+	catalogueExactOnlyModelIDs map[string]bool
+}
+
+// computePreparedCore ports the merge prepareDynamicCcusageConfig performs: the
+// bundled baseline, the catalogue-derived overrides and the explicit user
+// config, with that precedence and the non-representable dynamic rows dropped.
+func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore, error) {
+	staticConfig, err := readBundledConfig()
 	if err != nil {
-		return PreparedConfig{}, err
+		return preparedCore{}, err
+	}
+	explicitConfig, err := readOptionalJSONConfig(explicitPath)
+	if err != nil {
+		return preparedCore{}, err
 	}
 
 	var overrides map[string]any
@@ -137,7 +265,7 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 	} else {
 		rules, err := nativepricing.LoadEmbeddedCatalogRules()
 		if err != nil {
-			return PreparedConfig{}, fmt.Errorf("read models.dev catalog rules: %w", err)
+			return preparedCore{}, fmt.Errorf("read models.dev catalog rules: %w", err)
 		}
 		built := buildCcusagePricingOverrides(catalogue.Models, rules)
 		overrides = built.Overrides
@@ -146,7 +274,7 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 	}
 	merged, err := mergeCcusageConfig(staticConfig, overrides, explicitConfig, nonRepresentable)
 	if err != nil {
-		return PreparedConfig{}, err
+		return preparedCore{}, err
 	}
 	// The override block the merged file carries, which is what an in-process
 	// pricer has to bill from. It differs from overrides whenever an explicit
@@ -171,98 +299,16 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 		}
 	}
 
-	stateDir := strings.TrimSpace(input.StateDir)
-	if stateDir == "" {
-		stateDir = defaultStateDir()
-	}
-	// Static fallback already is the bundled file. Materialize the embedded
-	// copy once so ccusage gets a real path without a second generated config.
-	if catalogue.Source == "static" && explicitConfig == nil {
-		bundledPath := filepath.Join(stateDir, "ccusage.bundled.json")
-		if err := materializeBundledConfig(bundledPath); err != nil {
-			// A read-only state directory must not break collection: point
-			// ccusage at the explicit config when one exists, otherwise keep
-			// going without a config file (ccusage falls back to its built-in
-			// pricing, and the unpriced-model diagnostics still fire).
-			fallback := strings.TrimSpace(input.ExplicitConfig)
-			stderr(fmt.Sprintf(
-				"TokenBoard model pricing: bundled ccusage config write failed (%s); using %s",
-				err.Error(), describeFallback(fallback)))
-			return PreparedConfig{
-				ConfigPath: fallback,
-				Catalogue:  catalogue,
-				Overrides:  overrides,
-				// The merged file was never written, so ccusage reads either the
-				// explicit file (nil here - this branch requires
-				// explicitConfig == nil) or no config at all. Either way it
-				// loads none of the bundled layer, so neither may the native
-				// path.
-				MergedPricingOverrides:   readPricingOverrides(explicitConfig),
-				CoveredModelIDs:          covered,
-				ExplicitOverrideModelIDs: explicitOverrideModelIDs(explicitOverrides),
-				ContextPricingModels:     nil,
-				// Nothing was written and there is no explicit file here, so
-				// ccusage reads no config at all.
-				ccusageConfig: nil,
-			}, nil
-		}
-		return PreparedConfig{
-			ConfigPath: bundledPath,
-			Catalogue:  catalogue,
-			Overrides:  overrides,
-			// No explicit config: merged is the bundled layer plus its own
-			// non-representable filtering, so this is the same pricing view.
-			MergedPricingOverrides:   mergedOverrides,
-			CoveredModelIDs:          covered,
-			ExplicitOverrideModelIDs: explicitOverrideModelIDs(explicitOverrides),
-			ContextPricingModels:     catalogue.Models,
-			// ccusage reads the materialized bundled file, which is the parsed
-			// static config.
-			ccusageConfig: staticConfig,
-		}, nil
-	}
-
-	configPath := filepath.Join(stateDir, DynamicConfigFileName)
-	if err := writeJSONAtomically(configPath, merged, 0o600); err != nil {
-		fallback := strings.TrimSpace(input.ExplicitConfig)
-		stderr(fmt.Sprintf(
-			"TokenBoard model pricing: dynamic ccusage config write failed (%s); using %s config %s",
-			err.Error(), fallbackKind(fallback), fallback))
-		fallbackCovered := map[string]bool{}
-		for modelID := range readPricingOverrides(staticConfig) {
-			fallbackCovered[modelID] = true
-		}
-		for modelID := range explicitOverrides {
-			fallbackCovered[modelID] = true
-		}
-		return PreparedConfig{
-			ConfigPath: fallback,
-			Catalogue:  catalogue,
-			Overrides:  overrides,
-			// The merged file was never written. ccusage was pointed at the
-			// explicit file (or at nothing), so it reads only that file's
-			// overrides - the bundled and dynamic layers never load. An
-			// in-process pricer has to see the same set, or it bills rates
-			// ccusage does not apply.
-			MergedPricingOverrides:   readPricingOverrides(explicitConfig),
-			CoveredModelIDs:          fallbackCovered,
-			ExplicitOverrideModelIDs: explicitOverrideModelIDs(explicitOverrides),
-			ContextPricingModels:     nil,
-			// ccusage was pointed at the explicit file, or at nothing.
-			ccusageConfig: explicitConfig,
-		}, nil
-	}
-	stderr(fmt.Sprintf("TokenBoard model pricing: prepared ccusage config at %s", configPath))
-	return PreparedConfig{
-		ConfigPath:                 configPath,
-		Catalogue:                  catalogue,
-		Overrides:                  overrides,
-		MergedPricingOverrides:     mergedOverrides,
-		CoveredModelIDs:            covered,
-		ExplicitOverrideModelIDs:   explicitOverrideModelIDs(explicitOverrides),
-		ContextPricingModels:       catalogue.Models,
-		CatalogueExactOnlyModelIDs: catalogueExactOnlyModelIDs,
-		ccusageConfig:              merged,
+	return preparedCore{
+		catalogue:                  catalogue,
+		staticConfig:               staticConfig,
+		explicitConfig:             explicitConfig,
+		explicitOverrides:          explicitOverrides,
+		overrides:                  overrides,
+		merged:                     merged,
+		mergedOverrides:            mergedOverrides,
+		covered:                    covered,
+		catalogueExactOnlyModelIDs: catalogueExactOnlyModelIDs,
 	}, nil
 }
 
