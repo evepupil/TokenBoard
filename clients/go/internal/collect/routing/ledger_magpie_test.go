@@ -1242,9 +1242,11 @@ func assertNoSentinels(t *testing.T, index routing.MagpieIndex, sentinels ...str
 // round recorded row starts and then never read them: every pass walked each volume from
 // its head, so the 2s budget died in archived volumes and never reached the date the
 // window actually needed. The four tests below are that cost mechanism: a recorded start
-// is honored (resume), voided starts relocate, dates at or below frozenThrough are not
-// read at all, and a cold machine does not open archived volumes the window cannot
-// contain.
+// is honored (resume), voided starts relocate, dates at or below frozenThrough neither
+// enter the index nor get a position, and a cold machine does not open archived volumes
+// the window cannot contain. Whether the frozen dates' *bytes* are re-read is decided by
+// the skipping licence (design addendum 10): a needed date's own start skips them, a
+// round witnessed only by the bound day's entry re-reads its era streams from the head.
 
 // dateKey is the calendar day an instant is attributed to in the fixture's zone, which is
 // the key the loader stores positions under.
@@ -1596,14 +1598,22 @@ func TestLoadMagpieRelocatesAVoidedPosition(t *testing.T) {
 }
 
 // TestLoadMagpieSkipsDatesAtOrBelowTheBound is spec L267's other half: a date at or
-// inside frozenThrough produces no rename, so it needs no index, no position and no
-// share of the budget.
+// inside frozenThrough produces no rename, so it needs no index and no position. Whether
+// its bytes are re-read is the licence's own question (design addendum 10, N5): a needed
+// date's own start skips them, a bound-day witness re-reads them from the stream head.
 func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
 	reference := time.Now().UTC()
 	frozen := reference.Add(-48 * time.Hour)
 	current := reference.Add(-time.Hour)
 
-	t.Run("at or below the bound is not indexed, positioned or parsed", func(t *testing.T) {
+	t.Run("at or below the bound is not indexed or positioned", func(t *testing.T) {
+		// L267's guarantee about a bounded round's frozen dates is about the index and the
+		// positions, and it holds whatever the licence says. Whether their bytes are parsed
+		// depends on who witnessed the round: the state below is carried only by the bound
+		// day's entry (it is the earliest one on disk), and such a round re-reads its era
+		// streams from the head - the damage inside the frozen block must travel. The second
+		// half runs the other shape: a needed date's own start anchors the round, the frozen
+		// bytes behind it stay unparsed, and that is where the skipping economy lives now.
 		f := newFixture(t)
 		body := append(fillerRows(frozen, 8000), unparseablePrefix(frozen)...)
 		body = append(body, lines(baseRow(current, "msg_live", "alias/n", "model-n", "served-n"))...)
@@ -1629,14 +1639,8 @@ func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
 		bounded.PriorPositions = full.State
 		bounded.SkipThrough = dateKey(frozen)
 		round, roundErr := routing.LoadMagpie(bounded)
-		if roundErr != nil {
-			t.Errorf("frozen bytes must not be parsed: %v", roundErr)
-		}
-		if round.Counts[routing.CounterAmbiguous] != 0 {
-			t.Errorf("ambiguous = %v, want 0 (the frozen block was skipped)", round.Counts)
-		}
-		if _, ok := round.Usable("msg_live"); !ok {
-			t.Errorf("the date beyond the bound must still join: %v", indexedIDs(round))
+		if roundErr == nil {
+			t.Errorf("the bound day is the only witness, so the round re-enters its stream at the head and the frozen damage must travel")
 		}
 		for _, id := range []string{"msg_twice", "msg_filler_0"} {
 			if _, ok := round.ByResponseID[id]; ok {
@@ -1646,8 +1650,43 @@ func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
 		if _, ok := round.State.Position(dateKey(frozen)); ok {
 			t.Errorf("a date at or below the bound must not be positioned: %+v", round.State)
 		}
+		if _, ok := round.Usable("msg_live"); !ok {
+			t.Errorf("the date beyond the bound must still join: %v", indexedIDs(round))
+		}
 		if again, ok := round.State.Position(dateKey(current)); !ok || again != liveStart {
-			t.Errorf("the bound must not move a date that is still in scope: %+v vs %+v", again, liveStart)
+			t.Errorf("re-reading from the head must re-record the same start: %+v vs %+v", again, liveStart)
+		}
+		// The head read is the same join a reader with no positions at all produces.
+		cleanOptions := bounded
+		cleanOptions.PriorPositions = routing.LedgerState{}
+		clean, cleanErr := routing.LoadMagpie(cleanOptions)
+		if cleanErr == nil {
+			t.Errorf("the positionless round reads the same bytes and must report the damage too")
+		}
+		if !indexedEquals(round, clean) {
+			t.Errorf("a bound-day round differs from a full re-read: %v vs %v",
+				indexedIDs(round), indexedIDs(clean))
+		}
+		if diff := positionsDiff(round.State, clean.State); diff != "" {
+			t.Errorf("positions differ from a full re-read: %s", diff)
+		}
+
+		// The economy, honestly scoped: when a needed date's own start anchors the round,
+		// the frozen bytes behind it are skipped and never parsed.
+		anchored := loadOptions(f)
+		anchored.Now = reference
+		anchored.Since = current
+		anchored.PriorPositions = full.State
+		anchored.SkipThrough = dateKey(frozen)
+		anchoredRound, anchoredErr := routing.LoadMagpie(anchored)
+		if anchoredErr != nil {
+			t.Errorf("the frozen prefix behind a needed date's own start must not be parsed: %v", anchoredErr)
+		}
+		if anchoredRound.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous = %v, want 0 (msg_twice sits before the anchored start)", anchoredRound.Counts)
+		}
+		if _, ok := anchoredRound.Usable("msg_live"); !ok {
+			t.Errorf("the anchored round lost the needed day: %v", indexedIDs(anchoredRound))
 		}
 	})
 
@@ -2552,7 +2591,14 @@ func TestLoadMagpieStaleOldPositionDoesNotLicenseSkipping(t *testing.T) {
 // dropped every stream in between - including one holding a needed day that has never been
 // positioned, whose rows are therefore never read and whose start is therefore never written,
 // so the loss repeats on each later round. The bound position may only bound how far the drop
-// reaches; it is never a resume point, because resuming there would parse frozen bytes.
+// reaches. N5 from the fix-3 re-review narrows it one step further: it also licenses no
+// in-stream byte skipping, because a needed day that was never positioned can hold its first
+// rows between the era's entrance and another date's recorded start. The test now reads: the
+// streams between the floor and the starts stay in the read (①), an unlocatable witness drops
+// nothing (②), the whole-stream drop survives while every surviving stream enters at its head
+// (③), and the floor never lifts the front past a honoured start (④). The ambiguity half of
+// N5 - the skipped bytes turning ids a full scan retires into trusted candidates - is the ship
+// case TestLoadMagpieBoundDayLicenceNeverSkipsBytesInsideOneStream.
 func TestLoadMagpieBoundDayPositionOnlyFloorsTheDrop(t *testing.T) {
 	reference := time.Now().UTC()
 	bound := reference.Add(-6 * 24 * time.Hour)
@@ -2656,35 +2702,196 @@ func TestLoadMagpieBoundDayPositionOnlyFloorsTheDrop(t *testing.T) {
 		}
 	})
 
-	t.Run("the same-stream shape still skips the frozen block", func(t *testing.T) {
+	t.Run("the drop survives and the era stream enters at its head", func(t *testing.T) {
+		// N5 re-scopes this case. It used to assert "frozen bytes in the same stream are never
+		// parsed", which is exactly the unsafe half the controller traded away for correctness.
+		// What a (b) round must still buy is the whole-stream drop: volume 1 sits behind the
+		// era's entrance and must not be opened (its damage line must not surface). What it
+		// must now give up is the in-stream resume: volume 2, the witness's own stream, enters
+		// at its head, so the needed day between the bound rows and the recorded start is read
+		// and positioned.
 		f := newFixture(t)
-		body := append(fillerRows(bound, 60), "this line is not a ledger object")
-		body = append(body, lines(baseRow(latest, "msg_latest", "alias/l", "model-l", "served-l"))...)
-		f.active = body
+		f.volumes["usage-000001.jsonl"] = append([]string{"this line is not a ledger object"},
+			lines(baseRow(reference.Add(-8*24*time.Hour), "msg_ancient", "alias/a", "model-a", "served-a"))...)
+		f.volumes["usage-000002.jsonl"] = append(fillerRows(bound, 40),
+			lines(baseRow(middle, "msg_middle", "alias/m", "model-m", "served-m"),
+				baseRow(latest, "msg_latest", "alias/l", "model-l", "served-l"))...)
+		f.active = lines(baseRow(reference.Add(-time.Hour), "msg_live", "alias/w", "model-w", "served-w"))
 		f.write(t)
+
 		broad := loadOptions(f)
 		broad.Now = reference
-		broad.Since = bound
+		broad.Since = reference.Add(-9 * 24 * time.Hour)
 		broad.LedgerBudget = time.Minute
-		full, err := routing.LoadMagpie(broad)
-		if err == nil {
-			t.Fatal("the seed pass reads the frozen block and must report its damage")
+		seedPass, seedErr := routing.LoadMagpie(broad)
+		if seedErr == nil {
+			t.Fatal("the seed pass reads volume 1's damage line and must report it")
 		}
-		bounded := broad
-		bounded.PriorPositions = full.State
-		bounded.SkipThrough = dateKey(bound)
-		round, roundErr := routing.LoadMagpie(bounded)
-		if roundErr != nil {
-			t.Errorf("the bound era was parsed again: %v", roundErr)
+		boundStart, okBound := seedPass.State.Position(dateKey(bound))
+		latestStart, okLatest := seedPass.State.Position(dateKey(latest))
+		if !okBound || !okLatest || boundStart.Volume != "2" || boundStart.Offset != 0 ||
+			latestStart.Volume != "2" || latestStart.Offset <= boundStart.Offset {
+			t.Fatalf("the witness and the honoured start must both sit in volume 2, bound first: %+v", seedPass.State)
 		}
-		if round.Counts[routing.CounterLedgerBudget] != 0 {
-			t.Errorf("ledger-budget = %v, want 0 (the bound day's own stream must stay cheap)", round.Counts)
+		if _, ok := seedPass.State.Position(dateKey(middle)); !ok {
+			t.Fatalf("the seed pass must have seen the middle day (the state below drops it): %+v", seedPass.State)
 		}
-		if _, ok := round.Usable("msg_latest"); !ok {
-			t.Errorf("the needed day was lost: %v", indexedIDs(round))
+		positions := routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+			dateKey(bound):  boundStart,
+			dateKey(latest): latestStart,
+		}}
+
+		roundOptions := options(f)
+		roundOptions.PriorPositions = positions
+		round, err := routing.LoadMagpie(roundOptions)
+		if err != nil {
+			t.Fatalf("volume 1 sits behind the drop floor and must not be opened: %v", err)
 		}
-		if _, ok := round.ByResponseID["msg_bound"]; ok {
-			t.Errorf("a date inside the bound must not be indexed: %v", indexedIDs(round))
+		if round.Presence != routing.PresenceOK || round.Counts[routing.CounterLedgerUnreadable] != 0 {
+			t.Errorf("the dropped volume was treated as read: presence=%q counts=%v", round.Presence, round.Counts)
+		}
+		if _, ok := round.Usable("msg_middle"); !ok {
+			t.Errorf("the witness's own stream was resumed past the unpositioned day instead of head-read: %v",
+				indexedIDs(round))
+		}
+		cleanOptions := roundOptions
+		cleanOptions.PriorPositions = routing.LedgerState{}
+		clean, cleanErr := routing.LoadMagpie(cleanOptions)
+		if cleanErr == nil {
+			t.Fatal("the positionless round opens volume 1 and must report its damage")
+		}
+		if !indexedEquals(round, clean) {
+			t.Errorf("the bound-day round differs from a full re-read: resumed=%v full=%v",
+				indexedIDs(round), indexedIDs(clean))
+		}
+		if diff := positionsDiff(round.State, clean.State); diff != "" {
+			t.Errorf("positions differ from a full re-read: %s", diff)
 		}
 	})
+
+	t.Run("the floor never lifts the drop past a honoured start", func(t *testing.T) {
+		// The clamp is one-directional by contract: the bound day's stream may only lower the
+		// front of the read set. A needed date positioned behind that stream (a state older
+		// than the ledger's current shape - the loader does not get to assume it) keeps its
+		// stream in the read.
+		f := newFixture(t)
+		f.volumes["usage-000001.jsonl"] = lines(baseRow(middle, "msg_middle", "alias/m", "model-m", "served-m"))
+		f.volumes["usage-000002.jsonl"] = append(fillerRows(bound, 20),
+			lines(baseRow(latest, "msg_latest", "alias/l", "model-l", "served-l"))...)
+		f.active = lines(baseRow(reference.Add(-time.Hour), "msg_live", "alias/w", "model-w", "served-w"))
+		f.write(t)
+		positions := routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+			dateKey(bound):  {Volume: "2", Offset: 0, PrefixHash: routing.PrefixHashOf(nil)},
+			dateKey(middle): {Volume: "1", Offset: 0, PrefixHash: routing.PrefixHashOf(nil)},
+		}}
+		roundOptions := options(f)
+		roundOptions.Since = bound
+		roundOptions.PriorPositions = positions
+		round, err := routing.LoadMagpie(roundOptions)
+		if err != nil {
+			t.Fatalf("bounded pass: %v", err)
+		}
+		if _, ok := round.Usable("msg_middle"); !ok {
+			t.Errorf("the drop floor lifted the front past a honoured start: %v", indexedIDs(round))
+		}
+	})
+}
+
+// TestLoadMagpieBoundDayLicenceNeverSkipsBytesInsideOneStream is N5 from the fix-3 re-review,
+// kept as a ship case: the bound day's witness must not license resuming past an unpositioned
+// needed day inside the same stream. One archive stream holds, in append order, the bound
+// day's rows, an unpositioned needed day's rows, and the start of a positioned needed day;
+// the state carries only {bound, positioned}. Resuming at the recorded start does not merely
+// read less: the filler ids repeat between the two needed days, so the response ids a full
+// scan retires as ambiguous (one id, two rows) stay USABLE candidates for the round - the
+// exact shape that freezes a wrong rename instead of only losing a row.
+func TestLoadMagpieBoundDayLicenceNeverSkipsBytesInsideOneStream(t *testing.T) {
+	reference := time.Now().UTC()
+	boundDay := reference.Add(-6 * 24 * time.Hour)
+	dayOne := reference.Add(-5 * 24 * time.Hour)
+	dayTwo := reference.Add(-3 * 24 * time.Hour)
+	current := reference.Add(-time.Hour)
+
+	f := newFixture(t)
+	body := fillerRows(boundDay, 30)
+	body = append(body, fillerRows(dayOne, 30)...)
+	body = append(body, lines(baseRow(dayOne, "msg_d1", "alias/d1", "model-d1", "served-d1"))...)
+	body = append(body, fillerRows(dayTwo, 30)...)
+	body = append(body, lines(baseRow(dayTwo, "msg_d2", "alias/d2", "model-d2", "served-d2"))...)
+	f.volumes["usage-000001.jsonl"] = body
+	f.active = lines(baseRow(current, "msg_live", "alias/l", "model-l", "served-l"))
+	f.write(t)
+
+	broad := loadOptions(f)
+	broad.Now = reference
+	broad.Since = boundDay
+	broad.LedgerBudget = time.Minute
+	seed, err := routing.LoadMagpie(broad)
+	if err != nil {
+		t.Fatalf("seed pass: %v", err)
+	}
+	boundStart, okBound := seed.State.Position(dateKey(boundDay))
+	dayOneStart, okOne := seed.State.Position(dateKey(dayOne))
+	dayTwoStart, okTwo := seed.State.Position(dateKey(dayTwo))
+	if !okBound || !okOne || !okTwo {
+		t.Fatalf("the seed must position all three days: %+v", seed.State)
+	}
+	if boundStart.Volume != "1" || boundStart.Offset != 0 {
+		t.Fatalf("the bound day must start volume 1: %+v", boundStart)
+	}
+	if dayTwoStart.Volume != "1" || dayTwoStart.Offset <= dayOneStart.Offset {
+		t.Fatalf("day two must start ahead of day one inside the same stream: %+v vs %+v", dayTwoStart, dayOneStart)
+	}
+	// The disk state as a truncated earlier round would leave it: the bound day and the
+	// newest day are positioned, the day between them is not.
+	positions := routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+		dateKey(boundDay): boundStart,
+		dateKey(dayTwo):   dayTwoStart,
+	}}
+
+	roundOptions := loadOptions(f)
+	roundOptions.Now = reference
+	roundOptions.Since = dayOne
+	roundOptions.SkipThrough = dateKey(boundDay)
+	roundOptions.LedgerBudget = time.Minute
+	roundOptions.PriorPositions = positions
+	round, roundErr := routing.LoadMagpie(roundOptions)
+	if roundErr != nil {
+		t.Fatalf("bounded pass: %v", roundErr)
+	}
+
+	cleanOptions := roundOptions
+	cleanOptions.PriorPositions = routing.LedgerState{}
+	clean, cleanErr := routing.LoadMagpie(cleanOptions)
+	if cleanErr != nil {
+		t.Fatalf("positionless pass: %v", cleanErr)
+	}
+
+	// 1. The join is what a full re-read answers, and the unpositioned day's row is in it.
+	if _, ok := round.Usable("msg_d1"); !ok {
+		t.Errorf("the round skipped an unpositioned needed day inside one stream: %v", indexedIDs(round))
+	}
+	if !indexedEquals(round, clean) {
+		t.Errorf("join differs from a full re-read: resumed=%v full=%v", indexedIDs(round), indexedIDs(clean))
+	}
+	// 2. The core criterion: the ids a full scan retires stay retired. Skipping the bytes in
+	//    front of the recorded start made each repeated filler id a first and only sighting.
+	if clean.Counts[routing.CounterAmbiguous] == 0 {
+		t.Fatal("the fixture lost its teeth: a full re-read must retire the repeated ids")
+	}
+	if round.Counts[routing.CounterAmbiguous] != clean.Counts[routing.CounterAmbiguous] {
+		t.Errorf("ambiguous = %v, full re-read says %v",
+			round.Counts[routing.CounterAmbiguous], clean.Counts[routing.CounterAmbiguous])
+	}
+	if _, ok := round.Usable("msg_filler_0"); ok {
+		t.Errorf("a response id the full scan retires stayed a usable candidate")
+	}
+	// 3. And the day that was not positioned gets its start backfilled, or the next round
+	//    skips it again.
+	if _, ok := round.State.Position(dateKey(dayOne)); !ok {
+		t.Errorf("the skipped day keeps no start, so every later round repeats the loss: %+v", round.State)
+	}
+	if diff := positionsDiff(round.State, clean.State); diff != "" {
+		t.Errorf("positions differ from a full re-read: %s", diff)
+	}
 }

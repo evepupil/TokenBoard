@@ -107,9 +107,12 @@ type LoadOptions struct {
 	// the volume mtime bound (see planStreams) is there to make affordable.
 	PriorPositions LedgerState
 	// SkipThrough is the round's frozenThrough. A date at or before it can produce no
-	// new rename, so it is not indexed, gets no position, and its bytes are not parsed
-	// (spec L267: "不需要位置、不计预算"). Empty means "no bound", which is the stage-1
-	// read-only mount on a machine that never enabled routing.
+	// new rename, so it is not indexed and gets no position (spec L267). Whether its
+	// bytes are parsed is decided by the skipping licence, not by the bound alone: a
+	// round anchored by a needed date's own start enters streams behind that start,
+	// while a round the bound day's entry alone authorizes re-reads every surviving
+	// stream from its head (design addendum 10, N5). Empty means "no bound", which is
+	// the stage-1 read-only mount on a machine that never enabled routing.
 	SkipThrough string
 }
 
@@ -686,7 +689,7 @@ type dateClaim struct {
 // state has ever positioned, or when no needed date is positioned at all (skippingLicence /
 // positionsCoverWindow): then there is nothing to skip behind, and the honest plan is a head
 // read of every stream. A licence granted only by the bound day's entry is narrower still and
-// is turned into a drop floor there, not here.
+// is turned into a drop floor plus a head-read mandate there, not here.
 func (l *magpieLoader) resolveStarts(streams []ledgerStream, licensed bool) ([]ledgerStart, bool) {
 	if len(streams) == 0 || !licensed {
 		return nil, false
@@ -799,6 +802,12 @@ func volumeOrder(volume string, base int) int {
 // what keeps the cost rules from arguing with the state: the mtime bound must not hide a
 // volume a position names, because a hidden volume is an unresolvable pointer that costs the
 // round its whole skipping licence rather than one stream.
+//
+// Known residual (design addendum 5's premise (3), N7 in the fix-3 re-review): an unpositioned
+// needed day's volume is not claimed, so the mtime rule can still exclude it, and no drop-floor
+// can bring it back (the floor indexes the surviving streams only). That exclusion is sound
+// only while a row's usage date never postdates its stream's mtime - copy-restores and clock
+// jumps are the shapes that break it, listed with their cost in the design doc.
 func (l *magpieLoader) claimedVolumes() map[string]bool {
 	claimed := map[string]bool{}
 	for date, position := range l.options.PriorPositions.Dates {
@@ -860,61 +869,86 @@ func (l *magpieLoader) positionsCoverWindow() (licensed, byBoundDay bool) {
 		return true, false
 	}
 	// A round carrying a bound has no needed date at or behind the effective left end by
-	// construction, so the bound day's own recorded start may license *resuming inside* a
-	// stream - but only when the state holds nothing older than it. An older leftover entry is
-	// N1's shape: it proves the state was maintained across a window this round does not
-	// classify. It is not a certificate that everything behind that day can stay unopened,
-	// which is N1': skippingLicence turns it into a floor on the drop instead, because a needed
-	// day between the bound and the first needed start may have its rows in exactly the streams
-	// this witness would have discarded.
+	// construction, so the bound day's own recorded entry is the one stale-looking position
+	// that may still say something, provided the state holds nothing older than it. What it
+	// says is narrow: it places the entrance to the frozen era, and that is all. It is not a
+	// coverage certificate (N1': a needed day between it and the first needed start may hold
+	// its rows in exactly the streams this witness would drop), and it licenses no in-stream
+	// resume either (N5: inside its own stream, the bytes between the era's entrance and a
+	// later start can be exactly the rows of a day that was never positioned - skipping them
+	// turns response ids a full scan retires into trusted candidates). An older leftover
+	// entry is N1's shape and voids even the era entrance: the state spans a window this
+	// round does not classify. skippingLicence turns a (b) round into a floor on the drop
+	// plus a head read of every surviving stream.
 	_, onBound := l.options.PriorPositions.Dates[l.skipThrough]
-	return l.skipThrough != "" && onBound && earliestAny == l.skipThrough, true
+	// N6: byBoundDay refines a *granted* licence. Reporting it beside a refusal would hand
+	// the caller a "bound-day round" that has no licence behind it, and skippingLicence
+	// would have to second-guess the pair.
+	byBoundDay = l.skipThrough != "" && onBound && earliestAny == l.skipThrough
+	return byBoundDay, byBoundDay
 }
 
-// planReads turns the listed streams into the reads this pass will actually perform: streams
-// older than every honoured start are dropped, and each surviving stream keeps the offset it
-// may resume from - zero, i.e. its head, whenever a start was voided or nothing is positioned
-// in it.
-// dropUnclamped marks a round whose licence came from a needed date's own start, where the
-// oldest stream may be chosen freely.
+// dropUnclamped marks a round whose drop is not bounded by the witness: either the licence
+// came from a needed date's own start (that date anchors everything behind it), or the round
+// is unlicensed and the value must never be consulted. N6: an unlicensed round returns this
+// sentinel and not 0 - 0 reads elsewhere as "drop nothing", so a caller that consulted
+// dropFloor before licensed would mistake "no witness" for a clamp onto the first stream.
 const dropUnclamped = -1
 
-// skipLicence is what the round may leave unread: whether any stream may be entered behind its
-// head, and the oldest stream index that may be dropped entirely.
+// skipLicence is what the round may leave unread: whether any stream may be dropped, whether
+// any stream may be entered behind its head, and the oldest stream index that may be dropped
+// entirely.
 type skipLicence struct {
-	licensed  bool
+	licensed bool
+	// dropFloor is the oldest stream index the round may drop: dropUnclamped when no clamp
+	// applies, an explicit index - or 0, "drop nothing", when the witness names a stream that
+	// is not on disk - when the bound day's entry licensed the round. It only ever lowers the
+	// read set's front; a floor must never lift a needed start's own stream out of the read.
 	dropFloor int
+	// resumeAtHeads is the bound-day half of the licence (N5): the witness places the frozen
+	// era's entrance, which bounds whole-stream drops, but it says nothing about the bytes
+	// between that entrance and a later date's recorded start - a needed day that was never
+	// positioned can have its rows exactly there. Such a round enters every surviving stream
+	// at its head. Call sites key on this bit; they must not infer it from dropFloor's sign.
+	resumeAtHeads bool
 }
 
-// skippingLicence turns positionsCoverWindow's answer into the two separate permissions it
-// actually supports. When a needed date's own start reaches back to the window's effective left
-// end, that date is the authority on what lies behind it and the drop is unclamped. When only
-// the bound day's start licenses the round, it knows where the *frozen* era begins and nothing
-// else: streams at or after that one have to stay in the read, because a needed day with no
-// recorded start could hold its first rows there (N1'), while resuming inside them is still
-// allowed since every needed start that is honoured was recorded by a scan that passed over the
-// bytes in front of it.
+// skippingLicence turns positionsCoverWindow's answer into the permissions it actually
+// supports. When a needed date's own start reaches back to the window's effective left end,
+// that date is the authority on what lies behind it: the drop is unclamped and every honoured
+// start may be resumed at. When only the bound day's entry licenses the round, it knows where
+// the *frozen* era begins and nothing else: streams behind it may be dropped whole (no date
+// this round needs can precede the era's entrance), but no in-stream resume is licensed - a
+// needed day that was never positioned can hold its first rows between that entrance and
+// another date's recorded start, and skipping them turns response ids a full scan retires as
+// ambiguous into candidates this round would trust. The honoured starts of such a round are
+// therefore consulted for their stream indices only; every surviving stream reads from head.
 func (l *magpieLoader) skippingLicence(streams []ledgerStream) skipLicence {
 	licensed, byBoundDay := l.positionsCoverWindow()
 	if !licensed {
-		return skipLicence{licensed: false}
+		return skipLicence{licensed: false, dropFloor: dropUnclamped}
 	}
 	if !byBoundDay {
 		return skipLicence{licensed: true, dropFloor: dropUnclamped}
 	}
 	position, ok := l.options.PriorPositions.Dates[l.skipThrough]
 	if !ok {
-		return skipLicence{licensed: true, dropFloor: 0}
+		return skipLicence{licensed: true, dropFloor: 0, resumeAtHeads: true}
 	}
 	for index, stream := range streams {
 		if stream.volume == position.Volume {
-			return skipLicence{licensed: true, dropFloor: index}
+			return skipLicence{licensed: true, dropFloor: index, resumeAtHeads: true}
 		}
 	}
 	// The witness names a volume that is not on disk: nothing may be dropped this round.
-	return skipLicence{licensed: true, dropFloor: 0}
+	return skipLicence{licensed: true, dropFloor: 0, resumeAtHeads: true}
 }
 
+// planReads turns the listed streams into the reads this pass will actually perform: streams
+// older than every honoured start are dropped, and each surviving stream keeps the offset it
+// may resume from - zero, i.e. its head, whenever a start was voided, nothing is positioned
+// in it, or the round's only witness is the bound day (N5: that witness bounds the drop and
+// licenses no byte skipping).
 func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 	headReads := func() []streamRead {
 		reads := make([]streamRead, 0, len(streams))
@@ -941,14 +975,21 @@ func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 		if first < 0 || start.stream < first {
 			first = start.stream
 		}
+		if licence.resumeAtHeads {
+			// N5: a bound-day licence still walks the honoured starts, because the drop may
+			// not pass a stream one of them is in, but it honours none of their offsets: the
+			// round cannot tell what sits between the era's entrance and those starts, so
+			// every surviving stream keeps resume -1, which the loop below clamps to its head.
+			continue
+		}
 		if resume[start.stream] < 0 || start.offset < resume[start.stream] {
 			resume[start.stream] = start.offset
 			hashes[start.stream] = start.hash
 		}
 	}
-	if licence.dropFloor >= 0 && licence.dropFloor < first {
-		// The bound day's start limits how far back the drop may reach; it is never itself a
-		// resume point, because entering the frozen era at that offset would parse it.
+	if licence.licensed && licence.dropFloor >= 0 && (first < 0 || licence.dropFloor < first) {
+		// The bound day's start limits how far back the drop may reach; it never lifts the
+		// front past a start this round still honours, and it is never itself a resume point.
 		first = licence.dropFloor
 	}
 	reads := make([]streamRead, 0, len(streams)-first)

@@ -251,7 +251,10 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 			// round filed (or what this round's marker activation carries), so the ledger
 			// read starts at a recorded row start instead of at every volume head;
 			// carriedFrozenThrough is the bound under which a date can never rename
-			// again, so its bytes are not indexed, not positioned and not read.
+			// again, so its dates are neither indexed nor positioned. Whether the bytes
+			// behind the bound are re-read depends on the ledger's skipping licence: a
+			// needed-date witness skips them, the bound-day witness re-reads the era
+			// stream from its head (routing.LoadOptions.SkipThrough, design addendum 10).
 			PriorPositions: state.LedgerState,
 			SkipThrough:    carriedFrozenThrough,
 		}
