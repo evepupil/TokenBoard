@@ -123,10 +123,9 @@ func TestDetectRoutingPricingUsesTheRoundsPreparedDirectory(t *testing.T) {
 	// gain and the member never lands on the top-unpriced list.
 	diag, _, err := routing.Detect(ctx, routing.DetectOptions{
 		LoadOptions: routing.LoadOptions{
-			HomeDir:  home,
-			Env:      lookup,
-			StateDir: stateDir,
-			Now:      now,
+			HomeDir: home,
+			Env:     lookup,
+			Now:     now,
 		},
 		Entries: []routing.DetectEntry{{
 			MessageID:   "msg_explicit",

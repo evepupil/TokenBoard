@@ -255,7 +255,7 @@ func TestDetectExampleCountersUnitsAndTerminalFields(t *testing.T) {
 		"magpie=ok(xdg-config) ids=8 cc-switch=ok(default) proxy-rows=5",
 		"  claude scanned 13 | join-hit 9 | ambiguous 1 | no-msgid 1 | req-missing 1",
 		"  renamed 6 | noop-same-price 1 | priced-to-unpriced 1 | unpriced-to-priced 1 | group-name 1",
-		"  conflict 1 | ledger-truncated 0 | target-choice-price-delta 1 (avg 2.0x)",
+		"  conflict 1 | ledger-truncated 0 | ledger-budget 0 | target-choice-price-delta 1 (avg 2.0x)",
 		"  [仅终端，不落盘] agent=[claude:6,claude-code:1] · roots=magpie:xdg-config,cc-switch:default",
 		"  [仅终端，不落盘] top-unpriced=[unpriced-member:1]",
 	}, "\n") + "\n"
@@ -303,7 +303,7 @@ func TestDetectThreeStates(t *testing.T) {
 			"magpie=absent ids=0 cc-switch=absent",
 			"  claude scanned 0 | join-hit 0 | ambiguous 0 | no-msgid 0 | req-missing 0",
 			"  renamed 0 | noop-same-price 0 | priced-to-unpriced 0 | unpriced-to-priced 0 | group-name 0",
-			"  conflict 0 | ledger-truncated 0 | target-choice-price-delta 0",
+			"  conflict 0 | ledger-truncated 0 | ledger-budget 0 | target-choice-price-delta 0",
 			"  [仅终端，不落盘] agent=[] · roots=none",
 		}, "\n") + "\n"
 		if got := term.Format(); got != want {
@@ -472,6 +472,13 @@ func TestDetectInjectedLedgerFailureKeepsReporting(t *testing.T) {
 	if got := term.Format(); strings.Contains(got, secretPath) || strings.Contains(got, "/Users/") {
 		t.Errorf("terminal leaked a path:\n%s", got)
 	}
+	// ledger-budget is the number that explains a zero join-hit on a big ledger, and
+	// status.mjs already prints it, so the terminal block has to carry it as well.
+	// Asserted on a non-zero value: a Format that drops the field turns this red
+	// instead of quietly matching a zero snapshot elsewhere.
+	if !strings.Contains(term.Format(), "ledger-budget 1") {
+		t.Errorf("terminal does not report the ledger budget degradation:\n%s", term.Format())
+	}
 	stateDir := t.TempDir()
 	if err := WriteDiagnostics(stateDir, "https://tokenboard.example", diag, false, ccSwitchDay); err != nil {
 		t.Fatalf("WriteDiagnostics: %v", err)
@@ -586,7 +593,6 @@ func TestDetectReadOnlyLeavesStateAndLedgersUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.opts.LoadOptions.StateDir = stateDir
 	if _, _, err := Detect(t.Context(), fixture.opts); err != nil {
 		t.Fatalf("Detect error = %v", err)
 	}
@@ -749,5 +755,139 @@ func TestDetectTargetSelectionFollowsTheSharedLadder(t *testing.T) {
 					testCase.wantTarget, same, lhsHit, rhsHit, testCase.wantPriced)
 			}
 		})
+	}
+}
+
+// TestLedgerOrderGenerations is M4 from the fix-1 re-review: the generation formula that
+// decides which of two positions for one date survives merge-on-write. One archived volume
+// after one rotation is covered end-to-end by
+// TestRotatedLedgerPositionReplacesTheActiveOneOnDisk; the formula itself deserves a direct
+// table so consecutive rotations, different active bases, volume 0, negative bases and
+// unrecognized names are pinned rather than inferred from a single fixture.
+func TestLedgerOrderGenerations(t *testing.T) {
+	cases := []struct {
+		name      string
+		next      LedgerPosition
+		existing  LedgerPosition
+		wantLater bool
+	}{
+		{
+			name:      "same volume, higher offset wins",
+			next:      LedgerPosition{Volume: "5", Offset: 200},
+			existing:  LedgerPosition{Volume: "5", Offset: 100},
+			wantLater: true,
+		},
+		{
+			name:      "same volume, lower offset loses",
+			next:      LedgerPosition{Volume: "5", Offset: 100},
+			existing:  LedgerPosition{Volume: "5", Offset: 200},
+			wantLater: false,
+		},
+		{
+			name:      "first rotation archives the live file into volume 1",
+			next:      LedgerPosition{Volume: "1", Offset: 0},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 0, Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "second rotation: volume 2 beats an active pointer from base 1",
+			next:      LedgerPosition{Volume: "2", Offset: 0},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 1, Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "third rotation: volume 3 beats an active pointer from base 2",
+			next:      LedgerPosition{Volume: "3", Offset: 0},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 2, Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "an active pointer taken after volume 5 is newer than volume 5",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 5, Offset: 0},
+			existing:  LedgerPosition{Volume: "5", Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "an active pointer taken before volume 5 is older than volume 5",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 4, Offset: 900},
+			existing:  LedgerPosition{Volume: "5", Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "same active generation still compares offsets",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 5, Offset: 100},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 5, Offset: 900},
+			wantLater: false,
+		},
+		{
+			// The same-name branch is a choice, not an L267 requirement (see the design
+			// addendum item 7): a live file whose volume count grew but whose recorded start moved
+			// backwards keeps the deeper pointer. Losing the higher base is safe because the base
+			// predicate voids it on the next read anyway - a re-scan, not a dropped row - while an
+			// offset regression would resume past rows the date still needs.
+			name:      "same name, higher base but lower offset keeps the deeper offset",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 7, Offset: 100},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 3, Offset: 900},
+			wantLater: false,
+		},
+		{
+			name:      "same name, lower base but deeper offset wins",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 3, Offset: 900},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 7, Offset: 100},
+			wantLater: true,
+		},
+		{
+			name:      "volume 0 predates any active pointer",
+			next:      LedgerPosition{Volume: "0", Offset: 900},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 0, Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "a negative base is unplaceable and cannot win",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: -1, Offset: 900},
+			existing:  LedgerPosition{Volume: "1", Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "an unrecognized volume name cannot win",
+			next:      LedgerPosition{Volume: "unknown", Offset: 900},
+			existing:  LedgerPosition{Volume: "1", Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "an unrecognized existing name cannot block a real volume",
+			next:      LedgerPosition{Volume: "1", Offset: 0},
+			existing:  LedgerPosition{Volume: "garbage", Offset: 900},
+			wantLater: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := positionLaterThan(tc.next, tc.existing); got != tc.wantLater {
+				t.Errorf("positionLaterThan(%+v, %+v) = %v, want %v", tc.next, tc.existing, got, tc.wantLater)
+			}
+			// The merge decision must agree with the formula for the same pair.
+			merged, _ := mergeState(State{LedgerState: LedgerState{Dates: map[string]LedgerPosition{
+				"2026-12-24": tc.existing,
+			}}}, State{LedgerState: LedgerState{Dates: map[string]LedgerPosition{
+				"2026-12-24": tc.next,
+			}}})
+			want := tc.existing
+			if tc.wantLater {
+				want = tc.next
+			}
+			if got := merged.LedgerState.Dates["2026-12-24"]; got != want {
+				t.Errorf("mergeState kept %+v, want %+v", got, want)
+			}
+		})
+	}
+	if _, ok := ledgerOrder("unknown", 0); ok {
+		t.Error("ledgerOrder accepted an unrecognized volume name")
+	}
+	if order, ok := ledgerOrder(MagpieVolumeActive, -1); ok || order != 0 {
+		t.Errorf("ledgerOrder(active, -1) = (%d,%v), want (0,false)", order, ok)
+	}
+	if got := volumeOrder("unknown", 0); got != -1 {
+		t.Errorf("volumeOrder(unknown, 0) = %d, want -1 (relocation folds it to the head)", got)
 	}
 }

@@ -468,8 +468,13 @@ func writeStateFiles(stateDir string, s State, m *EnabledMarker, through string,
 		}
 	}
 	if m == nil {
-		// The never-enabled `off` round records delivered keys and touches neither the
-		// marker nor endpoints[].
+		// The write point passes no marker when round.WriteMarker is false, which is an
+		// off round whose marker is missing: the delivered keys, the back-filled
+		// decisions and the merged shared ids still land, and routing.enabled is not
+		// created - a machine the operator never turned on must not gain an activation
+		// record. The never-enabled round with nothing on disk is not this branch: it
+		// reports no round at all and never reaches a write (see Options.RoutingCommit
+		// in internal/collect/collect.go).
 		return changed, nil
 	}
 
@@ -1026,31 +1031,26 @@ func mergeMarker(disk, ours EnabledMarker) (EnabledMarker, bool) {
 	return merged, changed
 }
 
-// positionLaterThan orders two ledger positions for the same day. Volumes are the
-// stream's order and the active file is its tail, so a bigger volume number or the
-// active marker is later; inside one volume a bigger offset is later. An unrecognized
-// volume name cannot be placed, so it never wins.
+// positionLaterThan orders two ledger positions for the same day, which decides what
+// routing.json keeps when two rounds disagree. Inside one volume a bigger offset is later;
+// across names the order is generational (see ledgerOrder), because a rotation does not move
+// a day's rows forward in the live file - it freezes them into a *new* archived volume. So an
+// archived volume N beats an active observation whose base counted fewer than N volumes: that
+// observation is the pre-rotation pointer, and keeping it would hand the next round a start
+// inside a live file that no longer holds those bytes. Ranking "active" above every number
+// instead made exactly that write lose.
+//
+// An unrecognized volume name cannot be placed, so it never wins.
 func positionLaterThan(next, existing LedgerPosition) bool {
 	if next.Volume == existing.Volume {
 		return next.Offset > existing.Offset
 	}
-	nextRank, nextOK := volumeRank(next.Volume)
-	existingRank, existingOK := volumeRank(existing.Volume)
+	nextRank, nextOK := ledgerOrder(next.Volume, next.Base)
+	existingRank, existingOK := ledgerOrder(existing.Volume, existing.Base)
 	if !nextOK || !existingOK {
 		return false
 	}
 	return nextRank > existingRank
-}
-
-func volumeRank(volume string) (int, bool) {
-	if volume == MagpieVolumeActive {
-		return int(^uint(0) >> 1), true
-	}
-	number, err := strconv.Atoi(strings.TrimSpace(volume))
-	if err != nil || number < 0 {
-		return 0, false
-	}
-	return number, true
 }
 
 // watermarkHint asks delivered-watermark.json whether this machine has claude-code

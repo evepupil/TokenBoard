@@ -1388,6 +1388,22 @@ func routingCostMode(mode string) nativepricing.CostMode {
 	}
 }
 
+// routingLedgerPositions reads the persisted magpie row starts for the read-only
+// detection mounts. It is a read and nothing else: routing-status must not create the
+// state directory, and the sync-tail mount writes only through its own diagnostics path.
+//
+// Every failure here degrades to "no positions", which is the conservative direction - the
+// ledger is then read from each volume head, the way it was before resume existed. A
+// damaged or missing routing.json must never turn into a detection error, because stage 1
+// reports on a machine whose routing state may be anything at all.
+func routingLedgerPositions(stateDir, origin string) routing.LedgerState {
+	state, _, _, err := routing.LoadState(stateDir, origin)
+	if err != nil {
+		return routing.LedgerState{}
+	}
+	return state.LedgerState
+}
+
 func detectRouting(ctx context.Context, options Options, env Env, stateDir string, now time.Time, detectTerminal bool) (routing.Diagnostics, routing.DetectTerminal, error) {
 	if strings.TrimSpace(options.Timezone) == "" {
 		return routing.Diagnostics{}, routing.DetectTerminal{}, errors.New("routing detection requires a timezone")
@@ -1419,10 +1435,15 @@ func detectRouting(ctx context.Context, options Options, env Env, stateDir strin
 		HomeDir:        routingHomeDir(env),
 		Env:            func(key string) string { return env(key) },
 		EndpointOrigin: origin,
-		StateDir:       stateDir,
 		Since:          routingBoundTime(sinceBound, location),
 		Until:          routingBoundTime(untilBound, location),
 		Now:            now.In(location),
+		// The read-only mount consumes the persisted row starts (spec L267) so a
+		// detection round on a big ledger stops dying in bytes that can no longer
+		// rename, and starts answering the question it was asked instead.
+		// SkipThrough is deliberately not set here: stage 1 reports what the whole
+		// window would join, not only what a round with a bound would rename.
+		PriorPositions: routingLedgerPositions(stateDir, origin),
 	}
 	return routing.Detect(ctx, routing.DetectOptions{
 		LoadOptions:    loadOptions,
