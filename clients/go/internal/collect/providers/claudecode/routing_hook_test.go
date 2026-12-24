@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
+	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
 
 func routingProviderRow(t *testing.T, messageID, model, timestamp string, input, output int) string {
@@ -392,4 +394,256 @@ func TestRoutingEnabledSwitchValues(t *testing.T) {
 			}
 		})
 	}
+}
+
+// routingProviderRawRow builds one assistant row with extra top-level fields, for
+// the shapes the plain helper cannot express (a sidechain replay, a request id).
+func routingProviderRawRow(t *testing.T, messageID, model, timestamp string, input, output int,
+	extra map[string]any) string {
+	t.Helper()
+	row := map[string]any{
+		"type":      "assistant",
+		"timestamp": timestamp,
+		"message": map[string]any{
+			"id":    messageID,
+			"model": model,
+			"usage": map[string]any{"input_tokens": input, "output_tokens": output},
+		},
+	}
+	for key, value := range extra {
+		row[key] = value
+	}
+	encoded, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func runRoutingHook(t *testing.T, home, claudeHome, stateDir, origin string,
+	env map[string]string) (*collect.RoutingRound, *sessioncursor.HookIncrementalHandle, []contract.Snapshot, error) {
+	t.Helper()
+	var capturedRound *collect.RoutingRound
+	var capturedHandle *sessioncursor.HookIncrementalHandle
+	t.Cleanup(func() {
+		if capturedHandle != nil {
+			_ = capturedHandle.Close()
+		}
+	})
+	snapshots, err := provider{}.Collect(context.Background(), collect.Options{
+		Timezone:       "UTC",
+		StateDir:       stateDir,
+		HomeDir:        home,
+		EndpointOrigin: origin,
+		Env:            testEnv(hookNativeEnv(env)),
+		RoutingResult: func(round collect.RoutingRound) {
+			copied := round
+			capturedRound = &copied
+		},
+		RoutingCommit: func(handle *sessioncursor.HookIncrementalHandle) {
+			capturedHandle = handle
+		},
+	})
+	return capturedRound, capturedHandle, snapshots, err
+}
+
+// TestHookRoutingCountsEntriesNotClasses pins the entry-level unit of scanned and
+// join-hit (spec L195). A sidechain replay merges into its parent's dedupe class,
+// so one class covers two claude entries; counting classes would report one, and
+// counting inside the resolver's Candidates path would report nothing at all for a
+// class whose decision is already booked.
+func TestHookRoutingCountsEntriesNotClasses(t *testing.T) {
+	home := t.TempDir()
+	claudeHome := filepath.Join(home, ".claude")
+	stateDir := t.TempDir()
+	writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+		routingProviderRow(t, "msg_entry_pair", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2),
+		routingProviderRawRow(t, "msg_entry_pair", "alias-model-x", "2026-05-22T02:00:00.000Z", 4, 1,
+			map[string]any{"requestId": "req_replay", "isSidechain": true}))
+	const origin = "https://tokenboard.example"
+	writeRoutingFixtureState(t, stateDir, origin, "2026-05-01", nil, nil)
+	writeMagpieLedger(t, home, "2026-05-22T02:00:00Z", "msg_entry_pair", "alias-model-x", "member-model-y")
+
+	round, handle, snapshots, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+		"CLAUDE_CONFIG_DIR":  claudeHome,
+		"TOKENBOARD_ROUTING": "on",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].Model != "member-model-y" {
+		t.Fatalf("snapshots = %+v, want the renamed survivor", snapshots)
+	}
+	if round == nil || handle == nil {
+		t.Fatalf("round/handle = %v/%v, want both handed over", round != nil, handle != nil)
+	}
+	if got := round.Diagnostics.Counts[routing.CounterScanned]; got != 2 {
+		t.Errorf("scanned = %d, want 2 (one per merged member, not per class)", got)
+	}
+	if got := round.Diagnostics.Counts[routing.CounterJoinHit]; got != 2 {
+		t.Errorf("join-hit = %d, want 2 (both members hit the same ledger row)", got)
+	}
+}
+
+// TestHookRoutingCountsJoinHitOnReplayRound pins that a round which only replays
+// booked decisions still reports its ledger hits. resolve.go returns before the
+// Candidates path for a booked class, so a counter wired to that path would read
+// zero on every machine that already renamed something - and the replay hit rate
+// is exactly what the default-on decision depends on.
+func TestHookRoutingCountsJoinHitOnReplayRound(t *testing.T) {
+	home := t.TempDir()
+	claudeHome := filepath.Join(home, ".claude")
+	stateDir := t.TempDir()
+	const origin = "https://tokenboard.example"
+	identity := routing.ExactIdentity("msg_route_replay", "", "session", 0)
+	writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+		routingProviderRow(t, "msg_route_replay", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+	writeRoutingFixtureState(t, stateDir, origin, "2026-05-01",
+		map[string]map[string]map[string]routing.Decision{
+			origin: {"2026-05-22": {identity: {Model: "member-model-y", Display: "member-model-y"}}},
+		},
+		map[string]map[string]routing.DeliveredDay{
+			origin: {"2026-05-22": {Sources: map[string][]string{"claude-code": {"member-model-y"}}}},
+		})
+	writeMagpieLedger(t, home, "2026-05-22T02:00:00Z", "msg_route_replay", "alias-model-x", "member-model-y")
+
+	// TOKENBOARD_ROUTING stays off: the marker on disk keeps the round in play, so
+	// the replay still runs, still counts, and still defers its cursor.
+	round, handle, snapshots, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+		"CLAUDE_CONFIG_DIR": claudeHome,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].Model != "member-model-y" {
+		t.Fatalf("snapshots = %+v, want the booked decision replayed", snapshots)
+	}
+	if round == nil || handle == nil {
+		t.Fatalf("round/handle = %v/%v, want the replay round handed over", round != nil, handle != nil)
+	}
+	if got := round.Diagnostics.Counts[routing.CounterScanned]; got != 1 {
+		t.Errorf("scanned = %d, want 1", got)
+	}
+	if got := round.Diagnostics.Counts[routing.CounterJoinHit]; got != 1 {
+		t.Errorf("join-hit = %d, want 1 on a replay round", got)
+	}
+}
+
+// TestHookRoutingProviderOutOfPlayCommitsInline pins the default-off shape: with no
+// marker on disk and the switch unset, nothing is produced or replayed, so the hook
+// cursor keeps committing inline and no routing round is reported. Deferring here
+// would leave the cursor unwritten forever, since no write point exists.
+func TestHookRoutingProviderOutOfPlayCommitsInline(t *testing.T) {
+	home := t.TempDir()
+	claudeHome := filepath.Join(home, ".claude")
+	stateDir := t.TempDir()
+	writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+		routingProviderRow(t, "msg_off_round", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+	const origin = "https://tokenboard.example"
+	writeMagpieLedger(t, home, "2026-05-22T02:00:00Z", "msg_off_round", "alias-model-x", "member-model-y")
+
+	round, handle, snapshots, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+		"CLAUDE_CONFIG_DIR": claudeHome,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].Model != "alias-model-x" {
+		t.Fatalf("snapshots = %+v, want the alias name untouched without routing", snapshots)
+	}
+	if round != nil || handle != nil {
+		t.Fatalf("round/handle = %v/%v, want no handoff while routing is out of play", round, handle)
+	}
+	cursorPath := filepath.Join(stateDir, CursorName)
+	cursor, readErr := sessioncursor.Read(cursorPath, "claude-code")
+	if readErr != nil {
+		t.Fatalf("out-of-play hook run did not write the cursor inline: %v", readErr)
+	}
+	entry, ok := cursor.Files["project-a/session.jsonl"]
+	if !ok || len(entry.Snapshots) != 1 || entry.Snapshots[0].Model != "alias-model-x" {
+		t.Fatalf("cursor entry = %+v, want the inline alias snapshot", entry)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, routing.StateFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("out-of-play round created routing state: %v", statErr)
+	}
+	if _, statErr := os.Stat(cursorPath + ".lock"); !os.IsNotExist(statErr) {
+		t.Fatalf("inline commit left the cursor lock behind: %v", statErr)
+	}
+}
+
+// TestHookRoutingRoundCarriesNeedsActivation pins the flag Task 10's write point
+// reads instead of reverse-engineering the marker: a first enable must write the
+// marker, an already-activated round must not.
+func TestHookRoutingRoundCarriesNeedsActivation(t *testing.T) {
+	t.Run("first enable", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		// The activation bound is the round's own day, so the entry has to sit
+		// before it to show the freshly computed bound actually reached the
+		// resolver: an older day is below-bound and must not be renamed.
+		at := time.Now().UTC().Add(-72 * time.Hour)
+		stamp := at.Format("2006-01-02T15:04:05.000Z")
+		usageDate := at.Format("2006-01-02")
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRow(t, "msg_first_enable", "alias-model-x", stamp, 10, 2))
+		const origin = "https://tokenboard.example"
+		writeMagpieLedger(t, home, stamp, "msg_first_enable", "alias-model-x", "member-model-y")
+		round, handle, snapshots, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR":  claudeHome,
+			"TOKENBOARD_ROUTING": "on",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if handle != nil {
+			_ = handle.Commit()
+		}
+		if round == nil {
+			t.Fatal("first-enable round was not reported")
+		}
+		if !round.NeedsActivation || !round.RoutingEnabled || round.Outcome.Class != routing.StateFirstEnable {
+			t.Fatalf("round = enabled %v needsActivation %v class %v, want the marker written this round",
+				round.RoutingEnabled, round.NeedsActivation, round.Outcome.Class)
+		}
+		if round.Marker.FrozenThrough == "" {
+			t.Fatal("the round activated no lower bound for the write point to persist")
+		}
+		if round.Outcome.FrozenThrough != "" {
+			t.Fatalf("outcome bound = %q, want the read to stay empty so the flag is the only signal",
+				round.Outcome.FrozenThrough)
+		}
+		if len(snapshots) != 1 || snapshots[0].Model != "alias-model-x" {
+			t.Fatalf("snapshots = %+v, want the below-bound entry left under its alias on first enable", snapshots)
+		}
+		if got := round.Diagnostics.Counts[routing.CounterBelowBound]; got != 1 {
+			t.Errorf("below-bound = %d, want 1 for usage date %q under a fresh bound", got, usageDate)
+		}
+	})
+	t.Run("already activated", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRow(t, "msg_activated", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+		const origin = "https://tokenboard.example"
+		writeRoutingFixtureState(t, stateDir, origin, "2026-05-01", nil, nil)
+		writeMagpieLedger(t, home, "2026-05-22T02:00:00Z", "msg_activated", "alias-model-x", "member-model-y")
+		round, _, _, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR":  claudeHome,
+			"TOKENBOARD_ROUTING": "on",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if round == nil {
+			t.Fatal("activated round was not reported")
+		}
+		if round.NeedsActivation {
+			t.Fatalf("NeedsActivation = true on a round whose marker already carries %q", round.Marker.FrozenThrough)
+		}
+		if round.Marker.FrozenThrough != "2026-05-01" {
+			t.Fatalf("marker bound = %q, want the on-disk value", round.Marker.FrozenThrough)
+		}
+	})
 }

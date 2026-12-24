@@ -2,7 +2,6 @@ package routing
 
 import (
 	"sort"
-	"strings"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 )
@@ -158,7 +157,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		ids := usableIdentities(class)
 		seen := map[string]struct{}{}
 		for _, id := range ids {
-			mid := identityMessageID(id)
+			mid := IdentityMessageID(id)
 			if mid == "" {
 				continue
 			}
@@ -586,14 +585,6 @@ func classSortKey(ids []string) string {
 		}
 	}
 	return min
-}
-
-func identityMessageID(identity string) string {
-	mid, _, ok := strings.Cut(identity, identitySeparator)
-	if !ok {
-		return identity
-	}
-	return mid
 }
 
 func bookedEntries(state *State, endpoint, date string, ids []string) []bookedEntry {

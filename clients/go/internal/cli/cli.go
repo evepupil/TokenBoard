@@ -887,23 +887,29 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 	ignoreLanguageServerUnavailable := env("TOKENBOARD_FAIL_ON_SOURCE_ERROR") != "1"
 	endpointOrigin := options.EndpointOrigin
 	if endpointOrigin == "" {
+		// syncLocked validates the sync endpoint before it gets here (an invalid
+		// URL must abort the run, not collect with an empty routing bucket), so an
+		// unparseable endpoint only reaches collectAll from a non-sync command or a
+		// direct caller. Those treat it as unset: routing is ReadOnly outside sync
+		// anyway, so there is no bucket to key.
 		if origin, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
 			endpointOrigin = origin
-		} else if options.Command == "sync" {
-			return collection{}, originErr
 		}
 	}
 	// preview and every non-sync command reproduce the routing decisions
 	// read-only; only sync may advance state and cursor commits.
 	routingReadOnly := options.Command != "sync"
 	outcome = collection{}
-	// If collection aborts partway through, any deferred hook cursor collected
-	// from an earlier source must release its lock without committing.
+	// Handles the providers handed off live here, not only in outcome: every
+	// abort returns a zero collection, so a defer that read outcome.routingHandles
+	// would walk an empty slice and leave every earlier source's cursor lock held
+	// until the stale window clears it.
+	var deferred []*sessioncursor.HookIncrementalHandle
 	defer func() {
 		if err == nil {
 			return
 		}
-		for _, handle := range outcome.routingHandles {
+		for _, handle := range deferred {
 			_ = handle.Close()
 		}
 	}()
@@ -937,6 +943,7 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 			RoutingCommit: func(handle *sessioncursor.HookIncrementalHandle) {
 				if handle != nil {
 					sourceHandles = append(sourceHandles, handle)
+					deferred = append(deferred, handle)
 				}
 			},
 			HookAcknowledgement: func(scopes []collect.CursorScopeFiles) {

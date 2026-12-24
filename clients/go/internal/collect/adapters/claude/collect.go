@@ -325,13 +325,12 @@ func applyRouting(entries []Entry, index *Dedupe, cost CostFunc, displayOf func(
 	}
 
 	resolved := resolveRound(classes, displayOf, cfg)
-	if !cfg.ReadOnly && len(classes) > 0 {
-		// The calling chain counts the in-window classes it hands to the
-		// resolver. The session chain is forced ReadOnly, so this counts the
-		// daily chain's window once per class and never in preview/ReadOnly.
-		cfg.Counters.AddCount(routing.CounterScanned, len(classes))
-	}
 	if observe != nil {
+		// The caller owns the round-level entry counters (scanned, join-hit):
+		// they are per claude entry, and only the caller knows the ledger index
+		// a member hit or missed against. spec L195 lists them as entry-level,
+		// and the resolver's booked-decision branch never reaches Candidates, so
+		// counting inside the resolver would report zero on every replay round.
 		observe(classes, resolved)
 	}
 	for classIndex, result := range resolved {

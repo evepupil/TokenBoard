@@ -56,11 +56,15 @@ type Options struct {
 	// RoutingCommit receives the deferred hook cursor handle once the provider
 	// has successfully built its snapshots. The caller owns the handle from
 	// there and must Commit it after the routing state write landed or Close it
-	// to release the cursor lock without writing.
+	// to release the cursor lock without writing. A provider only defers when
+	// routing is in play this round (enabled, or a marker already on disk); with
+	// no routing to persist it commits the cursor inline instead, so a run on a
+	// machine that never enabled routing behaves exactly as before.
 	RoutingCommit func(handle *sessioncursor.HookIncrementalHandle)
 	// RoutingResult receives the claude-code routing round (its mutated State,
 	// activated marker, outcome and diagnostics) for the CLI's pre-upload write
-	// point. Nil discards it.
+	// point. Nil discards it. Like RoutingCommit it is only reported when the
+	// round is in play, so an out-of-play run never writes routing state.
 	RoutingResult func(RoutingRound)
 }
 
@@ -75,9 +79,15 @@ type RoutingRound struct {
 	Outcome        routing.StateReadOutcome
 	Diagnostics    *routing.Diagnostics
 	RoutingEnabled bool
-	ReadOnly       bool
-	Now            time.Time
-	Location       *time.Location
+	// NeedsActivation is the state read's verdict that the enabled marker must
+	// be written this round (first enable or a rebuilt lower bound). The write
+	// point must not infer it from Marker.FrozenThrough: an already-activated
+	// marker also carries that value, and a round that never wrote one leaves it
+	// empty for the same reason it is not in play.
+	NeedsActivation bool
+	ReadOnly        bool
+	Now             time.Time
+	Location        *time.Location
 }
 
 // CursorScopeFiles is the Codex hook acknowledgement: the session files one

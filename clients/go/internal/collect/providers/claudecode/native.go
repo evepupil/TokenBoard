@@ -313,7 +313,10 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 		SessionMode:        sessionMode,
 		HasSessionScope:    true,
 		Routing:            round.config,
-		Stderr:             stderr,
+		RoutingClasses: func(classes []routing.Class, resolved []routing.Resolved) {
+			round.countRoundEntries(classes)
+		},
+		Stderr: stderr,
 	})
 	if err != nil {
 		return nil, err
@@ -345,7 +348,10 @@ func nativeCollectUnbudgeted(ctx context.Context, input nativeInput) ([]contract
 		return nil, err
 	}
 	reportUnpriced(snapshots, prepared.CoveredModelIDs, stderr)
-	if !input.options.RoutingReadOnly && input.options.RoutingResult != nil {
+	// Same gate as the hook path: a round with no routing in play has nothing to
+	// persist, and reporting it would let the write point create routing state on
+	// a machine that never enabled routing.
+	if !input.options.RoutingReadOnly && round.inPlay() && input.options.RoutingResult != nil {
 		input.options.RoutingResult(round.collectRound())
 	}
 	return snapshots, nil
@@ -560,6 +566,7 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 			Stderr:             input.stderr,
 			Routing:            round.config,
 			RoutingClasses: func(classes []routing.Class, resolved []routing.Resolved) {
+				round.countRoundEntries(classes)
 				classMap = hookRoutingClassMap(classes, resolved)
 			},
 		})
@@ -597,25 +604,31 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 			"Claude", named.ChangedDates, named.ChangedKeys, snapshots); err != nil {
 			return nil, err
 		}
-		if input.readOnly {
-			// ReadOnly preview keeps the inline cursor commit (the golden test
-			// pins the cursor file) and never writes routing state.
+		// reportRound hands the round to the CLI's pre-upload write point. It is
+		// silent for a ReadOnly preview (nothing may be written) and for a round
+		// with no routing in play (form one: no decision is produced or replayed,
+		// so a write would only create routing state on a machine that never
+		// enabled it).
+		reportRound := func() {
+			if input.readOnly || !round.inPlay() || input.routingResult == nil {
+				return
+			}
+			input.routingResult(round.collectRound())
+		}
+		if input.readOnly || !round.inPlay() || input.routingCommit == nil {
+			// The cursor commits inline whenever there is no routing write point to
+			// land before it: ReadOnly preview (the golden test pins the cursor
+			// file), a round that is not in play, or a caller that never asked for
+			// a handoff. Deferring in those shapes would leave the cursor unwritten
+			// and make every later hook run rescan the same files.
 			if err := handle.Commit(); err != nil {
 				return nil, err
 			}
-		} else if input.routingCommit != nil {
-			if input.routingResult != nil {
-				input.routingResult(round.collectRound())
-			}
+			reportRound()
+		} else {
+			reportRound()
 			input.routingCommit(&handle)
 			handedOff = true
-		} else {
-			if err := handle.Commit(); err != nil {
-				return nil, err
-			}
-			if input.routingResult != nil {
-				input.routingResult(round.collectRound())
-			}
 		}
 	} else if !input.readOnly && (input.routingResult != nil || input.routingCommit != nil) {
 		// Cached-only uploads have no recompute to book decisions, but the
@@ -639,11 +652,15 @@ func nativeCollectHook(ctx context.Context, input nativeHookInput) ([]contract.S
 		if err != nil {
 			return nil, err
 		}
-		if input.routingResult != nil {
-			input.routingResult(round.collectRound())
-		}
-		if input.routingCommit != nil {
-			input.routingCommit(&handle)
+		// Out of play there is nothing to persist, so nothing is handed over: the
+		// cursor was already committed inline by the exception path.
+		if round.inPlay() {
+			if input.routingResult != nil {
+				input.routingResult(round.collectRound())
+			}
+			if input.routingCommit != nil {
+				input.routingCommit(&handle)
+			}
 		}
 	}
 	cached := sessioncursor.SnapshotsOf(incremental.CachedSnapshots, input.collectedAt)

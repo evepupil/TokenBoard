@@ -82,6 +82,18 @@ func ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) st
 	return identity
 }
 
+// IdentityMessageID recovers the message id an ExactIdentity was built from.
+// The message id is always the leading component, so a caller that has only the
+// identity (a resolved class's MemberIdentities, a decision key) can still ask
+// which ledger row it came from. An empty identity has no message id.
+func IdentityMessageID(identity string) string {
+	if identity == "" {
+		return ""
+	}
+	mid, _, _ := strings.Cut(identity, identitySeparator)
+	return mid
+}
+
 // IsAnthropicMessageID reports whether an id is a real Anthropic response id
 // rather than a placeholder a gateway reuses. It is the same predicate as
 // adapters/claude/dedupe.go:294 (is_anthropic_message_id, ccusage lib.rs:373-375);

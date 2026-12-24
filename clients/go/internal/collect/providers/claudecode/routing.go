@@ -38,29 +38,93 @@ type claudeRoutingOptions struct {
 // the CLI's pre-upload write point. State is mutated in place by the resolver
 // through config.State, so collectRound must be read after claude.Collect.
 type claudeRoutingRound struct {
-	config         *routing.RoundConfig
-	state          routing.State
-	marker         routing.EnabledMarker
-	outcome        routing.StateReadOutcome
-	diagnostics    *routing.Diagnostics
-	enabled        bool
-	readOnly       bool
-	endpointOrigin string
-	now            time.Time
-	location       *time.Location
+	config          *routing.RoundConfig
+	state           routing.State
+	marker          routing.EnabledMarker
+	outcome         routing.StateReadOutcome
+	diagnostics     *routing.Diagnostics
+	enabled         bool
+	markerPresent   bool
+	needsActivation bool
+	readOnly        bool
+	endpointOrigin  string
+	now             time.Time
+	location        *time.Location
+	// joinHit reports whether one message id answered in the ledgers this round
+	// loaded. It is nil when no ledger was read (ReadOnly, cached-only, routing
+	// out of play), which means join-hit cannot be judged rather than that every
+	// entry missed.
+	joinHit func(messageID string) bool
+}
+
+// inPlay reports whether routing has anything to do this round: the switch is
+// on, or an enabled marker is already on disk (so booked decisions must still be
+// replayed). A round that is not in play runs the resolver's form one: no
+// decision is produced or replayed, so there is no routing state to persist and
+// the hook cursor must keep its inline commit. Gating the handoff here is what
+// keeps this branch's default-off shape identical to the pre-routing client.
+func (r *claudeRoutingRound) inPlay() bool {
+	return r.enabled || r.markerPresent
+}
+
+// countRoundEntries records the round's entry-level counters from the daily
+// chain's classes (spec L195: scanned and join-hit are counted per claude entry,
+// not per class). A class is one dedupe survivor whose MemberIdentities are the
+// calls that merged into it, so the entries this round scanned are those members;
+// a survivor without any identity (no message id) is still one entry. The classes
+// the adapter hands over are the window's survivors, so an entry outside
+// --since/--until is not counted: routing never looked at it. join-hit is judged
+// against the loaded ledger index here rather than inside the resolver, because
+// resolve.go returns early for a class whose decision is already booked - counting
+// there would report zero on every replay round, and the replay hit rate is the
+// number the default-on decision depends on.
+//
+// Only the daily chain calls this (the session chain is forced ReadOnly and gets
+// a nil observer), so one round counts once. A merged member that carried no
+// message id has no identity and is folded into its survivor's own count; those
+// rows are reported by no-msgid instead.
+func (r *claudeRoutingRound) countRoundEntries(classes []routing.Class) {
+	if r.readOnly || r.diagnostics == nil {
+		return
+	}
+	scanned := 0
+	joinHits := 0
+	for _, class := range classes {
+		if len(class.MemberIdentities) == 0 {
+			scanned++
+			continue
+		}
+		scanned += len(class.MemberIdentities)
+		if r.joinHit == nil {
+			continue
+		}
+		for _, identity := range class.MemberIdentities {
+			messageID := routing.IdentityMessageID(identity)
+			if messageID != "" && r.joinHit(messageID) {
+				joinHits++
+			}
+		}
+	}
+	if scanned > 0 {
+		r.diagnostics.AddCount(routing.CounterScanned, scanned)
+	}
+	if joinHits > 0 {
+		r.diagnostics.AddCount(routing.CounterJoinHit, joinHits)
+	}
 }
 
 func (r *claudeRoutingRound) collectRound() collect.RoutingRound {
 	return collect.RoutingRound{
-		EndpointOrigin: r.endpointOrigin,
-		State:          r.state,
-		Marker:         r.marker,
-		Outcome:        r.outcome,
-		Diagnostics:    r.diagnostics,
-		RoutingEnabled: r.enabled,
-		ReadOnly:       r.readOnly,
-		Now:            r.now,
-		Location:       r.location,
+		EndpointOrigin:  r.endpointOrigin,
+		State:           r.state,
+		Marker:          r.marker,
+		Outcome:         r.outcome,
+		Diagnostics:     r.diagnostics,
+		RoutingEnabled:  r.enabled,
+		NeedsActivation: r.needsActivation,
+		ReadOnly:        r.readOnly,
+		Now:             r.now,
+		Location:        r.location,
 	}
 }
 
@@ -104,14 +168,21 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 	}
 
 	markerPresent := outcome.Class == routing.StateOK
+	needsActivation := outcome.NeedsActivation
+	// carriedFrozenThrough is what the round hands to RoundConfig: the on-disk
+	// bound, or the one this round computed. outcome.FrozenThrough also holds the
+	// on-disk value for an already-activated marker, so it cannot be used to tell
+	// "this round activated" apart from "the marker was already there".
+	carriedFrozenThrough := outcome.FrozenThrough
 	if enabled && outcome.NeedsActivation && !options.readOnly {
 		marker.Activate(now, location)
-		outcome.FrozenThrough = marker.FrozenThrough
+		carriedFrozenThrough = marker.FrozenThrough
 	}
 
 	var (
 		corpus          *nativepricing.Corpus
 		candidates      func(messageID string) []routing.Candidate
+		joinHit         func(messageID string) bool
 		ledgerAvailable bool
 	)
 	if options.loadLedgers && !options.readOnly && (enabled || markerPresent) {
@@ -166,46 +237,26 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 		}
 		corpus = &withOverrides
 		candidates = func(messageID string) []routing.Candidate {
-			if messageID == "" {
-				return nil
-			}
-			found := make([]routing.Candidate, 0, 2)
-			if candidate, ok := magpieIndex.Usable(messageID); ok {
-				model := strings.TrimSpace(candidate.Model)
-				if model != "" {
-					found = append(found, routing.Candidate{
-						Ledger: routing.LedgerMagpie,
-						Model:  model,
-						Served: strings.TrimSpace(candidate.Served),
-					})
-				}
-			}
-			if model, ok := ccSwitchIndex.ByRequestID["session:"+messageID]; ok {
-				trimmed := strings.TrimSpace(model)
-				if trimmed != "" {
-					found = append(found, routing.Candidate{
-						Ledger: routing.LedgerCCSwitch,
-						Model:  trimmed,
-					})
-				}
-			}
-			if len(found) > 0 {
-				diagnostics.AddCount(routing.CounterJoinHit, 1)
-			}
-			return found
+			return ledgerCandidates(messageID, magpieIndex, ccSwitchIndex)
+		}
+		joinHit = func(messageID string) bool {
+			return len(candidates(messageID)) > 0
 		}
 	}
 
 	round := &claudeRoutingRound{
-		state:          state,
-		marker:         marker,
-		outcome:        outcome,
-		diagnostics:    diagnostics,
-		enabled:        enabled,
-		readOnly:       options.readOnly,
-		endpointOrigin: options.endpointOrigin,
-		now:            now,
-		location:       location,
+		state:           state,
+		marker:          marker,
+		outcome:         outcome,
+		diagnostics:     diagnostics,
+		enabled:         enabled,
+		markerPresent:   markerPresent,
+		needsActivation: needsActivation,
+		readOnly:        options.readOnly,
+		endpointOrigin:  options.endpointOrigin,
+		now:             now,
+		location:        location,
+		joinHit:         joinHit,
 	}
 	round.config = &routing.RoundConfig{
 		Endpoint:        options.endpointOrigin,
@@ -213,7 +264,7 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 		Counters:        diagnostics,
 		Corpus:          corpus,
 		Candidates:      candidates,
-		FrozenThrough:   outcome.FrozenThrough,
+		FrozenThrough:   carriedFrozenThrough,
 		RoutingEnabled:  enabled,
 		MarkerPresent:   markerPresent,
 		LedgerAvailable: ledgerAvailable,
@@ -222,6 +273,41 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 		InWindow:        routingWindowPredicate(options.since, options.until),
 	}
 	return round, nil
+}
+
+// ledgerCandidates joins one message id against both loaded ledgers: magpie
+// first (it wins a tie and breaks a chain, spec L135), then CC Switch keyed by
+// the session-scoped request id. An empty model never answers, so a ledger row
+// that lost its model is not a join hit.
+func ledgerCandidates(
+	messageID string,
+	magpieIndex routing.MagpieIndex,
+	ccSwitchIndex routing.CCSwitchIndex,
+) []routing.Candidate {
+	if messageID == "" {
+		return nil
+	}
+	found := make([]routing.Candidate, 0, 2)
+	if candidate, ok := magpieIndex.Usable(messageID); ok {
+		model := strings.TrimSpace(candidate.Model)
+		if model != "" {
+			found = append(found, routing.Candidate{
+				Ledger: routing.LedgerMagpie,
+				Model:  model,
+				Served: strings.TrimSpace(candidate.Served),
+			})
+		}
+	}
+	if model, ok := ccSwitchIndex.ByRequestID["session:"+messageID]; ok {
+		trimmed := strings.TrimSpace(model)
+		if trimmed != "" {
+			found = append(found, routing.Candidate{
+				Ledger: routing.LedgerCCSwitch,
+				Model:  trimmed,
+			})
+		}
+	}
+	return found
 }
 
 // routingWindowInstant converts one validated date bound (YYYY-MM-DD or
