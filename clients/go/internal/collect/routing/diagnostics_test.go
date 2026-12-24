@@ -790,12 +790,19 @@ func TestDiagnosticsHasLedgerEvidence(t *testing.T) {
 	}
 
 	t.Run("no file is no evidence", func(t *testing.T) {
-		got, err := routing.DiagnosticsHasLedgerEvidence(t.TempDir(), endpoint, now)
+		stateDir := t.TempDir()
+		got, err := routing.DiagnosticsHasLedgerEvidence(stateDir, endpoint, now)
 		if got {
 			t.Fatal("a machine that never detected must not look evidenced")
 		}
 		if err == nil {
 			t.Error("the error should still tell the caller the file was missing (the gate ignores it by design)")
+		}
+		// A caller told to use the error to tell "no bucket" from "unreadable
+		// file" must not be handed the state directory: every error this file
+		// emits is filename-only, the same shape the write failures take.
+		if err != nil && strings.Contains(err.Error(), stateDir) {
+			t.Errorf("the read error leaked the state directory path: %v", err)
 		}
 	})
 

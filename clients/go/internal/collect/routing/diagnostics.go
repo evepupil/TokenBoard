@@ -744,10 +744,29 @@ func pruneDiagnosticsBuckets(file *persistedFile, now time.Time) {
 	}
 }
 
+// bareFsCause strips the absolute path a filesystem error embeds, returning
+// the underlying sentinel so the caller can wrap it with a filename-only
+// message while errors.Is still classifies (fs.ErrNotExist, fs.ErrPermission).
+// Without this, os.ReadFile's *PathError text - "open <stateDir>/...: ..." -
+// reaches the diagnostics reader, which the DiagnosticsHasLedgerEvidence doc
+// tells callers to log to tell "no bucket" from "unreadable file".
+func bareFsCause(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	return err
+}
+
 func loadDiagnosticsFile(stateDir string) (*persistedFile, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, diagnosticsFileName))
 	if err != nil {
-		return nil, err
+		// filename-only, like every error this file emits: the state directory
+		// is an absolute path under the user's home, and the reader is
+		// documented to hand its error to callers that log the difference
+		// between "no bucket" and "unreadable file" - they must not be handed
+		// a path to print.
+		return nil, fmt.Errorf("routing diagnostics: %s: %w", diagnosticsFileName, bareFsCause(err))
 	}
 	var file persistedFile
 	if err := json.Unmarshal(data, &file); err != nil {
