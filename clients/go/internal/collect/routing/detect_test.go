@@ -757,3 +757,120 @@ func TestDetectTargetSelectionFollowsTheSharedLadder(t *testing.T) {
 		})
 	}
 }
+
+// TestLedgerOrderGenerations is M4 from the fix-1 re-review: the generation formula that
+// decides which of two positions for one date survives merge-on-write. One archived volume
+// after one rotation is covered end-to-end by
+// TestRotatedLedgerPositionReplacesTheActiveOneOnDisk; the formula itself deserves a direct
+// table so consecutive rotations, different active bases, volume 0, negative bases and
+// unrecognized names are pinned rather than inferred from a single fixture.
+func TestLedgerOrderGenerations(t *testing.T) {
+	cases := []struct {
+		name      string
+		next      LedgerPosition
+		existing  LedgerPosition
+		wantLater bool
+	}{
+		{
+			name:      "same volume, higher offset wins",
+			next:      LedgerPosition{Volume: "5", Offset: 200},
+			existing:  LedgerPosition{Volume: "5", Offset: 100},
+			wantLater: true,
+		},
+		{
+			name:      "same volume, lower offset loses",
+			next:      LedgerPosition{Volume: "5", Offset: 100},
+			existing:  LedgerPosition{Volume: "5", Offset: 200},
+			wantLater: false,
+		},
+		{
+			name:      "first rotation archives the live file into volume 1",
+			next:      LedgerPosition{Volume: "1", Offset: 0},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 0, Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "second rotation: volume 2 beats an active pointer from base 1",
+			next:      LedgerPosition{Volume: "2", Offset: 0},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 1, Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "third rotation: volume 3 beats an active pointer from base 2",
+			next:      LedgerPosition{Volume: "3", Offset: 0},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 2, Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "an active pointer taken after volume 5 is newer than volume 5",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 5, Offset: 0},
+			existing:  LedgerPosition{Volume: "5", Offset: 900},
+			wantLater: true,
+		},
+		{
+			name:      "an active pointer taken before volume 5 is older than volume 5",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 4, Offset: 900},
+			existing:  LedgerPosition{Volume: "5", Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "same active generation still compares offsets",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: 5, Offset: 100},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 5, Offset: 900},
+			wantLater: false,
+		},
+		{
+			name:      "volume 0 predates any active pointer",
+			next:      LedgerPosition{Volume: "0", Offset: 900},
+			existing:  LedgerPosition{Volume: MagpieVolumeActive, Base: 0, Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "a negative base is unplaceable and cannot win",
+			next:      LedgerPosition{Volume: MagpieVolumeActive, Base: -1, Offset: 900},
+			existing:  LedgerPosition{Volume: "1", Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "an unrecognized volume name cannot win",
+			next:      LedgerPosition{Volume: "unknown", Offset: 900},
+			existing:  LedgerPosition{Volume: "1", Offset: 0},
+			wantLater: false,
+		},
+		{
+			name:      "an unrecognized existing name cannot block a real volume",
+			next:      LedgerPosition{Volume: "1", Offset: 0},
+			existing:  LedgerPosition{Volume: "garbage", Offset: 900},
+			wantLater: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := positionLaterThan(tc.next, tc.existing); got != tc.wantLater {
+				t.Errorf("positionLaterThan(%+v, %+v) = %v, want %v", tc.next, tc.existing, got, tc.wantLater)
+			}
+			// The merge decision must agree with the formula for the same pair.
+			merged, _ := mergeState(State{LedgerState: LedgerState{Dates: map[string]LedgerPosition{
+				"2026-12-24": tc.existing,
+			}}}, State{LedgerState: LedgerState{Dates: map[string]LedgerPosition{
+				"2026-12-24": tc.next,
+			}}})
+			want := tc.existing
+			if tc.wantLater {
+				want = tc.next
+			}
+			if got := merged.LedgerState.Dates["2026-12-24"]; got != want {
+				t.Errorf("mergeState kept %+v, want %+v", got, want)
+			}
+		})
+	}
+	if _, ok := ledgerOrder("unknown", 0); ok {
+		t.Error("ledgerOrder accepted an unrecognized volume name")
+	}
+	if order, ok := ledgerOrder(MagpieVolumeActive, -1); ok || order != 0 {
+		t.Errorf("ledgerOrder(active, -1) = (%d,%v), want (0,false)", order, ok)
+	}
+	if got := volumeOrder("unknown", 0); got != -1 {
+		t.Errorf("volumeOrder(unknown, 0) = %d, want -1 (relocation folds it to the head)", got)
+	}
+}

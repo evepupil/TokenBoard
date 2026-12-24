@@ -2441,3 +2441,107 @@ func start(index routing.MagpieIndex, at time.Time) routing.LedgerPosition {
 	position, _ := index.State.Position(at.Format("2006-01-02"))
 	return position
 }
+
+// TestLoadMagpieStaleOldPositionDoesNotLicenseSkipping is N1 from the fix-1 re-review:
+// positionsCoverWindow used the unfiltered PriorPositions.Dates to decide whether the round
+// may skip, while resolveStarts built claims only for needed dates. routing.json is
+// merge-on-write and frozenThrough never advances, so a position from a long-past day stays
+// on disk forever; if that stale earliest date satisfies "earliest <= lower", the round is
+// licensed to drop whole volumes holding needed days that have never been positioned at all.
+// Those days then stay unpositioned and are dropped again on every later round.
+func TestLoadMagpieStaleOldPositionDoesNotLicenseSkipping(t *testing.T) {
+	f := newFixture(t)
+	reference := time.Now().UTC()
+	stale := reference.Add(-7 * 24 * time.Hour)
+	dayA := reference.Add(-72 * time.Hour)
+	dayB := reference.Add(-48 * time.Hour)
+	dayC := reference.Add(-24 * time.Hour)
+
+	// The stale position is dated well before the window and never needed; days A and B sit
+	// inside the window with no position, day C has one in the active stream.
+	f.volumes["usage-000001.jsonl"] = append(fillerRows(stale, 60),
+		lines(baseRow(dayA, "msg_day_a", "alias/a", "model-a", "served-a"))...)
+	f.volumes["usage-000002.jsonl"] = lines(
+		baseRow(dayB, "msg_day_b", "alias/b", "model-b", "served-b"))
+	f.active = lines(baseRow(dayC, "msg_day_c", "alias/c", "model-c", "served-c"))
+	f.write(t)
+
+	options := loadOptions(f)
+	options.Now = reference
+	options.Since = dayA
+	options.Until = reference
+	options.LedgerBudget = time.Minute
+	clean, err := routing.LoadMagpie(options)
+	if err != nil {
+		t.Fatalf("positionless pass: %v", err)
+	}
+	dayCPosition, ok := clean.State.Position(dateKey(dayC))
+	if !ok || dayCPosition.Volume != routing.MagpieVolumeActive {
+		t.Fatalf("the positionless pass must position day C in the active stream: %+v", clean.State)
+	}
+
+	// Disk state also carries a stale old position that is not in this round's window. Its
+	// presence used to satisfy positionsCoverWindow on its own.
+	stalePositions := routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+		dateKey(stale): {Volume: "1", Offset: 0, PrefixHash: routing.PrefixHashOf(nil)},
+		dateKey(dayC):  dayCPosition,
+	}}
+	resumedOptions := options
+	resumedOptions.PriorPositions = stalePositions
+	resumed, err := routing.LoadMagpie(resumedOptions)
+	if err != nil {
+		t.Fatalf("resumed pass: %v", err)
+	}
+	if !indexedEquals(resumed, clean) {
+		t.Errorf("volumes holding unpositioned needed days were skipped: resumed=%v full=%v",
+			indexedIDs(resumed), indexedIDs(clean))
+	}
+	for _, want := range []string{"msg_day_a", "msg_day_b", "msg_day_c"} {
+		if _, ok := resumed.Usable(want); !ok {
+			t.Errorf("%s was lost: a stale out-of-window position licensed the skip", want)
+		}
+	}
+	// Skipping those volumes meant never recording starts for their days, so the loss
+	// repeated on every subsequent round instead of self-healing.
+	if diff := positionsDiff(resumed.State, clean.State); diff != "" {
+		t.Errorf("the round failed to record positions for the skipped days: %s", diff)
+	}
+
+	// The bound's own day is the one stale-looking entry that may witness coverage: a round
+	// carrying frozenThrough has, by construction, no needed date at or behind the effective
+	// left end. A date *older* than the bound must not stand in for it - that is the same
+	// license this test exists to remove.
+	bounded := resumedOptions
+	bounded.SkipThrough = dateKey(reference.Add(-96 * time.Hour))
+	staleOnly := routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+		dateKey(stale): {Volume: "1", Offset: 0, PrefixHash: routing.PrefixHashOf(nil)},
+		dateKey(dayC):  dayCPosition,
+	}}
+	bounded.PriorPositions = staleOnly
+	round, roundErr := routing.LoadMagpie(bounded)
+	if roundErr != nil {
+		t.Fatalf("bounded resumed pass: %v", roundErr)
+	}
+	if !indexedEquals(round, clean) {
+		t.Errorf("a position older than the bound licensed the drop: resumed=%v full=%v",
+			indexedIDs(round), indexedIDs(clean))
+	}
+
+	// Even a witness on the bound day itself is void while the state still carries something
+	// older: that older entry is proof the state spans a region this round does not classify,
+	// which is exactly what makes an old position untrustworthy above.
+	onBound := routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+		dateKey(reference.Add(-96 * time.Hour)): {Volume: "1", Offset: 0, PrefixHash: routing.PrefixHashOf(nil)},
+		dateKey(stale):                          {Volume: "1", Offset: 0, PrefixHash: routing.PrefixHashOf(nil)},
+		dateKey(dayC):                           dayCPosition,
+	}}
+	bounded.PriorPositions = onBound
+	licensed, licensedErr := routing.LoadMagpie(bounded)
+	if licensedErr != nil {
+		t.Fatalf("bounded pass with a witness on the bound day: %v", licensedErr)
+	}
+	if !indexedEquals(licensed, clean) {
+		t.Errorf("an older leftover entry next to the bound-day witness still licensed the drop: resumed=%v full=%v",
+			indexedIDs(licensed), indexedIDs(clean))
+	}
+}

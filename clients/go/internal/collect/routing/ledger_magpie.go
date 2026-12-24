@@ -813,9 +813,21 @@ func (l *magpieLoader) claimedVolumes() map[string]bool {
 // every date the round could still care about was classified by an earlier round, and the one
 // shape where that is provably false is a window that reaches further back than anything the
 // state has ever seen - a machine catching up after being offline, or a back-dated re-scan.
-// An unbounded window is the same case in the other direction, so both refuse to skip. The
-// lower end is the *effective* one: dates at or inside frozenThrough are never needed, so a
-// state whose earliest position is the bound still covers the round's real work.
+// An unbounded window is the same case in the other direction, so both refuse to skip.
+//
+// The witness has to be a date the round actually classifies, which is why the search is
+// filtered by neededDate the same way resolveStarts filters its claims (fix round 2, N1):
+// routing.json is merge-on-write and frozenThrough never advances, so a position for some
+// long-past day survives indefinitely. Letting *that* satisfy "earliest <= lower" licenses
+// dropping the volumes that hold needed days which were never positioned at all - and because
+// they are never read, no later round writes their start either, so the drop repeats and the
+// join is taken from an incomplete ambiguous set.
+//
+// A state that still carries positions inside the bound - the entry-cap round writes with
+// PruneEntriesOnly, and the activation day's own rows are positioned before the first prune -
+// is witnessed instead by the bound day's recorded start, provided nothing older sits beside
+// it. Normal rounds license through the filter above: Prune removes positions at or inside
+// frozenThrough, so the earliest needed start is the one that has to reach back.
 func (l *magpieLoader) positionsCoverWindow() bool {
 	if len(l.options.PriorPositions.Dates) == 0 {
 		return false
@@ -829,13 +841,26 @@ func (l *magpieLoader) positionsCoverWindow() bool {
 	if lower == "" {
 		return false
 	}
-	earliest := ""
+	earliestNeeded := ""
+	earliestAny := ""
 	for date := range l.options.PriorPositions.Dates {
-		if earliest == "" || date < earliest {
-			earliest = date
+		if earliestAny == "" || date < earliestAny {
+			earliestAny = date
+		}
+		if l.neededDate(date) && (earliestNeeded == "" || date < earliestNeeded) {
+			earliestNeeded = date
 		}
 	}
-	return earliest <= lower
+	if earliestNeeded != "" && earliestNeeded <= lower {
+		return true
+	}
+	// A round carrying a bound has no needed date at or behind the effective left end by
+	// construction, so the bound day's own recorded start may witness it - but only when the
+	// state holds nothing older than it. An older leftover entry is N1's shape: it proves the
+	// state was maintained across a window this round does not classify, and says nothing about
+	// whether the days between the bound and the first needed start were ever read.
+	_, onBound := l.options.PriorPositions.Dates[l.skipThrough]
+	return l.skipThrough != "" && onBound && earliestAny == l.skipThrough
 }
 
 // planReads turns the listed streams into the reads this pass will actually perform: streams
