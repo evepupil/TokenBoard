@@ -259,10 +259,16 @@ const (
 //
 // The returned marker may already differ from the one on disk: reading an endpoint the
 // record does not list yet registers it, and a rebuild or a first enable fills in the
-// bound it computed. NeedsActivation says the marker is missing its record and must be
-// activated before the write; registration of a new endpoint needs a write too, so a
-// caller on a path that owns the marker passes the returned value to WriteStateAtomic in
-// either case. A never-enabled `off` round is the exception - it passes no marker at all.
+// bound it computed. NeedsActivation says the marker record is missing its bound, so a
+// caller that owns the marker must activate it before the write.
+//
+// Whether a caller may write the marker at all is a separate decision, and it follows the
+// switch, not this flag: a `TOKENBOARD_ROUTING=on` round writes it (activate, or append
+// endpoints[]), and an `off` round writes it only when the marker is already on disk - the
+// merge-on-write there appends endpoints[] for a newly seen endpoint and never touches
+// frozenThrough or activatedAt. An `off` round whose marker is missing (first enable or a
+// rebuilt bound) passes no marker: creating one would enable routing that nobody enabled.
+// The caller owns that gate; this read only reports what it found.
 func LoadState(stateDir, endpointOrigin string) (State, EnabledMarker, StateReadOutcome, error) {
 	main, mainStatus := readStateFile(stateDir)
 	marker, markerStatus := readMarkerFile(stateDir)

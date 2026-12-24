@@ -28,9 +28,11 @@ type claudeRoutingOptions struct {
 	exactOnly      map[string]bool
 	location       *time.Location
 	now            time.Time
-	// loadLedgers is false on the cached-only hook path (no resolver runs) and
-	// for ReadOnly rounds; the state is still loaded/activated but the gateway
-	// ledgers and the pricing corpus are not read.
+	// loadLedgers is false on the cached-only hook path, which is also the only path
+	// where no resolver runs at all (no classes, no ResolveRound); the state is still
+	// loaded/activated but the gateway ledgers and the pricing corpus are not read.
+	// It doubles as the "the resolver will report its own counters" signal below, so
+	// a round that never reaches ResolveRound still records the state read's counter.
 	loadLedgers bool
 }
 
@@ -44,16 +46,16 @@ type claudeRoutingRound struct {
 	outcome         routing.StateReadOutcome
 	diagnostics     *routing.Diagnostics
 	enabled         bool
-	markerPresent   bool
+	writeMarker     bool
 	needsActivation bool
 	readOnly        bool
 	endpointOrigin  string
 	now             time.Time
 	location        *time.Location
 	// joinHit reports whether one message id answered in the ledgers this round
-	// loaded. It is nil when no ledger was read (ReadOnly, cached-only, routing
-	// out of play), which means join-hit cannot be judged rather than that every
-	// entry missed.
+	// loaded. It is nil when the round read no ledger at all (ReadOnly, cached-only,
+	// a damaged off round, which never reaches the candidates path), so join-hit
+	// cannot be judged rather than every entry having missed.
 	joinHit func(messageID string) bool
 }
 
@@ -93,6 +95,11 @@ func (r *claudeRoutingRound) inPlay() bool {
 // a nil observer), so one round counts once. A merged member that carried no
 // message id has no identity and is folded into its survivor's own count; those
 // rows are reported by no-msgid instead.
+//
+// A zero is never written: Diagnostics.AddCount refuses non-positive values, so an
+// absent join-hit key means either "no ledger was read" or "read, nothing hit".
+// Those two are told apart by Diagnostics.Presence, which only the ledger-loading
+// branch fills - no presence entry means this round never opened a ledger.
 func (r *claudeRoutingRound) countRoundEntries(classes []routing.Class) {
 	if r.readOnly || r.diagnostics == nil {
 		return
@@ -132,6 +139,7 @@ func (r *claudeRoutingRound) collectRound() collect.RoutingRound {
 		Diagnostics:     r.diagnostics,
 		RoutingEnabled:  r.enabled,
 		NeedsActivation: r.needsActivation,
+		WriteMarker:     r.writeMarker,
 		ReadOnly:        r.readOnly,
 		Now:             r.now,
 		Location:        r.location,
@@ -159,12 +167,13 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 	state, marker, outcome, err := routing.LoadState(options.stateDir, options.endpointOrigin)
 	// The state read's own diagnostic counter, with one exception: resolve.go
 	// reports state-missing itself when it enters the damaged mode (switch off,
-	// marker missing, decisions on disk), so counting it here as well would make
-	// the fact appear twice in one round. Every other class has no other source -
-	// a first enable runs the live mode, and a rebuild under an on switch does too.
-	// A ReadOnly round never reaches the resolver's mode switch, so it reports here.
+	// marker missing, decisions on disk), so counting it here as well would make the
+	// fact appear twice in one round. The exemption only applies when that resolver
+	// actually runs - the cached-only hook path reads the state but never calls
+	// ResolveRound, so leaving it to the resolver would report nothing at all, and
+	// spec L214 wants a damaged state visible on every round.
 	if counter := outcome.Counter(); counter != "" &&
-		!(outcome.Class == routing.StateRebuilt && !enabled && !options.readOnly) {
+		!(outcome.Class == routing.StateRebuilt && !enabled && !options.readOnly && options.loadLedgers) {
 		diagnostics.AddCount(counter, 1)
 	}
 	if outcome.BoundsReconstructed {
@@ -185,6 +194,11 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 	}
 
 	markerPresent := outcome.Class == routing.StateOK
+	// writeMarker is the switch-side half of spec L211: an on round may write the
+	// enabled record (first enable, rebuild, or registering an endpoint), and the
+	// "previously enabled" off round (marker on disk, Class StateOK) may merge into it
+	// to grow endpoints[]. An off round whose marker is missing must not create one.
+	writeMarker := enabled || outcome.Class == routing.StateOK
 	// carriedFrozenThrough is what the round hands to RoundConfig: the on-disk
 	// bound, or the one this round computed. outcome.FrozenThrough also holds the
 	// on-disk value for an already-activated marker, so it cannot be used to tell
@@ -199,6 +213,16 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 	if needsActivation {
 		marker.Activate(now, location)
 		carriedFrozenThrough = marker.FrozenThrough
+	}
+	// A round that may not touch the marker hands out no marker at all. LoadState
+	// returns the bound it rebuilt and the endpoint it registered even for an off
+	// damaged round, and writeStateFiles refuses only an empty bound - so passing
+	// that value on would file routing.enabled the operator never enabled. Zeroing
+	// makes a write point that ignores WriteMarker fail closed on
+	// ErrMarkerNotActivated; the intended call passes a nil marker, which writes the
+	// main table and leaves endpoints[] alone.
+	if !writeMarker {
+		marker = routing.EnabledMarker{}
 	}
 
 	var (
@@ -272,7 +296,7 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 		outcome:         outcome,
 		diagnostics:     diagnostics,
 		enabled:         enabled,
-		markerPresent:   markerPresent,
+		writeMarker:     writeMarker,
 		needsActivation: needsActivation,
 		readOnly:        options.readOnly,
 		endpointOrigin:  options.endpointOrigin,

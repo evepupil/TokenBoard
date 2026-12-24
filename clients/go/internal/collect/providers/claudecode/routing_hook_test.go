@@ -741,11 +741,15 @@ func TestHookRoutingDamagedOffRoundStillPersists(t *testing.T) {
 		if got := round.Diagnostics.Counts[routing.CounterScanned]; got != 2 {
 			t.Errorf("scanned = %d, want 2", got)
 		}
-		// The damaged mode never reads the ledgers, so join-hit stays absent
-		// rather than reporting zero hits: "not judged" and "no gateway traffic"
-		// must not look the same in the diagnostics file.
+		// The damaged mode reads no ledger, so join-hit is absent. Absence alone does
+		// not prove it (AddCount never writes a zero, so "read, nothing hit" is absent
+		// too); the discriminator is the presence map, which only the ledger-loading
+		// branch fills.
 		if got, ok := round.Diagnostics.Counts[routing.CounterJoinHit]; ok {
 			t.Errorf("join-hit = %d, want the key absent on a round that read no ledger", got)
+		}
+		if len(round.Diagnostics.Presence) != 0 {
+			t.Errorf("ledger presence = %+v, want none: no ledger was opened this round", round.Diagnostics.Presence)
 		}
 		if !round.Diagnostics.Flags[routing.FlagBoundsReconstructed] {
 			t.Errorf("bounds-reconstructed flag not reported: %+v", round.Diagnostics.Flags)
@@ -810,4 +814,198 @@ func TestHookRoutingDamagedOffRoundStillPersists(t *testing.T) {
 			t.Fatalf("shared ids = %+v, want msg_shared_id merged this round", round.State.SharedIDs)
 		}
 	})
+}
+
+// TestHookRoutingWriteMarkerGate pins which rounds may touch routing.enabled.
+// LoadState returns a marker that already carries a bound for an off damaged round
+// (it rebuilt one), and writeStateFiles' only guard is "marker with no
+// frozenThrough" - so handing that value on would let a `off` round create the
+// enabled record the operator never turned on (spec L211). The provider therefore
+// reports WriteMarker and zeroes the marker when it is false, so even a write point
+// that ignores the flag fails on ErrMarkerNotActivated.
+func TestHookRoutingWriteMarkerGate(t *testing.T) {
+	const origin = "https://tokenboard.example"
+
+	t.Run("off with a rebuilt bound never writes the marker", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRow(t, "msg_gate_rebuilt", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+		booked := routing.ExactIdentity("msg_gate_rebuilt", "", "session", 0)
+		writeRoutingStateWithoutMarker(t, stateDir, origin,
+			map[string]map[string]map[string]routing.Decision{
+				origin: {"2026-05-22": {booked: {Model: "alias-model-x", Display: "alias-model-x"}}},
+			},
+			map[string]map[string]routing.DeliveredDay{
+				origin: {"2026-05-22": {Sources: map[string][]string{"claude-code": {"alias-model-x"}}}},
+			})
+		round, handle, _, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR": claudeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if handle != nil {
+			_ = handle.Commit()
+		}
+		if round == nil {
+			t.Fatal("the damaged off round must still be reported")
+		}
+		if round.Outcome.Class != routing.StateRebuilt {
+			t.Fatalf("state class = %q, want %q", round.Outcome.Class, routing.StateRebuilt)
+		}
+		if round.WriteMarker {
+			t.Fatal("WriteMarker = true on an off round whose marker is missing")
+		}
+		if len(round.Marker.Endpoints) != 0 || round.Marker.Version != 0 ||
+			round.Marker.ActivatedAt != "" || round.Marker.FrozenThrough != "" || round.Marker.BoundsReconstructed {
+			t.Fatalf("marker = %+v, want the zero value so an off round cannot file it", round.Marker)
+		}
+		// The fail-closed guard a write point hits if it ignores the flag.
+		writeDir := t.TempDir()
+		written, writeErr := routing.WriteStateAtomic(writeDir, round.State, &round.Marker)
+		if !errors.Is(writeErr, routing.ErrMarkerNotActivated) {
+			t.Fatalf("WriteStateAtomic err = %v, want ErrMarkerNotActivated", writeErr)
+		}
+		if written {
+			t.Fatal("WriteStateAtomic reported a write it must have refused")
+		}
+		if _, statErr := os.Stat(filepath.Join(writeDir, routing.MarkerFileName)); !os.IsNotExist(statErr) {
+			t.Fatalf("the refused write still created routing.enabled: %v", statErr)
+		}
+		// The rebuilt bound still governs the round's resolver decisions.
+		if round.Outcome.FrozenThrough == "" {
+			t.Fatal("the round lost its rebuilt lower bound")
+		}
+	})
+
+	t.Run("off with a marker on disk may append endpoints", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRow(t, "msg_gate_marker", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+		writeRoutingFixtureState(t, stateDir, origin, "2026-05-01", nil, nil)
+		round, handle, _, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR": claudeHome,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if handle != nil {
+			_ = handle.Commit()
+		}
+		if round == nil {
+			t.Fatal("the previously-enabled off round must be reported")
+		}
+		if !round.WriteMarker {
+			t.Fatal("WriteMarker = false on a round whose marker exists; endpoints[] could never grow")
+		}
+		if round.RoutingEnabled || round.NeedsActivation {
+			t.Fatalf("flags = enabled %v needsActivation %v, want an off round that does not activate",
+				round.RoutingEnabled, round.NeedsActivation)
+		}
+		if round.Marker.FrozenThrough != "2026-05-01" {
+			t.Fatalf("marker bound = %q, want the on-disk value preserved for the merge", round.Marker.FrozenThrough)
+		}
+	})
+
+	t.Run("on round writes the marker", func(t *testing.T) {
+		home := t.TempDir()
+		claudeHome := filepath.Join(home, ".claude")
+		stateDir := t.TempDir()
+		writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+			routingProviderRow(t, "msg_gate_on", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2))
+		round, handle, _, err := runRoutingHook(t, home, claudeHome, stateDir, origin, map[string]string{
+			"CLAUDE_CONFIG_DIR":  claudeHome,
+			"TOKENBOARD_ROUTING": "on",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if handle != nil {
+			_ = handle.Commit()
+		}
+		if round == nil {
+			t.Fatal("the first-enable on round must be reported")
+		}
+		if !round.WriteMarker || !round.NeedsActivation || !round.RoutingEnabled {
+			t.Fatalf("flags = writeMarker %v needsActivation %v enabled %v, want all set on first enable",
+				round.WriteMarker, round.NeedsActivation, round.RoutingEnabled)
+		}
+		if round.Marker.FrozenThrough == "" || round.Marker.ActivatedAt == "" {
+			t.Fatalf("marker = %+v, want the activation record the write point persists", round.Marker)
+		}
+	})
+}
+
+// TestHookRoutingCachedOnlyRoundReportsStateMissing pins that a round which reads the
+// routing state but never runs the resolver still reports the damage. The
+// state-missing exemption hands that counter to resolve.go, which is right for a round
+// that reaches its damaged mode and wrong for the cached-only path, where nothing runs:
+// the flag was set while the counter stayed empty, the opposite of spec L214.
+func TestHookRoutingCachedOnlyRoundReportsStateMissing(t *testing.T) {
+	claudeHome, stateDir, sessionFile := hookFixture(t,
+		claudeUsageRow("2026-05-22T02:00:00.000Z", "claude-sonnet-4-5", 8, 13, floatPtr(0.12)))
+	env := hookNativeEnv(map[string]string{"CLAUDE_CONFIG_DIR": claudeHome})
+	if _, err := runNativeHook(t, Options{StateDir: stateDir}, env); err != nil {
+		t.Fatal(err)
+	}
+	const origin = "https://tokenboard.example"
+	booked := routing.ExactIdentity("msg_cached_state", "", "session", 0)
+	writeRoutingStateWithoutMarker(t, stateDir, origin,
+		map[string]map[string]map[string]routing.Decision{
+			origin: {"2026-05-22": {booked: {Model: "member-model-y", Display: "member-model-y"}}},
+		},
+		map[string]map[string]routing.DeliveredDay{
+			origin: {"2026-05-22": {Sources: map[string][]string{"claude-code": {"member-model-y"}}}},
+		})
+	// The file is gone, so the second run has cached snapshots only: no window
+	// recompute and no resolver call.
+	if err := os.Remove(sessionFile); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured *collect.RoutingRound
+	var handle *sessioncursor.HookIncrementalHandle
+	t.Cleanup(func() {
+		if handle != nil {
+			_ = handle.Close()
+		}
+	})
+	_, collectErr := Collect(context.Background(), Options{
+		Timezone:       "UTC",
+		CollectedAt:    "2026-11-06T02:00:00.000Z",
+		StateDir:       stateDir,
+		EndpointOrigin: origin,
+		Env:            testEnv(env),
+		PricingFetcher: failingFetcher(t),
+		RoutingResult: func(round collect.RoutingRound) {
+			copied := round
+			captured = &copied
+		},
+		RoutingCommit: func(h *sessioncursor.HookIncrementalHandle) { handle = h },
+	})
+	if collectErr != nil {
+		t.Fatal(collectErr)
+	}
+	if captured == nil {
+		t.Fatal("the cached-only round was not reported")
+	}
+	if captured.Outcome.Class != routing.StateRebuilt {
+		t.Fatalf("state class = %q, want %q", captured.Outcome.Class, routing.StateRebuilt)
+	}
+	if got := captured.Diagnostics.Counts[routing.CounterStateMissing]; got != 1 {
+		t.Errorf("state-missing = %d, want 1 (no resolver runs on this path)", got)
+	}
+	if !captured.Diagnostics.Flags[routing.FlagBoundsReconstructed] {
+		t.Errorf("bounds-reconstructed flag not reported: %+v", captured.Diagnostics.Flags)
+	}
+	if captured.WriteMarker {
+		t.Error("WriteMarker = true on an off round whose marker is missing")
+	}
+	if captured.Marker.FrozenThrough != "" || len(captured.Marker.Endpoints) != 0 {
+		t.Errorf("marker = %+v, want the zero value", captured.Marker)
+	}
 }

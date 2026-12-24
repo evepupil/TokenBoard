@@ -57,10 +57,15 @@ type Options struct {
 	// has successfully built its snapshots. The caller owns the handle from
 	// there and must Commit it after the routing state write landed or Close it
 	// to release the cursor lock without writing. A provider only defers when the
-	// round has routing work to persist (the switch is on, or the state read found
-	// a marker or booked decisions); the never-enabled round has none, so it
-	// commits the cursor inline and a machine that never turned routing on behaves
-	// exactly as it did before this feature.
+	// round has routing work to persist; the never-enabled round (no marker, no
+	// booked decisions) has none and commits its cursor inline.
+	//
+	// That is a deliberate, recorded deviation from the letter of spec L211, which
+	// says an off round keeps merging delivered keys: a never-enabled round skips even
+	// that, because the activation bound is the day routing is turned on, so no
+	// delivered date before it can ever be consulted for a rename or a pin, and writing
+	// a megabyte-scale routing.json every 15 minutes on machines that never enabled the
+	// feature is pure cost. Enabling later rebuilds what it needs from the watermark.
 	RoutingCommit func(handle *sessioncursor.HookIncrementalHandle)
 	// RoutingResult receives the claude-code routing round (its mutated State,
 	// activated marker, outcome and diagnostics) for the CLI's pre-upload write
@@ -80,13 +85,21 @@ type RoutingRound struct {
 	Outcome        routing.StateReadOutcome
 	Diagnostics    *routing.Diagnostics
 	RoutingEnabled bool
-	// NeedsActivation says this round activated the enabled marker, so the write
-	// point must persist it: the switch is on, the marker record was missing its
-	// bound (first enable or a rebuilt one), and the round is not read-only. It is
-	// deliberately false for an off round even when the state read reported a
-	// missing record, because spec L211 forbids an off round from writing
-	// frozenThrough or creating the marker. Do not pair it with Marker.FrozenThrough:
-	// an already-activated marker carries that value on a round that wrote nothing.
+	// WriteMarker says this round may touch routing.enabled at all. It is the
+	// switch-side half of spec L211: enabling (writing frozenThrough, rebuilding the
+	// marker) happens only in a `TOKENBOARD_ROUTING=on` pre-upload write, while an
+	// off round whose marker is already on disk still merge-on-writes it to append
+	// endpoints[]. An off round whose marker is missing - first enable or a rebuilt
+	// bound - must not create one, and the provider hands it a zero-valued Marker so
+	// a write point that ignores this flag fails on ErrMarkerNotActivated instead of
+	// silently filing a marker the operator never enabled.
+	//
+	// NeedsActivation is narrower still: it says this round activated the marker,
+	// so the write point must persist it: the switch is on, the marker record was
+	// missing its bound (first enable or a rebuilt one), and the round is not
+	// read-only. Do not infer either flag from Marker.FrozenThrough - an
+	// already-activated marker carries that value on a round that wrote nothing.
+	WriteMarker     bool
 	NeedsActivation bool
 	ReadOnly        bool
 	Now             time.Time
