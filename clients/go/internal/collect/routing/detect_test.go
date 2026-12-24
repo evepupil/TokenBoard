@@ -613,3 +613,141 @@ func TestDetectReadOnlyLeavesStateAndLedgersUntouched(t *testing.T) {
 		t.Errorf("CC Switch database changed during Detect")
 	}
 }
+
+// TestDetectTargetSelectionFollowsTheSharedLadder pins stage 1 to the shared
+// target ladder (PickTarget) and the shared price comparison (SamePrice): the
+// verdicts Detect reports are recomputed here from the primitives themselves,
+// so a local copy of the ladder that drifts from the stage-2 rule fails this
+// test.
+func TestDetectTargetSelectionFollowsTheSharedLadder(t *testing.T) {
+	t.Setenv(nativepricing.ModelAliasesEnv, "")
+	anchor := ccSwitchDay.Add(-2 * time.Hour)
+	alias := "tb-ladder-alias"
+
+	cases := []struct {
+		name        string
+		rows        map[string]nativepricing.CorpusModel
+		member      string
+		served      string
+		wantTarget  string
+		wantPriced  bool
+		wantRenamed int
+		// wantGain is unpriced-to-priced: the alias side only counts when the
+		// alias itself has no row.
+		wantGain int
+		// wantNoop pins the only counter that observes the chosen target when
+		// both candidates price: the no-op verdict compares the alias against
+		// the target's rates, so a ladder that prefers the vendor spelling
+		// where the rule prefers the member id answers a different number.
+		wantNoop int
+	}{
+		{
+			// Both sides price but differently: the member id wins the name, and
+			// the alias moves from unpriced to priced.
+			name: "member and served priced",
+			rows: map[string]nativepricing.CorpusModel{
+				"tb-member-a": detectFlatRates(1e-5, 1e-5, 0, 0),
+				"tb-served-a": detectFlatRates(2e-5, 2e-5, 0, 0),
+			},
+			member:      "tb-member-a",
+			served:      "tb-served-a",
+			wantTarget:  "tb-member-a",
+			wantPriced:  true,
+			wantRenamed: 1,
+			wantGain:    1,
+		},
+		{
+			// Both sides price, and the alias already costs what the vendor
+			// spelling costs. The member id is still the target, so the rename
+			// is not a same-price no-op - preferring the vendor spelling here
+			// would silently turn the rename into one.
+			name: "member and served priced, alias equals the served rate",
+			rows: map[string]nativepricing.CorpusModel{
+				"tb-member-d":     detectFlatRates(1e-5, 1e-5, 0, 0),
+				"tb-served-d":     detectFlatRates(2e-5, 2e-5, 0, 0),
+				"tb-ladder-alias": detectFlatRates(2e-5, 2e-5, 0, 0),
+			},
+			member:      "tb-member-d",
+			served:      "tb-served-d",
+			wantTarget:  "tb-member-d",
+			wantPriced:  true,
+			wantRenamed: 1,
+			wantNoop:    0,
+		},
+		{
+			// Only the vendor spelling prices: the ladder falls back to it.
+			name: "only served priced",
+			rows: map[string]nativepricing.CorpusModel{
+				"tb-served-b": detectFlatRates(2e-5, 2e-5, 0, 0),
+			},
+			member:      "tb-member-b",
+			served:      "tb-served-b",
+			wantTarget:  "tb-served-b",
+			wantPriced:  true,
+			wantRenamed: 1,
+			wantGain:    1,
+		},
+		{
+			// Neither side prices: the member id is kept and reported unpriced.
+			name:        "nothing priced",
+			rows:        map[string]nativepricing.CorpusModel{},
+			member:      "tb-member-c",
+			served:      "tb-served-c",
+			wantTarget:  "tb-member-c",
+			wantPriced:  false,
+			wantRenamed: 1,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := t.TempDir()
+			xdg := t.TempDir()
+			detectWriteMagpie(t, filepath.Join(xdg, "magpie"), []map[string]any{
+				detectMagpieRow(anchor, "msg_ladder", alias, testCase.member, testCase.served, "claude"),
+			})
+			corpus := detectCorpus(testCase.rows)
+			opts := DetectOptions{
+				LoadOptions:    detectLoadOptions(home, xdg),
+				DetectTerminal: true,
+				Entries:        []DetectEntry{detectEntry("msg_ladder", alias)},
+				Corpus:         corpus,
+			}
+			diag, term, err := Detect(t.Context(), opts)
+			if err != nil {
+				t.Fatalf("Detect error = %v", err)
+			}
+
+			target, priced := PickTarget(corpus, testCase.member, testCase.served, anchor.UnixMilli())
+			if target != testCase.wantTarget || priced != testCase.wantPriced {
+				t.Fatalf("PickTarget = (%q, %v), want (%q, %v)", target, priced, testCase.wantTarget, testCase.wantPriced)
+			}
+			if got := diag.Counts[CounterRenamed]; got != testCase.wantRenamed {
+				t.Fatalf("renamed = %d, want %d (all: %v)", got, testCase.wantRenamed, diag.Counts)
+			}
+			if got := diag.Counts[CounterNoopSamePrice]; got != testCase.wantNoop {
+				t.Fatalf("noop-same-price = %d, want %d: the target name is the member id, not the vendor spelling (all: %v)",
+					got, testCase.wantNoop, diag.Counts)
+			}
+			if got := diag.Counts[CounterUnpricedToPriced]; got != testCase.wantGain {
+				t.Fatalf("unpriced-to-priced = %d, want %d (all: %v)", got, testCase.wantGain, diag.Counts)
+			}
+			if testCase.wantPriced {
+				if len(term.TopUnpriced) != 0 {
+					t.Fatalf("top-unpriced = %v, want none", term.TopUnpriced)
+				}
+				return
+			}
+			if len(term.TopUnpriced) != 1 || term.TopUnpriced[0].Model != testCase.wantTarget {
+				t.Fatalf("top-unpriced = %v, want one entry for %q", term.TopUnpriced, testCase.wantTarget)
+			}
+			// The same verdict must come out of the shared comparison: the
+			// alias is unpriced, so SamePrice reports a miss on that side.
+			same, lhsHit, rhsHit := SamePrice(corpus, alias, testCase.wantTarget, anchor.UnixMilli(), false)
+			if same || lhsHit || rhsHit != testCase.wantPriced {
+				t.Fatalf("SamePrice(alias, %q) = (same %v, lhsHit %v, rhsHit %v), want (false, false, %v)",
+					testCase.wantTarget, same, lhsHit, rhsHit, testCase.wantPriced)
+			}
+		})
+	}
+}

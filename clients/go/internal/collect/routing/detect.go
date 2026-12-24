@@ -207,10 +207,11 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 			if candidate.model == "" || candidate.model == rawModel {
 				continue
 			}
-			target, priced, row := detectPickTargetRow(opts.Corpus, candidate.model, candidate.served, ts)
+			// The target ladder is the stage-2 rule itself (catalogue.go), so a
+			// change to it can never leave stage 1 measuring the old rule.
+			target, priced := PickTarget(opts.Corpus, candidate.model, candidate.served, ts)
 			candidate.target = target
 			candidate.priced = priced
-			candidate.row = row
 			remaining = append(remaining, candidate)
 		}
 		if len(remaining) == 0 {
@@ -234,7 +235,7 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 			case pricedCount == len(remaining):
 				allSame := true
 				for index := 1; index < len(remaining); index++ {
-					if !sameRates(remaining[0].row, remaining[index].row, entry.Fast) {
+					if same, _, _ := SamePrice(opts.Corpus, remaining[0].target, remaining[index].target, ts, entry.Fast); !same {
 						allSame = false
 						break
 					}
@@ -259,11 +260,14 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 
 		// target-choice-price-delta measures the choice between the magpie
 		// member id and its vendor spelling when both price to different rows.
+		// The "different" verdict is the shared comparison; the ratio needs the
+		// two rows themselves.
 		if chosen.ledger == LedgerMagpie && chosen.served != "" {
-			modelRow, modelHit := findRow(opts.Corpus, chosen.model, ts)
-			servedRow, servedHit := findRow(opts.Corpus, chosen.served, ts)
-			if modelHit && servedHit && !sameRates(modelRow, servedRow, entry.Fast) {
+			same, modelHit, servedHit := SamePrice(opts.Corpus, chosen.model, chosen.served, ts, entry.Fast)
+			if modelHit && servedHit && !same {
 				diag.AddCount(CounterTargetPriceDelta, 1)
+				modelRow, _ := findRow(opts.Corpus, chosen.model, ts)
+				servedRow, _ := findRow(opts.Corpus, chosen.served, ts)
 				if ratio, ok := detectPriceRatio(modelRow, servedRow); ok {
 					deltaSum += ratio
 					deltaSamples++
@@ -271,9 +275,7 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 			}
 		}
 
-		lhsRow, lhsHit := findRow(opts.Corpus, rawModel, ts)
-		rhsHit := chosen.priced
-		same := lhsHit && rhsHit && sameRates(lhsRow, chosen.row, entry.Fast)
+		same, lhsHit, rhsHit := SamePrice(opts.Corpus, rawModel, target, ts, entry.Fast)
 		if !IsGroupName(rawModel) && same {
 			diag.AddCount(CounterNoopSamePrice, 1)
 			continue
@@ -333,7 +335,6 @@ type detectCandidate struct {
 	hasReq bool
 	target string
 	priced bool
-	row    nativepricing.CorpusModel
 }
 
 func copyDetectLoaderCounts(diag *Diagnostics, counts map[string]int) {
@@ -343,18 +344,6 @@ func copyDetectLoaderCounts(diag *Diagnostics, counts map[string]int) {
 		}
 		diag.AddCount(name, value)
 	}
-}
-
-func detectPickTargetRow(corpus *nativepricing.Corpus, model, served string, atMillis int64) (string, bool, nativepricing.CorpusModel) {
-	if row, ok := findRow(corpus, model, atMillis); ok {
-		return model, true, row
-	}
-	if served != "" {
-		if row, ok := findRow(corpus, served, atMillis); ok {
-			return served, true, row
-		}
-	}
-	return model, false, nativepricing.CorpusModel{}
 }
 
 func detectPreferredCandidate(list []detectCandidate) detectCandidate {

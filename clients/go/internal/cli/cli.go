@@ -893,39 +893,65 @@ type routingPricing struct {
 	corpus    *nativepricing.Corpus
 	overrides map[string]any
 	exactOnly map[string]bool
+	mode      nativepricing.CostMode
 }
 
-// detectRoutingPricing builds the read-only prepared directory for detection:
-// the fresh cache or bundled static catalogue, never a network refresh and
-// never a config write. The override layer is the same one claude.NewCostFunc
-// applies when pricing the same catalogue rows.
+// detectRoutingPricing resolves the directory the round is billed from, without
+// writing anything: the same read-only prepare the claude provider runs, then
+// the same per-report scope resolution it bills with. Detection must judge every
+// hypothetical rename with this view and not with a second, catalogue-only load:
+// a rate the user set through TOKENBOARD_CCUSAGE_CONFIG, a non-representable
+// dynamic row and an exact-only mark all change whether a name prices, and
+// priced-to-unpriced / top-unpriced are the numbers that gate turning stage 2
+// on.
 func detectRoutingPricing(options Options, env Env, stateDir string, now time.Time) (routingPricing, error) {
 	endpoint := strings.TrimSpace(options.Endpoint)
 	if endpoint == "" {
 		endpoint = strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
 	}
-	catalogue, err := pricing.LoadCatalogue(pricing.LoadInput{
-		Endpoint: endpoint,
-		StateDir: stateDir,
-		HookMode: true,
-		Now:      now,
+	prepared, err := pricing.ReadOnlyPrepare(pricing.ReadOnlyPrepareInput{
+		Endpoint:       endpoint,
+		StateDir:       stateDir,
+		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
+		Now:            now,
 	})
 	if err != nil {
 		return routingPricing{}, err
 	}
-	built, err := pricing.CreateCcusagePricingOverrides(catalogue.Models)
-	if err != nil {
-		return routingPricing{}, err
-	}
+	// The claude provider resolves the daily report's scope (native.go:218) and
+	// bills from it, so detection resolves the same scope for the same report.
+	scope := prepared.ResolveScope(pricing.Scope{Agent: "claude", Report: "daily"})
 	corpus, err := nativepricing.LoadEmbeddedCorpus()
 	if err != nil {
 		return routingPricing{}, err
 	}
-	corpus, err = corpus.WithCatalogueOverrides(built.Overrides, built.ExactOnlyModelIDs)
+	corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
 	if err != nil {
 		return routingPricing{}, err
 	}
-	return routingPricing{corpus: &corpus, overrides: built.Overrides, exactOnly: built.ExactOnlyModelIDs}, nil
+	return routingPricing{
+		corpus:    &corpus,
+		overrides: scope.Overrides,
+		exactOnly: prepared.CatalogueExactOnlyModelIDs,
+		mode:      routingCostMode(scope.Mode),
+	}, nil
+}
+
+// routingCostMode maps a resolved scope's mode onto the pricing ladder with the
+// same rules as the claude provider's claudeCostMode
+// (providers/claudecode/native.go:317). ResolveScope only ever returns the three
+// values ccusage accepts, so the default arm is the safe fallback rather than a
+// guess. The mapping is local because the provider's helper is unexported and
+// this package must not depend on a provider.
+func routingCostMode(mode string) nativepricing.CostMode {
+	switch mode {
+	case "calculate":
+		return nativepricing.ModeCalculate
+	case "display":
+		return nativepricing.ModeDisplay
+	default:
+		return nativepricing.ModeAuto
+	}
 }
 
 func detectRouting(ctx context.Context, options Options, env Env, stateDir string, now time.Time, detectTerminal bool) (routing.Diagnostics, routing.DetectTerminal, error) {
@@ -976,7 +1002,7 @@ func collectRoutingEntries(
 	ctx context.Context, options Options, env Env, now time.Time,
 	sinceBound, untilBound, timezone string, prepared routingPricing,
 ) ([]routing.DetectEntry, error) {
-	cost, err := claude.NewCostFunc(prepared.overrides, prepared.exactOnly, nativepricing.ModeAuto)
+	cost, err := claude.NewCostFunc(prepared.overrides, prepared.exactOnly, prepared.mode)
 	if err != nil {
 		return nil, err
 	}
