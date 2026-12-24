@@ -1010,3 +1010,50 @@ func TestDetectLazyEntriesErrorPropagates(t *testing.T) {
 		t.Fatalf("Detect err = %v, want the loader's error to surface", err)
 	}
 }
+
+// TestDetectLazyEntriesRunWithOneLedgerPresent closes the discrimination gap
+// the controller's `&&`-to-`||` injection exposed: one family absent must NOT
+// short-circuit the other family's live round, and the routing package itself -
+// not only the CLI wiring tests - must turn red when it does. The `||` variant
+// skips the closure here (cc-switch absent wins the disjunction), which fails
+// both the call count and the join this round must still report.
+func TestDetectLazyEntriesRunWithOneLedgerPresent(t *testing.T) {
+	home := t.TempDir()
+	xdg := t.TempDir()
+	detectWriteMagpie(t, filepath.Join(xdg, "magpie"), []map[string]any{
+		detectMagpieRow(ccSwitchDay.Add(-2*time.Hour), "msg_lazy_one", "alias-rename", "real-target", "", "claude"),
+	})
+	var entriesCalls int
+	opts := DetectOptions{
+		LoadOptions:    detectLoadOptions(home, xdg),
+		DetectTerminal: true,
+		LoadEntries: func() ([]DetectEntry, *nativepricing.Corpus, error) {
+			entriesCalls++
+			return []DetectEntry{detectEntry("msg_lazy_one", "alias-rename")},
+				detectCorpus(map[string]nativepricing.CorpusModel{
+					"alias-rename": detectFlatRates(4e-5, 4e-5, 0, 0),
+					"real-target":  detectFlatRates(1e-5, 1e-5, 0, 0),
+				}),
+				nil
+		},
+	}
+	diag, _, err := Detect(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Detect error = %v", err)
+	}
+	if entriesCalls != 1 {
+		t.Fatalf("one family present: the closure ran %d times, want exactly 1", entriesCalls)
+	}
+	if diag.Presence[LedgerMagpie] != PresenceOK || diag.Presence[LedgerCCSwitch] != PresenceAbsent {
+		t.Fatalf("presence = %v, want magpie=ok cc-switch=absent", diag.Presence)
+	}
+	if diag.Counts[CounterScanned] != 1 {
+		t.Errorf("scanned = %d, want 1 (the closure's entries must reach the join): %v", diag.Counts[CounterScanned], diag.Counts)
+	}
+	if diag.Counts[CounterJoinHit] != 1 {
+		t.Errorf("join-hit = %d, want 1: %v", diag.Counts[CounterJoinHit], diag.Counts)
+	}
+	if diag.Counts[CounterLedgerAbsent] != 1 {
+		t.Errorf("ledger-absent = %d, want 1 (only cc-switch is absent): %v", diag.Counts[CounterLedgerAbsent], diag.Counts)
+	}
+}
