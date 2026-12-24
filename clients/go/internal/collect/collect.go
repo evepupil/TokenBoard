@@ -7,8 +7,10 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
@@ -43,6 +45,65 @@ type Options struct {
 	// snapshots with a symbol; Go threads it out of band because the snapshot
 	// type is shared with the upload contract. Nil discards it.
 	HookAcknowledgement func([]CursorScopeFiles)
+	// EndpointOrigin is the normalized origin of the configured endpoint
+	// (urlorigin.Origin; empty when no endpoint is configured). It is the
+	// routing state's endpoint bucket key.
+	EndpointOrigin string
+	// RoutingReadOnly marks preview/routing-status runs: the resolver only
+	// replays booked decisions, no routing state or diagnostics is written, and
+	// hook runs commit their cursor inline instead of deferring it.
+	RoutingReadOnly bool
+	// RoutingCommit receives the deferred hook cursor handle once the provider
+	// has successfully built its snapshots. The caller owns the handle from
+	// there and must Commit it after the routing state write landed or Close it
+	// to release the cursor lock without writing. A provider only defers when the
+	// round has routing work to persist; the never-enabled round (no marker, no
+	// booked decisions) has none and commits its cursor inline.
+	//
+	// That is a deliberate, recorded deviation from the letter of spec L211, which
+	// says an off round keeps merging delivered keys: a never-enabled round skips even
+	// that, because the activation bound is the day routing is turned on, so no
+	// delivered date before it can ever be consulted for a rename or a pin, and writing
+	// a megabyte-scale routing.json every 15 minutes on machines that never enabled the
+	// feature is pure cost. Enabling later rebuilds what it needs from the watermark.
+	RoutingCommit func(handle *sessioncursor.HookIncrementalHandle)
+	// RoutingResult receives the claude-code routing round (its mutated State,
+	// activated marker, outcome and diagnostics) for the CLI's pre-upload write
+	// point. Nil discards it. Like RoutingCommit it is only reported when the
+	// round is in play, so an out-of-play run never writes routing state.
+	RoutingResult func(RoutingRound)
+}
+
+// RoutingRound is one provider's completed routing round handed to the CLI's
+// pre-upload write point. State and Diagnostics are shared pointers/maps: the
+// resolver mutated State in place during collection, so the write point must
+// persist this same value rather than reloading from disk.
+type RoutingRound struct {
+	EndpointOrigin string
+	State          routing.State
+	Marker         routing.EnabledMarker
+	Outcome        routing.StateReadOutcome
+	Diagnostics    *routing.Diagnostics
+	RoutingEnabled bool
+	// WriteMarker says this round may touch routing.enabled at all. It is the
+	// switch-side half of spec L211: enabling (writing frozenThrough, rebuilding the
+	// marker) happens only in a `TOKENBOARD_ROUTING=on` pre-upload write, while an
+	// off round whose marker is already on disk still merge-on-writes it to append
+	// endpoints[]. An off round whose marker is missing - first enable or a rebuilt
+	// bound - must not create one, and the provider hands it a zero-valued Marker so
+	// a write point that ignores this flag fails on ErrMarkerNotActivated instead of
+	// silently filing a marker the operator never enabled.
+	//
+	// NeedsActivation is narrower still: it says this round activated the marker,
+	// so the write point must persist it: the switch is on, the marker record was
+	// missing its bound (first enable or a rebuilt one), and the round is not
+	// read-only. Do not infer either flag from Marker.FrozenThrough - an
+	// already-activated marker carries that value on a round that wrote nothing.
+	WriteMarker     bool
+	NeedsActivation bool
+	ReadOnly        bool
+	Now             time.Time
+	Location        *time.Location
 }
 
 // CursorScopeFiles is the Codex hook acknowledgement: the session files one

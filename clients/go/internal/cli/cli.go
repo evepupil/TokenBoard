@@ -73,6 +73,13 @@ type Options struct {
 	Until           string
 	HookMode        bool
 	FailOnSourceErr bool
+	// HomeDir is the user's home directory resolved once by dispatch. It is
+	// not a CLI flag; collectAll forwards it so providers and the routing
+	// ledger loaders share the same home seam.
+	HomeDir string
+	// EndpointOrigin is the normalized origin of Endpoint (urlorigin.Origin),
+	// empty when no endpoint is configured. It is the routing state bucket key.
+	EndpointOrigin string
 }
 
 // Run executes one CLI invocation and returns the process exit code.
@@ -151,6 +158,10 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	// delivery watermark replaces options.Since unconditionally — an explicit
 	// user-supplied date keeps the flag unset, which is what makes it win.
 	options = applyAutoSince(options, env, stateDir, startedAt)
+	options.HomeDir = home
+	if origin, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
+		options.EndpointOrigin = origin
+	}
 	// The collector takes collector-run.lock itself through withRunLock below;
 	// this flag is set by the *client's own recursion* (the skill's sync wrapper
 	// passes it through, and the TS CLI sets it the same way when it re-enters
@@ -158,23 +169,23 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	// wrapper holds the coordinator lock, a different file. Without the flag the
 	// inner call would wait out the outer call's own hold and time out.
 	lockHeld := env("TOKENBOARD_COLLECTOR_LOCK_HELD") == "1"
-	runLocked := func(body func() int) int {
+	runLocked := func(body func(Env) int) int {
 		if lockHeld {
-			return body()
+			return body(env)
 		}
-		return withRunLock(stateDir, stderr, body)
+		return withRunLock(stateDir, stderr, env, body)
 	}
 
 	switch options.Command {
 	case "warm-hooks":
-		return runLocked(func() int {
+		return runLocked(func(runEnv Env) int {
 			// The TS collector advances the hook cursors' high-water mark after
 			// a full scan so the next hook run does not rescan the whole tree.
 			// Only the two hook-installed sources have a cursor to warm; the
 			// others are reported (the TS JSON lists every expanded source)
 			// but left untouched.
 			sources := expandWarmHookSources(options.Source)
-			if err := warmHookCursors(sources, stateDir, startedAt, options, env, "all", "", stderr); err != nil {
+			if err := warmHookCursors(sources, stateDir, startedAt, options, runEnv, "all", "", stderr); err != nil {
 				fmt.Fprintln(stderr, err.Error())
 				return ExitFailure
 			}
@@ -187,8 +198,8 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 		// takes the collector lock, writes routing state or writes diagnostics.
 		return runRoutingStatus(ctx, options, env, stateDir, stdout, stderr)
 	case "preview":
-		return runLocked(func() int {
-			outcome, abortErr := collectAll(ctx, options, env, stateDir, "", stderr)
+		return runLocked(func(runEnv Env) int {
+			outcome, abortErr := collectAll(ctx, options, runEnv, stateDir, "", stderr)
 			if abortErr != nil {
 				fmt.Fprintln(stderr, abortErr.Error())
 				return ExitFailure
@@ -213,10 +224,16 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	}
 }
 
+// collectorLockTokenEnv carries the lock owner token to child invocations of
+// the collector (the skill's sync wrapper re-enters with
+// TOKENBOARD_COLLECTOR_LOCK_HELD=1). The routing lock gate compares it with
+// the on-disk owner token before letting a source run under an inherited lock.
+const collectorLockTokenEnv = "TOKENBOARD_COLLECTOR_LOCK_TOKEN"
+
 // withRunLock serializes the command on collector-run.lock. The TS CLI takes
 // this lock for all three commands, not just sync, so a preview cannot race
 // a running sync's cursor writes.
-func withRunLock(stateDir string, stderr io.Writer, body func() int) int {
+func withRunLock(stateDir string, stderr io.Writer, env Env, body func(Env) int) int {
 	lock, err := state.Acquire(filepath.Join(stateDir, "collector-run.lock"), 35*time.Second)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
@@ -231,12 +248,18 @@ func withRunLock(stateDir string, stderr io.Writer, body func() int) int {
 		return ExitTransient
 	}
 	defer func() { _ = lock.Release() }()
-	return body()
+	ownedEnv := func(key string) string {
+		if key == collectorLockTokenEnv {
+			return lock.Owner.Token
+		}
+		return env(key)
+	}
+	return body(ownedEnv)
 }
 
 func runSync(
 	ctx context.Context, options Options, env Env, stateDir string,
-	startedAt time.Time, stdout, stderr io.Writer, runLocked func(func() int) int,
+	startedAt time.Time, stdout, stderr io.Writer, runLocked func(func(Env) int) int,
 ) int {
 	missing := requiredSyncConfig(options)
 	if len(missing) > 0 {
@@ -249,8 +272,8 @@ func runSync(
 		fmt.Fprintln(stderr, err.Error())
 		return ExitFailure
 	}
-	return runLocked(func() int {
-		return syncLocked(ctx, options, env, stateDir, startedAt, stdout, stderr)
+	return runLocked(func(runEnv Env) int {
+		return syncLocked(ctx, options, runEnv, stateDir, startedAt, stdout, stderr)
 	})
 }
 
@@ -305,6 +328,14 @@ func syncLocked(
 	timings := map[string]int64{}
 	phaseStarted := time.Now()
 	outcome, abortErr := collectAll(ctx, options, env, stateDir, cursorScope, stderr)
+	// Deferred hook cursors hold the Claude session scan lock until they are
+	// committed or closed. A handle not committed by the caller (including
+	// every error/early return below) must release the lock without writing.
+	defer func() {
+		for _, handle := range outcome.routingHandles {
+			_ = handle.Close()
+		}
+	}()
 	timings["collect"] = elapsedMillis(phaseStarted)
 	if abortErr != nil {
 		fmt.Fprintln(stderr, abortErr.Error())
@@ -818,6 +849,14 @@ type collection struct {
 	// uploaded. The TS side attaches it to the snapshots; Go carries it out of
 	// band through collect.Options.
 	codexAcknowledgement []collect.CursorScopeFiles
+	// routingHandles are the deferred Claude hook cursors handed out by
+	// CollectHookRoutingIncremental. The caller must Commit them after the
+	// routing state write succeeds, or Close them on abort/yield/failure.
+	routingHandles []*sessioncursor.HookIncrementalHandle
+	// routingRound is the Claude routing round for the run, when the provider
+	// produced one, so the caller can persist its state and diagnostics after
+	// a successful pre-upload gate.
+	routingRound *collect.RoutingRound
 }
 
 // collectionFailed mirrors the TS exit contract: a fatal source failure always
@@ -1131,7 +1170,7 @@ func routingHomeDir(env Env) string {
 // skipped for all.
 //
 // The returned error is the fail-fast abort.
-func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorScope string, stderr io.Writer) (collection, error) {
+func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorScope string, stderr io.Writer) (outcome collection, err error) {
 	sources := expandSources(options.Source, options.HookMode)
 	all := options.Source == "all"
 	// The TS collectAllSnapshots fails fast for a concrete source (and in hook
@@ -1141,7 +1180,34 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 	// Antigravity sources, so an absent language server is only "not installed
 	// here" while the operator has not asked for a hard failure.
 	ignoreLanguageServerUnavailable := env("TOKENBOARD_FAIL_ON_SOURCE_ERROR") != "1"
-	outcome := collection{}
+	endpointOrigin := options.EndpointOrigin
+	if endpointOrigin == "" {
+		// syncLocked validates the sync endpoint before it gets here (an invalid
+		// URL must abort the run, not collect with an empty routing bucket), so an
+		// unparseable endpoint only reaches collectAll from a non-sync command or a
+		// direct caller. Those treat it as unset: routing is ReadOnly outside sync
+		// anyway, so there is no bucket to key.
+		if origin, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
+			endpointOrigin = origin
+		}
+	}
+	// preview and every non-sync command reproduce the routing decisions
+	// read-only; only sync may advance state and cursor commits.
+	routingReadOnly := options.Command != "sync"
+	outcome = collection{}
+	// Handles the providers handed off live here, not only in outcome: every
+	// abort returns a zero collection, so a defer that read outcome.routingHandles
+	// would walk an empty slice and leave every earlier source's cursor lock held
+	// until the stale window clears it.
+	var deferred []*sessioncursor.HookIncrementalHandle
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, handle := range deferred {
+			_ = handle.Close()
+		}
+	}()
 	for _, source := range sources {
 		provider, ok := collect.Lookup(source)
 		if !ok {
@@ -1152,26 +1218,49 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 			continue
 		}
 		var codexAcknowledgement []collect.CursorScopeFiles
-		collected, err := provider.Collect(ctx, collect.Options{
-			Timezone:    options.Timezone,
-			Since:       options.Since,
-			Until:       options.Until,
-			CursorScope: cursorScope,
-			StateDir:    stateDir,
-			Stderr:      func(line string) { fmt.Fprintln(stderr, line) },
-			Env:         env,
+		var sourceHandles []*sessioncursor.HookIncrementalHandle
+		var sourceRound *collect.RoutingRound
+		collected, collectErr := provider.Collect(ctx, collect.Options{
+			Timezone:        options.Timezone,
+			Since:           options.Since,
+			Until:           options.Until,
+			CursorScope:     cursorScope,
+			StateDir:        stateDir,
+			Stderr:          func(line string) { fmt.Fprintln(stderr, line) },
+			Env:             env,
+			HomeDir:         options.HomeDir,
+			EndpointOrigin:  endpointOrigin,
+			RoutingReadOnly: routingReadOnly,
+			RoutingResult: func(round collect.RoutingRound) {
+				copied := round
+				sourceRound = &copied
+			},
+			RoutingCommit: func(handle *sessioncursor.HookIncrementalHandle) {
+				if handle != nil {
+					sourceHandles = append(sourceHandles, handle)
+					deferred = append(deferred, handle)
+				}
+			},
 			HookAcknowledgement: func(scopes []collect.CursorScopeFiles) {
 				codexAcknowledgement = scopes
 			},
 		})
-		if err == nil {
+		if collectErr == nil {
 			outcome.snapshots = append(outcome.snapshots, collected...)
 			outcome.collectedSources = append(outcome.collectedSources, source)
 			if codexAcknowledgement != nil {
 				outcome.codexAcknowledgement = codexAcknowledgement
 			}
+			if sourceRound != nil {
+				outcome.routingRound = sourceRound
+			}
+			outcome.routingHandles = append(outcome.routingHandles, sourceHandles...)
 			continue
 		}
+		for _, handle := range sourceHandles {
+			_ = handle.Close()
+		}
+		err := collectErr
 		message := err.Error()
 
 		// The Antigravity GUI sources can fail after the SQLite history was

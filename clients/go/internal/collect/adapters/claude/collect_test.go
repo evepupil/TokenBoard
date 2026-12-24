@@ -1021,7 +1021,7 @@ func TestRoutingWritesModelCostAndDisplay(t *testing.T) {
 	}
 	t.Cleanup(func() { resolveRound = originalResolveRound })
 
-	got := applyRouting(index.Entries(), index, cost, claudedisplay.RawDisplayName, "UTC", "", "", *cfg)
+	got := applyRouting(index.Entries(), index, cost, claudedisplay.RawDisplayName, "UTC", "", "", *cfg, nil)
 	if rounds != 1 {
 		t.Fatalf("ResolveRound calls = %d, want 1", rounds)
 	}

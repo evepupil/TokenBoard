@@ -117,15 +117,11 @@ func TestHookNativeReconcilesIncrementalKeysAgainstWindowRecompute(t *testing.T)
 		t.Fatalf("err = %v, want the reconciliation error %q verbatim", err, want)
 	}
 
-	// The failed run must leave the cursor pending: the usage the parser proved
-	// exists is still unuploaded.
-	cursor, readErr := sessioncursor.Read(filepath.Join(stateDir, CursorName), "claude-code")
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	entry, ok := cursor.Files["project-a/session.jsonl"]
-	if !ok || entry.PendingUpload == nil || !*entry.PendingUpload {
-		t.Fatalf("pending upload must survive the failed reconciliation: %+v", entry)
+	// The failed run must leave the cursor untouched (two-phase hook path):
+	// the scan lock is released without committing, so the file that proved
+	// usage exists stays unseen and the next run rescans it.
+	if _, statErr := os.Stat(filepath.Join(stateDir, CursorName)); !os.IsNotExist(statErr) {
+		t.Fatalf("a failed reconciliation must not write the cursor: stat err = %v", statErr)
 	}
 }
 
