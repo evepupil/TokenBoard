@@ -2965,3 +2965,148 @@ func TestLoadMagpieBrokenGzVolumeFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+// hugeLedgerRow pads one joinable row past maxLedgerLineBytes while keeping its
+// response id readable, so a test can name the id that must not be indexed.
+func hugeLedgerRow(at time.Time, responseID string) ledgerRow {
+	row := baseRow(at, responseID, "alias/"+responseID, "model-"+responseID, "model-"+responseID)
+	row["filler"] = strings.Repeat("x", (1<<20)+(512<<10))
+	return row
+}
+
+// TestLoadMagpieOversizedLine guards the >1MiB branches of readLedgerLine and
+// drainOversized (round 38 T-C P3-1): no fixture ever produced a line over the
+// bound, so both branches were asserted only in comments. A terminated oversized
+// line must be accounted for - its bytes advance the recorded offset and the
+// prefix hash, because a resume behind them is only safe if the position counts
+// them - while the line itself is never parsed and a normal row on the same
+// volume still joins. An unterminated oversized tail is a partial line the way
+// magpie's live file always is: its bytes stay for the next round instead of
+// being consumed as if complete.
+func TestLoadMagpieOversizedLine(t *testing.T) {
+	day1 := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+
+	t.Run("terminated oversized line accounts its bytes and keeps the next row joinable", func(t *testing.T) {
+		f := newFixture(t)
+		huge := lines(hugeLedgerRow(day1, "msg_huge"))[0]
+		f.volumes["usage-000001.jsonl"] = append(
+			append(
+				lines(baseRow(day1, "msg_pre", "alias/p", "model-p", "model-p")),
+				huge,
+			),
+			lines(baseRow(day2, "msg_after", "alias/a", "model-a", "model-a"))...,
+		)
+		f.write(t)
+		body := stagedPayload(t, f.volumes["usage-000001.jsonl"], true)
+		afterOffset := int64(len(lines(baseRow(day1, "msg_pre", "alias/p", "model-p", "model-p"))[0])+1) + int64(len(huge)+1)
+
+		first, err := routing.LoadMagpie(loadOptions(f))
+		if err == nil || !strings.Contains(err.Error(), "line bound") {
+			t.Fatalf("the oversized row must reach the damage channel, got %v", err)
+		}
+		if first.Presence != routing.PresenceOK {
+			t.Errorf("presence = %q, want ok: a damaged row is not an unreadable ledger", first.Presence)
+		}
+		if first.Counts[routing.CounterLedgerUnreadable] != 0 || first.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("damage must not fake unreadable/ambiguous: %v", first.Counts)
+		}
+		if _, ok := first.Usable("msg_huge"); ok {
+			t.Errorf("the oversized row must never be parsed into the index")
+		}
+		for _, want := range []string{"msg_pre", "msg_after"} {
+			if _, ok := first.Usable(want); !ok {
+				t.Errorf("%s must stay joinable on the same volume: %v", want, indexedIDs(first))
+			}
+		}
+		position, ok := first.State.Position(dateKey(day2))
+		if !ok {
+			t.Fatalf("no start for the date behind the oversized row: %+v", first.State)
+		}
+		if position.Offset != afterOffset {
+			t.Errorf("start offset = %d, want %d (the oversized row's bytes must be accounted)", position.Offset, afterOffset)
+		}
+		if position.PrefixHash != routing.PrefixHashOf(body[:afterOffset]) {
+			t.Errorf("the start's prefix hash must cover the oversized bytes too")
+		}
+
+		// A resume behind that start reads the surviving rows without re-walking (or
+		// re-reporting) the damaged one, and lands on exactly what a head read finds.
+		resume := loadOptions(f)
+		resume.Since = day2
+		resume.PriorPositions = first.State
+		second, secondErr := routing.LoadMagpie(resume)
+		if secondErr != nil {
+			t.Fatalf("the resumed pass sits behind the damage and must not re-report it: %v", secondErr)
+		}
+		if second.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous on resume = %v, want 0", second.Counts)
+		}
+		clean := resume
+		clean.PriorPositions = routing.LedgerState{}
+		third, thirdErr := routing.LoadMagpie(clean)
+		if thirdErr == nil || !strings.Contains(thirdErr.Error(), "line bound") {
+			t.Fatalf("the positionless pass reads the oversized row and must say so: %v", thirdErr)
+		}
+		if !indexedEquals(second, third) {
+			t.Errorf("resumed index differs from a full re-read: %v vs %v", indexedIDs(second), indexedIDs(third))
+		}
+		if _, ok := second.Usable("msg_huge"); ok {
+			t.Errorf("neither pass may index the oversized row")
+		}
+	})
+
+	t.Run("unterminated oversized tail stays for the next round", func(t *testing.T) {
+		f := newFixture(t)
+		f.write(t)
+		volume := filepath.Join(f.root, "usage-archive", "usage-000001.jsonl")
+		pre := stagedPayload(t, lines(baseRow(day1, "msg_pre", "alias/p", "model-p", "model-p")), true)
+		tail := []byte(lines(hugeLedgerRow(day2, "msg_huge_tail"))[0]) // magpie never terminated it
+		body := append(append([]byte(nil), pre...), tail...)
+		if err := os.WriteFile(volume, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		first, err := routing.LoadMagpie(loadOptions(f))
+		if err == nil || !strings.Contains(err.Error(), "line bound") {
+			t.Fatalf("the oversized tail must reach the damage channel, got %v", err)
+		}
+		if first.Presence != routing.PresenceOK {
+			t.Errorf("presence = %q, want ok", first.Presence)
+		}
+		if _, ok := first.Usable("msg_pre"); !ok {
+			t.Errorf("the complete row before the tail must still join: %v", indexedIDs(first))
+		}
+		if _, ok := first.Usable("msg_huge_tail"); ok {
+			t.Errorf("the oversized tail must not be indexed")
+		}
+		if _, ok := first.State.Position(dateKey(day2)); ok {
+			t.Errorf("a tail that was never parsed may not claim a position")
+		}
+
+		// The writer completes the row and another arrives behind it: because the
+		// first pass left the bytes alone, the next pass finds both.
+		later := stagedPayload(t, lines(baseRow(day2, "msg_late", "alias/l", "model-l", "model-l")), true)
+		grown := append(append(append([]byte(nil), body...), '\n'), later...)
+		if err := os.WriteFile(volume, grown, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		second, secondErr := routing.LoadMagpie(loadOptions(f))
+		if secondErr == nil || !strings.Contains(secondErr.Error(), "line bound") {
+			t.Fatalf("the completed oversized row is still damage: %v", secondErr)
+		}
+		if _, ok := second.Usable("msg_late"); !ok {
+			t.Errorf("the row behind a once-partial tail must join: %v", indexedIDs(second))
+		}
+		position, ok := second.State.Position(dateKey(day2))
+		if !ok {
+			t.Fatalf("the completed date needs a start now: %+v", second.State)
+		}
+		if position.Offset != int64(len(body))+1 {
+			t.Errorf("start offset = %d, want %d: the tail's bytes are counted only once it is complete", position.Offset, len(body)+1)
+		}
+		if _, ok := second.Usable("msg_huge_tail"); ok {
+			t.Errorf("the oversized row itself stays unparsed even after completion")
+		}
+	})
+}
