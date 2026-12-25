@@ -328,7 +328,16 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		lhsRow, lhsHit := findRow(cfg.Corpus, class.RawModel, class.TimestampMs)
 		rhsHit := chosen.priced
 		same := lhsHit && rhsHit && sameRates(lhsRow, chosen.row, class.Fast)
-		if !IsGroupName(class.RawModel) && same {
+		// The served ladder can resolve back to the alias itself: the candidate's
+		// model prices nowhere and its served column is the transcript spelling. The
+		// decision the rename branch would book is then byte-identical to not
+		// renaming, so it files as the same-price no-op instead. The group-name
+		// prefix exception exists because a group name never describes what
+		// answered - a target that *is* the alias answers nothing new either, so it
+		// takes the same noop door and never books `renamed`/`group-name` for a
+		// change that did not happen (round 38 T-A F3).
+		unchanged := target == class.RawModel
+		if unchanged || (same && !IsGroupName(class.RawModel)) {
 			if _, ok := ValidModelName(class.DisplayName); !ok {
 				continue
 			}

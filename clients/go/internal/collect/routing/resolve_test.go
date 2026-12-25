@@ -377,6 +377,49 @@ func TestResolveRoundGroupNameSkipsSamePrice(t *testing.T) {
 	rNoCounts(t, cfg.Counters, routing.CounterNoopSamePrice)
 }
 
+// TestResolveRoundServedLadderBackToAliasIsNoop pins round 38 T-A F3: a candidate
+// can resolve through the served ladder back to the alias itself (its model column
+// prices nowhere, its served column is the transcript spelling). The decision that
+// would be booked is then byte-identical to not renaming, so it must file as the
+// same-price no-op - and for a group-named alias, where the prefix exception routes
+// same-price verdicts to the rename side, it must not book `renamed`/`group-name`
+// for a name change that never happens.
+func TestResolveRoundServedLadderBackToAliasIsNoop(t *testing.T) {
+	t.Run("group-named alias returning to itself", func(t *testing.T) {
+		state := rState()
+		answers := &rAnswers{byID: map[string][]routing.Candidate{"msg_back": {
+			{Ledger: routing.LedgerMagpie, Model: rUnpriced, Served: rGroupKey, HasReq: true},
+		}}}
+		cfg := rConfig(t, state, answers)
+
+		got := routing.ResolveRound([]routing.Class{rClass(t, "msg_back", "s1", rGroupKey)}, rDisplayOf, cfg)
+
+		rWant(t, got[0], rGroupKey, rGroupKey)
+		rWantBucket(t, state, rDate, map[string]routing.Decision{
+			rIdentity(t, "msg_back", "s1"): rDecision(rGroupKey, rGroupKey),
+		})
+		rCount(t, cfg.Counters, routing.CounterNoopSamePrice, 1)
+		rNoCounts(t, cfg.Counters, routing.CounterRenamed, routing.CounterGroupName)
+	})
+
+	// The same shape without a group prefix already landed in the noop branch on the
+	// old gate (same price wins there anyway); this leg pins that the unchanged
+	// disjunct did not move it.
+	t.Run("plain alias returning to itself", func(t *testing.T) {
+		state := rState()
+		answers := &rAnswers{byID: map[string][]routing.Candidate{"msg_back2": {
+			{Ledger: routing.LedgerMagpie, Model: rUnpriced2, Served: rAlias, HasReq: true},
+		}}}
+		cfg := rConfig(t, state, answers)
+
+		got := routing.ResolveRound([]routing.Class{rClass(t, "msg_back2", "s1", rAlias)}, rDisplayOf, cfg)
+
+		rWant(t, got[0], rAlias, rAlias)
+		rCount(t, cfg.Counters, routing.CounterNoopSamePrice, 1)
+		rNoCounts(t, cfg.Counters, routing.CounterRenamed)
+	})
+}
+
 // TestResolveRoundFastDisplayIsBookedOnce checks that the delivered key carries the
 // fast suffix exactly once: the decision stores the normalized name, and a later round
 // must not run it through the normalization chain again.
