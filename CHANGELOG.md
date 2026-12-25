@@ -10,6 +10,38 @@
 MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
 （代码内），不使用截短写法。
 
+## [0.8.0] - 2026-12-25
+
+### Added
+
+- **网关路由归因：会话里记的是别名，真正应答的模型在网关账本里——现在采集端能对上并据此计价。** 用 magpie 或 CC Switch 把请求路由到别的模型时，Claude Code 会话记的是别名（`group/auto-dfmodel`、`efficient`、`hy4flash-free` 这类），真实应答的模型写在网关自己的账本里。按别名牌价计费是双向失真：别名有价而真名无价时高估，别名无价而真名有价时漏计。现在采集端读两家账本（magpie 的 `usage.jsonl` + 分卷归档；CC Switch 的只读 SQLite），按 `message.id` ↔ 账本的 `response_id` 精确 join，分两阶段生效：
+  - **阶段 1（随本版生效，只读）**：新增 `tokenboard routing-status` 子命令，打印两家网关的在场三态、假想 join 的命中数与计价影响（`renamed`、`noop-same-price`、`priced-to-unpriced`、`unpriced-to-priced`、`group-name`、`conflict`、`agent=` 取值分布等）；计划同步（`sync`）末尾每日最多挂一次完整检测，结果落本机私有状态 `routing-diagnostics.json`（白名单字段：模型名、计数、日期与候选枚举名，不落绝对路径、prompt 或回复原文）。检测只读，永不让来源失败。
+  - **阶段 2（`TOKENBOARD_ROUTING=on` 才启用，缺省关闭）**：按 join 结果在**解析层**改名并重算价——改名发生在产出快照之前，hook 与全量两条链共用同一个 resolver。同价即 no-op（写进决定、不再重算）；组名（`group/`、`auto/`）优先改名并计 `group-name`；目标名按「`model` 有价 → `served` 有价 → 仍用 `model`（接受未定价）」选择；改名后仍无价的落 `unpriced` 下界（`efficient` 等订阅制成员本就没有牌价，可用既有 `pricingOverrides` 补价）。改名决定与下界写进 `routing.json` / `routing.enabled`，账本位置记 `ledgerState` 支持续读；只对「本轮真正进了上传负载的日期」落盘；写失败让轮（不上传、游标不动、退出码 75）；触顶（默认 500,000 条决定，`TOKENBOARD_ROUTING_DECISIONS_MAX` 可覆盖）只停新改名、保键动作照常，并记 `state-full`。
+  - **开关与回滚**：`TOKENBOARD_ROUTING` 只认字面 `on`，其余一律 off；off 时读取路径零改动，输出与上一版逐字节相同（金样本未重铸）。阶段 2 的改名是跨键变化：启用后同一调用的旧别名键会在下一次全量重扫时按新键覆盖（`snapshotHash` 含模型名与成本），回滚成无路由的旧客户端前须先关开关，否则别名行会被重新上传到已改名日期旁边形成双计（已写进 `docs/specs/go-client-spec.md` §3）。
+  - **成本护栏**：没装任何网关的机器不做多余的转录重扫（实测 93s → 1s）；有网关的机器每天至多一次完整检测；每轮账本读取有 2s 预算，超预算只降级「本轮不改名」、不阻塞上传也不让来源失败；CC Switch 查询有 50,000 行上限（触顶计 `ledger-truncated`）。
+  - 服务端零改动：模型名仍是任意 ≤160 字符串，不加 migration、不动 Worker 与 D1 schema。设计依据与验收标准见 `docs/superpowers/specs/2026-12-22-gateway-routing-attribution-design.md`。
+
+### Changed
+
+- **计划同步不再为路由检测白跑一遍全量转录**：没有网关账本的机器跳过条目扫描（`scanned 0` 而不是漏报）；同一 endpoint 同一运行日期最多一次完整检测，当天此前各轮两家都 absent 时仍会重跑，保证中途装上网关下一轮就能发现。
+- **`status.mjs` 对 `scanned`/`join-hit` 标出两阶段量纲**：阶段 1 按去重后的会话条目计、阶段 2 按类内成员调用计，跨阶段数字不可直接对比。
+
+### Fixed
+
+- 阶段 1 与阶段 2 对「served 梯解回原别名」形状的判定不一致：阶段 1 曾计 `renamed`（组名时另计 `group-name`），阶段 2 计 `noop-same-price`；现在两阶段同判 noop。
+- `req-missing` 两阶段口径不一（阶段 1 按 join 条目、阶段 2 按账本行）：现在都按「命中 join 条目的候选缺 `req`」计一次。
+- `retired` 曾按已交付键逐个计数（一组两键同轮退出记 2）：现在按别名组聚合记 1。
+- 身份串对含 NUL 的成分做了条件转义（历史键逐字节不变），不再可能被篡改的会话文件借拼接撞成同一身份；含 NUL 的身份不再经截断误配账本行。
+- 诊断桶改为按 key 合并：同日阶段 1 的挂载不再抹掉阶段 2 写下的 `state-full`/`lock-busy` 等证据。
+- 终端 `agent=` 标签有长度与基数上限（64 rune、8 个），被污染的账本吹不出超长终端行。
+
+### Known boundaries
+
+- 阶段 2 默认关闭；开启前还有两项实测（按真实多日窗口重测 `shared-id`/`ledger-budget`、CC Switch 真机验证）登记在设计文档「未决 / 后续」。
+- 大账本机器上 2s 账本预算处临界：跨日窗口实测两轮都触顶（`ledger-budget 1 / decisions 0`），开启后这类机器可能只降级不改名。
+- 钉锚那一轮会留下一条按别名计价的记录（彻底消除需要服务端支持旧键替换或零值退役行，另起 spec）。
+- 别名与真名恰好同价但确实换了模型时不改名（「同价即 no-op」的代价，金额不受影响）。
+
 ## [0.7.8] - 2026-12-21
 
 ### Added
