@@ -1478,6 +1478,23 @@ func TestResolveRoundChainGateway(t *testing.T) {
 			want:       rDecision(rUnpriced, rUnpriced), conflict: 0, renamed: 1,
 		},
 		{
+			// The mixed tiers (round 38, T-A F1): one priced candidate and one miss
+			// is not a conflict - several candidates can also come from one gateway's
+			// rows, and treating mixed as a conflict would suppress renames that
+			// legitimately happen today. The priced side wins, whichever ledger it
+			// sits on; the two directions are pinned separately because the magpie
+			// preference inside preferredPricedCandidate must not become a magpie
+			// preference between the priced and the miss side.
+			name: "mixed with the priced side on magpie takes it", message: "msg_mixedmagpie",
+			candidates: rOne(rMemberCandidate(rChainA), rSwitchCandidate(rUnpriced2)),
+			want:       rDecision(rChainA, rChainA), conflict: 0, renamed: 1,
+		},
+		{
+			name: "mixed with the priced side on cc-switch takes it", message: "msg_mixedswitch",
+			candidates: rOne(rMemberCandidate(rUnpriced), rSwitchCandidate(rChainC)),
+			want:       rDecision(rChainC, rChainC), conflict: 0, renamed: 1,
+		},
+		{
 			name: "a candidate equal to the alias is dropped", message: "msg_self",
 			candidates: rOne(rMemberCandidate(rAlias), rSwitchCandidate(rChainA)),
 			want:       rDecision(rChainA, rChainA), conflict: 0, renamed: 1,
