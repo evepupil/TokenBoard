@@ -1,6 +1,11 @@
 package claude
 
-import "strings"
+import (
+	"sort"
+	"strings"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
+)
 
 // The dedupe index is the third layer of ccusage's Claude adapter: after the
 // discovery layer (paths.go) picks transcripts and the line parser (entry.go)
@@ -71,6 +76,11 @@ type Dedupe struct {
 	mode    DedupeMode
 	indexes map[routeKey][]dedupeIndex
 	entries []Entry
+	// members mirrors entries: members[i] holds every exact identity that
+	// merged into survivor i, including candidates that lost the replacement
+	// ladder and entries the survivor replaced. Routing classes are built from
+	// these sets (spec L122); an entry without a message id has no identity.
+	members [][]string
 }
 
 // NewDedupe returns an empty index for one collector chain. An unknown mode is
@@ -96,15 +106,21 @@ func (d *Dedupe) Add(entry Entry) {
 	// never matches anything.
 	if entry.MessageID == "" {
 		d.entries = append(d.entries, entry)
+		d.members = append(d.members, nil)
 		return
 	}
 
 	sessionID := entry.dedupeSessionID()
 	timestampMs := entry.Timestamp.UnixMilli()
+	identity := routing.ExactIdentity(entry.MessageID, entry.RequestID, sessionID, timestampMs)
 	exact := exactKey(entry.MessageID, entry.RequestID, sessionID, timestampMs)
 
 	index, matched := d.lookup(exact, entry, sessionID, timestampMs)
 	if matched {
+		// The class is the dedupe equivalence class: every entry that maps to
+		// this survivor contributes its identity, whether it replaces the
+		// survivor or loses the ladder (spec L122).
+		d.addMemberIdentity(index, identity)
 		// Cross-session copies can become the survivor, so every session route
 		// a later sidechain replay may use has to point at the shared index
 		// (lib.rs:270-286, daily.rs:504-520).
@@ -141,6 +157,8 @@ func (d *Dedupe) Add(entry Entry) {
 
 	index = len(d.entries)
 	d.entries = append(d.entries, entry)
+	d.members = append(d.members, nil)
+	d.addMemberIdentity(index, identity)
 	// `index` is new, so none of these buckets can already hold it
 	// (lib.rs:323-345, daily.rs:553-568).
 	d.pushNewIndex(exact, index)
@@ -153,6 +171,36 @@ func (d *Dedupe) Add(entry Entry) {
 // Entries returns the survivors in first-seen order.
 func (d *Dedupe) Entries() []Entry {
 	return append([]Entry(nil), d.entries...)
+}
+
+// MemberIdentities returns the exact identities dedupe merged into the survivor
+// at index, sorted and copied so the caller cannot mutate the index. An
+// out-of-range index or a survivor without a message id has none.
+func (d *Dedupe) MemberIdentities(index int) []string {
+	if d == nil || index < 0 || index >= len(d.members) {
+		return nil
+	}
+	members := d.members[index]
+	if len(members) == 0 {
+		return nil
+	}
+	out := append([]string(nil), members...)
+	sort.Strings(out)
+	return out
+}
+
+// addMemberIdentity records one merged member's identity once. The identity is
+// already non-empty: dedupe only indexes entries that carry a message id.
+func (d *Dedupe) addMemberIdentity(index int, identity string) {
+	if identity == "" || index < 0 || index >= len(d.members) {
+		return
+	}
+	for _, existing := range d.members[index] {
+		if existing == identity {
+			return
+		}
+	}
+	d.members[index] = append(d.members[index], identity)
 }
 
 // lookup is the two-step search of lib.rs:222-268 (and daily.rs:459-502): the

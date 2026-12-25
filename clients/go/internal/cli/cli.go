@@ -4,11 +4,13 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,13 +21,18 @@ import (
 	"unicode"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/adapters/claude"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/antigravitymeta"
 	_ "github.com/MisonL/TokenBoard/clients/go/internal/collect/providers"
 	antigravityprovider "github.com/MisonL/TokenBoard/clients/go/internal/collect/providers/antigravitycli"
 	antigravityguiprovider "github.com/MisonL/TokenBoard/clients/go/internal/collect/providers/antigravitygui"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/providers/codex"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
+	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/redact"
 	"github.com/MisonL/TokenBoard/clients/go/internal/selfupdate"
 	"github.com/MisonL/TokenBoard/clients/go/internal/state"
@@ -66,6 +73,13 @@ type Options struct {
 	Until           string
 	HookMode        bool
 	FailOnSourceErr bool
+	// HomeDir is the user's home directory resolved once by dispatch. It is
+	// not a CLI flag; collectAll forwards it so providers and the routing
+	// ledger loaders share the same home seam.
+	HomeDir string
+	// EndpointOrigin is the normalized origin of Endpoint (urlorigin.Origin),
+	// empty when no endpoint is configured. It is the routing state bucket key.
+	EndpointOrigin string
 }
 
 // Run executes one CLI invocation and returns the process exit code.
@@ -144,6 +158,10 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	// delivery watermark replaces options.Since unconditionally — an explicit
 	// user-supplied date keeps the flag unset, which is what makes it win.
 	options = applyAutoSince(options, env, stateDir, startedAt)
+	options.HomeDir = home
+	if origin, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
+		options.EndpointOrigin = origin
+	}
 	// The collector takes collector-run.lock itself through withRunLock below;
 	// this flag is set by the *client's own recursion* (the skill's sync wrapper
 	// passes it through, and the TS CLI sets it the same way when it re-enters
@@ -151,33 +169,53 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	// wrapper holds the coordinator lock, a different file. Without the flag the
 	// inner call would wait out the outer call's own hold and time out.
 	lockHeld := env("TOKENBOARD_COLLECTOR_LOCK_HELD") == "1"
-	runLocked := func(body func() int) int {
+	runLocked := func(body func(Env) int) int {
 		if lockHeld {
-			return body()
+			return body(env)
 		}
-		return withRunLock(stateDir, stderr, body)
+		return withRunLock(stateDir, stderr, env, body)
 	}
 
 	switch options.Command {
 	case "warm-hooks":
-		return runLocked(func() int {
+		return runLocked(func(runEnv Env) int {
 			// The TS collector advances the hook cursors' high-water mark after
 			// a full scan so the next hook run does not rescan the whole tree.
 			// Only the two hook-installed sources have a cursor to warm; the
 			// others are reported (the TS JSON lists every expanded source)
 			// but left untouched.
 			sources := expandWarmHookSources(options.Source)
-			if err := warmHookCursors(sources, stateDir, startedAt, options, env, "all", "", stderr); err != nil {
+			// The routing lock gate covers this command too: a high-water mark
+			// claims a scan this run never did, and a later hook would then skip
+			// the very files the lock holder is still writing names for
+			// (spec L204, 17th round P3).
+			gated := false
+			endpointOrigin := routingEndpointOrigin(options)
+			if contains(sources, string(contract.SourceClaudeCode)) &&
+				claudeYieldsForUnverifiedLock(options, runEnv, stateDir, endpointOrigin) {
+				sources = without(sources, string(contract.SourceClaudeCode))
+				recordLockBusyDiagnostics(stateDir, options, endpointOrigin)
+				fmt.Fprintln(stderr, "TokenBoard routing: claude-code warm skipped, this run does not hold the collector lock")
+				gated = true
+			}
+			if err := warmHookCursors(sources, stateDir, startedAt, options, runEnv, "all", "", stderr); err != nil {
 				fmt.Fprintln(stderr, err.Error())
 				return ExitFailure
 			}
 			payload, _ := json.MarshalIndent(map[string]any{"warmed": sources}, "", "  ")
 			fmt.Fprintln(stdout, string(payload))
+			if gated {
+				return ExitTransient
+			}
 			return ExitOK
 		})
+	case "routing-status":
+		// Read-only: this command prints the stage-1 terminal block and never
+		// takes the collector lock, writes routing state or writes diagnostics.
+		return runRoutingStatus(ctx, options, env, stateDir, stdout, stderr)
 	case "preview":
-		return runLocked(func() int {
-			outcome, abortErr := collectAll(ctx, options, env, stateDir, "", stderr)
+		return runLocked(func(runEnv Env) int {
+			outcome, abortErr := collectAll(ctx, options, runEnv, stateDir, "", stderr)
 			if abortErr != nil {
 				fmt.Fprintln(stderr, abortErr.Error())
 				return ExitFailure
@@ -202,10 +240,16 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	}
 }
 
+// collectorLockTokenEnv carries the lock owner token to child invocations of
+// the collector (the skill's sync wrapper re-enters with
+// TOKENBOARD_COLLECTOR_LOCK_HELD=1). The routing lock gate compares it with
+// the on-disk owner token before letting a source run under an inherited lock.
+const collectorLockTokenEnv = "TOKENBOARD_COLLECTOR_LOCK_TOKEN"
+
 // withRunLock serializes the command on collector-run.lock. The TS CLI takes
 // this lock for all three commands, not just sync, so a preview cannot race
 // a running sync's cursor writes.
-func withRunLock(stateDir string, stderr io.Writer, body func() int) int {
+func withRunLock(stateDir string, stderr io.Writer, env Env, body func(Env) int) int {
 	lock, err := state.Acquire(filepath.Join(stateDir, "collector-run.lock"), 35*time.Second)
 	if err != nil {
 		fmt.Fprintln(stderr, err.Error())
@@ -220,12 +264,148 @@ func withRunLock(stateDir string, stderr io.Writer, body func() int) int {
 		return ExitTransient
 	}
 	defer func() { _ = lock.Release() }()
-	return body()
+	ownedEnv := func(key string) string {
+		if key == collectorLockTokenEnv {
+			return lock.Owner.Token
+		}
+		return env(key)
+	}
+	return body(ownedEnv)
+}
+
+// verifiedCollectorLock reports whether this run can prove it holds
+// collector-run.lock. withRunLock overlays the token of the lock it acquired, so a
+// run that took the lock itself always matches. A caller that only *declares* the
+// lock held (TOKENBOARD_COLLECTOR_LOCK_HELD=1 — the skill's sync wrapper re-entry)
+// has to hand the on-disk owner token through as well: the flag alone is an
+// environment claim with no producer behind it, and honouring it blind is how two
+// writers would race the routing tables (spec L204). A missing token, a lock file
+// that is gone or unreadable, and a token that is not the owner's all mean the
+// same thing: not proven held.
+//
+// Today the skill tree sets TOKENBOARD_COLLECTOR_LOCK_HELD only by forwarding an
+// inherited value it never produces (sync.mjs re-entry), so no real run reaches the
+// mismatch branch and no install starts deferring because of this gate. If a wrapper
+// ever begins to set it, it must pass the owner token in the same call: without the
+// token, every claude-code round on a machine that has ever renamed yields and exits
+// ExitTransient without uploading, which is the fail-safe direction but a loud one.
+func verifiedCollectorLock(stateDir string, env Env) bool {
+	token := env(collectorLockTokenEnv)
+	if token == "" {
+		return false
+	}
+	owner, err := readCollectorLockOwner(stateDir)
+	if err != nil || owner.Token == "" {
+		return false
+	}
+	return owner.Token == token
+}
+
+// readCollectorLockOwner reads the owner record out of collector-run.lock. The
+// state package owns the lock's lifecycle and exposes no reader for a lock this
+// process did not take, so the CLI decodes the record it was handed; it never
+// writes one. LockOwner is its exported shape, so the field names stay in step.
+func readCollectorLockOwner(stateDir string) (state.LockOwner, error) {
+	var owner state.LockOwner
+	if stateDir == "" {
+		return owner, errors.New("no state directory")
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "collector-run.lock"))
+	if err != nil {
+		return owner, err
+	}
+	if err := json.Unmarshal(data, &owner); err != nil {
+		return owner, err
+	}
+	return owner, nil
+}
+
+// routingEverEnabled reports whether this machine has renaming to protect: the
+// activation marker on disk, or any decision entry in routing.json. It goes
+// through the routing package's own read rather than a hand-parsed file, because
+// "has decisions" is an entry-level question — materialized empty buckets keep the
+// structural keys present forever (spec L204, 16th round P1).
+//
+// A damaged read counts as enabled. state-lost and state-unreadable are exactly the
+// machines whose delivered names must not be rewritten by a second writer, and a
+// gate that skipped them would take the fail-closed read and pair it with the
+// fail-open decision.
+func routingEverEnabled(stateDir, endpointOrigin string) bool {
+	_, _, outcome, err := routing.LoadState(stateDir, endpointOrigin)
+	if err != nil {
+		return true
+	}
+	return outcome.Class != routing.StateFirstEnable
+}
+
+// claudeYieldsForUnverifiedLock is the gate decision for one command. Only the
+// commands that write routing state are gated: preview and routing-status are the
+// read-only surfaces and must keep their claude output (spec L204, 16th round P3).
+// A machine that never enabled renaming keeps the current passthrough meaning of
+// TOKENBOARD_COLLECTOR_LOCK_HELD, so no existing install starts deferring.
+//
+// "Enabled" has two shapes, and both need the lock. A machine with routing state
+// on disk (marker or decisions) has renaming to protect. A machine with the switch
+// on but no state yet is in its first-enable round: routingEverEnabled reads it as
+// first-enable, and that is exactly the round that would produce this machine's
+// first renames — spec L204 wants every rename under collector-run.lock, the first
+// one included. The switch read passes no warn: warning about a typo is the
+// provider's job (collect.RoutingEnabled with a warn func), not the gate's.
+func claudeYieldsForUnverifiedLock(options Options, env Env, stateDir, endpointOrigin string) bool {
+	switch options.Command {
+	case "sync", "warm-hooks":
+	default:
+		return false
+	}
+	if verifiedCollectorLock(stateDir, env) {
+		return false
+	}
+	return collect.RoutingEnabled(env, nil) || routingEverEnabled(stateDir, endpointOrigin)
+}
+
+// routingEndpointOrigin is the routing bucket key for a run: the origin the caller
+// resolved, else the configured endpoint reduced to its origin.
+//
+// syncLocked validates the sync endpoint before it gets here (an invalid URL must
+// abort the run, not collect with an empty routing bucket), so an unparseable
+// endpoint only reaches this from a non-sync command or a direct caller. Those
+// treat it as unset: routing is read-only outside sync anyway, so there is no
+// bucket to key.
+func routingEndpointOrigin(options Options) string {
+	if options.EndpointOrigin != "" {
+		return options.EndpointOrigin
+	}
+	if origin, err := cursorScopeFromEndpoint(options.Endpoint); err == nil {
+		return origin
+	}
+	return ""
+}
+
+// routingDiagnosticsKey picks the bucket a run reports diagnostics under: the
+// endpoint it targets, or the origin already normalized for it when the command
+// resolved no endpoint at all.
+func routingDiagnosticsKey(options Options, endpointOrigin string) string {
+	if endpoint := strings.TrimSpace(options.Endpoint); endpoint != "" {
+		return endpoint
+	}
+	return endpointOrigin
+}
+
+// recordLockBusyDiagnostics files the gate's own yield. There is no round to
+// report — the provider never ran — so the routing package's writer carries the
+// single counter, merged into whatever earlier rounds filed (spec L195, L204).
+// Like the round report it is not gated by TOKENBOARD_ROUTING_DIAGNOSTICS, for the
+// reason written out on recordRoundDiagnostics.
+func recordLockBusyDiagnostics(stateDir string, options Options, endpointOrigin string) {
+	diagnostics := routing.NewDiagnostics()
+	diagnostics.AddCount(routing.CounterLockBusy, 1)
+	_ = routing.WriteDiagnostics(stateDir, routingDiagnosticsKey(options, endpointOrigin),
+		*diagnostics, options.HookMode, time.Now())
 }
 
 func runSync(
 	ctx context.Context, options Options, env Env, stateDir string,
-	startedAt time.Time, stdout, stderr io.Writer, runLocked func(func() int) int,
+	startedAt time.Time, stdout, stderr io.Writer, runLocked func(func(Env) int) int,
 ) int {
 	missing := requiredSyncConfig(options)
 	if len(missing) > 0 {
@@ -238,8 +418,8 @@ func runSync(
 		fmt.Fprintln(stderr, err.Error())
 		return ExitFailure
 	}
-	return runLocked(func() int {
-		return syncLocked(ctx, options, env, stateDir, startedAt, stdout, stderr)
+	return runLocked(func(runEnv Env) int {
+		return syncLocked(ctx, options, runEnv, stateDir, startedAt, stdout, stderr)
 	})
 }
 
@@ -294,6 +474,14 @@ func syncLocked(
 	timings := map[string]int64{}
 	phaseStarted := time.Now()
 	outcome, abortErr := collectAll(ctx, options, env, stateDir, cursorScope, stderr)
+	// Deferred hook cursors hold the Claude session scan lock until they are
+	// committed or closed. A handle not committed by the caller (including
+	// every error/early return below) must release the lock without writing.
+	defer func() {
+		for _, handle := range outcome.routingHandles {
+			_ = handle.Close()
+		}
+	}()
 	timings["collect"] = elapsedMillis(phaseStarted)
 	if abortErr != nil {
 		fmt.Fprintln(stderr, abortErr.Error())
@@ -308,6 +496,12 @@ func syncLocked(
 		if shouldFailForSourceErrors {
 			return ExitFailure
 		}
+		// The pause branch returns before the write point, so the only yields it
+		// can be handed are the ones collect produced (lock-busy). They still mean
+		// "this run did not deliver", which is the transient answer (spec L204).
+		if len(outcome.yielded) > 0 {
+			return ExitTransient
+		}
 		// A hook run's 0 means "this source is covered", and the coordinator
 		// clears its queued signal on that. Nothing was uploaded, so the
 		// transient code is the honest answer: defer, schedule the retry, and
@@ -316,6 +510,32 @@ func syncLocked(
 			return ExitTransient
 		}
 		return ExitOK
+	}
+
+	// The routing state write lands before the upload: a run that delivered rows
+	// whose routing keys were never filed would let a later round rename under a
+	// name the server has no record of (spec L154, L203). A failed write yields
+	// claude-code alone, and a failed cursor commit drops the whole round.
+	if abortUpload := writeRoutingStateBeforeUpload(stateDir, options, &outcome, time.Now(), stderr); abortUpload {
+		// A failure the run was asked to fail on still wins over the abort, the same
+		// ordering the paused branch, the empty-payload yield and the tail use: the
+		// planned sync sets TOKENBOARD_FAIL_ON_SOURCE_ERROR=1 and must not see a
+		// transient code in place of the failure it asked to be told about.
+		if shouldFailForSourceErrors {
+			fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
+			return ExitFailure
+		}
+		return ExitTransient
+	}
+	if len(outcome.snapshots) == 0 && len(outcome.yielded) > 0 {
+		// Nothing is left to send. Uploading anyway would post the empty
+		// keep-alive batch and clear this source's backoff for a run that
+		// delivered nothing (spec L204, 10th round P3).
+		if shouldFailForSourceErrors {
+			fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
+			return ExitFailure
+		}
+		return ExitTransient
 	}
 
 	config := uploadConfigFor(options, env)
@@ -449,9 +669,19 @@ func syncLocked(
 	}
 	payload, _ := json.MarshalIndent(payloadFields, "", "  ")
 	fmt.Fprintln(stdout, string(payload))
+	// Stage-1 routing detection rides the daily sync tail and never the hook
+	// path; its failures are diagnostics only and cannot change this exit code.
+	if !options.HookMode {
+		recordRoutingDiagnostics(ctx, options, env, stateDir, time.Now(), stderr)
+	}
 	if shouldFailForSourceErrors {
 		fmt.Fprintf(stderr, "One or more sources failed: %s\n", formatSourceFailures(outcome.failures))
 		return ExitFailure
+	}
+	// A source yielded this run (routing state unwritable): the rows it would have
+	// delivered are still queued, so the retry chain has to run again (spec L217).
+	if len(outcome.yielded) > 0 {
+		return ExitTransient
 	}
 	return ExitOK
 }
@@ -802,6 +1032,22 @@ type collection struct {
 	// uploaded. The TS side attaches it to the snapshots; Go carries it out of
 	// band through collect.Options.
 	codexAcknowledgement []collect.CursorScopeFiles
+	// routingHandles are the deferred Claude hook cursors handed out by
+	// CollectHookRoutingIncremental. The caller must Commit them after the
+	// routing state write succeeds, or Close them on abort/yield/failure.
+	routingHandles []*sessioncursor.HookIncrementalHandle
+	// routingRound is the Claude routing round for the run, when the provider
+	// produced one, so the caller can persist its state and diagnostics after
+	// a successful pre-upload gate.
+	routingRound *collect.RoutingRound
+	// yielded lists the sources this run dropped for a reason that is not a
+	// failure: the routing lock gate (lock-busy) or a routing state write that
+	// did not land (state-unwritable). It must stay out of failures —
+	// collectionFailed turns any failure into ExitFailure for a run that named
+	// the source or set TOKENBOARD_FAIL_ON_SOURCE_ERROR, and the hook path is
+	// exactly `--source claude-code --hook`, so a yield recorded as a failure
+	// would report a lost source instead of deferring it (spec L204).
+	yielded []contract.Source
 }
 
 // collectionFailed mirrors the TS exit contract: a fatal source failure always
@@ -826,6 +1072,540 @@ func formatSourceFailures(failures []sourceFailure) string {
 	return strings.Join(messages, "; ")
 }
 
+// runRoutingStatus prints the stage-1 routing detection block. It is a pure
+// read: no collector lock, no cursor/state writes, no diagnostics file.
+func runRoutingStatus(ctx context.Context, options Options, env Env, stateDir string, stdout, stderr io.Writer) int {
+	_, term, err := detectRouting(ctx, options, env, stateDir, time.Now(), true)
+	if err != nil {
+		fmt.Fprintf(stderr, "TokenBoard routing status failed (%s)\n", routing.ErrorCategory(err))
+		return ExitFailure
+	}
+	fmt.Fprint(stdout, term.Format())
+	return ExitOK
+}
+
+// recordRoutingDiagnostics is the daily sync-tail mount (spec L63). It never
+// fails the sync: the switch's warning and the diagnostics writer's own failure
+// line are the only stderr output, and a detection error is reduced to a
+// category.
+//
+// "Daily" is enforced here, not by the caller: scheduled syncs run four times a
+// day (and every manual sync arrives on its own schedule), so one endpoint's
+// current run date gets a full detection at most once - the mount checks today's
+// diagnostics bucket first and stays home when it already carries evidence on
+// either ledger (final review C1). The all-absent day is the exception: those
+// rounds are cheap directory probes behind the C2 short circuit, so they repeat,
+// which is how a gateway installed mid-day is found on the same day's next
+// sync. The evidence read is fail-open - a missing, damaged or unrecognised
+// file re-runs detection rather than silencing the surface. The gate lives on
+// this mount only: routing-status is the on-demand human surface and never
+// gated, and the stage-2 rename rounds ride their own path. A gated skip is
+// silent - this mount speaks only to report failures.
+func recordRoutingDiagnostics(ctx context.Context, options Options, env Env, stateDir string, now time.Time, stderr io.Writer) {
+	if options.HookMode {
+		return
+	}
+	if !routingDiagnosticsEnabled(env, stderr) {
+		return
+	}
+	// The bucket was filed under options.Endpoint; look the evidence up under
+	// the same value so gate and writer share one partition key by construction.
+	if evidence, _ := routing.DiagnosticsHasLedgerEvidence(stateDir, options.Endpoint, now); evidence {
+		return
+	}
+	diag, _, err := detectRouting(ctx, options, env, stateDir, now, false)
+	if err != nil {
+		fmt.Fprintf(stderr, "TokenBoard routing diagnostics: detection skipped (%s)\n", routing.ErrorCategory(err))
+		return
+	}
+	// WriteDiagnostics prints its own single path-free failure line and returns
+	// the error; diagnostics are an observability surface, never an upload gate.
+	_ = routing.WriteDiagnostics(stateDir, options.Endpoint, diag, false, now)
+}
+
+// routingDiagnosticsEnabled reads TOKENBOARD_ROUTING_DIAGNOSTICS: default on,
+// only an explicit lowercase off disables it, and an unrecognized value takes
+// the safe default with one warning line that does not echo the value.
+func routingDiagnosticsEnabled(env Env, stderr io.Writer) bool {
+	switch strings.TrimSpace(env("TOKENBOARD_ROUTING_DIAGNOSTICS")) {
+	case "", "on":
+		return true
+	case "off":
+		return false
+	default:
+		fmt.Fprintln(stderr, "TokenBoard routing diagnostics: unrecognized TOKENBOARD_ROUTING_DIAGNOSTICS value; using default on")
+		return true
+	}
+}
+
+// writeRoutingStateBeforeUpload is the pre-upload routing write. The round the
+// claude provider reported carries the state it decided in memory — decisions,
+// shared ids, ledger positions — and this is the only place that files it, in one
+// atomic pass with the marker after the main table, before any row of this batch
+// reaches the server.
+//
+// The three outcomes are the spec's three failure words (L211, L215-L219):
+//   - the write lands (or has nothing new to land): the deferred hook cursors
+//     commit now, never before, so a cursor never names a row whose decision is
+//     still only in memory;
+//   - only routing.enabled failed (routing.ErrMarkerWrite): the main table is on
+//     disk, so the decisions are reproducible and claude-code uploads as usual —
+//     state-unwritable is filed and the source is NOT yielded;
+//   - the main table failed: claude-code alone yields. Its cursors are not
+//     committed, its rows leave the payload and its source leaves
+//     collectedSources (which is what keeps the acknowledgement and the delivery
+//     watermark from treating it as delivered), and the other sources still go.
+//
+// It returns abortUpload for the one case that ends the whole run: a cursor
+// commit failure. The routing state stays on disk — pre-upload pessimism is the
+// conservative direction, and the next round replays the booked name for the same
+// class — but the rows must not be delivered past a cursor that did not record
+// them (spec L175).
+func writeRoutingStateBeforeUpload(
+	stateDir string, options Options, outcome *collection, now time.Time, stderr io.Writer,
+) (abortUpload bool) {
+	round := outcome.routingRound
+	if round == nil {
+		// A run that never produced a round writes no routing state: the
+		// never-enabled off round, a read-only command, a gated-away claude
+		// source and a run whose provider failed are all in this branch.
+		return false
+	}
+	key := routingDiagnosticsKey(options, round.EndpointOrigin)
+	recordRoundDeliveries(round, outcome.snapshots)
+	// round.WriteMarker is the switch-side gate (spec L211): only an on round, or an
+	// off round whose marker is already on disk, may touch routing.enabled. A round
+	// that may not gets a nil marker — handing it the provider's zero-valued marker
+	// instead would fail the whole write on ErrMarkerNotActivated.
+	var marker *routing.EnabledMarker
+	if round.WriteMarker {
+		marker = &round.Marker
+	}
+	mode := routing.PruneDatesAndLedger
+	if roundHitDecisionsCap(round) {
+		// Hitting the cap stops new renaming and entitles nothing else: the ledger
+		// positions stay, because the day they join is still needed (spec L218).
+		mode = routing.PruneEntriesOnly
+	}
+	// through is the bound this round classified under, and the state read does not
+	// always carry it: LoadState fills outcome.FrozenThrough only for the two classes
+	// whose bound is on disk (ok, rebuilt) and leaves it empty for a first enable,
+	// because that bound is the collection timezone's day, which is what this round's
+	// Activate wrote into the marker (routing/state.go:190-196, :375-377). Spec L162
+	// wants the prune to follow that branch's R, so an empty outcome is not "no bound":
+	// for a round that may write the marker, the marker's value is the bound. A round
+	// that may not write it keeps the provider's zero-valued marker, which is no bound
+	// at all and must not be passed as one.
+	through := round.Outcome.FrozenThrough
+	if through == "" && round.WriteMarker {
+		through = round.Marker.FrozenThrough
+	}
+	_, writeErr := routing.WriteStateAtomicWithPrune(stateDir, round.State, marker, through, mode)
+	if writeErr != nil && !errors.Is(writeErr, routing.ErrMarkerWrite) {
+		fmt.Fprintf(stderr, "TokenBoard routing: claude-code yielded, the routing state could not be written (%s)\n",
+			routing.ErrorCategory(writeErr))
+		yieldClaudeSource(outcome)
+		recordRoundDiagnostics(stateDir, key, round, options.HookMode, now, routing.CounterStateUnwritable)
+		return false
+	}
+	markerOnlyFailure := writeErr != nil
+	if commitErr := commitRoutingHandles(outcome); commitErr != nil {
+		// The cursor error is printed as written (the same posture as the
+		// acknowledgement and warm failures below): it is the operator's only clue
+		// about which cursor did not land, and the stderr writer already redacts the
+		// account segment of any path in it.
+		fmt.Fprintf(stderr, "TokenBoard routing: hook cursor commit failed: %v; this run defers\n", commitErr)
+		recordRoundDiagnostics(stateDir, key, round, options.HookMode, now)
+		return true
+	}
+	if markerOnlyFailure {
+		fmt.Fprintln(stderr, "TokenBoard routing: routing.enabled could not be written; claude-code uploads as usual")
+		recordRoundDiagnostics(stateDir, key, round, options.HookMode, now, routing.CounterStateUnwritable)
+		return false
+	}
+	recordRoundDiagnostics(stateDir, key, round, options.HookMode, now)
+	return false
+}
+
+// recordRoundDeliveries files the optimistic delivered keys for this batch: every
+// claude-code row the payload carries, under the name the payload actually uses
+// (the renamed display, not the raw alias). Optimistic is the right word — the
+// rows have not reached the server yet, which is exactly why the write is
+// pre-upload: an upload that lands and a state file that does not is the
+// double-count direction (spec L154).
+//
+// An off round records them too: the delivered table is what later rounds anchor
+// renames on, and whether this round renamed anything is a separate question.
+func recordRoundDeliveries(round *collect.RoutingRound, snapshots []contract.Snapshot) {
+	if round.EndpointOrigin == "" {
+		// No bucket key means no bucket to file under; the routing state is
+		// endpoint-partitioned on purpose.
+		return
+	}
+	for _, snapshot := range snapshots {
+		if snapshot.Source != contract.SourceClaudeCode || snapshot.Model == "" {
+			continue
+		}
+		round.State.AddDelivered(round.EndpointOrigin, snapshot.UsageDate,
+			string(snapshot.Source), snapshot.Model)
+	}
+}
+
+// roundHitDecisionsCap reports the resolver's state-full verdict for this round,
+// which is what selects the key-preserving prune mode. Both spellings are checked:
+// the resolver files the fact as a counter and as a status boolean, and the flag is
+// what status.mjs reads.
+func roundHitDecisionsCap(round *collect.RoutingRound) bool {
+	if round == nil || round.Diagnostics == nil {
+		return false
+	}
+	return round.Diagnostics.Counts[routing.CounterStateFull] > 0 ||
+		round.Diagnostics.Flags[routing.FlagStateFull]
+}
+
+// commitRoutingHandles writes the deferred hook cursors now that the routing state
+// they describe is on disk. Every handle is attempted even after one fails, so a
+// single bad cursor cannot leave another run's scan lock held until the stale
+// window; the first error is the one reported.
+//
+// A write that changed nothing still commits: "no new routing keys" and "nothing
+// changed in the scan state" are different facts (routing.WriteStateAtomic).
+func commitRoutingHandles(outcome *collection) error {
+	var first error
+	for _, handle := range outcome.routingHandles {
+		if err := handle.Commit(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// yieldClaudeSource removes claude-code from this batch after its routing state
+// could not be filed: the rows go, the source stops counting as collected, and the
+// reason is recorded as a yield rather than a failure so the run defers instead of
+// reporting a lost source (spec L216).
+func yieldClaudeSource(outcome *collection) {
+	kept := make([]contract.Snapshot, 0, len(outcome.snapshots))
+	for _, snapshot := range outcome.snapshots {
+		if snapshot.Source == contract.SourceClaudeCode {
+			continue
+		}
+		kept = append(kept, snapshot)
+	}
+	outcome.snapshots = kept
+	outcome.collectedSources = without(outcome.collectedSources, contract.SourceClaudeCode)
+	outcome.yielded = append(outcome.yielded, contract.SourceClaudeCode)
+}
+
+// recordRoundDiagnostics persists the round's own counters, plus the failure words
+// this write point can add, through the routing package's single writer. The
+// round's Diagnostics is the same object the resolver mutated, so the counters the
+// provider filed travel with the ones the CLI adds. Diagnostics never gate an
+// upload: a write failure is the writer's own one path-free line and nothing more.
+//
+// These stage-2 writes deliberately do not consult TOKENBOARD_ROUTING_DIAGNOSTICS:
+// that switch's meaning is whether the stage-1 bypass detection runs in the planned
+// sync (spec L227), and the same sentence says TOKENBOARD_ROUTING=off stops renaming
+// without turning reporting off. Extending it here would also hide the damaged-state
+// counters that spec L214 wants visible on every round, and the provider files its
+// own state-lost/state-unreadable report unconditionally for the same reason.
+func recordRoundDiagnostics(
+	stateDir, key string, round *collect.RoutingRound, hook bool, now time.Time, counters ...string,
+) {
+	diagnostics := routing.NewDiagnostics()
+	if round != nil && round.Diagnostics != nil {
+		diagnostics = round.Diagnostics
+	}
+	for _, counter := range counters {
+		diagnostics.AddCount(counter, 1)
+	}
+	_ = routing.WriteDiagnostics(stateDir, key, *diagnostics, hook, now)
+}
+
+func contains[T comparable](sources []T, target T) bool {
+	for _, candidate := range sources {
+		if candidate == target {
+			return true
+		}
+	}
+	return false
+}
+
+func without[T comparable](sources []T, target T) []T {
+	kept := make([]T, 0, len(sources))
+	for _, candidate := range sources {
+		if candidate == target {
+			continue
+		}
+		kept = append(kept, candidate)
+	}
+	return kept
+}
+
+type routingPricing struct {
+	corpus    *nativepricing.Corpus
+	overrides map[string]any
+	exactOnly map[string]bool
+	mode      nativepricing.CostMode
+}
+
+// detectRoutingPricing resolves the directory the round is billed from, without
+// writing anything: the same read-only prepare the claude provider runs, then
+// the same per-report scope resolution it bills with. Detection must judge every
+// hypothetical rename with this view and not with a second, catalogue-only load:
+// a rate the user set through TOKENBOARD_CCUSAGE_CONFIG, a non-representable
+// dynamic row and an exact-only mark all change whether a name prices, and
+// priced-to-unpriced / top-unpriced are the numbers that gate turning stage 2
+// on.
+func detectRoutingPricing(options Options, env Env, stateDir string, now time.Time) (routingPricing, error) {
+	endpoint := strings.TrimSpace(options.Endpoint)
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	}
+	prepared, err := pricing.ReadOnlyPrepare(pricing.ReadOnlyPrepareInput{
+		Endpoint:       endpoint,
+		StateDir:       stateDir,
+		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
+		Now:            now,
+	})
+	if err != nil {
+		return routingPricing{}, err
+	}
+	// The claude provider resolves the daily report's scope (native.go:218) and
+	// bills from it, so detection resolves the same scope for the same report.
+	scope := prepared.ResolveScope(pricing.Scope{Agent: "claude", Report: "daily"})
+	corpus, err := nativepricing.LoadEmbeddedCorpus()
+	if err != nil {
+		return routingPricing{}, err
+	}
+	corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
+	if err != nil {
+		return routingPricing{}, err
+	}
+	return routingPricing{
+		corpus:    &corpus,
+		overrides: scope.Overrides,
+		exactOnly: prepared.CatalogueExactOnlyModelIDs,
+		mode:      routingCostMode(scope.Mode),
+	}, nil
+}
+
+// routingCostMode maps a resolved scope's mode onto the pricing ladder with the
+// same rules as the claude provider's claudeCostMode
+// (providers/claudecode/native.go:317). ResolveScope only ever returns the three
+// values ccusage accepts, so the default arm is the safe fallback rather than a
+// guess. The mapping is local because the provider's helper is unexported and
+// this package must not depend on a provider.
+func routingCostMode(mode string) nativepricing.CostMode {
+	switch mode {
+	case "calculate":
+		return nativepricing.ModeCalculate
+	case "display":
+		return nativepricing.ModeDisplay
+	default:
+		return nativepricing.ModeAuto
+	}
+}
+
+// routingLedgerPositions reads the persisted magpie row starts for the read-only
+// detection mounts. It is a read and nothing else: routing-status must not create the
+// state directory, and the sync-tail mount writes only through its own diagnostics path.
+//
+// Every failure here degrades to "no positions", which is the conservative direction - the
+// ledger is then read from each volume head, the way it was before resume existed. A
+// damaged or missing routing.json must never turn into a detection error, because stage 1
+// reports on a machine whose routing state may be anything at all.
+func routingLedgerPositions(stateDir, origin string) routing.LedgerState {
+	state, _, _, err := routing.LoadState(stateDir, origin)
+	if err != nil {
+		return routing.LedgerState{}
+	}
+	return state.LedgerState
+}
+
+func detectRouting(ctx context.Context, options Options, env Env, stateDir string, now time.Time, detectTerminal bool) (routing.Diagnostics, routing.DetectTerminal, error) {
+	if strings.TrimSpace(options.Timezone) == "" {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, errors.New("routing detection requires a timezone")
+	}
+	location, err := contract.LoadLocation(options.Timezone)
+	if err != nil {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, err
+	}
+	sinceBound, untilBound, err := sessionusage.AssertValidDateFilterRange(
+		options.Since, options.Until, "Claude since date", "Claude until date")
+	if err != nil {
+		return routing.Diagnostics{}, routing.DetectTerminal{}, err
+	}
+	origin := ""
+	if strings.TrimSpace(options.Endpoint) != "" {
+		if value, originErr := cursorScopeFromEndpoint(options.Endpoint); originErr == nil {
+			origin = value
+		}
+	}
+	loadOptions := routing.LoadOptions{
+		HomeDir:        routingHomeDir(env),
+		Env:            func(key string) string { return env(key) },
+		EndpointOrigin: origin,
+		Since:          routingBoundTime(sinceBound, location),
+		Until:          routingBoundTime(untilBound, location),
+		Now:            now.In(location),
+		// The read-only mount consumes the persisted row starts (spec L267) so a
+		// detection round on a big ledger stops dying in bytes that can no longer
+		// rename, and starts answering the question it was asked instead.
+		// SkipThrough is deliberately not set here: stage 1 reports what the whole
+		// window would join, not only what a round with a bound would rename.
+		PriorPositions: routingLedgerPositions(stateDir, origin),
+	}
+	// The expensive half arrives as a closure (final review C2). Ordering it the
+	// other way - prepare, rescan, then load the ledgers - made every bare
+	// machine pay a full claude transcript rescan (measured ~107s of wall clock
+	// on this one) for a join that is empty by construction; the ledger-side
+	// presence is what decides whether any of it can matter. Detect loads each
+	// ledger exactly once and calls this only when at least one presence is not
+	// absent, so both gateways missing turns the whole round into two directory
+	// probes. Inside the closure the order is the old one verbatim, pricing
+	// preparation first, so a machine that does have a ledger sees the same
+	// failure modes in the same sequence as before.
+	return routing.Detect(ctx, routing.DetectOptions{
+		LoadOptions:    loadOptions,
+		DetectTerminal: detectTerminal,
+		LoadEntries: func() ([]routing.DetectEntry, *nativepricing.Corpus, error) {
+			prepared, err := detectRoutingPricing(options, env, stateDir, now)
+			if err != nil {
+				return nil, nil, err
+			}
+			entries, err := collectRoutingEntries(ctx, options, env, now, sinceBound, untilBound, options.Timezone, prepared)
+			if err != nil {
+				return nil, nil, err
+			}
+			return entries, prepared.corpus, nil
+		},
+	})
+}
+
+func collectRoutingEntries(
+	ctx context.Context, options Options, env Env, now time.Time,
+	sinceBound, untilBound, timezone string, prepared routingPricing,
+) ([]routing.DetectEntry, error) {
+	cost, err := claude.NewCostFunc(prepared.overrides, prepared.exactOnly, prepared.mode)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := claude.ResolveRoots(env, "")
+	if err != nil {
+		return nil, err
+	}
+	files, err := claude.ScanFiles(roots, "")
+	if err != nil {
+		return nil, err
+	}
+	files, err = claude.PruneByMTime(files, strings.ReplaceAll(sinceBound, "-", ""), timezone, now, func(string) {})
+	if err != nil {
+		return nil, err
+	}
+	index := claude.NewDedupe(claude.DedupeDaily)
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := scanClaudeFileForRouting(file, cost, index); err != nil {
+			return nil, err
+		}
+	}
+	survivors := index.Entries()
+	entries := make([]routing.DetectEntry, 0, len(survivors))
+	for _, entry := range survivors {
+		usageDate := sessionusage.FormatDate(entry.Timestamp, timezone)
+		if !routingDateInRange(usageDate, sinceBound, untilBound) {
+			continue
+		}
+		rawModel := strings.TrimSpace(entry.Model)
+		entries = append(entries, routing.DetectEntry{
+			MessageID:   entry.MessageID,
+			Model:       rawModel,
+			Fast:        entry.Usage.Fast || entry.Usage.Speed == "fast",
+			UsageDate:   usageDate,
+			TimestampMs: entry.Timestamp.UnixMilli(),
+			Skippable:   entry.Advisor || entry.IsSynthetic || rawModel == "" || rawModel == "all",
+		})
+	}
+	return entries, nil
+}
+
+// scanClaudeFileForRouting mirrors adapters/claude's streamFile for the daily
+// chain without calling the unexported helper. Only the collected state used by
+// dedupe survives; no transcript content leaves this function.
+func scanClaudeFileForRouting(file claude.SessionFile, cost claude.CostFunc, index *claude.Dedupe) error {
+	handle, err := os.Open(file.Path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer handle.Close()
+	reader := bufio.NewReaderSize(handle, 256*1024)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 {
+			line := strings.TrimSuffix(string(raw), "\n")
+			line = strings.TrimSuffix(line, "\r")
+			line = strings.TrimPrefix(line, "\ufeff")
+			parsed := claude.ParseDailyLineEntries(line)
+			for position := range parsed {
+				parsed[position].PathSessionID = file.SessionID
+				parsed[position].ProjectPath = file.ProjectPath
+				parsed[position].Cost, parsed[position].MissingPricing = cost(
+					parsed[position].Model, parsed[position].Usage, parsed[position].Timestamp)
+				index.Add(parsed[position])
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
+func routingDateInRange(date, since, until string) bool {
+	compact := strings.ReplaceAll(date, "-", "")
+	if since != "" && compact < strings.ReplaceAll(since, "-", "") {
+		return false
+	}
+	if until != "" && compact > strings.ReplaceAll(until, "-", "") {
+		return false
+	}
+	return true
+}
+
+func routingBoundTime(value string, location *time.Location) time.Time {
+	compact := strings.ReplaceAll(strings.TrimSpace(value), "-", "")
+	if compact == "" || compact == "all" {
+		return time.Time{}
+	}
+	parsed, err := time.ParseInLocation("20060102", compact, location)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
+}
+
+func routingHomeDir(env Env) string {
+	if home := strings.TrimSpace(env("HOME")); home != "" {
+		return home
+	}
+	if home := strings.TrimSpace(env("USERPROFILE")); home != "" {
+		return home
+	}
+	drive, path := strings.TrimSpace(env("HOMEDRIVE")), strings.TrimSpace(env("HOMEPATH"))
+	if drive != "" && path != "" {
+		return drive + path
+	}
+	return ""
+}
+
 // collectAll gathers snapshots from the registered providers, mirroring the
 // TS collectCollectOptionalSource semantics. A concrete --source run aborts on
 // any error except a partial result, which still uploads and is reported at
@@ -836,7 +1616,7 @@ func formatSourceFailures(failures []sourceFailure) string {
 // skipped for all.
 //
 // The returned error is the fail-fast abort.
-func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorScope string, stderr io.Writer) (collection, error) {
+func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorScope string, stderr io.Writer) (outcome collection, err error) {
 	sources := expandSources(options.Source, options.HookMode)
 	all := options.Source == "all"
 	// The TS collectAllSnapshots fails fast for a concrete source (and in hook
@@ -846,7 +1626,38 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 	// Antigravity sources, so an absent language server is only "not installed
 	// here" while the operator has not asked for a hard failure.
 	ignoreLanguageServerUnavailable := env("TOKENBOARD_FAIL_ON_SOURCE_ERROR") != "1"
-	outcome := collection{}
+	endpointOrigin := routingEndpointOrigin(options)
+	// preview and every non-sync command reproduce the routing decisions
+	// read-only; only sync may advance state and cursor commits.
+	routingReadOnly := options.Command != "sync"
+	outcome = collection{}
+	// Handles the providers handed off live here, not only in outcome: every
+	// abort returns a zero collection, so a defer that read outcome.routingHandles
+	// would walk an empty slice and leave every earlier source's cursor lock held
+	// until the stale window clears it.
+	var deferred []*sessioncursor.HookIncrementalHandle
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, handle := range deferred {
+			_ = handle.Close()
+		}
+	}()
+	// The routing concurrency gate, ahead of the provider loop (spec L204): on a
+	// machine that has ever renamed, a run that cannot prove it holds
+	// collector-run.lock does not run the claude provider at all. Dropping the
+	// source here rather than its results later is the point — no scan, no parse,
+	// no rename, no cursor write and no pending entry, so the holder's bytes stay
+	// untouched and the next lock-owning round names them normally. It is a yield,
+	// not a failure, and the other twenty sources still collect and upload.
+	if contains(sources, contract.SourceClaudeCode) &&
+		claudeYieldsForUnverifiedLock(options, env, stateDir, endpointOrigin) {
+		sources = without(sources, contract.SourceClaudeCode)
+		outcome.yielded = append(outcome.yielded, contract.SourceClaudeCode)
+		recordLockBusyDiagnostics(stateDir, options, endpointOrigin)
+		fmt.Fprintln(stderr, "TokenBoard routing: claude-code yielded, this run does not hold the collector lock")
+	}
 	for _, source := range sources {
 		provider, ok := collect.Lookup(source)
 		if !ok {
@@ -857,26 +1668,49 @@ func collectAll(ctx context.Context, options Options, env Env, stateDir, cursorS
 			continue
 		}
 		var codexAcknowledgement []collect.CursorScopeFiles
-		collected, err := provider.Collect(ctx, collect.Options{
-			Timezone:    options.Timezone,
-			Since:       options.Since,
-			Until:       options.Until,
-			CursorScope: cursorScope,
-			StateDir:    stateDir,
-			Stderr:      func(line string) { fmt.Fprintln(stderr, line) },
-			Env:         env,
+		var sourceHandles []*sessioncursor.HookIncrementalHandle
+		var sourceRound *collect.RoutingRound
+		collected, collectErr := provider.Collect(ctx, collect.Options{
+			Timezone:        options.Timezone,
+			Since:           options.Since,
+			Until:           options.Until,
+			CursorScope:     cursorScope,
+			StateDir:        stateDir,
+			Stderr:          func(line string) { fmt.Fprintln(stderr, line) },
+			Env:             env,
+			HomeDir:         options.HomeDir,
+			EndpointOrigin:  endpointOrigin,
+			RoutingReadOnly: routingReadOnly,
+			RoutingResult: func(round collect.RoutingRound) {
+				copied := round
+				sourceRound = &copied
+			},
+			RoutingCommit: func(handle *sessioncursor.HookIncrementalHandle) {
+				if handle != nil {
+					sourceHandles = append(sourceHandles, handle)
+					deferred = append(deferred, handle)
+				}
+			},
 			HookAcknowledgement: func(scopes []collect.CursorScopeFiles) {
 				codexAcknowledgement = scopes
 			},
 		})
-		if err == nil {
+		if collectErr == nil {
 			outcome.snapshots = append(outcome.snapshots, collected...)
 			outcome.collectedSources = append(outcome.collectedSources, source)
 			if codexAcknowledgement != nil {
 				outcome.codexAcknowledgement = codexAcknowledgement
 			}
+			if sourceRound != nil {
+				outcome.routingRound = sourceRound
+			}
+			outcome.routingHandles = append(outcome.routingHandles, sourceHandles...)
 			continue
 		}
+		for _, handle := range sourceHandles {
+			_ = handle.Close()
+		}
+		err := collectErr
 		message := err.Error()
 
 		// The Antigravity GUI sources can fail after the SQLite history was
@@ -1184,7 +2018,7 @@ func parseArgs(args []string, env Env) (Options, error) {
 func parseArgsWithLookup(args []string, env Env, lookup lookupFunc) (Options, error) {
 	command := args[0]
 	switch command {
-	case "preview", "sync", "warm-hooks":
+	case "preview", "sync", "warm-hooks", "routing-status":
 	default:
 		return Options{}, errors.New(usageLine())
 	}
@@ -1314,6 +2148,9 @@ func assertSupportedUntil(options Options) error {
 
 // supportsUntil mirrors the TS predicate.
 func supportsUntil(options Options) bool {
+	if options.Command == "routing-status" {
+		return true
+	}
 	return options.Command != "warm-hooks" && !options.HookMode &&
 		(options.Source == string(contract.SourceClaudeCode) || options.Source == string(contract.SourceCodex))
 }
@@ -1691,7 +2528,7 @@ func runSelfUpdateSkill(args []string, env Env, stdout, stderr io.Writer) int {
 }
 
 func usageLine() string {
-	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|self-update|self-update skill> [--source %s]",
+	return fmt.Sprintf("Usage: tokenboard <preview|sync|warm-hooks|routing-status|self-update|self-update skill> [--source %s]",
 		strings.Join(sourceChoices(), "|"))
 }
 

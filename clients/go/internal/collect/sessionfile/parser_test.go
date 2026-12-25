@@ -325,3 +325,29 @@ func TestParseSessionJSONLReportsInvalidTimezoneWithContext(t *testing.T) {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
+
+func TestParseSessionJSONLNormalizesClaudeDisplayNames(t *testing.T) {
+	t.Setenv("CCUSAGE_MODEL_ALIASES", "claude-fable-5=alias-fable")
+	result := parseSessionJSONLContent(t, claudeParseInput("claude-session"),
+		`{"type":"assistant","timestamp":"2026-05-22T02:00:00.000Z","message":{"model":"claude-fable-5","usage":{"input_tokens":1,"output_tokens":2,"speed":"fast"}}}`+"\n"+
+			`{"type":"assistant","timestamp":"2026-05-22T02:00:00.000Z","message":{"model":"claude-fable-5","usage":{"input_tokens":3,"output_tokens":4,"speed":"standard"}}}`+"\n")
+
+	models := map[string]bool{}
+	for _, snapshot := range result.Snapshots {
+		models[snapshot.Model] = true
+	}
+	if !models["alias-fable-fast"] || !models["alias-fable"] || len(models) != 2 {
+		t.Fatalf("models = %v, want alias-fable-fast and alias-fable", models)
+	}
+}
+
+func TestParseSessionJSONLKeepsUnmappedModelWithoutSpeed(t *testing.T) {
+	t.Setenv("CCUSAGE_MODEL_ALIASES", "")
+	result := parseSessionJSONLContent(t, claudeParseInput("claude-session"),
+		`{"type":"assistant","timestamp":"2026-05-22T02:00:00.000Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":8,"output_tokens":13}}}`+"\n")
+
+	snapshot := requireSingleSnapshot(t, result)
+	if snapshot.Model != "claude-sonnet-4-5" {
+		t.Fatalf("model = %q, want claude-sonnet-4-5", snapshot.Model)
+	}
+}

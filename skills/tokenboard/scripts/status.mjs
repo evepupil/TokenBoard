@@ -83,7 +83,8 @@ export function buildStatus({
   uploadDeferral,
   client,
   clientVersion,
-  notifyWorkerErrors
+  notifyWorkerErrors,
+  routing
 }) {
   const clientType = effectiveClientType(config)
   const tsDeprecation = tsCollectorDeprecation(config, clientType)
@@ -120,6 +121,9 @@ export function buildStatus({
     // ignored, so without this the only sign that a hook stopped dispatching
     // is the absence of runs.
     ...(notifyWorkerErrors && notifyWorkerErrors.length > 0 ? { notifyWorkerErrors } : {}),
+    // Stage-1 routing detection diagnostics, already whitelisted by the reader
+    // below. Missing file is a normal state ("未检测"), not an error.
+    ...(routing ? { routing } : {}),
     // Only a binary install has a released client on disk. clientType alone
     // could not tell a healthy install from one whose binary or bundled
     // ccusage was deleted, or from an older ccusage left by an install of a
@@ -299,6 +303,190 @@ function hookState(value) {
     : 'unknown'
 }
 
+// Routing diagnostics are an optional observability file written by the Go
+// collector. Status treats them as untrusted input: only the whitelisted
+// counter, presence, flag, model and error-category fields reach the output,
+// and free text (including a path someone put in an error or note) is
+// dropped. A missing file prints "未检测" without touching the filesystem.
+const ROUTING_COUNTER_NAMES = new Set([
+  'scanned',
+  'join-hit',
+  'ambiguous',
+  'no-msgid',
+  'name-invalid',
+  'req-missing',
+  'noop-same-price',
+  'shared-id',
+  'class-conflict',
+  'renamed',
+  'priced-to-unpriced',
+  'unpriced-to-priced',
+  'group-name',
+  'conflict',
+  'target-choice-price-delta',
+  'pinned',
+  'pinned-orphan',
+  'orphan-skipped',
+  'retired',
+  'below-bound',
+  'lock-busy',
+  'ledger-budget',
+  'ledger-truncated',
+  'semantics-mismatch',
+  'columns-missing',
+  'collision-skipped',
+  'scoped-skipped',
+  'ledger-absent',
+  'ledger-unreadable',
+  'ledger-owner-mismatch',
+  'state-missing',
+  'state-lost',
+  'state-unreadable',
+  'state-unwritable',
+  'state-full'
+])
+const ROUTING_PRESENCE_LEDGERS = new Set(['magpie', 'cc-switch'])
+const ROUTING_PRESENCE_VALUES = new Set(['absent', 'unreadable', 'ok'])
+const ROUTING_FLAG_NAMES = new Set(['boundsReconstructed', 'watermark-hint', 'state-full'])
+const ROUTING_ERROR_CATEGORIES = new Set(['not-found', 'permission', 'parse', 'schema-old', 'busy'])
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function safeRoutingModelName(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 160) return null
+  for (const char of trimmed) {
+    const code = char.codePointAt(0)
+    if (code < 0x20 || code === 0x7f) return null
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('~/') || trimmed.startsWith('\\\\')) return null
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return null
+  return trimmed
+}
+
+function sanitizeRoutingCounts(value) {
+  const counts = {}
+  if (!isPlainObject(value)) return counts
+  for (const [name, count] of Object.entries(value)) {
+    if (!ROUTING_COUNTER_NAMES.has(name)) continue
+    if (!Number.isSafeInteger(count) || count < 0) continue
+    counts[name] = count
+  }
+  return counts
+}
+
+function sanitizeRoutingPresence(value) {
+  const presence = {}
+  if (!isPlainObject(value)) return presence
+  for (const [ledger, state] of Object.entries(value)) {
+    if (!ROUTING_PRESENCE_LEDGERS.has(ledger)) continue
+    if (typeof state !== 'string' || !ROUTING_PRESENCE_VALUES.has(state)) continue
+    presence[ledger] = state
+  }
+  return presence
+}
+
+function sanitizeRoutingFlags(value) {
+  const flags = {}
+  if (!isPlainObject(value)) return flags
+  for (const [name, enabled] of Object.entries(value)) {
+    if (!ROUTING_FLAG_NAMES.has(name)) continue
+    if (typeof enabled !== 'boolean') continue
+    flags[name] = enabled
+  }
+  return flags
+}
+
+function sanitizeRoutingModels(value) {
+  if (!Array.isArray(value)) return []
+  const models = []
+  for (const item of value) {
+    const name = safeRoutingModelName(item)
+    if (!name || models.includes(name)) continue
+    models.push(name)
+    if (models.length === 20) break
+  }
+  return models
+}
+
+function sanitizeRoutingErrors(value) {
+  if (!Array.isArray(value)) return []
+  const errors = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !ROUTING_ERROR_CATEGORIES.has(item)) continue
+    if (!errors.includes(item)) errors.push(item)
+  }
+  return errors
+}
+
+export function readRoutingDiagnostics(stateDir) {
+  if (typeof stateDir !== 'string' || stateDir.trim() === '') return { status: '未检测' }
+  let document
+  try {
+    document = JSON.parse(readFileSync(join(stateDir, 'routing-diagnostics.json'), 'utf8'))
+  } catch {
+    return { status: '未检测' }
+  }
+  if (!isPlainObject(document) || !isPlainObject(document.endpoints)) return { status: '未检测' }
+
+  let chosen = null
+  for (const days of Object.values(document.endpoints)) {
+    if (!isPlainObject(days)) continue
+    for (const [date, bucket] of Object.entries(days)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isPlainObject(bucket)) continue
+      const counts = sanitizeRoutingCounts(bucket.counts)
+      const presence = sanitizeRoutingPresence(bucket.presence)
+      const flags = sanitizeRoutingFlags(bucket.flags)
+      const topModels = sanitizeRoutingModels(bucket.topModels)
+      const errors = sanitizeRoutingErrors(bucket.errors)
+      const hasData =
+        Object.keys(counts).length > 0 ||
+        Object.keys(presence).length > 0 ||
+        Object.keys(flags).length > 0 ||
+        topModels.length > 0 ||
+        errors.length > 0
+      if (!hasData) continue
+      const updated = typeof bucket.updatedAt === 'string' ? Date.parse(bucket.updatedAt) : NaN
+      const updatedMs = Number.isFinite(updated) ? updated : 0
+      if (!chosen || date > chosen.date || (date === chosen.date && updatedMs > chosen.updatedMs)) {
+        chosen = { date, updatedMs, counts, presence, flags, topModels, errors }
+      }
+    }
+  }
+  if (!chosen) return { status: '未检测' }
+
+  const { counts, presence, flags, topModels, errors } = chosen
+  // The two same-named counters across the two stages measure different things
+  // (round 38 T-A F6): stage-1 detection counts dedupe-surviving entries, while
+  // a stage-2 rename round counts member calls of each class. Spell the unit
+  // out on the two output spots so an operator never diffs them across stages.
+  const countUnits = {}
+  if ('scanned' in counts) {
+    countUnits.scanned = '阶段1=检测条目数；阶段2=成员调用数；跨阶段不可直接对比'
+  }
+  if ('join-hit' in counts) {
+    countUnits['join-hit'] = '阶段1=命中条目数；阶段2=命中成员调用数；跨阶段不可直接对比'
+  }
+  const notices = []
+  if (flags['state-full'] === true) notices.push('改名已因状态触顶停止')
+  if (flags.boundsReconstructed === true) notices.push('下界是重建的')
+
+  return {
+    status: '已检测',
+    date: chosen.date,
+    counts,
+    ...(Object.keys(countUnits).length > 0 ? { countUnits } : {}),
+    presence,
+    flags,
+    ...(topModels.length > 0 ? { topModels } : {}),
+    ...(errors.length > 0 ? { errors } : {}),
+    ...(notices.length > 0 ? { notices } : {})
+  }
+}
+
 function runCli() {
   if (printHelpIfRequested(process.argv.slice(2), 'Usage: status.mjs')) return
   const file = configPath()
@@ -325,6 +513,7 @@ function runCli() {
         uploadBackoff: readUploadBackoff(stateDir),
         uploadDeferral: listServerDeferrals({ stateDir }),
         notifyWorkerErrors: readNotifyWorkerErrors(stateDir),
+        routing: readRoutingDiagnostics(stateDir),
         client:
           effectiveClientType(config) === 'binary'
             ? readClientStatus({ configDir: process.env.TOKENBOARD_CONFIG_DIR?.trim() || dirname(file) })

@@ -10,14 +10,19 @@ package claude
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/claudedisplay"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/routing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 )
 
@@ -773,5 +778,751 @@ func TestCollectFullTieResolvesByFileOrder(t *testing.T) {
 	if dailyIn != 0 || dailyOut != 12 || sessionIn != 0 || sessionOut != 12 {
 		t.Fatalf("swapped names: daily %v/%v session %v/%v, want 0/12 and 0/12 (the first-sorting file holds the high split)",
 			dailyIn, dailyOut, sessionIn, sessionOut)
+	}
+}
+
+func TestCollectAppliesFastAndAliasDisplayNames(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "claude-fable-5=alias-fable")
+	root := t.TempDir()
+	at := "2026-10-30T12:00:00.000Z"
+	line := `{"sessionId":"sess-a","timestamp":"` + at +
+		`","message":{"id":"msg_f","model":"claude-fable-5","usage":{"input_tokens":10,"output_tokens":5,"speed":"fast"}}}`
+	writeTranscript(t, root, "proj-a", "sess-a", collectNow, line)
+
+	dailyJSON, _, err := Collect(context.Background(), Options{
+		Timezone: "UTC", Roots: collectRoots(root), Now: collectNow,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	daily := reportRows(t, collectReport(t, dailyJSON), "daily")
+	if len(daily) != 1 {
+		t.Fatalf("daily rows = %d, want 1", len(daily))
+	}
+	breakdowns := reportRows(t, daily[0], "modelBreakdowns")
+	if len(breakdowns) != 1 {
+		t.Fatalf("breakdowns = %d, want 1", len(breakdowns))
+	}
+	if got := breakdowns[0]["modelName"]; got != "alias-fable-fast" {
+		t.Fatalf("modelName = %v, want alias-fable-fast", got)
+	}
+}
+
+// The routing tests below pin the stage-2 injection point: every survivor class
+// reaches routing.ResolveRound exactly once after dedupe, and the resolved
+// model/display is written back before the reports read the entries.
+
+const (
+	routingTestEndpoint = "https://routing-claude.test"
+	routingTestAlias    = "claude-routing-alias-5"
+	routingTestTarget   = "claude-routing-target-5"
+	routingTestUnpriced = "zzqxroutingunpricedmember"
+	routingTestDate     = "2026-11-05"
+	routingTestStamp    = "2026-11-05T10:00:00.000Z"
+	routingTestBound    = "2026-11-04"
+)
+
+func routingTestOverrides() map[string]any {
+	return map[string]any{
+		routingTestAlias: map[string]any{
+			"inputCostPerToken":           1e-4,
+			"outputCostPerToken":          2e-4,
+			"cacheCreationInputTokenCost": 3e-4,
+			"cacheReadInputTokenCost":     4e-4,
+			"fastMultiplier":              2.0,
+		},
+		routingTestTarget: map[string]any{
+			"inputCostPerToken":           1e-5,
+			"outputCostPerToken":          1e-4,
+			"cacheCreationInputTokenCost": 3e-5,
+			"cacheReadInputTokenCost":     4e-5,
+			"fastMultiplier":              2.0,
+		},
+	}
+}
+
+func routingTestCorpus(t *testing.T, overrides map[string]any) *nativepricing.Corpus {
+	t.Helper()
+	corpus, err := nativepricing.LoadEmbeddedCorpus()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedCorpus: %v", err)
+	}
+	corpus, err = corpus.WithCatalogueOverrides(overrides, nil)
+	if err != nil {
+		t.Fatalf("WithCatalogueOverrides: %v", err)
+	}
+	return &corpus
+}
+
+func routingTestState() *routing.State {
+	state := &routing.State{}
+	state.EnsureBucket(routingTestEndpoint)
+	return state
+}
+
+func routingTestConfig(t *testing.T, state *routing.State, counters *routing.Diagnostics, overrides map[string]any, candidates func(string) []routing.Candidate) *routing.RoundConfig {
+	t.Helper()
+	return &routing.RoundConfig{
+		Endpoint:        routingTestEndpoint,
+		State:           state,
+		Counters:        counters,
+		Corpus:          routingTestCorpus(t, overrides),
+		Candidates:      candidates,
+		FrozenThrough:   routingTestBound,
+		RoutingEnabled:  true,
+		MarkerPresent:   true,
+		LedgerAvailable: true,
+		DecisionsMax:    100,
+	}
+}
+
+func routingTestIdentity(t *testing.T, messageID, requestID, sessionID, timestamp string) string {
+	t.Helper()
+	parsed, ok := ParseTimestamp(timestamp)
+	if !ok {
+		t.Fatalf("ParseTimestamp(%q) failed", timestamp)
+	}
+	return routing.ExactIdentity(messageID, requestID, sessionID, parsed.UnixMilli())
+}
+
+func routingTestCount(t *testing.T, counters *routing.Diagnostics, name string, want int) {
+	t.Helper()
+	if got := counters.Counts[name]; got != want {
+		t.Fatalf("counter %s = %d, want %d (all: %v)", name, got, want, counters.Counts)
+	}
+}
+
+func routingTestBreakdowns(t *testing.T, row map[string]any) map[string]map[string]any {
+	t.Helper()
+	breakdowns := map[string]map[string]any{}
+	for _, breakdown := range reportRows(t, row, "modelBreakdowns") {
+		name, ok := breakdown["modelName"].(string)
+		if !ok {
+			t.Fatalf("modelName is %T, want a string", breakdown["modelName"])
+		}
+		if _, duplicate := breakdowns[name]; duplicate {
+			t.Fatalf("duplicate breakdown for %q", name)
+		}
+		breakdowns[name] = breakdown
+	}
+	return breakdowns
+}
+
+// TestRoutingDedupeMemberIdentities pins the class member set: every entry the
+// dedupe merged into one survivor contributes its exact identity, including a
+// candidate that lost the replacement ladder and a survivor that was replaced.
+func TestRoutingDedupeMemberIdentities(t *testing.T) {
+	t.Run("merge accumulates every member identity", func(t *testing.T) {
+		index := NewDedupe(DedupeDaily)
+		ts := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+		index.Add(Entry{
+			Model: routingTestAlias, Timestamp: ts, SessionID: "sess-1",
+			Usage: Usage{Input: 1, Output: 1},
+		})
+		parent := Entry{
+			MessageID: "msg_parent", RequestID: "req-parent", SessionID: "sess-1",
+			Model: routingTestAlias, Timestamp: ts, Usage: Usage{Input: 10, Output: 5},
+		}
+		index.Add(parent)
+		replay := parent
+		replay.RequestID = "req-replay"
+		replay.Sidechain = true
+		replay.Usage = Usage{Input: 8, Output: 4}
+		index.Add(replay)
+
+		if got := index.MemberIdentities(0); got != nil {
+			t.Fatalf("empty-id entry members = %v, want nil", got)
+		}
+		got := index.MemberIdentities(1)
+		want := []string{
+			routing.ExactIdentity("msg_parent", "req-parent", "sess-1", ts.UnixMilli()),
+			routing.ExactIdentity("msg_parent", "req-replay", "sess-1", ts.UnixMilli()),
+		}
+		sort.Strings(want)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("members = %v, want %v", got, want)
+		}
+		got[0] = "tampered"
+		if index.MemberIdentities(1)[0] == "tampered" {
+			t.Fatalf("MemberIdentities returned the backing slice")
+		}
+		if index.MemberIdentities(-1) != nil || index.MemberIdentities(2) != nil {
+			t.Fatalf("out-of-range MemberIdentities did not return nil")
+		}
+	})
+
+	t.Run("replacement keeps the replaced member", func(t *testing.T) {
+		index := NewDedupe(DedupeDaily)
+		ts := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+		index.Add(Entry{
+			MessageID: "msg_swap", RequestID: "req-side", SessionID: "sess-1",
+			Model: routingTestAlias, Timestamp: ts, Sidechain: true,
+			Usage: Usage{Input: 1, Output: 1},
+		})
+		index.Add(Entry{
+			MessageID: "msg_swap", RequestID: "req-main", SessionID: "sess-1",
+			Model: routingTestTarget, Timestamp: ts, Usage: Usage{Input: 20, Output: 10},
+		})
+		entries := index.Entries()
+		if len(entries) != 1 || entries[0].RequestID != "req-main" {
+			t.Fatalf("survivor = %+v, want req-main", entries)
+		}
+		want := []string{
+			routing.ExactIdentity("msg_swap", "req-side", "sess-1", ts.UnixMilli()),
+			routing.ExactIdentity("msg_swap", "req-main", "sess-1", ts.UnixMilli()),
+		}
+		sort.Strings(want)
+		if got := index.MemberIdentities(0); !reflect.DeepEqual(got, want) {
+			t.Fatalf("members = %v, want %v", got, want)
+		}
+	})
+}
+
+// TestRoutingWritesModelCostAndDisplay is the unit-level contract of the
+// injection: a renamed survivor carries the raw target, the recomputed price
+// and the frozen display; a skipped class keeps the alias and counts no-msgid.
+func TestRoutingWritesModelCostAndDisplay(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "")
+	overrides := routingTestOverrides()
+	cost, err := NewCostFunc(overrides, nil, nativepricing.ModeAuto)
+	if err != nil {
+		t.Fatalf("NewCostFunc: %v", err)
+	}
+	state := routingTestState()
+	counters := routing.NewDiagnostics()
+	var asked []string
+	answers := map[string][]routing.Candidate{
+		"msg_renamed":  {{Ledger: routing.LedgerMagpie, Model: routingTestTarget}},
+		"msg_unpriced": {{Ledger: routing.LedgerMagpie, Model: routingTestUnpriced}},
+	}
+	cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+		asked = append(asked, messageID)
+		return answers[messageID]
+	})
+
+	ts := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	index := NewDedupe(DedupeDaily)
+	for _, entry := range []Entry{
+		{MessageID: "msg_renamed", RequestID: "req_renamed", SessionID: "sess-1", Model: routingTestAlias, Timestamp: ts, Usage: Usage{Input: 1_000_000, Output: 2_000_000}},
+		{MessageID: "msg_unpriced", RequestID: "req_unpriced", SessionID: "sess-1", Model: routingTestAlias, Timestamp: ts, Usage: Usage{Input: 1_000_000}},
+		{MessageID: "", SessionID: "sess-1", Model: routingTestAlias, Timestamp: ts, Usage: Usage{Input: 7, Output: 3}},
+	} {
+		entry.PathSessionID = "path-sess"
+		entry.Cost, entry.MissingPricing = cost(entry.Model, entry.Usage, entry.Timestamp)
+		index.Add(entry)
+	}
+	unrouted := index.Entries()
+
+	rounds := 0
+	originalResolveRound := resolveRound
+	resolveRound = func(classes []routing.Class, displayOf func(string, bool) string, cfg routing.RoundConfig) []routing.Resolved {
+		rounds++
+		return routing.ResolveRound(classes, displayOf, cfg)
+	}
+	t.Cleanup(func() { resolveRound = originalResolveRound })
+
+	got := applyRouting(index.Entries(), index, cost, claudedisplay.RawDisplayName, "UTC", "", "", *cfg, nil)
+	if rounds != 1 {
+		t.Fatalf("ResolveRound calls = %d, want 1", rounds)
+	}
+	if len(got) != 3 {
+		t.Fatalf("entries = %d, want 3", len(got))
+	}
+
+	if got[0].Model != routingTestTarget || got[0].DisplayOverride != routingTestTarget {
+		t.Fatalf("renamed entry = model %q display %q, want %q/%q",
+			got[0].Model, got[0].DisplayOverride, routingTestTarget, routingTestTarget)
+	}
+	if got[0].MissingPricing {
+		t.Fatalf("renamed entry is missing pricing, want the target priced")
+	}
+	const renamedCost = 1_000_000*1e-5 + 2_000_000*1e-4
+	if math.Abs(got[0].Cost-renamedCost) > 1e-9 {
+		t.Fatalf("renamed cost = %v, want %v", got[0].Cost, renamedCost)
+	}
+
+	if got[1].Model != routingTestUnpriced || got[1].DisplayOverride != routingTestUnpriced {
+		t.Fatalf("unpriced entry = model %q display %q, want %q/%q",
+			got[1].Model, got[1].DisplayOverride, routingTestUnpriced, routingTestUnpriced)
+	}
+	if !got[1].MissingPricing || got[1].Cost != 0 {
+		t.Fatalf("unpriced entry = cost %v missing %v, want 0/true", got[1].Cost, got[1].MissingPricing)
+	}
+
+	if got[2].MessageID != "" || got[2].Model != routingTestAlias || got[2].DisplayOverride != "" {
+		t.Fatalf("missing-id entry = %+v, want the untouched alias", got[2])
+	}
+	if got[2].Cost != unrouted[2].Cost || got[2].MissingPricing != unrouted[2].MissingPricing {
+		t.Fatalf("missing-id entry was repriced: %v/%v -> %v/%v",
+			unrouted[2].Cost, unrouted[2].MissingPricing, got[2].Cost, got[2].MissingPricing)
+	}
+
+	if !reflect.DeepEqual(asked, []string{"msg_renamed", "msg_unpriced"}) {
+		t.Fatalf("candidate lookups = %v, want the two classes in order", asked)
+	}
+	routingTestCount(t, counters, routing.CounterNoMsgID, 1)
+	routingTestCount(t, counters, routing.CounterRenamed, 2)
+	routingTestCount(t, counters, routing.CounterPricedToUnpriced, 1)
+	renamedIdentity := routingTestIdentity(t, "msg_renamed", "req_renamed", "sess-1", routingTestStamp)
+	if decision, ok := state.Decision(routingTestEndpoint, routingTestDate, renamedIdentity); !ok ||
+		decision != (routing.Decision{Model: routingTestTarget, Display: routingTestTarget}) {
+		t.Fatalf("decision = %+v (%v), want the target for both names", decision, ok)
+	}
+}
+
+// TestRoutingWrapperCarrierAndReadOnlySession is spec L174's daily-only wrapper
+// carrier: the daily chain decides the direct line, and the session chain,
+// which cannot see the wrapper, must replay that decision instead of pinning
+// its lone class back to the alias.
+func TestRoutingWrapperCarrierAndReadOnlySession(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "")
+	overrides := routingTestOverrides()
+	root := t.TempDir()
+	inner := `{"timestamp":"` + routingTestStamp + `","requestId":"req_wrap","message":{"id":"msg_wrap","model":"` +
+		routingTestAlias + `","usage":{"input_tokens":40,"output_tokens":2}}}`
+	wrapper := dailyWrapperLine(inner)
+	direct := collectLine("sess-a", "msg_direct", "req_direct", routingTestAlias, routingTestStamp, 10, 5, nil)
+	writeTranscript(t, root, "proj-a", "sess-a", collectNow, wrapper, direct)
+
+	state := routingTestState()
+	state.AddDelivered(routingTestEndpoint, routingTestDate, "claude-code", routingTestAlias)
+	counters := routing.NewDiagnostics()
+	var asked []string
+	answers := map[string][]routing.Candidate{
+		"msg_direct": {{Ledger: routing.LedgerMagpie, Model: routingTestTarget}},
+	}
+	cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+		asked = append(asked, messageID)
+		return answers[messageID]
+	})
+
+	var rounds []routing.RoundConfig
+	originalResolveRound := resolveRound
+	resolveRound = func(classes []routing.Class, displayOf func(string, bool) string, cfg routing.RoundConfig) []routing.Resolved {
+		rounds = append(rounds, cfg)
+		return routing.ResolveRound(classes, displayOf, cfg)
+	}
+	t.Cleanup(func() { resolveRound = originalResolveRound })
+
+	dailyJSON, sessionsJSON, err := Collect(context.Background(), Options{
+		Timezone: "UTC", Roots: collectRoots(root), Overrides: overrides, Routing: cfg, Now: collectNow,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(rounds) != 2 {
+		t.Fatalf("ResolveRound calls = %d, want the daily round and the read-only session round", len(rounds))
+	}
+	if rounds[0].ReadOnly {
+		t.Fatalf("the daily round ran read-only")
+	}
+	if !rounds[1].ReadOnly {
+		t.Fatalf("the session round ran writable")
+	}
+	if !reflect.DeepEqual(asked, []string{"msg_wrap", "msg_direct"}) {
+		t.Fatalf("candidate lookups = %v, want only the daily chain's two classes", asked)
+	}
+
+	bucket := state.DecisionsByEndpoint[routingTestEndpoint][routingTestDate]
+	directIdentity := routingTestIdentity(t, "msg_direct", "req_direct", "sess-a", routingTestStamp)
+	wantDecision := routing.Decision{Model: routingTestTarget, Display: routingTestTarget}
+	if len(bucket) != 1 || bucket[directIdentity] != wantDecision {
+		t.Fatalf("decisions = %v, want only %q -> %+v", bucket, directIdentity, wantDecision)
+	}
+
+	daily := reportRows(t, collectReport(t, dailyJSON), "daily")
+	if len(daily) != 1 || daily[0]["date"] != routingTestDate {
+		t.Fatalf("daily rows = %v, want one row on %s", daily, routingTestDate)
+	}
+	dailyBreakdowns := routingTestBreakdowns(t, daily[0])
+	if got := numberField(t, dailyBreakdowns[routingTestAlias], "inputTokens"); got != 40 {
+		t.Fatalf("daily alias input = %v, want 40 (the wrapper carrier)", got)
+	}
+	if got := numberField(t, dailyBreakdowns[routingTestTarget], "inputTokens"); got != 10 {
+		t.Fatalf("daily target input = %v, want 10 (the direct line)", got)
+	}
+
+	sessions := reportRows(t, collectReport(t, sessionsJSON), "sessions")
+	if len(sessions) != 1 {
+		t.Fatalf("session rows = %d, want 1", len(sessions))
+	}
+	sessionBreakdowns := routingTestBreakdowns(t, sessions[0])
+	if _, ok := sessionBreakdowns[routingTestAlias]; ok {
+		t.Fatalf("session breakdown kept the alias key: %v", sessionBreakdowns)
+	}
+	if got := numberField(t, sessionBreakdowns[routingTestTarget], "inputTokens"); got != 10 {
+		t.Fatalf("session target input = %v, want 10", got)
+	}
+
+	routingTestCount(t, counters, routing.CounterRenamed, 1)
+	routingTestCount(t, counters, routing.CounterPinned, 0)
+	routingTestCount(t, counters, routing.CounterPinnedOrphan, 0)
+	routingTestCount(t, counters, routing.CounterOrphanSkipped, 0)
+	routingTestCount(t, counters, routing.CounterNoMsgID, 0)
+}
+
+// TestRoutingSkipsOutOfWindowClasses pins the other half of spec L174: classes
+// outside --since/--until never reach the resolver, so they cannot book a
+// decision, call the ledger or act as a carrier.
+func TestRoutingSkipsOutOfWindowClasses(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "")
+	overrides := routingTestOverrides()
+	root := t.TempDir()
+	writeTranscript(t, root, "proj-a", "sess-a", collectNow,
+		collectLine("sess-a", "msg_out_low", "req_out_low", routingTestAlias, "2026-11-03T10:00:00.000Z", 300, 0, nil),
+		collectLine("sess-a", "msg_in_low", "req_in_low", routingTestAlias, "2026-11-04T10:00:00.000Z", 30, 0, nil),
+		collectLine("sess-a", "msg_in_high", "req_in_high", routingTestAlias, routingTestStamp, 20, 0, nil),
+		collectLine("sess-a", "msg_out_high", "req_out_high", routingTestAlias, "2026-11-06T10:00:00.000Z", 500, 0, nil),
+	)
+
+	state := routingTestState()
+	counters := routing.NewDiagnostics()
+	var asked []string
+	cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+		asked = append(asked, messageID)
+		return []routing.Candidate{{Ledger: routing.LedgerMagpie, Model: routingTestTarget}}
+	})
+	// This case is about the date window, not the frozen bound: keep the bound
+	// below every window date so the 2026-11-04 class is resolvable.
+	cfg.FrozenThrough = "2026-11-03"
+
+	dailyJSON, sessionsJSON, err := Collect(context.Background(), Options{
+		Timezone: "UTC", Since: "2026-11-04", Until: "2026-11-05",
+		Roots: collectRoots(root), Overrides: overrides, Routing: cfg, Now: collectNow,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if !reflect.DeepEqual(asked, []string{"msg_in_low", "msg_in_high"}) {
+		t.Fatalf("candidate lookups = %v, want the two in-window classes", asked)
+	}
+
+	days := state.DecisionsByEndpoint[routingTestEndpoint]
+	if len(days["2026-11-03"]) != 0 || len(days["2026-11-06"]) != 0 {
+		t.Fatalf("decisions booked outside the window: %v", days)
+	}
+	for _, tc := range []struct {
+		date, messageID, requestID, timestamp string
+	}{
+		{"2026-11-04", "msg_in_low", "req_in_low", "2026-11-04T10:00:00.000Z"},
+		{"2026-11-05", "msg_in_high", "req_in_high", routingTestStamp},
+	} {
+		identity := routingTestIdentity(t, tc.messageID, tc.requestID, "sess-a", tc.timestamp)
+		if decision, ok := state.Decision(routingTestEndpoint, tc.date, identity); !ok ||
+			decision != (routing.Decision{Model: routingTestTarget, Display: routingTestTarget}) {
+			t.Fatalf("decision for %s = %+v (%v), want the target", tc.date, decision, ok)
+		}
+	}
+	routingTestCount(t, counters, routing.CounterRenamed, 2)
+	routingTestCount(t, counters, routing.CounterBelowBound, 0)
+
+	daily := reportRows(t, collectReport(t, dailyJSON), "daily")
+	if len(daily) != 2 || daily[0]["date"] != "2026-11-04" || daily[1]["date"] != "2026-11-05" {
+		t.Fatalf("daily rows = %v, want only 2026-11-04 and 2026-11-05", daily)
+	}
+	sessions := reportRows(t, collectReport(t, sessionsJSON), "sessions")
+	if len(sessions) != 1 {
+		t.Fatalf("session rows = %d, want 1", len(sessions))
+	}
+	sessionBreakdowns := routingTestBreakdowns(t, sessions[0])
+	if got := numberField(t, sessionBreakdowns[routingTestTarget], "inputTokens"); got != 50 {
+		t.Fatalf("session target input = %v, want 50", got)
+	}
+}
+
+// TestRoutingEmptyAndMissingMessageID separates the two shapes spec L185 names:
+// a present-but-empty message.id drops the whole line, while a missing field is
+// retained unindexed, stays on the alias and counts no-msgid.
+func TestRoutingEmptyAndMissingMessageID(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "")
+	overrides := routingTestOverrides()
+
+	collect := func(t *testing.T, line string) (dailyJSON, sessionsJSON []byte, state *routing.State, counters *routing.Diagnostics, asked []string) {
+		t.Helper()
+		root := t.TempDir()
+		writeTranscript(t, root, "proj-a", "sess-a", collectNow, line)
+		state = routingTestState()
+		counters = routing.NewDiagnostics()
+		cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+			asked = append(asked, messageID)
+			return []routing.Candidate{{Ledger: routing.LedgerMagpie, Model: routingTestTarget}}
+		})
+		dailyJSON, sessionsJSON, err := Collect(context.Background(), Options{
+			Timezone: "UTC", Roots: collectRoots(root), Overrides: overrides, Routing: cfg, Now: collectNow,
+		})
+		if err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		return dailyJSON, sessionsJSON, state, counters, asked
+	}
+
+	t.Run("present empty message.id drops the line", func(t *testing.T) {
+		line := `{"sessionId":"sess-a","timestamp":"` + routingTestStamp +
+			`","requestId":"req_empty","message":{"id":"","model":"` + routingTestAlias +
+			`","usage":{"input_tokens":10,"output_tokens":5}}}`
+		dailyJSON, sessionsJSON, state, counters, asked := collect(t, line)
+		assertEmptyReports(t, dailyJSON, sessionsJSON)
+		if len(asked) != 0 || state.DecisionCount() != 0 {
+			t.Fatalf("empty id produced work: asked=%v decisions=%d", asked, state.DecisionCount())
+		}
+		routingTestCount(t, counters, routing.CounterNoMsgID, 0)
+	})
+
+	t.Run("missing message.id stays on the alias", func(t *testing.T) {
+		line := `{"sessionId":"sess-a","timestamp":"` + routingTestStamp +
+			`","requestId":"req_missing","message":{"model":"` + routingTestAlias +
+			`","usage":{"input_tokens":10,"output_tokens":5}}}`
+		dailyJSON, sessionsJSON, state, counters, asked := collect(t, line)
+		if len(asked) != 0 || state.DecisionCount() != 0 {
+			t.Fatalf("missing id produced work: asked=%v decisions=%d", asked, state.DecisionCount())
+		}
+		routingTestCount(t, counters, routing.CounterNoMsgID, 1)
+		routingTestCount(t, counters, routing.CounterRenamed, 0)
+		for name, document := range map[string][]byte{"daily": dailyJSON, "sessions": sessionsJSON} {
+			rows := reportRows(t, collectReport(t, document), name)
+			if len(rows) != 1 {
+				t.Fatalf("%s rows = %d, want 1", name, len(rows))
+			}
+			breakdowns := routingTestBreakdowns(t, rows[0])
+			if got := numberField(t, breakdowns[routingTestAlias], "inputTokens"); got != 10 {
+				t.Fatalf("%s alias input = %v, want 10", name, got)
+			}
+		}
+	})
+
+	t.Run("missing model is retained without a breakdown", func(t *testing.T) {
+		line := `{"sessionId":"sess-a","timestamp":"` + routingTestStamp +
+			`","requestId":"req_nomodel","message":{"id":"msg_nomodel","usage":{"input_tokens":10,"output_tokens":5}}}`
+		dailyJSON, sessionsJSON, state, counters, asked := collect(t, line)
+		if len(asked) != 0 || state.DecisionCount() != 0 {
+			t.Fatalf("missing model produced work: asked=%v decisions=%d", asked, state.DecisionCount())
+		}
+		routingTestCount(t, counters, routing.CounterNoMsgID, 0)
+		for name, document := range map[string][]byte{"daily": dailyJSON, "sessions": sessionsJSON} {
+			rows := reportRows(t, collectReport(t, document), name)
+			if len(rows) != 1 {
+				t.Fatalf("%s rows = %d, want 1", name, len(rows))
+			}
+			if got := numberField(t, rows[0], "inputTokens"); got != 10 {
+				t.Fatalf("%s input = %v, want 10", name, got)
+			}
+			if got := len(reportRows(t, rows[0], "modelBreakdowns")); got != 0 {
+				t.Fatalf("%s breakdowns = %d, want 0 for a model-less row", name, got)
+			}
+		}
+	})
+}
+
+// TestRoutingFastTierAndAlias runs the same fast/alias normalization on both
+// names: the class display is the alias plus "-fast", and the renamed raw target
+// is displayed through the same rule and priced with the fast multiplier.
+func TestRoutingFastTierAndAlias(t *testing.T) {
+	const (
+		aliasDisplay  = "claude-routing-alias-display"
+		targetDisplay = "claude-routing-target-display"
+	)
+	t.Setenv(modelAliasesEnv, routingTestAlias+"="+aliasDisplay+","+routingTestTarget+"="+targetDisplay)
+	overrides := routingTestOverrides()
+	root := t.TempDir()
+	line := `{"sessionId":"sess-a","timestamp":"` + routingTestStamp +
+		`","requestId":"req_fast","message":{"id":"msg_fast","model":"` + routingTestAlias +
+		`","usage":{"input_tokens":1000000,"output_tokens":500000,"speed":"fast"}}}`
+	writeTranscript(t, root, "proj-a", "sess-a", collectNow, line)
+
+	state := routingTestState()
+	counters := routing.NewDiagnostics()
+	var asked []string
+	cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+		asked = append(asked, messageID)
+		return []routing.Candidate{{Ledger: routing.LedgerMagpie, Model: routingTestTarget}}
+	})
+	var displayRaw []string
+	var displayFast []bool
+	dailyJSON, sessionsJSON, err := Collect(context.Background(), Options{
+		Timezone: "UTC", Roots: collectRoots(root), Overrides: overrides, Routing: cfg,
+		RoutingDisplayOf: func(raw string, fast bool) string {
+			displayRaw = append(displayRaw, raw)
+			displayFast = append(displayFast, fast)
+			return claudedisplay.RawDisplayName(raw, fast)
+		},
+		Now: collectNow,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if !reflect.DeepEqual(asked, []string{"msg_fast"}) {
+		t.Fatalf("candidate lookups = %v, want one daily class", asked)
+	}
+	if len(displayRaw) != 1 || displayRaw[0] != routingTestTarget || !displayFast[0] {
+		t.Fatalf("displayOf calls = %v/%v, want the target with fast=true", displayRaw, displayFast)
+	}
+
+	wantDisplay := targetDisplay + "-fast"
+	fastIdentity := routingTestIdentity(t, "msg_fast", "req_fast", "sess-a", routingTestStamp)
+	if decision, ok := state.Decision(routingTestEndpoint, routingTestDate, fastIdentity); !ok ||
+		decision != (routing.Decision{Model: routingTestTarget, Display: wantDisplay}) {
+		t.Fatalf("decision = %+v (%v), want %q/%q", decision, ok, routingTestTarget, wantDisplay)
+	}
+	const wantCost = (1_000_000*1e-5 + 500_000*1e-4) * 2.0
+	for name, document := range map[string][]byte{"daily": dailyJSON, "sessions": sessionsJSON} {
+		rows := reportRows(t, collectReport(t, document), name)
+		if len(rows) != 1 {
+			t.Fatalf("%s rows = %d, want 1", name, len(rows))
+		}
+		breakdowns := routingTestBreakdowns(t, rows[0])
+		if len(breakdowns) != 1 || breakdowns[wantDisplay] == nil {
+			t.Fatalf("%s breakdowns = %v, want only %q", name, breakdowns, wantDisplay)
+		}
+		if got := numberField(t, breakdowns[wantDisplay], "cost"); math.Abs(got-wantCost) > 1e-9 {
+			t.Fatalf("%s cost = %v, want %v (target rate times the fast multiplier)", name, got, wantCost)
+		}
+	}
+	routingTestCount(t, counters, routing.CounterRenamed, 1)
+	routingTestCount(t, counters, routing.CounterBelowBound, 0)
+}
+
+// TestRoutingAnchorIsDeterministicAcrossScanOrder pins the class sort key: when
+// the alias group spans two sessions, the same class is pinned no matter which
+// file the scan visits first.
+func TestRoutingAnchorIsDeterministicAcrossScanOrder(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "")
+	overrides := routingTestOverrides()
+
+	run := func(t *testing.T, aaaFirst bool) (map[string]routing.Decision, map[string]float64, []string, *routing.Diagnostics) {
+		t.Helper()
+		root := t.TempDir()
+		write := func(session, messageID, requestID string, tokens int64) {
+			writeTranscript(t, root, "proj-a", session, collectNow,
+				collectLine("sess-shared", messageID, requestID, routingTestAlias, routingTestStamp, tokens, 0, nil))
+		}
+		if aaaFirst {
+			write("sess-a", "msg_aaa", "req_aaa", 100)
+			write("sess-b", "msg_zzz", "req_zzz", 7)
+		} else {
+			write("sess-a", "msg_zzz", "req_zzz", 7)
+			write("sess-b", "msg_aaa", "req_aaa", 100)
+		}
+
+		state := routingTestState()
+		state.AddDelivered(routingTestEndpoint, routingTestDate, "claude-code", routingTestAlias)
+		counters := routing.NewDiagnostics()
+		var asked []string
+		cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+			asked = append(asked, messageID)
+			return []routing.Candidate{{Ledger: routing.LedgerMagpie, Model: routingTestTarget}}
+		})
+		dailyJSON, _, err := Collect(context.Background(), Options{
+			Timezone: "UTC", Roots: collectRoots(root), Overrides: overrides, Routing: cfg, Now: collectNow,
+		})
+		if err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		daily := reportRows(t, collectReport(t, dailyJSON), "daily")
+		if len(daily) != 1 {
+			t.Fatalf("daily rows = %d, want 1", len(daily))
+		}
+		tokens := map[string]float64{}
+		for name, breakdown := range routingTestBreakdowns(t, daily[0]) {
+			tokens[name] = numberField(t, breakdown, "inputTokens")
+		}
+		bucket := map[string]routing.Decision{}
+		for identity, decision := range state.DecisionsByEndpoint[routingTestEndpoint][routingTestDate] {
+			bucket[identity] = decision
+		}
+		return bucket, tokens, asked, counters
+	}
+
+	bucketA, tokensA, askedA, countersA := run(t, true)
+	bucketZ, tokensZ, askedZ, countersZ := run(t, false)
+	if !reflect.DeepEqual(askedA, []string{"msg_aaa", "msg_zzz"}) {
+		t.Fatalf("aaa-first scan order = %v", askedA)
+	}
+	if !reflect.DeepEqual(askedZ, []string{"msg_zzz", "msg_aaa"}) {
+		t.Fatalf("zzz-first scan order = %v", askedZ)
+	}
+
+	identityA := routingTestIdentity(t, "msg_aaa", "req_aaa", "sess-shared", routingTestStamp)
+	identityZ := routingTestIdentity(t, "msg_zzz", "req_zzz", "sess-shared", routingTestStamp)
+	want := map[string]routing.Decision{
+		identityA: {Model: routingTestAlias, Display: routingTestAlias},
+		identityZ: {Model: routingTestTarget, Display: routingTestTarget},
+	}
+	if !reflect.DeepEqual(bucketA, want) {
+		t.Fatalf("aaa-first decisions = %v, want %v", bucketA, want)
+	}
+	if !reflect.DeepEqual(bucketZ, want) {
+		t.Fatalf("zzz-first decisions = %v, want %v", bucketZ, want)
+	}
+	if !reflect.DeepEqual(tokensA, tokensZ) {
+		t.Fatalf("daily tokens depend on scan order: %v vs %v", tokensA, tokensZ)
+	}
+	if tokensA[routingTestAlias] != 100 || tokensA[routingTestTarget] != 7 {
+		t.Fatalf("daily tokens = %v, want 100 alias / 7 target", tokensA)
+	}
+	for _, counters := range []*routing.Diagnostics{countersA, countersZ} {
+		routingTestCount(t, counters, routing.CounterRenamed, 1)
+		routingTestCount(t, counters, routing.CounterPinned, 1)
+		routingTestCount(t, counters, routing.CounterPinnedOrphan, 0)
+		routingTestCount(t, counters, routing.CounterOrphanSkipped, 0)
+	}
+}
+
+// TestRoutingReadOnlyReplaysWithoutWriting pins the preview path: an existing
+// decision is replayed into both chains, while an unbooked class stays on the
+// alias and the ledger is never consulted.
+func TestRoutingReadOnlyReplaysWithoutWriting(t *testing.T) {
+	t.Setenv(modelAliasesEnv, "")
+	overrides := routingTestOverrides()
+	root := t.TempDir()
+	known := collectLine("sess-a", "msg_known", "req_known", routingTestAlias, routingTestStamp, 10, 5, nil)
+	fresh := collectLine("sess-a", "msg_fresh", "req_fresh", routingTestAlias, routingTestStamp, 20, 5, nil)
+	writeTranscript(t, root, "proj-a", "sess-a", collectNow, known, fresh)
+
+	state := routingTestState()
+	knownIdentity := routingTestIdentity(t, "msg_known", "req_known", "sess-a", routingTestStamp)
+	if !state.SetDecision(routingTestEndpoint, routingTestDate, knownIdentity,
+		routing.Decision{Model: routingTestTarget, Display: routingTestTarget}) {
+		t.Fatalf("SetDecision rejected the known identity")
+	}
+	counters := routing.NewDiagnostics()
+	var asked []string
+	cfg := routingTestConfig(t, state, counters, overrides, func(messageID string) []routing.Candidate {
+		asked = append(asked, messageID)
+		return []routing.Candidate{{Ledger: routing.LedgerMagpie, Model: routingTestTarget}}
+	})
+	cfg.ReadOnly = true
+
+	dailyJSON, sessionsJSON, err := Collect(context.Background(), Options{
+		Timezone: "UTC", Roots: collectRoots(root), Overrides: overrides, Routing: cfg, Now: collectNow,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(asked) != 0 {
+		t.Fatalf("read-only run consulted the ledger: %v", asked)
+	}
+	if len(counters.Counts) != 0 {
+		t.Fatalf("read-only run counted: %v", counters.Counts)
+	}
+	if state.DecisionCount() != 1 {
+		t.Fatalf("decision count = %d, want the one pre-existing decision", state.DecisionCount())
+	}
+	if decision, ok := state.Decision(routingTestEndpoint, routingTestDate, knownIdentity); !ok ||
+		decision != (routing.Decision{Model: routingTestTarget, Display: routingTestTarget}) {
+		t.Fatalf("known decision changed to %+v (%v)", decision, ok)
+	}
+
+	for name, document := range map[string][]byte{"daily": dailyJSON, "sessions": sessionsJSON} {
+		rows := reportRows(t, collectReport(t, document), name)
+		if len(rows) != 1 {
+			t.Fatalf("%s rows = %d, want 1", name, len(rows))
+		}
+		breakdowns := routingTestBreakdowns(t, rows[0])
+		if got := numberField(t, breakdowns[routingTestTarget], "inputTokens"); got != 10 {
+			t.Fatalf("%s replay input = %v, want 10", name, got)
+		}
+		if got := numberField(t, breakdowns[routingTestAlias], "inputTokens"); got != 20 {
+			t.Fatalf("%s unbooked input = %v, want 20", name, got)
+		}
 	}
 }

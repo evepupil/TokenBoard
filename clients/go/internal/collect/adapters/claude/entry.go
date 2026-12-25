@@ -120,6 +120,12 @@ type Entry struct {
 	// Dedup never reads it; it is carried so the report can list unpriced
 	// models without recomputing cost (daily.rs:331-338).
 	MissingPricing bool
+	// DisplayOverride is the frozen display name a routing round booked for
+	// this survivor (spec L122). It is set after dedupe and before the report
+	// builders, and displayModel returns it verbatim first: replaying a booked
+	// decision must not re-run the "-fast" suffix or alias resolution, because
+	// that would move an already delivered key. Empty means "not routed".
+	DisplayOverride string
 }
 
 // ParseLineEntries parses one transcript line for the session/entry chain and

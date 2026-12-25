@@ -20,12 +20,16 @@ type provider struct{}
 // Collect adapts Collect to the registry's Provider interface.
 func (provider) Collect(ctx context.Context, options collect.Options) ([]contract.Snapshot, error) {
 	return Collect(ctx, Options{
-		Timezone: options.Timezone,
-		Since:    options.Since,
-		Until:    options.Until,
-		StateDir: options.StateDir,
-		HomeDir:  options.HomeDir,
-		Stderr:   options.Stderr,
-		Env:      options.EnvValue,
+		Timezone:        options.Timezone,
+		Since:           options.Since,
+		Until:           options.Until,
+		StateDir:        options.StateDir,
+		HomeDir:         options.HomeDir,
+		Stderr:          options.Stderr,
+		Env:             options.EnvValue,
+		EndpointOrigin:  options.EndpointOrigin,
+		RoutingReadOnly: options.RoutingReadOnly,
+		RoutingResult:   options.RoutingResult,
+		RoutingCommit:   options.RoutingCommit,
 	})
 }

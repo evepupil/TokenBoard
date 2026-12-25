@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
@@ -34,6 +36,18 @@ type Options struct {
 	Env func(string) string
 	// PricingFetcher replaces the catalogue HTTP client; tests use it.
 	PricingFetcher func(request *http.Request) (*http.Response, error)
+	// EndpointOrigin is the normalized endpoint origin, used as the routing
+	// state endpoint bucket key.
+	EndpointOrigin string
+	// RoutingReadOnly marks preview/routing-status runs: no routing state or
+	// diagnostics is written and hook cursors commit inline.
+	RoutingReadOnly bool
+	// RoutingResult receives the completed routing round for the CLI's
+	// pre-upload write point.
+	RoutingResult func(collect.RoutingRound)
+	// RoutingCommit receives the deferred hook cursor handle once snapshots
+	// are built. The caller owns it from there.
+	RoutingCommit func(*sessioncursor.HookIncrementalHandle)
 }
 
 // Collect gathers Claude Code usage.

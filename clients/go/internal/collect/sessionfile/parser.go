@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/adapters/claude"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/claudedisplay"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/jsonl"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/MisonL/TokenBoard/clients/go/internal/jsdate"
@@ -20,7 +22,15 @@ type ParseInput struct {
 	Source      contract.Source
 	Timezone    string
 	CollectedAt string
-	SessionID   string
+	// SessionID is the file path relative to the session root, used only for
+	// the merged snapshot's sessionCount set (mergeMetric).
+	SessionID string
+	// PathSessionID is the session id the full chain derives from the file
+	// path via adapters/claude.PathSessionParts. It is the fallback half of
+	// the row identity when the line carries no sessionId, and is deliberately
+	// separate from SessionID: the two values are different strings and only
+	// PathSessionID matches the full chain's dedupe identity.
+	PathSessionID string
 }
 
 // ParseResult is what a hook sync records from one file.
@@ -35,8 +45,17 @@ type ParseResult struct {
 }
 
 type metricRow struct {
-	usageDate           string
+	usageDate string
+	// model is the final snapshot key for Parse/ParseLines, or the raw model
+	// while a routing row waits for its naming pass.
 	model               string
+	rawModel            string
+	fast                bool
+	messageID           string
+	requestID           string
+	sessionID           string
+	pathSessionID       string
+	timestampMs         int64
 	inputTokens         float64
 	outputTokens        float64
 	cacheCreationTokens float64
@@ -44,6 +63,41 @@ type metricRow struct {
 	totalTokens         float64
 	costUSD             float64
 	hasCost             bool
+}
+
+// RoutingRow is one parsed Claude row between the incremental scan and the
+// routing-aware naming pass. It carries the raw model and the identity fields
+// needed to match the full chain; no display name is computed here and rows are
+// not aggregated until ResolveRoutingRows runs.
+type RoutingRow struct {
+	UsageDate           string
+	RawModel            string
+	Fast                bool
+	MessageID           string
+	RequestID           string
+	SessionID           string
+	PathSessionID       string
+	TimestampMs         int64
+	InputTokens         float64
+	OutputTokens        float64
+	CacheCreationTokens float64
+	CacheReadTokens     float64
+	TotalTokens         float64
+	CostUSD             float64
+	HasCost             bool
+}
+
+// RoutingParseResult is what ParseRoutingLines reports for one changed file:
+// the raw rows plus the same row counters Parse reports. Snapshot validation
+// and aggregation wait for ResolveRoutingRows.
+type RoutingParseResult struct {
+	Rows                       []RoutingRow
+	IgnoredUploadSafeRows      int
+	SkippedOversizedRows       int
+	LargestSkippedOversizedRow int64
+	MalformedRows              int
+	MissingCost                bool
+	UnparsedTokenLikeRows      int
 }
 
 type aggregateRow struct {
@@ -111,6 +165,113 @@ func ParseLines(input ParseInput, lines func(yield func(Line) error) error) (Par
 	return finish(state, input)
 }
 
+// ParseRoutingLines consumes the lines of one changed file into raw routing
+// rows. It applies the same row filters and counters as ParseLines but neither
+// names the model nor aggregates into snapshots: the caller holds the rows
+// until the provider's recompute produces the round's class map.
+func ParseRoutingLines(input ParseInput, lines func(yield func(Line) error) error) (RoutingParseResult, error) {
+	location, err := contract.LoadLocation(input.Timezone)
+	if err != nil {
+		return RoutingParseResult{}, &timezoneError{timezone: input.Timezone}
+	}
+	state := &parseState{rows: map[string]*aggregateRow{}}
+	rows := make([]RoutingRow, 0)
+	err = lines(func(line Line) error {
+		if line.Skipped {
+			state.skippedOversizedRows++
+			if line.ByteLength > state.largestSkippedBytes {
+				state.largestSkippedBytes = line.ByteLength
+			}
+			return nil
+		}
+		return consumeLineInto(state, input, location, line.Text, &rows)
+	})
+	if err != nil {
+		return RoutingParseResult{}, err
+	}
+	return routingParseResultOf(state, rows), nil
+}
+
+// ParseRouting is the slice variant of ParseRoutingLines for callers that
+// already hold the lines.
+func ParseRouting(input ParseInput, lines []Line) (RoutingParseResult, error) {
+	location, err := contract.LoadLocation(input.Timezone)
+	if err != nil {
+		return RoutingParseResult{}, &timezoneError{timezone: input.Timezone}
+	}
+	state := &parseState{rows: map[string]*aggregateRow{}}
+	rows := make([]RoutingRow, 0)
+	for _, line := range lines {
+		if line.Skipped {
+			state.skippedOversizedRows++
+			if line.ByteLength > state.largestSkippedBytes {
+				state.largestSkippedBytes = line.ByteLength
+			}
+			continue
+		}
+		if err := consumeLineInto(state, input, location, line.Text, &rows); err != nil {
+			return RoutingParseResult{}, err
+		}
+	}
+	return routingParseResultOf(state, rows), nil
+}
+
+func routingParseResultOf(state *parseState, rows []RoutingRow) RoutingParseResult {
+	result := RoutingParseResult{
+		Rows:                  rows,
+		IgnoredUploadSafeRows: state.ignoredUploadSafeRows,
+		MalformedRows:         state.malformedRows,
+		MissingCost:           state.missingCost,
+		UnparsedTokenLikeRows: state.unparsedTokenLikeRows,
+	}
+	if state.skippedOversizedRows > 0 {
+		result.SkippedOversizedRows = state.skippedOversizedRows
+		result.LargestSkippedOversizedRow = state.largestSkippedBytes
+	}
+	return result
+}
+
+// ResolveRoutingRows names each raw row with name and folds the result through
+// the same mergeMetric and finish path ParseLines uses. The naming callback is
+// the routing class map lookup; rows it maps to the same final model aggregate
+// exactly as they would have in the single-pass parser.
+func ResolveRoutingRows(input ParseInput, parsed RoutingParseResult, name func(RoutingRow) string) (ParseResult, error) {
+	state := &parseState{
+		rows:                  map[string]*aggregateRow{},
+		ignoredUploadSafeRows: parsed.IgnoredUploadSafeRows,
+		skippedOversizedRows:  parsed.SkippedOversizedRows,
+		largestSkippedBytes:   parsed.LargestSkippedOversizedRow,
+		malformedRows:         parsed.MalformedRows,
+		missingCost:           parsed.MissingCost,
+		unparsedTokenLikeRows: parsed.UnparsedTokenLikeRows,
+	}
+	for _, row := range parsed.Rows {
+		model := row.RawModel
+		if name != nil {
+			model = name(row)
+		}
+		mergeMetric(state.rows, metricRow{
+			usageDate:           row.UsageDate,
+			model:               model,
+			rawModel:            row.RawModel,
+			fast:                row.Fast,
+			messageID:           row.MessageID,
+			requestID:           row.RequestID,
+			sessionID:           row.SessionID,
+			pathSessionID:       row.PathSessionID,
+			timestampMs:         row.TimestampMs,
+			inputTokens:         row.InputTokens,
+			outputTokens:        row.OutputTokens,
+			cacheCreationTokens: row.CacheCreationTokens,
+			cacheReadTokens:     row.CacheReadTokens,
+			totalTokens:         row.TotalTokens,
+			costUSD:             row.CostUSD,
+			hasCost:             row.HasCost,
+		}, input.SessionID)
+	}
+	return finish(state, input)
+}
+
 type timezoneError struct{ timezone string }
 
 func (e *timezoneError) Error() string {
@@ -118,6 +279,10 @@ func (e *timezoneError) Error() string {
 }
 
 func consumeLine(state *parseState, input ParseInput, location *time.Location, line string) error {
+	return consumeLineInto(state, input, location, line, nil)
+}
+
+func consumeLineInto(state *parseState, input ParseInput, location *time.Location, line string, routingRows *[]RoutingRow) error {
 	record, malformed := readLineRecord(line)
 	if malformed {
 		state.malformedRows++
@@ -126,12 +291,19 @@ func consumeLine(state *parseState, input ParseInput, location *time.Location, l
 	if record == nil {
 		return nil
 	}
+	if input.Source == contract.SourceClaudeCode && isClaudeEmptyMessageID(record) {
+		// The full chain drops a row whose message.id is present but empty
+		// (entry.go emptyButPresent). Counting it as upload-safe ignored keeps
+		// a pending file with only such rows from failing as snapshotless.
+		state.ignoredUploadSafeRows++
+		return nil
+	}
 
 	var metric *metricRow
 	if input.Source == contract.SourceCodex {
 		metric = readCodexMetric(record, location)
 	} else {
-		metric = readClaudeMetric(record, location)
+		metric = readClaudeMetric(record, location, input.PathSessionID)
 	}
 	if metric == nil {
 		if isKnownCodexTokenMetadata(input.Source, record) {
@@ -150,8 +322,45 @@ func consumeLine(state *parseState, input ParseInput, location *time.Location, l
 	if !metric.hasCost {
 		state.missingCost = true
 	}
+	if routingRows != nil {
+		*routingRows = append(*routingRows, routingRowOf(*metric))
+		return nil
+	}
+	if input.Source == contract.SourceClaudeCode {
+		// The hook chain must key its snapshots under the same display name the
+		// full chain reports (adapters/claude displayModel): the "-fast" suffix
+		// from usage.speed plus alias resolution. Both chains share one function
+		// so the reconciliation assertion and MergeSnapshots see identical keys.
+		if name, ok := claudedisplay.DisplayName(metric.model, metric.fast); ok {
+			metric.model = name
+		}
+	}
 	mergeMetric(state.rows, *metric, input.SessionID)
 	return nil
+}
+
+func routingRowOf(metric metricRow) RoutingRow {
+	rawModel := metric.rawModel
+	if rawModel == "" {
+		rawModel = metric.model
+	}
+	return RoutingRow{
+		UsageDate:           metric.usageDate,
+		RawModel:            rawModel,
+		Fast:                metric.fast,
+		MessageID:           metric.messageID,
+		RequestID:           metric.requestID,
+		SessionID:           metric.sessionID,
+		PathSessionID:       metric.pathSessionID,
+		TimestampMs:         metric.timestampMs,
+		InputTokens:         metric.inputTokens,
+		OutputTokens:        metric.outputTokens,
+		CacheCreationTokens: metric.cacheCreationTokens,
+		CacheReadTokens:     metric.cacheReadTokens,
+		TotalTokens:         metric.totalTokens,
+		CostUSD:             metric.costUSD,
+		HasCost:             metric.hasCost,
+	}
 }
 
 func finish(state *parseState, input ParseInput) (ParseResult, error) {
@@ -352,7 +561,10 @@ func isKnownCodexTokenMetadata(source contract.Source, record map[string]any) bo
 	return recordValue(payload["total_token_usage"]) != nil
 }
 
-func readClaudeMetric(record map[string]any, location *time.Location) *metricRow {
+func readClaudeMetric(record map[string]any, location *time.Location, pathSessionID string) *metricRow {
+	if isClaudeEmptyMessageID(record) {
+		return nil
+	}
 	message := recordValue(record["message"])
 	if message == nil {
 		message = record
@@ -377,7 +589,52 @@ func readClaudeMetric(record map[string]any, location *time.Location) *metricRow
 	if isSyntheticZeroUsage(model, usage) {
 		return nil
 	}
-	return buildMetric(contract.SourceClaudeCode, record, usage, model, timestamp, location)
+	metric := buildMetric(contract.SourceClaudeCode, record, usage, model, timestamp, location)
+	metric.rawModel = model
+	metric.fast = stringValue(usage["speed"]) == "fast"
+	metric.messageID = stringValue(message["id"])
+	metric.requestID = stringValue(record["requestId"])
+	metric.sessionID = stringValue(record["sessionId"])
+	metric.pathSessionID = pathSessionID
+	metric.timestampMs = claudeIdentityTimestampMs(record, timestamp)
+	return metric
+}
+
+// claudeIdentityTimestampMs is the routing identity's millisecond stamp. The
+// full chain derives its entry timestamp with adapters/claude.ParseTimestamp,
+// the strict length-gated RFC3339 parser, so the hook chain uses that same
+// function for every value it accepts. A timestamp only jsdate.Parse accepts
+// (a "2026-05-22 02:00:00Z" space separator, ".7" fraction, "+0800" offset) is
+// outside the full chain's grammar and never reaches the recompute, so its
+// identity simply never matches a class; falling back to the jsdate instant
+// keeps the value the usageDate was derived from.
+func claudeIdentityTimestampMs(record map[string]any, fallback time.Time) int64 {
+	for _, key := range []string{"timestamp", "createdAt", "created_at"} {
+		value := firstString(record, key)
+		if value == "" {
+			continue
+		}
+		if instant, ok := claude.ParseTimestamp(value); ok {
+			return instant.UnixMilli()
+		}
+	}
+	return fallback.UnixMilli()
+}
+
+// isClaudeEmptyMessageID reports the row shape the full chain drops outright:
+// the message.id field is present as an empty string. An absent or null id is
+// not this shape and keeps its row.
+func isClaudeEmptyMessageID(record map[string]any) bool {
+	message := recordValue(record["message"])
+	if message == nil {
+		message = record
+	}
+	raw, exists := message["id"]
+	if !exists || raw == nil {
+		return false
+	}
+	id, ok := raw.(string)
+	return ok && id == ""
 }
 
 func isKnownClaudeSyntheticZeroUsage(source contract.Source, record map[string]any) bool {

@@ -93,6 +93,7 @@ type ScanResult struct {
 	HasCursorCleanup              bool
 	HasCursorMetadataUpdate       bool
 	HasCursorProfileUpdate        bool
+	HasCursorSnapshotMigration    bool
 	HasPendingUpload              bool
 	HasUnreadableChangedFile      bool
 	HasUnreadablePendingUpload    bool
