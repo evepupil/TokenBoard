@@ -551,9 +551,17 @@ func DiagnosticsHasLedgerEvidence(stateDir, endpoint string, now time.Time) (boo
 //
 // Semantics, all of them required by the design:
 //   - merge-on-write: the file is re-read and only this endpoint/day bucket is
-//     replaced, so an earlier bucket or another endpoint is never clobbered;
-//   - an unchanged report is dropped, and the hook path additionally waits
-//     hookWriteMinInterval unless it saw a new event category;
+//     updated, so an earlier bucket or another endpoint is never clobbered. Within
+//     that bucket the merge is per key: every counter/presence/flag this round
+//     produced carries its new value, and keys the round did not produce are
+//     inherited from the stored bucket. Both stages share one bucket and each
+//     emits only its own subset of the closed key set (spec L62), so a whole-bucket
+//     replacement would erase exactly the stage-2-only evidence - state-full,
+//     lock-busy - that the design promises to keep visible when the round that
+//     erased it is the stage-1 daily mount (round 38, T-D c);
+//   - an unchanged report is dropped - equality is judged on the merged bucket, so
+//     a replayed round still counts as no change - and the hook path additionally
+//     waits hookWriteMinInterval unless it saw a new event category;
 //   - buckets older than diagnosticsRetention are pruned on every write;
 //   - the write is a 0600 temp file plus an atomic rename inside the 0700 state
 //     directory.
@@ -601,6 +609,7 @@ func WriteDiagnostics(stateDir, endpoint string, d Diagnostics, hook bool, now t
 	}
 	date := diagnosticsRunDate(now)
 	previous := file.Endpoints[origin][date]
+	newBucket = mergeDiagnosticsBucket(previous, newBucket)
 	if bucketsEqual(previous.withoutTimestamp(), newBucket.withoutTimestamp()) {
 		return nil
 	}
@@ -679,6 +688,91 @@ func bucketsEqual(a, b persistedBucket) bool {
 		return false
 	}
 	return strings.Join(a.Errors, "\x00") == strings.Join(b.Errors, "\x00")
+}
+
+// mergeDiagnosticsBucket combines this round's bucket with the one stored for the
+// same endpoint/day. Keys the round produced (counts, presence, flags) carry the
+// round's value; keys it did not produce are inherited, which is what keeps one
+// stage's report from erasing the other's: the stage-1 mount never emits `state-*`
+// or `pinned`, the stage-2 round may legitimately not emit `ambiguous`, and the
+// design's vocabulary is one closed set written by both. The list-shaped fields
+// merge as units: topModels is a ranked snapshot (a per-entry merge would
+// interleave two rounds' rankings into a list that means nothing), so a round
+// with models replaces the list and a round without them keeps the stored one;
+// error categories are a set - the writer already de-duplicates and sorts them,
+// and a round with no errors keeps yesterday's evidence that there were some.
+func mergeDiagnosticsBucket(previous, next persistedBucket) persistedBucket {
+	merged := next
+	merged.Counts = mergeCounts(previous.Counts, next.Counts)
+	merged.Presence = mergePresence(previous.Presence, next.Presence)
+	merged.Flags = mergeFlags(previous.Flags, next.Flags)
+	if len(merged.TopModels) == 0 {
+		merged.TopModels = previous.TopModels
+	}
+	merged.Errors = mergeCategories(previous.Errors, next.Errors)
+	return merged
+}
+
+func mergeCounts(previous, next map[string]int) map[string]int {
+	if len(previous) == 0 {
+		return next
+	}
+	merged := make(map[string]int, len(previous)+len(next))
+	for key, value := range previous {
+		merged[key] = value
+	}
+	for key, value := range next {
+		merged[key] = value
+	}
+	return merged
+}
+
+func mergePresence(previous, next map[string]string) map[string]string {
+	if len(previous) == 0 {
+		return next
+	}
+	merged := make(map[string]string, len(previous)+len(next))
+	for key, value := range previous {
+		merged[key] = value
+	}
+	for key, value := range next {
+		merged[key] = value
+	}
+	return merged
+}
+
+func mergeFlags(previous, next map[string]bool) map[string]bool {
+	if len(previous) == 0 {
+		return next
+	}
+	merged := make(map[string]bool, len(previous)+len(next))
+	for key, value := range previous {
+		merged[key] = value
+	}
+	for key, value := range next {
+		merged[key] = value
+	}
+	return merged
+}
+
+func mergeCategories(previous, next []string) []string {
+	if len(next) == 0 {
+		return previous
+	}
+	if len(previous) == 0 {
+		return next
+	}
+	seen := make(map[string]bool, len(previous)+len(next))
+	var merged []string
+	for _, category := range append(append([]string{}, previous...), next...) {
+		if seen[category] {
+			continue
+		}
+		seen[category] = true
+		merged = append(merged, category)
+	}
+	sort.Strings(merged)
+	return merged
 }
 
 func sameInts(a, b map[string]int) bool {

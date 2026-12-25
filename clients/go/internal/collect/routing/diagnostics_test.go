@@ -407,6 +407,111 @@ func TestWriteDiagnosticsMergeOnWriteKeepsOtherBuckets(t *testing.T) {
 	}
 }
 
+// TestWriteDiagnosticsKeepsTheOtherStagesKeys is the bucket-level form of the design's
+// promise that a cap stop stays externally visible (round 38, T-D c): both stages file
+// into the same endpoint/run-date bucket, each producing only its own subset of keys,
+// so a write must merge per key. The stage-1 daily mount that runs later the same day
+// may not delete the stage-2-only counters (state-full, lock-busy, pinned) or flags -
+// that erasure lands exactly when an operator needs the evidence. The reverse order
+// must also hold: the counters a later round does produce take its new values, not the
+// stale ones, and the "equal means no write" short circuit judges the merged bucket.
+func TestWriteDiagnosticsKeepsTheOtherStagesKeys(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	endpoint := "https://tokenboard.example"
+
+	// A stage-2 sync round files the rename-only keys beside its own entry counters.
+	if err := routing.WriteDiagnostics(stateDir, endpoint, routing.Diagnostics{
+		Counts: map[string]int{
+			routing.CounterScanned:   8,
+			routing.CounterJoinHit:   6,
+			routing.CounterStateFull: 1,
+			routing.CounterLockBusy:  2,
+			routing.CounterPinned:    3,
+		},
+		Flags:    map[string]bool{routing.FlagStateFull: true, routing.FlagBoundsReconstructed: true},
+		Presence: map[string]routing.Presence{routing.LedgerMagpie: routing.PresenceOK},
+	}, false, now); err != nil {
+		t.Fatalf("stage-2 write: %v", err)
+	}
+
+	// The stage-1 mount writing later the same day updates its own counters and must
+	// not replace the whole bucket.
+	if err := routing.WriteDiagnostics(stateDir, endpoint, routing.Diagnostics{
+		Counts: map[string]int{routing.CounterScanned: 4120, routing.CounterJoinHit: 4051},
+		Presence: map[string]routing.Presence{
+			routing.LedgerMagpie:   routing.PresenceOK,
+			routing.LedgerCCSwitch: routing.PresenceAbsent,
+		},
+	}, false, now.Add(4*time.Hour)); err != nil {
+		t.Fatalf("stage-1 write: %v", err)
+	}
+	file, _ := readDiagnostics(t, stateDir)
+	stored := bucket(t, file, endpoint, "2026-12-23")
+	if stored.Counts[routing.CounterScanned] != 4120 || stored.Counts[routing.CounterJoinHit] != 4051 {
+		t.Errorf("stage 1's own counters must take effect: %+v", stored.Counts)
+	}
+	if stored.Counts[routing.CounterStateFull] != 1 || stored.Counts[routing.CounterLockBusy] != 2 ||
+		stored.Counts[routing.CounterPinned] != 3 {
+		t.Errorf("the stage-2-only keys did not survive the stage-1 write: %+v", stored.Counts)
+	}
+	if !stored.Flags[routing.FlagStateFull] || !stored.Flags[routing.FlagBoundsReconstructed] {
+		t.Errorf("the stage-2 status flags were wiped: %+v", stored.Flags)
+	}
+	if stored.Presence[routing.LedgerCCSwitch] != "absent" {
+		t.Errorf("the presence this round produced did not land: %+v", stored.Presence)
+	}
+
+	// Replaying the same stage-1 round must still read as "no change": the merge keeps
+	// the bucket equal, so the file stays byte for byte alone.
+	_, settled := readDiagnostics(t, stateDir)
+	if err := routing.WriteDiagnostics(stateDir, endpoint, routing.Diagnostics{
+		Counts: map[string]int{routing.CounterScanned: 4120, routing.CounterJoinHit: 4051},
+		Presence: map[string]routing.Presence{
+			routing.LedgerMagpie:   routing.PresenceOK,
+			routing.LedgerCCSwitch: routing.PresenceAbsent,
+		},
+	}, false, now.Add(5*time.Hour)); err != nil {
+		t.Fatalf("stage-1 replay: %v", err)
+	}
+	_, replayed := readDiagnostics(t, stateDir)
+	if settled != replayed {
+		t.Errorf("a round that changes nothing rewrote the file:\n%s\n---\n%s", settled, replayed)
+	}
+
+	// Reverse order: stage 2 runs later. Its scanned/join-hit are new values and must
+	// not be polluted by the earlier stage-1 numbers, while its error categories land.
+	reverse := t.TempDir()
+	if err := routing.WriteDiagnostics(reverse, endpoint, routing.Diagnostics{
+		Counts:    map[string]int{routing.CounterScanned: 4120, routing.CounterJoinHit: 4051, routing.CounterAmbiguous: 3},
+		Presence:  map[string]routing.Presence{routing.LedgerMagpie: routing.PresenceOK},
+		TopModels: []string{"deepseek-v4.1-flash"},
+	}, false, now); err != nil {
+		t.Fatalf("stage-1 first write: %v", err)
+	}
+	if err := routing.WriteDiagnostics(reverse, endpoint, routing.Diagnostics{
+		Counts:   map[string]int{routing.CounterScanned: 9, routing.CounterJoinHit: 4, routing.CounterRenamed: 7},
+		Presence: map[string]routing.Presence{routing.LedgerMagpie: routing.PresenceUnreadable},
+		Errors:   []error{errors.New("open /Users/x/.config/magpie/usage.jsonl: permission denied")},
+	}, false, now.Add(time.Hour)); err != nil {
+		t.Fatalf("stage-2 later write: %v", err)
+	}
+	file, _ = readDiagnostics(t, reverse)
+	stored = bucket(t, file, endpoint, "2026-12-23")
+	if stored.Counts[routing.CounterScanned] != 9 || stored.Counts[routing.CounterJoinHit] != 4 {
+		t.Errorf("stage 2 must deliver its own entry counters, got %+v", stored.Counts)
+	}
+	if stored.Counts[routing.CounterRenamed] != 7 {
+		t.Errorf("the rename counter did not land: %+v", stored.Counts)
+	}
+	if stored.Presence[routing.LedgerMagpie] != "unreadable" {
+		t.Errorf("the presence this round produced must overwrite: %+v", stored.Presence)
+	}
+	if len(stored.Errors) != 1 || stored.Errors[0] != routing.CategoryPermission {
+		t.Errorf("the new error category did not land: %+v", stored.Errors)
+	}
+}
+
 func TestWriteDiagnosticsPrunesBeyondSevenDays(t *testing.T) {
 	stateDir := t.TempDir()
 	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
