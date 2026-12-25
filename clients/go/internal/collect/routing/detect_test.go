@@ -38,13 +38,29 @@ func detectCorpus(rows map[string]nativepricing.CorpusModel) *nativepricing.Corp
 	}
 }
 
+// detectEnv answers every configuration key MagpieRootCandidates probes - it replies
+// to XDG_CONFIG_HOME, APPDATA and LOCALAPPDATA with the same directory on every
+// platform, and each platform's branch of that table reads only its own keys. That
+// makes candidate 0 the fixture's filepath.Join(xdg, "magpie") on both platforms, so
+// the ledger a fixture writes is the ledger the loader reads. The candidate NAME is
+// not the same on both platforms, so assertions that print it take it from
+// detectMagpieRootName instead of spelling one platform's word.
 func detectEnv(xdg string) func(string) string {
 	return func(key string) string {
-		if key == "XDG_CONFIG_HOME" {
+		switch key {
+		case "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA":
 			return xdg
 		}
 		return ""
 	}
+}
+
+// detectMagpieRootName is the loader's own first candidate name for a fixture that
+// points every configuration key at xdg: read from MagpieRootCandidates rather than
+// restated here, so the fixture and the loader cannot disagree about which root the
+// run will report.
+func detectMagpieRootName(home, xdg string) string {
+	return MagpieRootCandidates(runtime.GOOS, home, detectEnv(xdg))[0].Name
 }
 
 // detectMagpieRow is one magpie ledger record. req == "" omits the req key so a
@@ -252,12 +268,16 @@ func TestDetectExampleCountersUnitsAndTerminalFields(t *testing.T) {
 		t.Errorf("unexpected diagnostics errors: %v", diag.Errors)
 	}
 
+	// The root word is the loader's first candidate for this fixture, which is
+	// "xdg-config" on POSIX and "appdata" on Windows: read from the same table the
+	// loader walks rather than hardcoded, so the line stays exact on both platforms.
+	magpieRoot := detectMagpieRootName(fixture.home, fixture.xdg)
 	wantTerminal := strings.Join([]string{
-		"magpie=ok(xdg-config) ids=8 cc-switch=ok(default) proxy-rows=5",
+		fmt.Sprintf("magpie=ok(%s) ids=8 cc-switch=ok(default) proxy-rows=5", magpieRoot),
 		"  claude scanned 13 | join-hit 9 | ambiguous 1 | no-msgid 1 | req-missing 1",
 		"  renamed 6 | noop-same-price 1 | priced-to-unpriced 1 | unpriced-to-priced 1 | group-name 1",
 		"  conflict 1 | ledger-truncated 0 | ledger-budget 0 | target-choice-price-delta 1 (avg 2.0x)",
-		"  [仅终端，不落盘] agent=[claude:6,claude-code:1] · roots=magpie:xdg-config,cc-switch:default",
+		fmt.Sprintf("  [仅终端，不落盘] agent=[claude:6,claude-code:1] · roots=magpie:%s,cc-switch:default", magpieRoot),
 		"  [仅终端，不落盘] top-unpriced=[unpriced-member:1]",
 	}, "\n") + "\n"
 	if got := term.Format(); got != wantTerminal {
@@ -550,7 +570,10 @@ func TestDetectTopUnpricedFullInTerminalCappedOnDisk(t *testing.T) {
 		t.Fatalf("persisted topModels = %d, want 20", len(bucket.TopModels))
 	}
 	text := string(raw)
-	for _, onlyTerminal := range []string{"proxy-rows", "agent=", "roots=", "xdg-config", "unpriced-aa:1"} {
+	// The root word is terminal-only, so the leak check has to probe the word this
+	// platform's loader would actually print: "xdg-config" on POSIX, "appdata" on
+	// Windows. Checking only the POSIX spelling would pass for the wrong reason there.
+	for _, onlyTerminal := range []string{"proxy-rows", "agent=", "roots=", detectMagpieRootName(home, xdg), "unpriced-aa:1"} {
 		if strings.Contains(text, onlyTerminal) {
 			t.Errorf("diagnostics file leaked terminal-only field %q: %s", onlyTerminal, text)
 		}

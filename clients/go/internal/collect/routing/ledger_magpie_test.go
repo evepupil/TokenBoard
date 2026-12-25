@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -525,6 +526,9 @@ func TestLoadMagpieEmptyLedgerIsOk(t *testing.T) {
 }
 
 func TestLoadMagpieUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -974,6 +978,9 @@ func TestLoadMagpiePositionSkipsUnqualifiedRows(t *testing.T) {
 // fine, and a stream inside it cannot be opened. A ledger that is only partly readable
 // must not report ok, because the hit rate computed from the rest is unusable.
 func TestLoadMagpieUnreadableVolume(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores file permissions")
 	}
@@ -1010,6 +1017,9 @@ func TestLoadMagpieUnreadableVolume(t *testing.T) {
 // TestLoadMagpieUnreadableArchiveListing covers the third shape: the archive directory
 // is the hit, and even listing it fails.
 func TestLoadMagpieUnreadableArchiveListing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -1101,6 +1111,9 @@ func TestLoadMagpiePresenceCountsAreConsistentWithState(t *testing.T) {
 
 	// Unreadable needs a hit directory that cannot be opened, which needs real
 	// permission bits, so it is asserted outside the table.
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -1286,8 +1299,15 @@ func unparseablePrefix(at time.Time) []string {
 // claim that a resumed round reads fewer bytes is made structurally instead (a damaged line
 // inside the skipped range that stays unreported, a volume whose read permission was removed
 // and is still not opened), which is what it was ever evidence for.
+//
+// The value is NEGATIVE rather than a tiny positive one, which is the other half of "holds
+// on every machine": a one-nanosecond budget is expired only if the clock advances during the
+// read, and on Windows it demonstrably can fail to - the cold-start test finished its one-row
+// pass with the ledger-budget counter still at zero. A negative budget is the already-expired
+// deadline LoadOptions.LedgerBudget documents, so the gate is late at its first check on any
+// platform regardless of clock resolution.
 func expiredBudget() time.Duration {
-	return time.Nanosecond
+	return -time.Nanosecond
 }
 
 // positionsDiff reports the dates whose recorded starts two passes disagree on. Spec L287

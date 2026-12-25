@@ -99,7 +99,15 @@ type LoadOptions struct {
 	Since          time.Time
 	Until          time.Time
 	Now            time.Time
-	LedgerBudget   time.Duration
+	// LedgerBudget bounds one ledger pass. Zero means the default; a POSITIVE value
+	// is that many nanoseconds of wall clock. A NEGATIVE value is an already-expired
+	// deadline: the magpie gate compares time.Now() against `now + LedgerBudget` and
+	// the cc-switch gate against `time.Since(started) > LedgerBudget`, so either one
+	// trips on its very first check. That is how a caller or a test asks for "the
+	// budget ran out" without depending on clock resolution: a tiny positive budget
+	// only expires if the clock advances while the pass reads, and on Windows a short
+	// pass can finish with the counter still unwritten.
+	LedgerBudget time.Duration
 	// PriorPositions is the ledgerState the caller already holds: the previous
 	// round's per-date row starts, read from routing.json. It is the consumption
 	// side of spec L267 - recording positions without passing them back would leave
@@ -128,7 +136,7 @@ func (o LoadOptions) location() *time.Location {
 }
 
 func (o LoadOptions) budget() time.Duration {
-	if o.LedgerBudget > 0 {
+	if o.LedgerBudget != 0 {
 		return o.LedgerBudget
 	}
 	return defaultLedgerBudget
