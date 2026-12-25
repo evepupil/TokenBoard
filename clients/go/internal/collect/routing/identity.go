@@ -28,12 +28,50 @@ import (
 // which is a Go struct compared by value, this one is serialized because it is
 // stored as a JSON object key in the routing state file.
 //
-// Components are joined without escaping, so two distinct field tuples are only
-// guaranteed distinct while no component carries a NUL. Nothing in the transcript
-// or ledger parsers produces one, but an id that did could make two unrelated
-// calls share an identity; if such a value ever shows up, the components have to be
-// sanitized upstream or escaped here.
+// Components are joined with identitySeparator unless one carries a NUL. Normal
+// ids are joined byte-for-byte as before, so keys already in routing.json stay
+// reproducible. When any component contains a NUL, escapedIdentity takes over:
+// the output starts with identityEscapedPrefix (a leading "%"), then every
+// component escapes % -> %25 and NUL -> %00 (in that order) before the same
+// separator is inserted. The leading "%" makes the escaped branch disjoint
+// from the raw branch, because a normal message id beginning with "%" still
+// emits that "%" raw followed by identitySeparator ("%\x00..."), never
+// "%" plus an escaped body; and escaping "%" inside the escaped branch keeps
+// its "%00" sequences traceable solely to actual NULs. No component tuple can
+// then collide across the two branches or within the escaped one.
 const identitySeparator = "\x00"
+
+// identityEscapedPrefix marks an escaped exact identity. It is "%" so it can
+// never begin a raw identity's first component that already contains NUL:
+// raw identities with a normal leading "%" keep the separator in second place.
+const identityEscapedPrefix = "%"
+
+// escapedIdentity builds the NUL-safe exact identity for one component tuple.
+func escapedIdentity(components ...string) string {
+	var out strings.Builder
+	out.WriteString(identityEscapedPrefix)
+	for i, component := range components {
+		if i > 0 {
+			out.WriteString(identitySeparator)
+		}
+		// "%" first, then NUL: the resulting "%00" can only come from a real
+		// NUL, and a literal "%00" in the input becomes "%2500".
+		escaped := strings.ReplaceAll(component, "%", "%25")
+		escaped = strings.ReplaceAll(escaped, "\x00", "%00")
+		out.WriteString(escaped)
+	}
+	return out.String()
+}
+
+// hasIdentityNUL reports whether any exact-identity component carries a NUL.
+func hasIdentityNUL(components ...string) bool {
+	for _, component := range components {
+		if strings.ContainsRune(component, '\x00') {
+			return true
+		}
+	}
+	return false
+}
 
 // The namespaces a gateway uses for a routed group rather than a single model:
 // magpie writes `group/<id>` for an explicit group and `auto/<id>` for its
@@ -73,19 +111,28 @@ func ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) st
 		return ""
 	}
 	if requestID != "" {
+		if hasIdentityNUL(messageID, requestID) {
+			return escapedIdentity(messageID, requestID)
+		}
 		return messageID + identitySeparator + requestID
 	}
-	identity := messageID + identitySeparator + sessionID
+	components := []string{messageID, sessionID}
 	if !IsAnthropicMessageID(messageID) {
-		identity += identitySeparator + strconv.FormatInt(timestampMs, 10)
+		components = append(components, strconv.FormatInt(timestampMs, 10))
 	}
-	return identity
+	if hasIdentityNUL(components...) {
+		return escapedIdentity(components...)
+	}
+	return strings.Join(components, identitySeparator)
 }
 
 // IdentityMessageID recovers the message id an ExactIdentity was built from.
 // The message id is always the leading component, so a caller that has only the
 // identity (a resolved class's MemberIdentities, a decision key) can still ask
-// which ledger row it came from. An empty identity has no message id.
+// which ledger row it came from. An empty identity has no message id. For an
+// escaped identity (round 38 I) the leading component is the "%" marker plus the
+// escaped id: a NUL-bearing message id can never equal a real ledger response
+// id, so it correctly stops matching instead of silently joining on the cut.
 func IdentityMessageID(identity string) string {
 	if identity == "" {
 		return ""

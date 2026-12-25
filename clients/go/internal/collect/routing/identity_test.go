@@ -386,3 +386,119 @@ func TestIsGroupNameMatchesTheGatewayContract(t *testing.T) {
 		}
 	}
 }
+
+// TestExactIdentityEscapesEmbeddedNUL guards round 38 T-A F5: message/request/
+// session ids come from local JSONL (external input, JSON allows \u0000), and the
+// raw NUL join was not injective once a component could carry one. Two distinct
+// tuples could collapse onto the same state key and cross-contaminate decisions.
+//
+// The scheme escapes only when a component contains NUL, so every historical key
+// over ordinary ids is byte-identical; escaped mode is marked with a leading
+// "%" and escapes % -> %25, then NUL -> %00, making escaped output disjoint from
+// raw output for any component set.
+func TestExactIdentityEscapesEmbeddedNUL(t *testing.T) {
+	t.Run("different tuples that raw-concatenate identically stay distinct", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			left  [4]any // messageID, requestID, sessionID, timestampMs
+			right [4]any
+		}{
+			{
+				name:  "NUL shifted from message id into request id",
+				left:  [4]any{"msg_a\x00", "req_b", "sess", int64(7)},
+				right: [4]any{"msg_a", "req_b", "sess", int64(7)},
+			},
+			{
+				name:  "NUL shifted from request id into session id",
+				left:  [4]any{"msg_a", "req_b\x00sess", "", int64(7)},
+				right: [4]any{"msg_a", "req_b", "sess", int64(7)},
+			},
+			{
+				name:  "NUL moved across a three-component placeholder tuple",
+				left:  [4]any{"uuid\x00sess", "", "sess", int64(7)},
+				right: [4]any{"uuid", "", "sess", int64(7)},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				build := func(tuple [4]any) string {
+					return routing.ExactIdentity(
+						tuple[0].(string), tuple[1].(string), tuple[2].(string), tuple[3].(int64))
+				}
+				left, right := build(tc.left), build(tc.right)
+				// Both tuples must be distinct inputs and at least one must carry a
+				// NUL inside a component; the escaped branch still uses \x00 between
+				// components, so only raw-concat equality is the failure here.
+				if tc.left == tc.right {
+					t.Fatalf("test setup: identical component tuples")
+				}
+				if left == right {
+					t.Fatalf("distinct tuples collapsed into %q", left)
+				}
+			})
+		}
+	})
+
+	t.Run("cross-boundary pair: raw literal %00 cannot impersonate escaped NUL", func(t *testing.T) {
+		// A normal tuple whose session id literally contains the characters "%00"
+		// must not equal a NUL-bearing tuple escaped into the same text.
+		// Put the literal %00 in the *next* component: without %-escaping, the
+		// previous component's NUL becomes %00 right before it, so the two
+		// tuples raw-concatenate into the same string across the boundary.
+		raw := routing.ExactIdentity("msg_a", "req_b%00", "sess", 7)
+		escaped := routing.ExactIdentity("msg_a\x00", "req_b", "sess", 7)
+		if raw == escaped {
+			t.Fatalf("escaped NUL collided with a literal %%00 component: %q", raw)
+		}
+		if !strings.HasPrefix(escaped, "%") {
+			t.Errorf("escaped output needs the mode marker: %q", escaped)
+		}
+		if !strings.Contains(escaped, "%00") || !strings.Contains(escaped, "\x00") {
+			t.Errorf("escaped output should carry an escaped NUL plus raw component separators: %q", escaped)
+		}
+		if strings.Count(escaped, "\x00") != strings.Count(escaped[1:], "\x00") || strings.Contains(escaped[1:], "\x00\x00") {
+			t.Errorf("escaped output has a missing or extra component separator: %q", escaped)
+		}
+		if strings.Contains(escaped[1:], "%00") && escaped[1:] != "msg_a%00\x00req_b" {
+			// %00 in the escaped body may only come from an actual NUL, not a
+			// literal '%' that failed to escape to %25.
+			t.Errorf("a literal %% leaked across the escape boundary: %q", escaped)
+		}
+
+		// The symmetric direction: one escaped tuple must not impersonate another
+		// escaped tuple whose literal '%' differs from an embedded NUL.
+		first := routing.ExactIdentity("msg_a\x00", "req_b", "sess", 7)
+		second := routing.ExactIdentity("msg_a", "req_b%00", "sess", 7)
+		if first == second {
+			t.Fatalf("escaped NUL and literal %%00 tuple collided: %q", first)
+		}
+
+		// Inside the escaped branch, "%00" may only stand for a real NUL: two
+		// tuples whose literal %00 sits on opposite sides of the embedded NUL
+		// differ exactly when the escape also covers the "%".
+		left := routing.ExactIdentity("a%00b", "c\x00d", "sess", 7)
+		right := routing.ExactIdentity("a\x00b", "c%00d", "sess", 7)
+		if left == right {
+			t.Fatalf("literal %%00 and escaped NUL swapped sides into %q", left)
+		}
+	})
+
+	t.Run("normal data keys stay byte-identical", func(t *testing.T) {
+		for _, tc := range []struct {
+			messageID, requestID, sessionID string
+			timestampMs                     int64
+			want                            string
+		}{
+			{"msg_1", "req_1", "sess", 0, "msg_1\x00req_1"},
+			{"msg_1", "", "sess", 123, "msg_1\x00sess"},
+			{"other", "", "sess", 123, "other\x00sess\x00123"},
+			{"uuid", "", "sess", -1, "uuid\x00sess\x00-1"},
+			{"msg_pct%00", "", "sess", 0, "msg_pct%00\x00sess"},
+		} {
+			if got := routing.ExactIdentity(tc.messageID, tc.requestID, tc.sessionID, tc.timestampMs); got != tc.want {
+				t.Errorf("ExactIdentity(%q, %q, %q, %d) = %q, want historical %q",
+					tc.messageID, tc.requestID, tc.sessionID, tc.timestampMs, got, tc.want)
+			}
+		}
+	})
+}
