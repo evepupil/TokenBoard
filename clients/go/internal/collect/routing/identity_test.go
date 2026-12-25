@@ -481,6 +481,21 @@ func TestExactIdentityEscapesEmbeddedNUL(t *testing.T) {
 		if left == right {
 			t.Fatalf("literal %%00 and escaped NUL swapped sides into %q", left)
 		}
+
+		// The marker itself must stay a branch fingerprint: a plain tuple whose
+		// FIRST component starts with "%" would otherwise raw-print exactly the
+		// string an escaped tuple begins with (re-review round 3 finding 2).
+		marked := routing.ExactIdentity("%a", "b%00c", "sess", 7)
+		clean := routing.ExactIdentity("a", "b\x00c", "sess", 7)
+		if marked == clean {
+			t.Fatalf("a %%-leading plain component impersonated the escaped branch: %q", marked)
+		}
+		if !strings.HasPrefix(marked, "%") {
+			t.Errorf("%%-leading first component must route to the escaped branch: %q", marked)
+		}
+		if marked == "%a\x00b%00c" {
+			t.Errorf("the %%-leading component was not escaped, leaving the collision string: %q", marked)
+		}
 	})
 
 	t.Run("normal data keys stay byte-identical", func(t *testing.T) {

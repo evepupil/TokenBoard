@@ -28,22 +28,25 @@ import (
 // which is a Go struct compared by value, this one is serialized because it is
 // stored as a JSON object key in the routing state file.
 //
-// Components are joined with identitySeparator unless one carries a NUL. Normal
-// ids are joined byte-for-byte as before, so keys already in routing.json stay
-// reproducible. When any component contains a NUL, escapedIdentity takes over:
-// the output starts with identityEscapedPrefix (a leading "%"), then every
-// component escapes % -> %25 and NUL -> %00 (in that order) before the same
-// separator is inserted. The leading "%" makes the escaped branch disjoint
-// from the raw branch, because a normal message id beginning with "%" still
-// emits that "%" raw followed by identitySeparator ("%\x00..."), never
-// "%" plus an escaped body; and escaping "%" inside the escaped branch keeps
-// its "%00" sequences traceable solely to actual NULs. No component tuple can
-// then collide across the two branches or within the escaped one.
+// Components are joined with identitySeparator unless the tuple needs escaping:
+// any component carrying a NUL, or the FIRST component starting with
+// identityEscapedPrefix. Real ids (msg_/resp_ prefixes, session ids) do
+// neither, so keys already in routing.json join byte-for-byte as before.
+// Escaped tuples go through escapedIdentity: output starts with the marker,
+// then each component escapes % -> %25 and NUL -> %00 (in that order), joined
+// by the same separator. The marker fingerprints the branch - a plain output
+// can never start with it because such tuples also take the escaped path -
+// and the %-escape keeps every "%00" in the escaped body traceable to an
+// actual NUL. Within that scope the two branches are disjoint and an escaped
+// tuple cannot impersonate another; this says nothing about the pre-existing
+// shape ambiguity between a request id and a session id equal to each other,
+// which the raw scheme has always had and the escape does not widen.
 const identitySeparator = "\x00"
 
-// identityEscapedPrefix marks an escaped exact identity. It is "%" so it can
-// never begin a raw identity's first component that already contains NUL:
-// raw identities with a normal leading "%" keep the separator in second place.
+// identityEscapedPrefix marks an escaped exact identity. "%" doubles as the
+// escape lead-in, so a tuple whose first component already starts with it is
+// routed to the escaped branch too - otherwise a plain ("%a", "b%00c") tuple
+// would print byte-for-byte the identity of the escaped ("a", "b\x00c") one.
 const identityEscapedPrefix = "%"
 
 // escapedIdentity builds the NUL-safe exact identity for one component tuple.
@@ -63,8 +66,14 @@ func escapedIdentity(components ...string) string {
 	return out.String()
 }
 
-// hasIdentityNUL reports whether any exact-identity component carries a NUL.
-func hasIdentityNUL(components ...string) bool {
+// needsIdentityEscape reports whether an exact-identity tuple must take the
+// escaped branch: any component carries a NUL, or the first component already
+// opens with the branch marker. Both tests protect the same property - the
+// leading "%" may only ever come from the marker itself.
+func needsIdentityEscape(components ...string) bool {
+	if len(components) > 0 && strings.HasPrefix(components[0], identityEscapedPrefix) {
+		return true
+	}
 	for _, component := range components {
 		if strings.ContainsRune(component, '\x00') {
 			return true
@@ -111,7 +120,7 @@ func ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) st
 		return ""
 	}
 	if requestID != "" {
-		if hasIdentityNUL(messageID, requestID) {
+		if needsIdentityEscape(messageID, requestID) {
 			return escapedIdentity(messageID, requestID)
 		}
 		return messageID + identitySeparator + requestID
@@ -120,7 +129,7 @@ func ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) st
 	if !IsAnthropicMessageID(messageID) {
 		components = append(components, strconv.FormatInt(timestampMs, 10))
 	}
-	if hasIdentityNUL(components...) {
+	if needsIdentityEscape(components...) {
 		return escapedIdentity(components...)
 	}
 	return strings.Join(components, identitySeparator)
@@ -129,10 +138,16 @@ func ExactIdentity(messageID, requestID, sessionID string, timestampMs int64) st
 // IdentityMessageID recovers the message id an ExactIdentity was built from.
 // The message id is always the leading component, so a caller that has only the
 // identity (a resolved class's MemberIdentities, a decision key) can still ask
-// which ledger row it came from. An empty identity has no message id. For an
-// escaped identity (round 38 I) the leading component is the "%" marker plus the
-// escaped id: a NUL-bearing message id can never equal a real ledger response
-// id, so it correctly stops matching instead of silently joining on the cut.
+// which ledger row it came from. An empty identity has no message id.
+//
+// An identity that took the escaped branch (round 38 I) does NOT recover its
+// raw message id: it opens with the "%" marker, and the first component after
+// the cut keeps that marker plus any %-escapes. That covers every tuple routed
+// there - a NUL in ANY component, or a message id merely starting with "%" -
+// not just NUL-bearing message ids. Such ids cannot equal a real ledger
+// response id anyway (embedded NULs) or were never produced by a transcript
+// parser (%-leading), so the recovered string correctly stops matching instead
+// of silently joining on the cut.
 func IdentityMessageID(identity string) string {
 	if identity == "" {
 		return ""
