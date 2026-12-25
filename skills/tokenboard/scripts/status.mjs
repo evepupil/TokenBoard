@@ -459,6 +459,17 @@ export function readRoutingDiagnostics(stateDir) {
   if (!chosen) return { status: '未检测' }
 
   const { counts, presence, flags, topModels, errors } = chosen
+  // The two same-named counters across the two stages measure different things
+  // (round 38 T-A F6): stage-1 detection counts dedupe-surviving entries, while
+  // a stage-2 rename round counts member calls of each class. Spell the unit
+  // out on the two output spots so an operator never diffs them across stages.
+  const countUnits = {}
+  if ('scanned' in counts) {
+    countUnits.scanned = '阶段1=检测条目数；阶段2=成员调用数；跨阶段不可直接对比'
+  }
+  if ('join-hit' in counts) {
+    countUnits['join-hit'] = '阶段1=命中条目数；阶段2=命中成员调用数；跨阶段不可直接对比'
+  }
   const notices = []
   if (flags['state-full'] === true) notices.push('改名已因状态触顶停止')
   if (flags.boundsReconstructed === true) notices.push('下界是重建的')
@@ -467,6 +478,7 @@ export function readRoutingDiagnostics(stateDir) {
     status: '已检测',
     date: chosen.date,
     counts,
+    ...(Object.keys(countUnits).length > 0 ? { countUnits } : {}),
     presence,
     flags,
     ...(topModels.length > 0 ? { topModels } : {}),
