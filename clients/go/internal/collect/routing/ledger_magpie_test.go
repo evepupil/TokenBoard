@@ -1310,6 +1310,17 @@ func expiredBudget() time.Duration {
 	return -time.Nanosecond
 }
 
+// TestExpiredBudgetSpellsExpiryNegatively is the platform-independent half of the guard: the
+// skipping tests only observe the ledger-budget counter, and on a clock coarse enough to return
+// the same instant across a short read a POSITIVE nanosecond leaves that counter at zero — which
+// is a Windows-only failure. The sign is asserted here so a revert is visible on any runner.
+// TestBudgetExpressesAnAlreadyExpiredValue in the internal test package pins the loader side.
+func TestExpiredBudgetSpellsExpiryNegatively(t *testing.T) {
+	if expiredBudget() >= 0 {
+		t.Fatalf("expiredBudget must be an already-expired value, got %v", expiredBudget())
+	}
+}
+
 // positionsDiff reports the dates whose recorded starts two passes disagree on. Spec L287
 // asks for a resumed round to land on the same answers as a full re-read, and a position is
 // an answer: freezing one for a day whose rows were never opened makes every later round

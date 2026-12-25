@@ -1109,6 +1109,28 @@ func expiredLedgerBudget() time.Duration {
 	return -time.Nanosecond
 }
 
+// TestBudgetExpressesAnAlreadyExpiredValue pins the contract the timing tests cannot show on a
+// fast clock: budget() must pass a NEGATIVE value through rather than replace it with the
+// default, and the helpers must spell expiry negatively. Reverting `!= 0` to `> 0`, or a helper
+// back to a positive nanosecond, is invisible on macOS for the helper case (measured: the whole
+// package stays green), because a positive nanosecond only expires if the host clock advances
+// during the pass — something Windows demonstrably allows. Asserting the value rather than the
+// consequence is what makes the invariant visible on every platform.
+func TestBudgetExpressesAnAlreadyExpiredValue(t *testing.T) {
+	if got := (LoadOptions{LedgerBudget: -time.Second}).budget(); got != -time.Second {
+		t.Errorf("an already-expired budget must survive budget(), got %v", got)
+	}
+	if got := (LoadOptions{LedgerBudget: 0}).budget(); got != defaultLedgerBudget {
+		t.Errorf("a zero budget must fall back to the default, got %v, want %v", got, defaultLedgerBudget)
+	}
+	if got := (LoadOptions{LedgerBudget: time.Minute}).budget(); got != time.Minute {
+		t.Errorf("a positive budget must be used as given, got %v", got)
+	}
+	if expiredLedgerBudget() >= 0 {
+		t.Errorf("expiredLedgerBudget must spell an expired deadline, got %v", expiredLedgerBudget())
+	}
+}
+
 // TestCCSwitchBudgetReportsASlowRound keeps the mount's budget honest. The SQL budget
 // is the row limit; this counter says the round was slow, which is a degradation and
 // never a failure.
