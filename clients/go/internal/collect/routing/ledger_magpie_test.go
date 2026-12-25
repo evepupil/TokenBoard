@@ -2895,3 +2895,73 @@ func TestLoadMagpieBoundDayLicenceNeverSkipsBytesInsideOneStream(t *testing.T) {
 		t.Errorf("positions differ from a full re-read: %s", diff)
 	}
 }
+
+// TestLoadMagpieBrokenGzVolumeFailsClosed guards the two fail-closed branches for a
+// damaged gz archive volume (round 38 T-C P2-1): a member stream whose payload is cut
+// mid-deflate, and garbage bytes filed under a .gz name. Both shapes must report the
+// ledger unreadable with a path-free error instead of skipping the volume - skip-the-
+// bad-file is exactly the refactor that would silently shrink the server's history.
+//
+// The read plan is archives ascending, then the active file, so a broken archive aborts
+// the pass before usage.jsonl opens. These cases therefore pin the failure channel
+// (error + presence + counter), not any partial index the provider must not consume.
+func TestLoadMagpieBrokenGzVolumeFailsClosed(t *testing.T) {
+	at := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	gzipped := func(t *testing.T, payload []byte) []byte {
+		t.Helper()
+		var body bytes.Buffer
+		writer := gzip.NewWriter(&body)
+		if _, err := writer.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return body.Bytes()
+	}
+	for _, testCase := range []struct {
+		name  string
+		bytes func(t *testing.T) []byte
+	}{
+		{name: "member stream cut mid-payload", bytes: func(t *testing.T) []byte {
+			full := gzipped(t, stagedPayload(t, lines(
+				baseRow(at, "msg_deep_a", "alias/a", "model-a", "model-a"),
+				baseRow(at, "msg_deep_b", "alias/b", "model-b", "model-b"),
+			), true))
+			if len(full) < 32 {
+				t.Fatalf("fixture gz too small to cut below its header: %d bytes", len(full))
+			}
+			return full[:len(full)*2/3]
+		}},
+		{name: "garbage bytes under a gz name", bytes: func(t *testing.T) []byte {
+			return []byte("routing: this is not a gzip member at all\n")
+		}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.active = lines(baseRow(at, "msg_visible", "alias/v", "model-v", "model-v"))
+			f.write(t)
+			broken := filepath.Join(f.root, "usage-archive", "usage-000002.jsonl.gz")
+			if err := os.WriteFile(broken, testCase.bytes(t), 0o600); err != nil {
+				t.Fatalf("write broken volume: %v", err)
+			}
+
+			index, err := routing.LoadMagpie(loadOptions(f))
+			if err == nil {
+				t.Fatalf("a damaged gz volume must fail the source, not be skipped (presence %q)", index.Presence)
+			}
+			if index.Presence != routing.PresenceUnreadable {
+				t.Errorf("presence = %q, want unreadable", index.Presence)
+			}
+			if index.Counts[routing.CounterLedgerUnreadable] != 1 {
+				t.Errorf("ledger-unreadable = %v, want exactly 1", index.Counts)
+			}
+			if index.Counts[routing.CounterLedgerAbsent] != 0 {
+				t.Errorf("a hit directory is not absent: %v", index.Counts)
+			}
+			if strings.Contains(err.Error(), "usage-000002") || strings.Contains(err.Error(), f.root) {
+				t.Errorf("the error carries a path: %v", err)
+			}
+		})
+	}
+}
