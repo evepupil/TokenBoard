@@ -164,6 +164,10 @@ func TestRoutingStatusLeavesTheStateDirectoryUntouched(t *testing.T) {
 		"XDG_CONFIG_HOME":      xdg,
 		"CLAUDE_CONFIG_DIR":    claudeDir,
 		"TOKENBOARD_STATE_DIR": stateDir,
+		// Windows refuses to guess a timezone (fallbackTimezone fails closed),
+		// so any command run through RunWithEnv needs the zone stated. The
+		// assertions here are date-free; UTC is only the shared fixture caliber.
+		"TOKENBOARD_TIMEZONE": "UTC",
 	}, "routing-status")
 	if code != ExitOK {
 		t.Fatalf("routing-status exit = %d, want %d (stderr: %s)", code, ExitOK, stderr)
