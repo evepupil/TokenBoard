@@ -41,24 +41,25 @@ func gateOptions(timezone string) Options {
 	}
 }
 
-// gateBareHome is a machine with no gateway at all: the magpie XDG root exists
-// but holds no ledger, and HOME has no .cc-switch. A detection round there must
-// end in the cheap both-absent shape (C2), which is exactly the shape the C1
-// day gate lets through for a re-run.
-func gateBareHome(t *testing.T) (home, claudeHome, xdg, stateDir string, env func(string) string) {
+// gateBareHome is a machine with no gateway at all: the magpie root this
+// platform probes first exists but holds no ledger, and HOME has no .cc-switch.
+// A detection round there must end in the cheap both-absent shape (C2), which is
+// exactly the shape the C1 day gate lets through for a re-run.
+func gateBareHome(t *testing.T) (home, claudeHome, ledgerRoot, stateDir string, env func(string) string) {
 	t.Helper()
 	home = t.TempDir()
 	claudeHome = filepath.Join(home, "claude-config")
-	xdg = filepath.Join(home, "xdg")
 	stateDir = filepath.Join(home, "state")
 	// The claude adapter demands a real config root: an existing projects/
 	// directory with nothing in it is the empty-corpus shape ResolveRoots takes.
-	for _, dir := range []string{filepath.Join(claudeHome, "projects"), xdg, stateDir} {
+	for _, dir := range []string{filepath.Join(claudeHome, "projects"), stateDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return home, claudeHome, xdg, stateDir, routingLedgerEnv(home, claudeHome, xdg, stateDir)
+	env = routingLedgerEnv(home, claudeHome, stateDir)
+	ledgerRoot, _ = magpieLedgerRoot(t, home, env)
+	return home, claudeHome, ledgerRoot, stateDir, env
 }
 
 // gateWriteBucket files one round's report the way the mount itself would, so
@@ -194,8 +195,8 @@ func TestStage1MountRerunsAfterAbsentRounds(t *testing.T) {
 	gateWriteBucket(t, stateDir, gateEvidence(t, routing.PresenceAbsent, routing.PresenceAbsent), now)
 
 	// Now a magpie ledger appears under the XDG root the round probes.
-	xdg := routingMagpieLedger(t, now, "msg_gate_midday", routingPricedByConfigOnly)
-	env := routingLedgerEnv(home, claudeHome, xdg, stateDir)
+	env := routingLedgerEnv(home, claudeHome, stateDir)
+	routingMagpieLedger(t, home, env, now, "msg_gate_midday", routingPricedByConfigOnly)
 
 	var stderr strings.Builder
 	recordRoutingDiagnostics(context.Background(), gateOptions("UTC"), env, stateDir, now, &stderr)
@@ -316,16 +317,10 @@ func TestRoutingStatusIsNeverGated(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 5, 22, 12, 0, 0, 0, time.UTC)
-	xdg := routingMagpieLedger(t, now, "msg_status_never_gated", routingPricedByConfigOnly)
 	stateDir := filepath.Join(t.TempDir(), "untouched-state")
-	env := map[string]string{
-		"HOME":                 home,
-		"CLAUDE_CONFIG_DIR":    claudeHome,
-		"XDG_CONFIG_HOME":      xdg,
-		"TOKENBOARD_STATE_DIR": stateDir,
-		"TOKENBOARD_TIMEZONE":  "UTC",
-		"TOKENBOARD_ENDPOINT":  gateEndpoint,
-	}
+	env := routingLedgerEnvMap(home, claudeHome, stateDir)
+	ledgerDir, ledgerRootName := routingMagpieLedger(t, home, func(key string) string { return env[key] },
+		now, "msg_status_never_gated", routingPricedByConfigOnly)
 
 	firstCode, firstOut, firstErr := run(t, env, "routing-status")
 	if firstCode != ExitOK || strings.Contains(firstErr, "routing status failed") {
@@ -334,13 +329,18 @@ func TestRoutingStatusIsNeverGated(t *testing.T) {
 	if !strings.Contains(firstOut, "magpie=ok") || !strings.Contains(firstOut, "ids=1") {
 		t.Fatalf("first routing-status did not report the present ledger with its one id: %q", firstOut)
 	}
+	// The roots label comes from the same candidate table the fixture wrote
+	// through, so a platform whose first root is not the XDG one still pins it.
+	if !strings.Contains(firstOut, "roots=magpie:"+ledgerRootName) {
+		t.Fatalf("first routing-status did not name the probed magpie root %q: %q", ledgerRootName, firstOut)
+	}
 
 	// Grow the ledger between invocations: only a fresh detection can see it.
 	row := `{"t":"2026-05-22T11:30:00Z","agent":"claude","provider":"uplink",` +
 		`"model":"` + routingPricedByConfigOnly + `","served":"",` +
 		`"response_id":"msg_status_second","req":"` + routingUnpricedAlias + `",` +
 		`"in":1000,"out":200,"cache_read":4000,"cache_write":500,"status":200}` + "\n"
-	handle, err := os.OpenFile(filepath.Join(xdg, "magpie", "usage.jsonl"), os.O_APPEND|os.O_WRONLY, 0o600)
+	handle, err := os.OpenFile(filepath.Join(ledgerDir, "usage.jsonl"), os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}

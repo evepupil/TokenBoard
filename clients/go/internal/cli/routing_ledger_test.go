@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -20,18 +21,57 @@ import (
 // one path-free fact that reveals it is damage that sits in front of a recorded start: the
 // line is still in the file, and only a round that did not read it stays silent about it.
 
+// routingLedgerEnvMap is the closed env the routing fixtures run under. It points
+// every magpie candidate root the loader can probe at a subdirectory of the
+// fixture home; where the ledger actually lives is then derived from the
+// loader's own table (magpieLedgerRoot), never hardcoded per platform: on
+// Windows MagpieRootCandidates skips XDG_CONFIG_HOME entirely (round 38 round 6),
+// so a fixture pinned to the XDG layout reads as ledger-absent there.
+func routingLedgerEnvMap(home, claudeHome, stateDir string) map[string]string {
+	env := map[string]string{
+		"HOME":                home,
+		"USERPROFILE":         home,
+		"XDG_CONFIG_HOME":     filepath.Join(home, "xdg"),
+		"APPDATA":             filepath.Join(home, "appdata"),
+		"LOCALAPPDATA":        filepath.Join(home, "localappdata"),
+		"TOKENBOARD_TIMEZONE": "UTC",
+		"TOKENBOARD_ENDPOINT": "https://tokenboard.example",
+	}
+	if claudeHome != "" {
+		env["CLAUDE_CONFIG_DIR"] = claudeHome
+	}
+	if stateDir != "" {
+		env["TOKENBOARD_STATE_DIR"] = stateDir
+	}
+	return env
+}
+
+// magpieLedgerRoot returns the FIRST root routing.MagpieRootCandidates probes
+// for this platform and creates its directory. Fixtures write their ledger
+// there and tests assert the returned candidate name, so no test hand-writes a
+// second truth about which root the loader sees.
+func magpieLedgerRoot(t *testing.T, home string, env func(string) string) (dir, name string) {
+	t.Helper()
+	candidates := routing.MagpieRootCandidates(runtime.GOOS, home, env)
+	if len(candidates) == 0 {
+		t.Fatalf("no magpie candidate root for goos=%s", runtime.GOOS)
+	}
+	first := candidates[0]
+	if err := os.MkdirAll(first.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return first.Dir, first.Name
+}
+
 // routingLedgerFixture lays out a home whose magpie ledger has a stale day, a line that is
-// not JSON at all, and one joinable row on the day the window asks for.
-func routingLedgerFixture(t *testing.T) (home, claudeHome, xdg, ledger string) {
+// not JSON at all, and one joinable row on the day the window asks for. The ledger
+// sits on the platform's first candidate root.
+func routingLedgerFixture(t *testing.T) (home, claudeHome, ledger string) {
 	t.Helper()
 	home = t.TempDir()
 	claudeHome = filepath.Join(home, "claude-config")
-	xdg = filepath.Join(home, "xdg")
-	ledger = filepath.Join(xdg, "magpie")
-	for _, dir := range []string{filepath.Join(claudeHome, "projects", "project-a"), ledger} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(filepath.Join(claudeHome, "projects", "project-a"), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	row, err := json.Marshal(map[string]any{
 		"type":      "assistant",
@@ -61,21 +101,15 @@ func routingLedgerFixture(t *testing.T) (home, claudeHome, xdg, ledger string) {
 	body.WriteString(`{"t":"2026-05-22T02:00:00Z","agent":"claude","provider":"uplink",` +
 		`"req":"tba-alias-x","model":"tba-member-y","served":"tba-member-y",` +
 		`"response_id":"msg_ledger_resume","in":1000,"out":200,"status":200}` + "\n")
+	ledger, _ = magpieLedgerRoot(t, home, func(key string) string { return routingLedgerEnvMap(home, claudeHome, "")[key] })
 	if err := os.WriteFile(filepath.Join(ledger, "usage.jsonl"), []byte(body.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return home, claudeHome, xdg, ledger
+	return home, claudeHome, ledger
 }
 
-func routingLedgerEnv(home, claudeHome, xdg, stateDir string) func(string) string {
-	env := map[string]string{
-		"HOME":                 home,
-		"CLAUDE_CONFIG_DIR":    claudeHome,
-		"XDG_CONFIG_HOME":      xdg,
-		"TOKENBOARD_STATE_DIR": stateDir,
-		"TOKENBOARD_TIMEZONE":  "UTC",
-		"TOKENBOARD_ENDPOINT":  "https://tokenboard.example",
-	}
+func routingLedgerEnv(home, claudeHome, stateDir string) func(string) string {
+	env := routingLedgerEnvMap(home, claudeHome, stateDir)
 	return func(key string) string { return env[key] }
 }
 
@@ -83,14 +117,14 @@ func routingLedgerEnv(home, claudeHome, xdg, stateDir string) func(string) strin
 // L267: routing detection reads the row starts routing.json already holds, so it stops
 // paying for days it cannot rename, and it does that without writing anything back.
 func TestDetectRoutingConsumesPersistedLedgerPositions(t *testing.T) {
-	home, claudeHome, xdg, ledger := routingLedgerFixture(t)
+	home, claudeHome, ledger := routingLedgerFixture(t)
 	stateDir := filepath.Join(home, "state")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 5, 22, 12, 0, 0, 0, time.UTC)
 	options := Options{Timezone: "UTC", Since: "2026-05-22", Until: "2026-05-22", Endpoint: "https://tokenboard.example"}
-	env := routingLedgerEnv(home, claudeHome, xdg, stateDir)
+	env := routingLedgerEnv(home, claudeHome, stateDir)
 
 	// First mount, no state file yet: the whole active file is read, so the damaged line
 	// inside it is reported. That is the shape the second half of this test must change.
@@ -171,7 +205,7 @@ func TestDetectRoutingConsumesPersistedLedgerPositions(t *testing.T) {
 // file that will not parse must read as "no recorded start" - detection keeps working and
 // says nothing about damage it did not cause.
 func TestDetectRoutingDamagedStateHasNoPositions(t *testing.T) {
-	home, claudeHome, xdg, _ := routingLedgerFixture(t)
+	home, claudeHome, _ := routingLedgerFixture(t)
 	stateDir := filepath.Join(home, "state")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -184,7 +218,7 @@ func TestDetectRoutingDamagedStateHasNoPositions(t *testing.T) {
 	diag, _, err := detectRouting(context.Background(), Options{
 		Timezone: "UTC", Since: "2026-05-22", Until: "2026-05-22",
 		Endpoint: "https://tokenboard.example",
-	}, routingLedgerEnv(home, claudeHome, xdg, stateDir), stateDir, now, false)
+	}, routingLedgerEnv(home, claudeHome, stateDir), stateDir, now, false)
 	if err != nil {
 		t.Fatalf("a damaged routing state must not fail detection: %v", err)
 	}

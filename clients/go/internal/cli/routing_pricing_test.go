@@ -56,14 +56,13 @@ func routingExplicitConfigPath(t *testing.T, model string) string {
 }
 
 // routingMagpieLedger writes one magpie row that renames the alias to the
-// configured member id and returns the XDG config root holding it.
-func routingMagpieLedger(t *testing.T, now time.Time, messageID, model string) string {
+// configured member id onto the platform's first candidate root (derived from
+// MagpieRootCandidates through magpieLedgerRoot), returning the ledger
+// directory and the candidate name so assertions read the root label from the
+// same table instead of a second hardcoded truth.
+func routingMagpieLedger(t *testing.T, home string, env func(string) string, now time.Time, messageID, model string) (string, string) {
 	t.Helper()
-	xdg := t.TempDir()
-	dir := filepath.Join(xdg, "magpie")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("mkdir magpie: %v", err)
-	}
+	dir, name := magpieLedgerRoot(t, home, env)
 	row := map[string]any{
 		"t":           now.Add(-time.Hour).Format(time.RFC3339Nano),
 		"agent":       "claude",
@@ -86,7 +85,7 @@ func routingMagpieLedger(t *testing.T, now time.Time, messageID, model string) s
 	if err := os.WriteFile(path, []byte(string(encoded)+"\n"), 0o600); err != nil {
 		t.Fatalf("write magpie ledger: %v", err)
 	}
-	return xdg
+	return dir, name
 }
 
 // TestDetectRoutingPricingUsesTheRoundsPreparedDirectory pins the round's
@@ -97,16 +96,12 @@ func TestDetectRoutingPricingUsesTheRoundsPreparedDirectory(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	configPath := routingExplicitConfigPath(t, routingPricedByConfigOnly)
-	xdg := routingMagpieLedger(t, now, "msg_explicit", routingPricedByConfigOnly)
 	home := t.TempDir()
 	stateDir := filepath.Join(t.TempDir(), "state")
-	env := map[string]string{
-		"HOME":                      home,
-		"XDG_CONFIG_HOME":           xdg,
-		"TOKENBOARD_STATE_DIR":      stateDir,
-		"TOKENBOARD_CCUSAGE_CONFIG": configPath,
-	}
+	env := routingLedgerEnvMap(home, "", stateDir)
+	env["TOKENBOARD_CCUSAGE_CONFIG"] = configPath
 	lookup := func(key string) string { return env[key] }
+	routingMagpieLedger(t, home, lookup, now, "msg_explicit", routingPricedByConfigOnly)
 
 	prepared, err := detectRoutingPricing(Options{}, lookup, stateDir, now)
 	if err != nil {

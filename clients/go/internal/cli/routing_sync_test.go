@@ -1305,9 +1305,11 @@ func TestLockTokenGateHoldsTheClaudeWarmWatermark(t *testing.T) {
 
 // These cases drive the real claude-code provider over a corpus the test owns: a
 // Claude home with usage rows plus a magpie ledger whose `model` names a gateway
-// member the transcript never mentions. CLAUDE_CONFIG_DIR and XDG_CONFIG_HOME both
-// point inside the temp home, so neither the developer's own sessions nor their own
-// gateway ledger can rename a row or move a golden.
+// member the transcript never mentions. CLAUDE_CONFIG_DIR and every magpie
+// candidate root (XDG, APPDATA, LOCALAPPDATA, home) point inside the temp home,
+// with the ledger on the first root this platform probes, so neither the
+// developer's own sessions nor their own gateway ledger can rename a row or move
+// a golden - on Windows, which never looks at XDG_CONFIG_HOME, included.
 
 const (
 	// The transcript spelling and the gateway spelling of one call. None of these is a
@@ -1361,26 +1363,29 @@ func newAcceptanceHarness(t *testing.T) *acceptanceHarness {
 	harness.endpoint = server.URL
 	harness.origin = origin
 	harness.sessions = filepath.Join(home, "claude-config", "projects")
-	harness.ledger = filepath.Join(home, "xdg", "magpie")
 	if err := os.MkdirAll(filepath.Join(harness.sessions, "project-a"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(harness.ledger, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	harness.env = map[string]string{
 		"HOME":                    home,
+		"USERPROFILE":             home,
 		"TOKENBOARD_TIMEZONE":     "UTC",
 		"TOKENBOARD_STATE_DIR":    stateDir,
 		"TOKENBOARD_ENDPOINT":     server.URL,
 		"TOKENBOARD_UPLOAD_TOKEN": "tb_acceptance_token",
 		"TOKENBOARD_ROUTING":      "on",
 		"CLAUDE_CONFIG_DIR":       filepath.Join(home, "claude-config"),
-		"XDG_CONFIG_HOME":         filepath.Join(home, "xdg"),
+		// All magpie candidate roots point inside the temp home; the ledger then
+		// lands on the one this platform actually probes (magpieLedgerRoot), since
+		// the loader skips XDG_CONFIG_HOME on Windows entirely.
+		"XDG_CONFIG_HOME": filepath.Join(home, "xdg"),
+		"APPDATA":         filepath.Join(home, "appdata"),
+		"LOCALAPPDATA":    filepath.Join(home, "localappdata"),
 		// TOKENBOARD_CCUSAGE_CONFIG is deliberately absent: this env is a closed map,
 		// so an unset key means "no explicit config" rather than the maintainer's own,
 		// and every rate these rounds judge comes from the bundled catalogue.
 	}
+	harness.ledger, _ = magpieLedgerRoot(t, home, func(key string) string { return harness.env[key] })
 	return harness
 }
 

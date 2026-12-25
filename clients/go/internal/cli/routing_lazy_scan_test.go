@@ -22,10 +22,9 @@ import (
 func TestDetectRoutingSkipsEntryScanWhenNoGatewayLedger(t *testing.T) {
 	home := t.TempDir()
 	claudeHome := filepath.Join(home, "claude-config")
-	xdg := filepath.Join(home, "xdg")
 	stateDir := filepath.Join(home, "state")
 	project := filepath.Join(claudeHome, "projects", "project-a")
-	for _, dir := range []string{project, xdg, stateDir} {
+	for _, dir := range []string{project, stateDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -45,7 +44,7 @@ func TestDetectRoutingSkipsEntryScanWhenNoGatewayLedger(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, "session.jsonl"), append(row, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := routingLedgerEnv(home, claudeHome, xdg, stateDir)
+	env := routingLedgerEnv(home, claudeHome, stateDir)
 
 	now := time.Date(2026, 5, 22, 12, 0, 0, 0, time.UTC)
 	options := Options{Timezone: "UTC", Since: "2026-05-22", Until: "2026-05-22", Endpoint: "https://tokenboard.example"}
