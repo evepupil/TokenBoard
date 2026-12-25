@@ -1791,3 +1791,80 @@ func TestResolveRoundKeepsIdentitiesOutOfDiagnostics(t *testing.T) {
 
 // identityShowable is any character that only appears inside a serialized identity.
 const identityShowable = "\x00"
+
+// TestResolveRoundRetiredGroupsAliasKeys pins spec L188's unit (round 38 T-A F4):
+// retired counts alias groups that lost every delivered name in the round, not the
+// names themselves. A decision entry pairs the raw alias with the display it booked,
+// so both spellings of one group on the delivered side are one retirement; names no
+// entry carries still stand alone, which keeps the per-key shapes of the existing
+// cases intact.
+func TestResolveRoundRetiredGroupsAliasKeys(t *testing.T) {
+	inWindow := func(date string) bool { return date >= rYesterday && date <= rDayAfter }
+
+	t.Run("one alias group losing both delivered spellings counts once", func(t *testing.T) {
+		state := rState()
+		rDeliver(state, rDate, rAlias, rTwin)
+		rBook(t, state, rDate, rIdentity(t, "msg_dead", "s9"), rDecision(rAlias, rTwin))
+		cfg := rConfig(t, state, &rAnswers{})
+		cfg.InWindow = inWindow
+
+		routing.ResolveRound(nil, rDisplayOf, cfg)
+
+		rCount(t, cfg.Counters, routing.CounterRetired, 1)
+	})
+
+	t.Run("two groups on two dates count once each", func(t *testing.T) {
+		state := rState()
+		rDeliver(state, rDate, rAlias, rTwin)
+		rDeliver(state, rDayAfter, rMember, rOther)
+		rBook(t, state, rDate, rIdentity(t, "msg_dead1", "s9"), rDecision(rAlias, rTwin))
+		rBook(t, state, rDayAfter, rIdentity(t, "msg_dead2", "s9"), rDecision(rMember, rOther))
+		cfg := rConfig(t, state, &rAnswers{})
+		cfg.InWindow = inWindow
+
+		routing.ResolveRound(nil, rDisplayOf, cfg)
+
+		rCount(t, cfg.Counters, routing.CounterRetired, 2)
+	})
+
+	t.Run("two groups in one bucket count two", func(t *testing.T) {
+		state := rState()
+		rDeliver(state, rDate, rAlias, rTwin, rMember, rOther)
+		rBook(t, state, rDate, rIdentity(t, "msg_dead1", "s9"), rDecision(rAlias, rTwin))
+		rBook(t, state, rDate, rIdentity(t, "msg_dead2", "s10"), rDecision(rMember, rOther))
+		cfg := rConfig(t, state, &rAnswers{})
+		cfg.InWindow = inWindow
+
+		routing.ResolveRound(nil, rDisplayOf, cfg)
+
+		rCount(t, cfg.Counters, routing.CounterRetired, 2)
+	})
+
+	t.Run("a name no entry carries still stands alone", func(t *testing.T) {
+		state := rState()
+		rDeliver(state, rDate, rAlias, rTwin, rIdle)
+		rBook(t, state, rDate, rIdentity(t, "msg_dead", "s9"), rDecision(rAlias, rTwin))
+		cfg := rConfig(t, state, &rAnswers{})
+		cfg.InWindow = inWindow
+
+		routing.ResolveRound(nil, rDisplayOf, cfg)
+
+		rCount(t, cfg.Counters, routing.CounterRetired, 2)
+	})
+
+	// A display claimed by two aliases is not a merge certificate: folding them
+	// would hide one retirement behind the other, so the ambiguous name counts as
+	// its own group and the aliases stay separate.
+	t.Run("a display shared by two aliases does not merge them", func(t *testing.T) {
+		state := rState()
+		rDeliver(state, rDate, rTwin, rAlias, rMember)
+		rBook(t, state, rDate, rIdentity(t, "msg_dead1", "s9"), rDecision(rAlias, rTwin))
+		rBook(t, state, rDate, rIdentity(t, "msg_dead2", "s10"), rDecision(rMember, rTwin))
+		cfg := rConfig(t, state, &rAnswers{})
+		cfg.InWindow = inWindow
+
+		routing.ResolveRound(nil, rDisplayOf, cfg)
+
+		rCount(t, cfg.Counters, routing.CounterRetired, 3)
+	})
+}

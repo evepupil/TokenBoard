@@ -51,8 +51,8 @@ type Candidate struct {
 // RoundConfig is one round's inputs.
 //
 // InWindow is required: it is the caller's `dateInRange` predicate, and the
-// `retired` counter only counts delivered keys on dates the collector's window
-// covers (spec L186). A nil predicate therefore means `retired` is always 0,
+// `retired` counter only weighs delivered keys on dates the collector's window
+// covers, per alias group (spec L186/L188). A nil predicate therefore means `retired` is always 0,
 // which silently hides retired keys; a caller that has no window concept must
 // still pass a predicate returning true for the dates it scanned.
 //
@@ -494,8 +494,9 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		}
 	}
 
-	// retired: a delivered claude key whose group has no entry this round, only
-	// for dates the caller's window covers. Delivered keys are never deleted.
+	// retired: the alias groups behind delivered claude keys that have no entry
+	// this round, only for dates the caller's window covers. Two delivered
+	// spellings of one group retire as one; delivered keys are never deleted.
 	if cfg.InWindow != nil && cfg.State != nil {
 		dates := make([]string, 0, len(cfg.State.DeliveredByEndpoint[cfg.Endpoint]))
 		for date := range cfg.State.DeliveredByEndpoint[cfg.Endpoint] {
@@ -520,11 +521,30 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 					covered[outcomes[i].finalDisplay] = true
 				}
 			}
-			for _, key := range keys {
-				if !covered[key] {
-					cfg.Counters.AddCount(CounterRetired, 1)
+			// spec L188's unit is the alias group that lost every entry, not the
+			// delivered key (round 38 T-A F4): a decision entry pairs the raw
+			// alias with the display it booked, so one group can hold two
+			// delivered spellings and retire as one. A name no entry carries is
+			// its own group, and a display claimed by two aliases merges nothing
+			// - it stands alone so the aliases stay countable separately.
+			aliasOf := map[string][]string{}
+			for _, decision := range cfg.State.DecisionsByEndpoint[cfg.Endpoint][date] {
+				if decision.Model != decision.Display {
+					aliasOf[decision.Display] = append(aliasOf[decision.Display], decision.Model)
 				}
 			}
+			groups := map[string]bool{}
+			for _, key := range keys {
+				if covered[key] {
+					continue
+				}
+				group := key
+				if names := aliasOf[key]; len(names) == 1 {
+					group = names[0]
+				}
+				groups[group] = true
+			}
+			cfg.Counters.AddCount(CounterRetired, len(groups))
 		}
 	}
 
