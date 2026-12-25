@@ -1965,3 +1965,75 @@ func TestAcceptancePreviewLeavesRoutingFilesByteIdentical(t *testing.T) {
 		}
 	}
 }
+
+// ledgerRowNoReq files a gateway row without the `req` key, the shape req-missing
+// counts; ledgerRow always writes `req` and cannot produce it.
+func (h *acceptanceHarness) ledgerRowNoReq(messageID, served string) {
+	h.t.Helper()
+	row, err := json.Marshal(map[string]any{
+		"t": acceptanceStamp, "agent": "claude", "provider": "uplink",
+		"model": served, "served": served, "response_id": messageID,
+		"in": 1000, "out": 200, "cache_read": 4000, "cache_write": 500, "status": 200,
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.append(filepath.Join(h.ledger, "usage.jsonl"), row)
+}
+
+// TestAcceptanceReqMissingSameUnitAcrossStages pins the round-38 unit ruling end to
+// end: the stage-1 bypass mount and a stage-2 rename round report one req-missing
+// value over one corpus, because both count consulted join entries, not ledger rows.
+// The fixture's volume holds two req-less rows but only one is joined - the retired
+// shape (round copied the loader's per-row count while the mount counted per entry)
+// puts 2 against 1 here.
+func TestAcceptanceReqMissingSameUnitAcrossStages(t *testing.T) {
+	build := func(t *testing.T, chain *acceptanceHarness) {
+		t.Helper()
+		chain.usageRow("msg_req_cross", acceptanceAlias, 10, 2, false)
+		chain.usageRow("msg_req_named", acceptanceFastAlias, 6, 1, false)
+		chain.ledgerRowNoReq("msg_req_cross", acceptanceMember)
+		chain.ledgerRowNoReq("msg_req_unseen", acceptanceOtherMember)
+		chain.ledgerRow("msg_req_named", acceptanceFastAlias, acceptanceFastMember)
+	}
+	reqMissing := func(t *testing.T, chain *acceptanceHarness) int {
+		t.Helper()
+		buckets := diagnosticsBuckets(t, chain.stateDir)
+		if len(buckets) != 1 {
+			t.Fatalf("buckets = %d, want the single day bucket this corpus files", len(buckets))
+		}
+		return buckets[0][routing.CounterReqMissing]
+	}
+
+	// Stage 1: routing off, so the only writer is the mount's Detect.
+	mountChain := newAcceptanceHarness(t)
+	mountChain.env["TOKENBOARD_ROUTING"] = "off"
+	mountChain.env["TOKENBOARD_ROUTING_DIAGNOSTICS"] = "on"
+	build(t, mountChain)
+	mountChain.sync()
+	mountValue := reqMissing(t, mountChain)
+
+	// Stage 2: an activated machine whose sync round renames through the same corpus.
+	roundChain := newAcceptanceHarness(t)
+	roundChain.env["TOKENBOARD_ROUTING_DIAGNOSTICS"] = "on"
+	build(t, roundChain)
+	roundChain.activate()
+	roundChain.sync()
+	renamed := false
+	for _, decision := range roundChain.decisions()[acceptanceDate] {
+		if decision.Display == acceptanceMember {
+			renamed = true
+		}
+	}
+	if !renamed {
+		t.Fatalf("the round filed no rename to %q, so req-missing = %d would compare a round that never consulted the ledger", acceptanceMember, reqMissing(t, roundChain))
+	}
+	roundValue := reqMissing(t, roundChain)
+
+	if mountValue != 1 {
+		t.Errorf("stage-1 req-missing = %d, want 1 (one consulted entry without req)", mountValue)
+	}
+	if roundValue != mountValue {
+		t.Errorf("req-missing differs across stages: round = %d, mount = %d; the two stages must share the per-entry unit", roundValue, mountValue)
+	}
+}

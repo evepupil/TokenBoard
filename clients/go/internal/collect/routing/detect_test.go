@@ -1057,3 +1057,98 @@ func TestDetectLazyEntriesRunWithOneLedgerPresent(t *testing.T) {
 		t.Errorf("ledger-absent = %d, want 1 (only cc-switch is absent): %v", diag.Counts[CounterLedgerAbsent], diag.Counts)
 	}
 }
+
+// TestDetectResolveRoundReqMissingSameUnit is the cross-stage consistency case the
+// round-38 fix (T-A F2b) demands as its teeth: `req-missing` counts join entries
+// whose magpie answer carries no request name, never the loader's per-row tally.
+// One ledger, one entry set, both stages: the numbers must be equal. The loader
+// counts a third req-less row no entry joins, so a stage-2 report that copies the
+// loader map verbatim answers 3 where this file's stage-1 pass answers 2.
+func TestDetectResolveRoundReqMissingSameUnit(t *testing.T) {
+	t.Setenv(nativepricing.ModelAliasesEnv, "")
+	anchor := ccSwitchDay.Add(-2 * time.Hour)
+	home := t.TempDir()
+	xdg := t.TempDir()
+	detectWriteMagpie(t, filepath.Join(xdg, "magpie"), []map[string]any{
+		detectMagpieRow(anchor, "msg_missing_a", "", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_missing_b", "", "real-target", "", "claude"),
+		detectMagpieRow(anchor, "msg_has_req", "alias-rename", "real-target", "", "claude"),
+		// A ledger row no claude entry joins: it never reaches either stage's count.
+		detectMagpieRow(anchor, "msg_lonely", "", "real-target", "", "claude"),
+	})
+
+	corpus := detectCorpus(map[string]nativepricing.CorpusModel{
+		"alias-rename": detectFlatRates(4e-5, 4e-5, 0, 0),
+		"real-target":  detectFlatRates(1e-5, 1e-5, 0, 0),
+	})
+	entries := []DetectEntry{
+		detectEntry("msg_missing_a", "alias-rename"),
+		detectEntry("msg_missing_b", "alias-rename"),
+		detectEntry("msg_has_req", "alias-rename"),
+	}
+
+	diagStage1, _, err := Detect(t.Context(), DetectOptions{
+		LoadOptions: detectLoadOptions(home, xdg),
+		Entries:     entries,
+		Corpus:      corpus,
+	})
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if got := diagStage1.Counts[CounterReqMissing]; got != 2 {
+		t.Fatalf("stage-1 req-missing = %d, want 2: %v", got, diagStage1.Counts)
+	}
+
+	// Stage 2 as the claude provider wires it: candidates from the same index,
+	// one class per entry, on round with no bound and no prior decisions.
+	index, err := LoadMagpie(detectLoadOptions(home, xdg))
+	if err != nil {
+		t.Fatalf("LoadMagpie: %v", err)
+	}
+	classes := make([]Class, 0, len(entries))
+	for _, entry := range entries {
+		identity := ExactIdentity(entry.MessageID, "", "session-"+entry.MessageID, entry.TimestampMs)
+		classes = append(classes, Class{
+			RawModel:         entry.Model,
+			DisplayName:      entry.Model,
+			MemberIdentities: []string{identity},
+			UsageDate:        entry.UsageDate,
+			TimestampMs:      entry.TimestampMs,
+		})
+	}
+	diagStage2 := NewDiagnostics()
+	displayOf := func(raw string, fast bool) string { return raw }
+	ResolveRound(classes, displayOf, RoundConfig{
+		Endpoint:        "https://tbres-endpoint.test",
+		Counters:        diagStage2,
+		Corpus:          corpus,
+		RoutingEnabled:  true,
+		MarkerPresent:   true,
+		LedgerAvailable: true,
+		InWindow:        func(string) bool { return true },
+		Candidates: func(messageID string) []Candidate {
+			candidate, ok := index.Usable(messageID)
+			if !ok {
+				return nil
+			}
+			model := strings.TrimSpace(candidate.Model)
+			if model == "" {
+				return nil
+			}
+			return []Candidate{{
+				Ledger: LedgerMagpie,
+				Model:  model,
+				Served: strings.TrimSpace(candidate.Served),
+				HasReq: candidate.HasReq,
+			}}
+		},
+	})
+	if got := diagStage2.Counts[CounterReqMissing]; got != 2 {
+		t.Errorf("stage-2 req-missing = %d, want 2 (per consulted entry, not per ledger row): %v",
+			got, diagStage2.Counts)
+	}
+	if diagStage1.Counts[CounterReqMissing] != diagStage2.Counts[CounterReqMissing] {
+		t.Errorf("the two stages report req-missing in different units: stage1 %d, stage2 %d",
+			diagStage1.Counts[CounterReqMissing], diagStage2.Counts[CounterReqMissing])
+	}
+}

@@ -260,8 +260,11 @@ func buildClaudeRoutingRound(options claudeRoutingOptions) (*claudeRoutingRound,
 		}
 		magpieIndex, magpieErr := routing.LoadMagpie(loadOptions)
 		ccSwitchIndex, ccSwitchErr := routing.LoadCCSwitch(loadOptions)
-		diagnostics.AddCounts(magpieIndex.Counts)
-		diagnostics.AddCounts(ccSwitchIndex.Counts)
+		// The loader's req-missing is per ledger row; the report counts it per
+		// consulted entry (round 38 T-A F2b), so both copies go through
+		// AddLoaderCounts, which drops it.
+		diagnostics.AddLoaderCounts(magpieIndex.Counts)
+		diagnostics.AddLoaderCounts(ccSwitchIndex.Counts)
 		diagnostics.SetPresence(routing.LedgerMagpie, magpieIndex.Presence)
 		diagnostics.SetPresence(routing.LedgerCCSwitch, ccSwitchIndex.Presence)
 		if magpieErr != nil {
@@ -350,6 +353,7 @@ func ledgerCandidates(
 				Ledger: routing.LedgerMagpie,
 				Model:  model,
 				Served: strings.TrimSpace(candidate.Served),
+				HasReq: candidate.HasReq,
 			})
 		}
 	}

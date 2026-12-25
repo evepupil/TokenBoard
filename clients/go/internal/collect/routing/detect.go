@@ -126,9 +126,10 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 
 	// Loader counters are ledger facts (absent/unreadable, truncation, row
 	// skips, ambiguous ids, ...). req-missing is the one counter the spec
-	// defines per join entry, so it is recomputed below instead of copied.
-	copyDetectLoaderCounts(diag, magpie.Counts)
-	copyDetectLoaderCounts(diag, ccSwitch.Counts)
+	// defines per join entry, so it is recomputed below instead of copied
+	// (AddLoaderCounts drops the loader's per-row tally).
+	diag.AddLoaderCounts(magpie.Counts)
+	diag.AddLoaderCounts(ccSwitch.Counts)
 
 	magpiePresence := magpie.Presence
 	if magpiePresence == "" {
@@ -377,15 +378,6 @@ type detectCandidate struct {
 	hasReq bool
 	target string
 	priced bool
-}
-
-func copyDetectLoaderCounts(diag *Diagnostics, counts map[string]int) {
-	for name, value := range counts {
-		if name == CounterReqMissing {
-			continue
-		}
-		diag.AddCount(name, value)
-	}
 }
 
 func detectPreferredCandidate(list []detectCandidate) detectCandidate {

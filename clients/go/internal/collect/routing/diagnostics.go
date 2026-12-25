@@ -220,6 +220,26 @@ func (d *Diagnostics) AddCounts(counts map[string]int) {
 	}
 }
 
+// AddLoaderCounts merges a ledger loader's counters with one exception:
+// `req-missing`. That counter is defined per join entry (spec L195 lists it
+// beside the per-entry `no-msgid`), while the loader accumulates it per ledger
+// row, including rows no claude entry ever joins. Both stages therefore count
+// the entry-level value themselves as they consult candidates - the stage-1
+// join loop in detect.go, the resolver's consult path in resolve.go - and
+// copying the loader's per-row tally through AddCounts would report two
+// different quantities under one name (round 38, T-A F2b).
+func (d *Diagnostics) AddLoaderCounts(counts map[string]int) {
+	if d == nil {
+		return
+	}
+	for name, value := range counts {
+		if name == CounterReqMissing {
+			continue
+		}
+		d.AddCount(name, value)
+	}
+}
+
 // SetPresence records one gateway's availability.
 func (d *Diagnostics) SetPresence(ledger string, presence Presence) {
 	if d == nil || ledger == "" {

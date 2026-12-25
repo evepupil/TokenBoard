@@ -36,11 +36,16 @@ type Resolved struct {
 // Candidate is one gateway ledger row joined on the message id. Ledger is which
 // ledger family answered (magpie wins a tie and breaks a chain), Model is the
 // member id the gateway recorded and Served is an optional vendor spelling the
-// member id may fall back to.
+// member id may fall back to. HasReq says the magpie row recorded the alias the
+// client asked for; the resolver counts `req-missing` per consulted entry from
+// it (round 38 T-A F2b), so it is a counter input only and never joins a price
+// comparison or a target choice. CC Switch rows carry no request-name field, so
+// the resolver reads HasReq only on magpie candidates.
 type Candidate struct {
 	Ledger string
 	Model  string
 	Served string
+	HasReq bool
 }
 
 // RoundConfig is one round's inputs.
@@ -196,6 +201,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 	outcomes := make([]classOutcome, len(classes))
 	countedShared := map[string]bool{}
 	countedConflict := map[string]bool{}
+	countedReqMissing := map[string]bool{}
 
 	for i := range classes {
 		class := classes[i]
@@ -250,6 +256,21 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		}
 
 		candidates := cfg.Candidates(msgID)
+		// req-missing is counted per consulted join entry, the unit spec L195
+		// gives it (it sits beside the per-entry no-msgid there): the magpie
+		// answer exists and carries no request name. The loader's per-row tally
+		// stays out of the report - it counts rows no entry ever joins - and the
+		// message id is marked only when a count landed, so an id consulted
+		// twice can never double-count.
+		if !countedReqMissing[msgID] {
+			for _, c := range candidates {
+				if c.Ledger == LedgerMagpie && !c.HasReq {
+					countedReqMissing[msgID] = true
+					cfg.Counters.AddCount(CounterReqMissing, 1)
+					break
+				}
+			}
+		}
 		remaining := make([]weightedCandidate, 0, len(candidates))
 		for _, c := range candidates {
 			if c.Model == class.RawModel {

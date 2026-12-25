@@ -1119,3 +1119,101 @@ func TestNativeRoutingConsumesPersistedLedgerPositions(t *testing.T) {
 		t.Errorf("the consumed start must be the one written back: %+v vs %+v", written, resumeStart)
 	}
 }
+
+// magpieRow describes one ledger line for writeMagpieLedgerRows; an empty requested
+// leaves the `req` key out of the JSON, which is the shape req-missing counts.
+type magpieRow struct {
+	at         string
+	responseID string
+	requested  string
+	model      string
+}
+
+// writeMagpieLedgerRows files several rows in one volume. writeMagpieLedger can only
+// hold a single row and rewrites the file, so a corpus that must distinguish consulted
+// from unconsulted rows needs a batch writer.
+func writeMagpieLedgerRows(t *testing.T, home string, rows ...magpieRow) {
+	t.Helper()
+	dir := filepath.Join(home, ".config", "magpie")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	for _, row := range rows {
+		entry := map[string]any{
+			"t": row.at, "agent": "claude", "provider": "uplink",
+			"model": row.model, "served": row.model, "response_id": row.responseID,
+			"in": 1000, "out": 200, "cache_read": 4000, "cache_write": 500, "status": 200,
+		}
+		if row.requested != "" {
+			entry["req"] = row.requested
+		}
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = append(body, append(encoded, '\n')...)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "usage.jsonl"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestNativeRoutingReqMissingCountsPerEntry pins the round-38 ruling that req-missing
+// counts consulted join entries, not ledger rows, on the full CLI chain. The volume
+// holds two rows without `req`, but only one of them is consulted by a transcript
+// entry; the other joined row carries `req` and must not add to the count. Copying the
+// loader's per-row count (the retired shape) reports 2 here, so reverting
+// AddLoaderCounts to AddCounts turns this red.
+func TestNativeRoutingReqMissingCountsPerEntry(t *testing.T) {
+	home := t.TempDir()
+	claudeHome := filepath.Join(home, ".claude")
+	stateDir := t.TempDir()
+	writeHookSession(t, claudeHome, "project-a", "session.jsonl",
+		routingProviderRow(t, "msg_req_join", "alias-model-x", "2026-05-22T02:00:00.000Z", 10, 2),
+		routingProviderRow(t, "msg_req_with", "alias-model-w", "2026-05-22T04:00:00.000Z", 8, 1))
+	const origin = "https://tokenboard.example"
+	writeRoutingFixtureState(t, stateDir, origin, "2026-05-01", nil, nil)
+	writeMagpieLedgerRows(t, home,
+		magpieRow{at: "2026-05-22T02:00:00Z", responseID: "msg_req_join", model: "member-model-y"},
+		magpieRow{at: "2026-05-22T03:00:00Z", responseID: "msg_req_unjoined", model: "member-model-v"},
+		magpieRow{at: "2026-05-22T04:00:00Z", responseID: "msg_req_with", requested: "alias-model-w", model: "member-model-w"},
+	)
+
+	var captured *collect.RoutingRound
+	options := Options{
+		Timezone:       "UTC",
+		Since:          "2026-05-22",
+		Until:          "2026-05-22",
+		StateDir:       stateDir,
+		HomeDir:        home,
+		EndpointOrigin: origin,
+		Env: testEnv(map[string]string{
+			"CLAUDE_CONFIG_DIR":  claudeHome,
+			"TOKENBOARD_ROUTING": "on",
+		}),
+		PricingFetcher: failingFetcher(t),
+		RoutingResult: func(round collect.RoutingRound) {
+			copied := round
+			captured = &copied
+		},
+	}
+	snapshots, err := nativeCollect(context.Background(), nativeInput{
+		options: options, env: options.Env, timezone: "UTC", collectedAt: nativeCollectedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 {
+		t.Fatalf("snapshots = %+v, want the two joined rows", snapshots)
+	}
+	if captured == nil {
+		t.Fatal("full path did not report its routing round")
+	}
+	if got := captured.Diagnostics.Counts[routing.CounterJoinHit]; got != 2 {
+		t.Fatalf("join-hit = %d, want 2 (the fixture must actually consult both joined entries)", got)
+	}
+	if got := captured.Diagnostics.Counts[routing.CounterReqMissing]; got != 1 {
+		t.Errorf("req-missing = %d, want 1 (per consulted join entry; the loader counted 2 rows)", got)
+	}
+}
