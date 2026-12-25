@@ -520,13 +520,25 @@ func (t DetectTerminal) Format() string {
 		}
 		return agents[a] < agents[b]
 	})
-	agentParts := make([]string, 0, len(agents))
-	for _, name := range agents {
-		label := detectTerminalText(name)
-		if label == "" {
-			label = "(none)"
-		}
+	// A poisoned ledger can hand this line free-text agent values of any length
+	// and any cardinality (round 38 T-B P3-2). The block is terminal-only, but
+	// even there it must stay readable: each label is capped at
+	// detectAgentLabelRunes runes with an ellipsis, at most
+	// detectAgentLabelCap labels are listed (count order, name tie-break), and
+	// the labels that do not fit merge into one (其余 N 个) entry.
+	agentParts := make([]string, 0, len(agents)+1)
+	shown := agents
+	overflow := 0
+	if len(shown) > detectAgentLabelCap {
+		overflow = len(shown) - detectAgentLabelCap
+		shown = shown[:detectAgentLabelCap]
+	}
+	for _, name := range shown {
+		label := detectAgentLabel(name)
 		agentParts = append(agentParts, fmt.Sprintf("%s:%d", label, t.Agent[name]))
+	}
+	if overflow > 0 {
+		agentParts = append(agentParts, fmt.Sprintf("(其余 %d 个)", overflow))
 	}
 	roots := "none"
 	if len(t.Roots) > 0 {
@@ -542,6 +554,27 @@ func (t DetectTerminal) Format() string {
 		fmt.Fprintf(&builder, "  [仅终端，不落盘] top-unpriced=[%s]\n", strings.Join(parts, ","))
 	}
 	return builder.String()
+}
+
+// The terminal agent list bounds (round 38 T-B P3-2): per-label rune cap and
+// the number of labels printed before the rest merge into a count.
+const (
+	detectAgentLabelRunes = 64
+	detectAgentLabelCap   = 8
+)
+
+// detectAgentLabel sanitizes and truncates one free-text agent spelling for
+// the terminal list.
+func detectAgentLabel(name string) string {
+	label := detectTerminalText(name)
+	if label == "" {
+		return "(none)"
+	}
+	runes := []rune(label)
+	if len(runes) > detectAgentLabelRunes {
+		return string(runes[:detectAgentLabelRunes]) + "…"
+	}
+	return label
 }
 
 func detectFormatLedger(name string, presence Presence, root string) string {

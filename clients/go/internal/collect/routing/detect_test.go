@@ -3,6 +3,7 @@ package routing
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1150,5 +1151,60 @@ func TestDetectResolveRoundReqMissingSameUnit(t *testing.T) {
 	if diagStage1.Counts[CounterReqMissing] != diagStage2.Counts[CounterReqMissing] {
 		t.Errorf("the two stages report req-missing in different units: stage1 %d, stage2 %d",
 			diagStage1.Counts[CounterReqMissing], diagStage2.Counts[CounterReqMissing])
+	}
+}
+
+// TestDetectTerminalAgentLabelsAreBounded pins round 38 T-B P3-2: the agent=
+// line is built from free-text ledger values and reaches a terminal only, but
+// even there a poisoned ledger must not print an unbounded block. Labels are
+// cut to 64 runes with an ellipsis, at most 8 labels are listed (count order,
+// name tie-break), and the distinct labels that do not fit merge into one
+// (其余 N 个) entry. No counter or flag shape changes.
+func TestDetectTerminalAgentLabelsAreBounded(t *testing.T) {
+	agents := map[string]int{}
+	long := strings.Repeat("长", 200) + "\x07tail"
+	agents[long] = 100
+	for i := range 11 {
+		agents[fmt.Sprintf("agent-%02d", i)] = 10 - i
+	}
+	term := DetectTerminal{Agent: agents, rendered: true}
+	out := term.Format()
+
+	agentLine := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "agent=[") {
+			agentLine = line
+		}
+	}
+	if agentLine == "" {
+		t.Fatalf("no agent line in:\n%s", out)
+	}
+	if strings.Contains(agentLine, "\x07") {
+		t.Errorf("the control byte survived sanitizing: %q", agentLine)
+	}
+	if !strings.Contains(agentLine, strings.Repeat("长", 64)+"…") {
+		t.Errorf("the long label was not cut to 64 runes plus an ellipsis:\n%s", agentLine)
+	}
+	if strings.Contains(agentLine, strings.Repeat("长", 65)) {
+		t.Errorf("the long label ran past the cap:\n%s", agentLine)
+	}
+	if !strings.Contains(agentLine, "(其余 4 个)") {
+		t.Errorf("the 4 labels past the cap must merge into (其余 4 个):\n%s", agentLine)
+	}
+	body := agentLine[strings.Index(agentLine, "agent=[")+len("agent=[") : strings.LastIndex(agentLine, "] · roots")]
+	labels := strings.Split(body, ",")
+	if len(labels) != 9 {
+		t.Errorf("agent list has %d entries (want 8 labels + the merge entry):\n%s", len(labels), body)
+	}
+	for _, hidden := range []string{"agent-09", "agent-10"} {
+		if strings.Contains(body, hidden) {
+			t.Errorf("hidden label %q still printed", hidden)
+		}
+	}
+
+	// The bounded path must not rewrite ordinary small sets.
+	small := DetectTerminal{Agent: map[string]int{"claude": 6, "claude-code": 1}, rendered: true}
+	if got := small.Format(); !strings.Contains(got, "agent=[claude:6,claude-code:1]") {
+		t.Errorf("small agent set changed shape:\n%s", got)
 	}
 }
