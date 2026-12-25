@@ -583,7 +583,7 @@ func TestLoadMagpieBudget(t *testing.T) {
 
 	options := loadOptions(f)
 	options.Now = time.Now()
-	options.LedgerBudget = time.Nanosecond
+	options.LedgerBudget = expiredBudget()
 	index, err := routing.LoadMagpie(options)
 	if err != nil {
 		t.Fatalf("running over budget must not fail the source: %v", err)
@@ -1721,12 +1721,14 @@ func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
 		options.Now = reference
 		options.Since = frozen
 		options.Until = frozen
-		options.LedgerBudget = time.Nanosecond
-		// Without a bound this window is fully in scope and the first line trips the
-		// budget: that is the shape the assertions below must turn red on.
+		options.LedgerBudget = expiredBudget()
+		// Without a bound this window is fully in scope, so this pass is the proof that
+		// the gate is reachable at all: an already-expired budget trips the check that
+		// runs before the first line is read, which is what makes the ledger-budget = 0
+		// asserted below a result rather than an unreachable branch.
 		unbounded, _ := routing.LoadMagpie(options)
 		if unbounded.Counts[routing.CounterLedgerBudget] == 0 {
-			t.Fatalf("the calibration pass should trip a nanosecond budget: %v", unbounded.Counts)
+			t.Fatalf("the calibration pass should trip an expired budget: %v", unbounded.Counts)
 		}
 
 		bounded := options

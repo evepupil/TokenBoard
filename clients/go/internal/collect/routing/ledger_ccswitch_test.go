@@ -1099,13 +1099,23 @@ func TestCCSwitchRoundLeavesTheLedgerAlone(t *testing.T) {
 	}
 }
 
+// expiredLedgerBudget is this package's twin of expiredBudget in the external
+// routing_test package. The two test packages of one Go package cannot share an
+// unexported helper, so the value is spelled again here; the meaning it stands for has a
+// single definition, on LoadOptions.LedgerBudget: a NEGATIVE budget is an already-expired
+// deadline. A positive nanosecond would not do: the cc-switch gate below is one
+// post-query comparison, and it only reads as late if the clock advanced during the query.
+func expiredLedgerBudget() time.Duration {
+	return -time.Nanosecond
+}
+
 // TestCCSwitchBudgetReportsASlowRound keeps the mount's budget honest. The SQL budget
 // is the row limit; this counter says the round was slow, which is a degradation and
 // never a failure.
 func TestCCSwitchBudgetReportsASlowRound(t *testing.T) {
 	rows := []ccSwitchRow{proxyRow("session:msg_slow", "hy3-river", at(-1*time.Hour))}
 	options, _ := ccSwitchHome(t, rows, everyColumn())
-	options.LedgerBudget = time.Nanosecond
+	options.LedgerBudget = expiredLedgerBudget()
 	index, err := loadCCSwitch(t, options)
 	if err != nil {
 		t.Fatalf("a slow round must not fail: %v", err)
