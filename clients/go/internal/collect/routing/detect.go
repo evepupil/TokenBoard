@@ -319,7 +319,13 @@ func Detect(ctx context.Context, opts DetectOptions) (Diagnostics, DetectTermina
 		}
 
 		same, lhsHit, rhsHit := SamePrice(corpus, rawModel, target, ts, entry.Fast)
-		if !IsGroupName(rawModel) && same {
+		// The same gate ResolveRound books with (round 38 T-A F3): a served
+		// ladder that resolves back to the alias itself renames nothing, so it
+		// counts as the same-price no-op here too - group names included.
+		// Leaving this stage on the old gate had stage 1 reporting `renamed`
+		// for the exact shape stage 2 files as noop.
+		unchanged := target == rawModel
+		if unchanged || (same && !IsGroupName(rawModel)) {
 			diag.AddCount(CounterNoopSamePrice, 1)
 			continue
 		}

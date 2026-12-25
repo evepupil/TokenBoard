@@ -1208,3 +1208,125 @@ func TestDetectTerminalAgentLabelsAreBounded(t *testing.T) {
 		t.Errorf("small agent set changed shape:\n%s", got)
 	}
 }
+
+// TestDetectServedLadderBackToAliasCountsNoop is the stage-1 half of round 38
+// T-A F3 (the round-2 fix only moved ResolveRound): a candidate whose ledger
+// model prices nowhere and whose served column is the transcript's own alias
+// resolves through the served ladder back to rawModel, so nothing is being
+// renamed. Stage 2 files that as noop-same-price; stage 1 must not hand the
+// same shape the opposite verdict (renamed, plus group-name on a group
+// alias), and the rename-side counters downstream (priced-to-unpriced,
+// unpriced-to-priced, top-unpriced) must not fire either.
+func TestDetectServedLadderBackToAliasCountsNoop(t *testing.T) {
+	ladderDetect := func(t *testing.T, alias, member string) (Diagnostics, DetectTerminal) {
+		t.Helper()
+		t.Setenv(nativepricing.ModelAliasesEnv, "")
+		home := t.TempDir()
+		xdg := t.TempDir()
+		anchor := ccSwitchDay.Add(-2 * time.Hour)
+		detectWriteMagpie(t, filepath.Join(xdg, "magpie"), []map[string]any{
+			detectMagpieRow(anchor, "msg_back", alias, member, alias, "claude"),
+		})
+		corpus := detectCorpus(map[string]nativepricing.CorpusModel{
+			alias: detectFlatRates(1e-5, 1e-5, 0, 0),
+		})
+		diag, term, err := Detect(t.Context(), DetectOptions{
+			LoadOptions:    detectLoadOptions(home, xdg),
+			DetectTerminal: true,
+			Entries:        []DetectEntry{detectEntry("msg_back", alias)},
+			Corpus:         corpus,
+		})
+		if err != nil {
+			t.Fatalf("Detect: %v", err)
+		}
+		return diag, term
+	}
+
+	t.Run("group alias returning to itself counts noop", func(t *testing.T) {
+		diag, term := ladderDetect(t, "group/g1", "zzqunpriced-member")
+		if got := diag.Counts[CounterNoopSamePrice]; got != 1 {
+			t.Errorf("noop-same-price = %d, want 1 (all: %v)", got, diag.Counts)
+		}
+		for _, name := range []string{CounterRenamed, CounterGroupName, CounterPricedToUnpriced, CounterUnpricedToPriced} {
+			if got := diag.Counts[name]; got != 0 {
+				t.Errorf("counter %s = %d, want 0 for a target that is the alias itself", name, got)
+			}
+		}
+		if len(diag.TopModels) != 0 || len(term.TopUnpriced) != 0 {
+			t.Errorf("top-unpriced must not collect the alias: models %v terminal %v", diag.TopModels, term.TopUnpriced)
+		}
+		if got := diag.Counts[CounterJoinHit]; got != 1 {
+			t.Fatalf("join-hit = %d, want 1 (the fixture must consult the row)", got)
+		}
+	})
+
+	t.Run("plain alias returning to itself stays noop", func(t *testing.T) {
+		diag, _ := ladderDetect(t, "alias-plain", "zzqplain-member")
+		if got := diag.Counts[CounterNoopSamePrice]; got != 1 {
+			t.Errorf("noop-same-price = %d, want 1 (all: %v)", got, diag.Counts)
+		}
+		if got := diag.Counts[CounterRenamed]; got != 0 {
+			t.Errorf("renamed = %d, want 0", got)
+		}
+	})
+
+	// The teeth of the fix: one corpus, one shape, both entries must land on
+	// the same verdict. Stage 1 counted this renamed until round 38; stage 2
+	// already books it as the same-price no-op.
+	t.Run("stage 1 and stage 2 agree on the ladder return", func(t *testing.T) {
+		t.Setenv(nativepricing.ModelAliasesEnv, "")
+		home := t.TempDir()
+		xdg := t.TempDir()
+		anchor := ccSwitchDay.Add(-2 * time.Hour)
+		ts := anchor.UnixMilli()
+		detectWriteMagpie(t, filepath.Join(xdg, "magpie"), []map[string]any{
+			detectMagpieRow(anchor, "msg_back", "group/g1", "zzqunpriced-member", "group/g1", "claude"),
+		})
+		corpus := detectCorpus(map[string]nativepricing.CorpusModel{
+			"group/g1": detectFlatRates(1e-5, 1e-5, 0, 0),
+		})
+		firstDiag, _, err := Detect(t.Context(), DetectOptions{
+			LoadOptions:    detectLoadOptions(home, xdg),
+			DetectTerminal: false,
+			Entries:        []DetectEntry{detectEntry("msg_back", "group/g1")},
+			Corpus:         corpus,
+		})
+		if err != nil {
+			t.Fatalf("Detect: %v", err)
+		}
+
+		state := State{}
+		state.EnsureBucket("https://detect-stage-agree.test")
+		secondDiag := NewDiagnostics()
+		class := Class{
+			RawModel:         "group/g1",
+			DisplayName:      "group/g1",
+			MemberIdentities: []string{ExactIdentity("msg_back", "", "sess-agree", ts)},
+			UsageDate:        "2026-12-20",
+			TimestampMs:      ts,
+		}
+		ResolveRound([]Class{class}, func(raw string, fast bool) string { return raw }, RoundConfig{
+			Endpoint: "https://detect-stage-agree.test",
+			State:    &state,
+			Counters: secondDiag,
+			Corpus:   corpus,
+			Candidates: func(string) []Candidate {
+				return []Candidate{{Ledger: LedgerMagpie, Model: "zzqunpriced-member", Served: "group/g1", HasReq: true}}
+			},
+			RoutingEnabled:  true,
+			MarkerPresent:   true,
+			LedgerAvailable: true,
+			InWindow:        func(string) bool { return true },
+		})
+
+		for _, name := range []string{CounterNoopSamePrice, CounterRenamed, CounterGroupName} {
+			if firstDiag.Counts[name] != secondDiag.Counts[name] {
+				t.Errorf("counter %s differs across stages: stage-1 %d vs stage-2 %d (stage1 %v, stage2 %v)",
+					name, firstDiag.Counts[name], secondDiag.Counts[name], firstDiag.Counts, secondDiag.Counts)
+			}
+		}
+		if secondDiag.Counts[CounterNoopSamePrice] != 1 {
+			t.Fatalf("stage-2 baseline moved: noop-same-price = %d, want 1 (%v)", secondDiag.Counts[CounterNoopSamePrice], secondDiag.Counts)
+		}
+	})
+}
