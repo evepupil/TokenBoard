@@ -260,7 +260,9 @@ Expected: PASS（`version.test.ts` 同时钉 README 徽章、SKILL.md latest rel
 
 - [ ] **Step 5: 更新 CHANGELOG 与 spec 索引**
 
-`CHANGELOG.md` 的 `[Unreleased]` 加服务端段（`Changed`）：只写宽化本身，并写明中间态是显示精度的退步。`docs/specs/README.md` 加一行指向 `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md`，状态 `draft`。
+`CHANGELOG.md` 的 `[Unreleased]` 加服务端段（`Changed`）：只写宽化本身，并写明中间态是显示精度的退步。`docs/specs/README.md` 加一行**到「设计记录（`docs/superpowers/specs/`）」那张表**（该文件 `:16` 起，不是上面
+`:10` 的实施规格表）：`2026-12-26-dsh-cost-pricing-design.md` | draft（PR-1 落地后改「部分实现」，
+v0.10.0 与 PR-1b 全部落地后改 implemented） | DSH 费用计价改造：服务端宽化 + 客户端逐事件目录计价 + 存量标记回填（PR-1b）。
 
 - [ ] **Step 6: 全量门禁后提交并开 PR-1**
 
