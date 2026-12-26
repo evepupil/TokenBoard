@@ -86,7 +86,11 @@ describe('source-format', () => {
     // whole file green.
     expect(formatCostUnavailableNotice([{ source: 'deepseek-harness' }])).toBe('')
     expect(formatUnavailableCostLabel([{ source: 'deepseek-harness' }])).toBe('')
-    expect(formatCostIncompleteNotice([{ source: 'deepseek-harness' }], false)).toBe('')
+    // Asked with the marker set, the join must carry the lower-bound notice alone: the second half
+    // is implied by the exact match, and states why the join came out the way it did — this source
+    // contributes no source-level notice, only the model-level one.
+    expect(formatCostIncompleteNotice([{ source: 'deepseek-harness' }], true)).toBe(unpricedCostNotice)
+    expect(formatCostIncompleteNotice([{ source: 'deepseek-harness' }], true)).not.toContain('费用不可用')
   })
 
   test('treats Grok Build cost as unavailable', () => {
@@ -102,8 +106,19 @@ describe('source-format', () => {
     expect(formatModelCostWithAvailability(0, [], [{ source: 'deepseek-harness' }], false)).toBe('$0.00')
     // Callers forward `item.sourceSplit`, and both report parsers pass an absent model split through
     // as `undefined` (`report-queries.ts:261`, `report-history-parser.ts:54`), so the absent shape
-    // must read the same as the empty array rather than fall to the report-level split.
+    // has to read exactly as the empty one.
     expect(formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], false)).toBe('$0.00')
+  })
+
+  // On its own a deepseek-harness-only report cannot show which branch produced the figure: both
+  // return `$0.00`. Pair the empty model split with a report that does hold a source lacking cost,
+  // so the fallback is visible, and with a model split that answers for itself. Dropping the
+  // emptiness check on `modelSourceSplit` now reddens the first case.
+  test('falls back to the report split when the model row carries none', () => {
+    const reportSplit = [{ source: 'deepseek-harness' }, { source: 'grok-build' }]
+
+    expect(formatModelCostWithAvailability(0, [], reportSplit, false)).toBe('$0.00 (费用可用性未知)')
+    expect(formatModelCostWithAvailability(0, [{ source: 'deepseek-harness' }], reportSplit, false)).toBe('$0.00')
   })
 
   // The same zero, once the row is marked `unpriced`, keeps its figure and gains the lower-bound

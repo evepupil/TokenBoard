@@ -594,9 +594,10 @@ func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
 	if err := priced.Validate(); err != nil {
 		t.Fatalf("priced DSH snapshot rejected: %v", err)
 	}
-	// Rows written by an older client carry no cost. Rejecting a zero would fail the whole
-	// ingest batch rather than the row and pause that device for 24h, so acceptance here is
-	// the server-side widening guard, not a detail of the collector.
+	// Rows written by an older client carry no cost. Accepting them here is the collector-side
+	// mirror of the server's widened rule (usageSnapshotSchema in schema.ts:158, reached through
+	// apps/web/app/features/ingest/schema.ts): on this side a rejected snapshot aborts the whole
+	// parse or normalize call, not one row (sessionfile/parser.go:405, ccusage/normalize.go:181).
 	zero := goldenSnapshotByName(t, "base")
 	zero.Source = SourceDeepSeekHarness
 	zero.CostUSD = 0
