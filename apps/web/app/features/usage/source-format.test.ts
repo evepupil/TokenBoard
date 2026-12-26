@@ -86,11 +86,10 @@ describe('source-format', () => {
     // whole file green.
     expect(formatCostUnavailableNotice([{ source: 'deepseek-harness' }])).toBe('')
     expect(formatUnavailableCostLabel([{ source: 'deepseek-harness' }])).toBe('')
-    // Asked with the marker set, the join must carry the lower-bound notice alone: the second half
-    // is implied by the exact match, and states why the join came out the way it did — this source
-    // contributes no source-level notice, only the model-level one.
+    // With the marker set, the join must carry the lower-bound notice alone: exact equality also
+    // rules out any source-level notice in front of it. Before this task no case in this file
+    // called `formatCostIncompleteNotice` at all.
     expect(formatCostIncompleteNotice([{ source: 'deepseek-harness' }], true)).toBe(unpricedCostNotice)
-    expect(formatCostIncompleteNotice([{ source: 'deepseek-harness' }], true)).not.toContain('费用不可用')
   })
 
   test('treats Grok Build cost as unavailable', () => {
