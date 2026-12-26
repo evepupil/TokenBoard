@@ -1,6 +1,6 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1–6 轮评审修订；第 6 轮三席均判「可进开发」，其 P1/P2 在 rev7 落定，待一次小范围确认）
+日期：2026-12-26 · 状态：draft（已按第 1–7 轮评审修订；第 6–7 轮六次判定均为「可进开发」，第 7 轮那条新引入 P1 已消除）
 第 3 轮的裁定是**缩范围**：存量标记回填从 PR-1 拆出成独立 PR-1b，排在 v0.10.0 发版之后（理由见 §2 首段与 §附录）。
 需求来源：用户指令「deepseek harness 的价格不能再说不可用了，不管你用什么手段，注意要适配最新版本的情况」。
 本指令覆盖仓库既有口径「Grok Build 和 DSH 不提供费用，costUsd 只能置 0」（用户当次指令优先于项目约定）。
@@ -222,7 +222,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      `SCAN daily_usage USING INDEX daily_usage_logical_key_device_idx`，绝不允许
      `SCAN TABLE daily_usage` 这种无序全表扫）。**计划形状与 SQLite 版本、索引集合、统计量都相关**：
      A2 在自建库上拿到过 `daily_usage_user_date_idx (ANY(user_id) AND usage_date < ?)`，
-     而那条索引在生产里已被 `0041_daily_usage_drop_redundant_indexes.sql:4` 删掉
+     而那条索引在生产里已被 `0041_drop_daily_usage_user_date_index.sql:4` 删掉
      （现存的只有 `db/schema.ts:58/65/66` 与 `0016:1-2` 那几条），所以**不得拿自建表的计划当门禁结论**，
      一切以 Miniflare 本地 D1 / `--remote` 为准；
   3. 三种形态的计划形状对同一页型稳定（换几个游标深度复跑），且 `report` 阶段的游标页拿到唯一索引、
@@ -230,11 +230,17 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   4. 承认并接受「遍历量按全来源的行计」—— 计划形状证明不了每页扫多少行，所以还要一条**量化判据**，
      且通道要写对（第 6 轮 A1-P2-1：我原来写「在私人 CF 上跑 `sqlite3` 侧的 EXPLAIN」，
      `sqlite3` 根本连不到 D1，等于把唯一管实际代价的一条门禁写成不可执行）：
-     量化用 `wrangler d1 execute <db> --remote --file`（私人 CF 目标，真实引擎 + 真实数据量）
-     对三种页型各实测一次 wall time，形状对照用 Miniflare 本地 D1 加合成规模。
-     **阈值定死**：单页 wall time 的 P95 > 2s，或整轮按当前页速率推算 > 3 天，
-     就判「每页扫描量不可接受」，改分片（按 `usage_date` 区间推进）或另建覆盖索引
-     （另建索引本身要过 worker-schema 登记门禁）。
+     量化命令要照本仓 `apps/web/scripts/deploy.mjs:48` 的实际形态写全：
+     `wrangler d1 execute <DB 绑定名> --remote --file <sql> --yes --config <私人 CF 目标>`。
+     两个旗标都不是装饰（第 7 轮 A1-P2-1）：`deploy.mjs:28-34` 明文记录了不带 `--yes` 时
+     交互里答 "n" 会**退出码 0 且什么都没跑**（它管这叫 silent green），
+     `apps/web/deploy-config.test.ts:604` 钉着这条；不带 `--config` 则不保证打到私人 CF ——
+     目标由 `TOKENBOARD_WRANGLER_CONFIG` → gitignored 的 `wrangler.production.jsonc` 决定
+     （`AGENTS.md` 的 deploy 解析顺序），裸命令可能落到 `wrangler.jsonc` 指的上游公共域名库。
+     形状对照用 Miniflare 本地 D1 加合成规模。**阈值要可判**（原稿「各实测一次」只有 1 个样本，
+     撑不起 P95）：每种页型采样不少于 20 页取 P95 > 2s，样本不足时退化为「任一页 > 2s」；
+     或整轮按当前页速率推算 > 3 天 —— 命中即判「每页扫描量不可接受」，
+     改分片（按 `usage_date` 区间推进）或另建覆盖索引（另建索引本身要过 worker-schema 登记门禁）。
   每个逻辑键一条参数化 UPDATE 覆盖该键下所有 `device_id`，**只写 `unpriced`，不动金额**。
   「按主键前缀」这个说法撤掉（A2-P2-6 / A1 上轮同点）：主键第二列就是 `device_id`
   （`db/schema.ts:55-56`），四条逻辑列不是主键前缀。
@@ -301,7 +307,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   按 `id` 有 TEXT 主键的**单列**隐式 autoindex（实测 `ORDER BY id` 走
   `SCAN ... USING COVERING INDEX sqlite_autoindex_...`，所以「没有按 id 的索引」是错的），
   但它撑不起 `(user_id, report_date, schedule_slot)` 的三列 `ORDER BY` 与三列元组游标 ——
-  真按 `id` 分页得新建组合索引；而这三列的唯一索引现成，所以用三列。
+  按 `id` 单列游标虽能用上那枚 autoindex，但要的是「跳过已处理的用户段」这种语义时才需要新建组合索引；
+  本阶段直接复用现成的三列唯一索引即可。
   第 5 轮 B 席两次指出这句措辞失准，按此改写）：
 
   ```sql
@@ -329,9 +336,14 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （A2 查到它被 `report-share.ts:43`、`report-history.ts:288`、`report-history-item.ts:20/43/67`
   带进行契约；A1 查到它没有任何展示 / 缓存 / 闸门消费）—— 两种读法下「不动它」都是更安全的一边，
   所以按不动写，并配一条与摘要行成对的用例（标记落地而 `updated_at` 逐字节不变）。
-  另外 `cost_usd = 0` 在这一阶段**不能**当判别位用：混合来源的报告顶层金额本来就非零
-  （见 §已知边界「report 阶段没有金额判别位」），所以那条谓词是刻意的例外——
-  这里保留它是为了「整份报告费用为零」这个更强的一致性信号，误标方向仍是保守的。
+  不带金额这条不是权宜，有三条源码依据（第 7 轮两席独立打到同一处，因为我上一版在这里
+  同时写了「刻意不带」和「保留它」，是改上半段没删下半段的残骸）：
+  1. 选页 SQL 本身没有金额条件，UPDATE 若带 `cost_usd = 0` 会多数命中 0 行**而游标照常推进**，
+     整个阶段会「跑完而零标记」，并按新的日志口径看起来像正常收敛；
+  2. `daily_report_history.cost_usd` 是跨来源总额（`report-queries.ts:159` 的
+     `SUM(aggregate_usage.cost_usd)`、`db/schema.ts:212`），真实用户几乎必有别的有价来源，
+     加了金额条件就恰好跳过「claude 有价 + DSH 无价」这批本阶段的目标；
+  3. 本设计的既有原则是「漏标是撒谎、误标保守」，而 §已知边界已声明该阶段拿不到金额判别位。
 - **只修聚合口径，不重写 `top_models` 的嵌套 JSON**。仓库里确实有一次先例
   （`0027_daily_report_model_sources.sql:36-77` 用 `json_each` + `json_group_array` 重建 `top_models`），
   所以原稿「属另一类风险」说轻了；真正的区别是执行通道：0027 是操作员一次性评审、可 dry-run 的迁移，
@@ -341,9 +353,15 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   不再重引来源硬编码列表（B 路 P2-3 的冲突展示由此收敛，而不是靠改历史数据）。
 - **可观测面（第 6 轮 A1-P2-2）**：runner 必须留最小日志，否则「整轮跑完」与
   「每 tick 报错被 `Promise.allSettled` 吞掉、游标原地不动」在外部看是同一个样子。
-  口径：每页一行 `info`（`phase` / 本页命中键数 / 实际标记行数 / 游标末值），
-  整轮结束一行总数与累计耗时；连续 N 个 tick 游标未推进要能从日志里看出来（N 取 20，
-  约 5 小时）。命名与脱敏按 `AGENTS.md` §16：只记键计数与日期边界，不记用户 id、模型名原值。
+  口径：每页一行 `info`（`phase` / 本页命中键数 / 实际标记行数 / **游标位置的
+  `usage_date` 与键序号**），整轮结束一行总数与累计耗时。
+  脱敏按 `AGENTS.md` §16：只记计数与日期边界，**不记 `user_id`、不记模型名原值**
+  （全仓 20 处 `console.*` 无一处带 userId，这里要与现状一致 —— 我原稿写「记游标末值」，
+  而 usage 游标末值就是 `(user_id, usage_date, source, model)`，同句自相矛盾，第 7 轮 A1-P3-3）。
+  停滞信号：连续 20 个 tick 游标位置未推进要能从日志看出来（`*/15` 节奏下约 5 小时）。
+  谁来读这条信号：**私人 CF 上看 `wrangler tail` / 日志控制台**；chaosyn 侧本机账号读不到日志，
+  所以那边的停滞只能靠「本人账号的历史行是否变成下界」间接判 —— 这条写进 §已知边界，
+  不当作已被观测覆盖的项。
   同类 runner 的可见面先例是 `repository/daily-self-heal.ts:88/:109/:121` 的返回计数与
   `server.ts:281-284` 的失败聚合日志。chaosyn 侧看不到这些日志仍是既成事实（§验收）。
 - **页预算与非原子性**：`d1MaxBatchStatements = 100`（`repository/types.ts:15`），每键两条写语句
@@ -499,7 +517,10 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    不需要哨兵。上线同批要带上 §4 第 3 版文案与它自己的 CHANGELOG 段（第 6 轮 A2-P3 指出
    §5 漏了这一步，导致 §4 的第 3 版没人认领）。先在私人 CF（`tokenboard.431695.xyz`，本机有 D1 权限）过完 §2 列的硬门禁
    （`EXPLAIN QUERY PLAN`、`<=` 边界、页预算、`db.batch` 计数回归），再用 `wrangler d1 execute` 的只读
-   计数证明整轮收敛（谓词不再命中、分页推进、换代次重开）。chaosyn 的 D1 与 Worker 日志本机账号
+   计数证明整轮收敛（谓词不再命中、分页推进、换代次重开）—— 所有远端只读计数一律用
+   `wrangler d1 execute <DB> --remote --file <sql> --yes --config <私人 CF 目标>`，
+   旗标口径同 §2 门禁判据 4（不带 `--yes` 会 silent green，不带 `--config` 可能打错库）。
+   chaosyn 的 D1 与 Worker 日志本机账号
    都够不到，那边只做本人账号抽样；「整轮在 chaosyn 跑完」无法证明，写进边界而不是假装验收得下来。
 6. 任何一步失败按发版规则回滚或修复重发，不留不可下载版本。
 
@@ -551,6 +572,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   而不是只断言返回值 0 —— 否则「短路后仍然扫一遍」这种实现不会被抓住）；
   （v）阶段切换发生在同一次调用内还是下一次调用内要说清并钉住（本设计取「同一次调用内只推进一个阶段，
   切换留到下一次 tick」，与 `repository/daily-self-heal.ts:88/:109/:121` 的每 tick 一阶段一致）。
+  （vi）**顶层 `cost_usd > 0` 且 `source_split` 含 DSH 的报告必须被标**（第 7 轮 A1-P3-4）：
+  这条用例专门挡住「日后有人为了与 `usage` 阶段对称，把 `cost_usd = 0` 加回 report 的 UPDATE」——
+  加了它这条用例就会红（现在的用例两边都不红）。
 - **旧状态行永不清理**，列为接受项（第 6 轮 A1-P3-4 / A2-P3-2：全仓没有删
   `usage_summary_backfill_state` 行的路径，`backfill.ts` 与 `daily-self-heal.ts` 都只 upsert）。
   换代次会留下一枚历史行，最多几枚，量级无害；不去新建清理逻辑（多一条删除路径的风险大于收益）。
@@ -634,6 +658,10 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   与 `internal/collect/routing/`，provider 侧只有 `providers/claudecode` 导入了 `collect/routing`
   （`native.go:24`、`routing.go:9`），`deepseekharness` 包无该依赖。本次逐事件计价不改变这一点；
   反过来说，路由归因引入的 model 别名也不会流进 DSH 的计价键。
+- **chaosyn 侧的回填可观测面为零**：§2 的每页日志与「连续 20 tick 游标未推进」停滞信号，
+  在本机账号够不到 Worker 日志的上游部署上**没有读者**，那边只能靠本人账号历史行是否变成下界间接判。
+  也就是说「PR-1b 在 chaosyn 静默卡住」是一个已知且无法主动发现的状态，接受它是因为没有权限通道，
+  而不是因为它不会发生（第 7 轮 B 席 P3 / A1-P3-3 同点）。
 - 未覆盖：线上 models.dev 当前条目、chaosyn 生产库行数与回填实际耗时、`mode: "display"` 的真实用户
   触达面、chaosyn 上回填整轮是否跑完（本机账号无 D1 与日志权限，见 §5 第 5 条）。
 
@@ -692,6 +720,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 6 | `2b7ea908f732a374e8aa6a13bd1ea9e5790381c3` | 710 | A1 原评审者续跑（收口：三态 + 能否进开发） | `/tmp/dsh-design-review/round6-A1.md` | P0 0 / P1 0 / P2 2 / P3 4 |
 | 6 | 同上 | 710 | A2 原评审者续跑（收口） | `/tmp/dsh-design-review/round6-A2.md` | P0 0 / P1 0 / P2 1 / P3 5 |
 | 6 | 同上 | 710 | B 席（Claude 换人席，第 5–6 轮同一席） | `/tmp/dsh-design-review/round6-B.md` | P0 0 / P1 1 / P2 1 / P3 4 |
+| 7 | `37f45fe6c7021ce4cca26eec84bacfb7c36c4fd5` | 774 | A1 原评审者续跑（确认性：只判第 6 轮六处修订） | `/tmp/dsh-design-review/round7-A1.md` | P0 0 / P1 1 / P2 1 / P3 4 |
+| 7 | 同上 | 774 | B 席（第 5–7 轮同一席） | `/tmp/dsh-design-review/round7-B.md` | P0 0 / P1 1 / P2 1 / P3 5 |
 
 ### 各轮结论与裁定
 
@@ -772,3 +802,18 @@ A2 补上 §2 只给摘要行定了时间戳策略、没给 `report` 阶段定�
 不是新的判断错误 —— 这也是我把 §6 与 §2 的成对断言写成显式用例的原因。
 代次标签与 cutover 常量合并成单一来源（`id = …@' + dshPricingCutoverDate`），
 旧状态行不清理列为接受项，门禁量化补上阈值（单页 P95 > 2s 或整轮 > 3 天）。
+
+第 7 轮是确认性复核，两席却同时打到**我自己留下的残骸**：上一批我在同一个 bullet 里先写
+「`report` 阶段刻意不带 `cost_usd = 0`」、后面又留着旧版「这里保留它」的四行 —— 改了上半段没删下半段。
+这是「修订落点没扫全」同一错误类**第四次**出现（前三次：§6 的建行旧说、§5 第 4 步口径、
+`0018` 行号只改正文没改附录），所以我把它写进记忆而不是只修这一处：批量改文档时，
+每个改动点都要连带 grep 一遍同义词与引用它的测试清单条目。
+取舍本身两席都判「不带」是对的，并给出三条源码依据（选页无金额条件 -> 带谓词会零标记却照常推进游标、
+`cost_usd` 是跨来源总额、本设计原则是漏标比误标坏）；§6 补一条「顶层金额 > 0 且含 DSH 的报告必须被标」
+的用例，挡住日后有人为对称把谓词加回去。
+另一条 P2 是命令旗标：`wrangler d1 execute --remote` 缺 `--yes` 与 `--config` 时，
+本仓 `deploy.mjs:28-34` 记录过「交互答 n 也退出码 0、什么都没跑」的 silent green，
+`deploy-config.test.ts:604` 钉着这条 —— 门禁命令照抄会拿到一个绿的假结果。
+其余修订：`0041_drop_daily_usage_user_date_index.sql` 文件名、P95 的样本量口径、
+可观测面「记游标末值」与「禁记 userId」的同句自撞、chaosyn 侧停滞信号无读者列为已知边界、
+autoindex 句第四次收窄。
