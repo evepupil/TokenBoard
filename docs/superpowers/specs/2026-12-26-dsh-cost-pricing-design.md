@@ -1,6 +1,9 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1–7 轮评审修订；第 6–7 轮六次判定均为「可进开发」，第 7 轮那条新引入 P1 已消除）
+日期：2026-12-26 · 状态：draft（已按第 1–8 轮评审修订）。判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
+第 7 轮两席判「改完那两处即可进开发」（都是**附条件**），第 8 轮两席判「无 P0/P1/P2，同意进入开发」；
+第 7 轮只有两席 —— A2 席未跑（不是中断：我按「改动面已缩到六处落点、两席足够」收窄了该轮，
+这条缺席理由按 §13 写在这里，不能记成三席一致）。
 第 3 轮的裁定是**缩范围**：存量标记回填从 PR-1 拆出成独立 PR-1b，排在 v0.10.0 发版之后（理由见 §2 首段与 §附录）。
 需求来源：用户指令「deepseek harness 的价格不能再说不可用了，不管你用什么手段，注意要适配最新版本的情况」。
 本指令覆盖仓库既有口径「Grok Build 和 DSH 不提供费用，costUsd 只能置 0」（用户当次指令优先于项目约定）。
@@ -234,7 +237,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      `wrangler d1 execute <DB 绑定名> --remote --file <sql> --yes --config <私人 CF 目标>`。
      两个旗标都不是装饰（第 7 轮 A1-P2-1）：`deploy.mjs:28-34` 明文记录了不带 `--yes` 时
      交互里答 "n" 会**退出码 0 且什么都没跑**（它管这叫 silent green），
-     `apps/web/deploy-config.test.ts:604` 钉着这条；不带 `--config` 则不保证打到私人 CF ——
+     `apps/web/deploy-config.test.ts:604-610` 钉着这条；不带 `--config` 则不保证打到私人 CF ——
      目标由 `TOKENBOARD_WRANGLER_CONFIG` → gitignored 的 `wrangler.production.jsonc` 决定
      （`AGENTS.md` 的 deploy 解析顺序），裸命令可能落到 `wrangler.jsonc` 指的上游公共域名库。
      形状对照用 Miniflare 本地 D1 加合成规模。**阈值要可判**（原稿「各实测一次」只有 1 个样本，
@@ -307,8 +310,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   按 `id` 有 TEXT 主键的**单列**隐式 autoindex（实测 `ORDER BY id` 走
   `SCAN ... USING COVERING INDEX sqlite_autoindex_...`，所以「没有按 id 的索引」是错的），
   但它撑不起 `(user_id, report_date, schedule_slot)` 的三列 `ORDER BY` 与三列元组游标 ——
-  按 `id` 单列游标虽能用上那枚 autoindex，但要的是「跳过已处理的用户段」这种语义时才需要新建组合索引；
-  本阶段直接复用现成的三列唯一索引即可。
+  本阶段直接复用现成的三列唯一索引，不需要新建索引（原来那句「跳过已处理的用户段才需新建组合索引」
+  是无处落地的假设场景，第 8 轮 A1-P3-2 指出，删掉）。
   第 5 轮 B 席两次指出这句措辞失准，按此改写）：
 
   ```sql
@@ -335,11 +338,12 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   不要为了对称而对称。`updated_at` 这列两位评审读得不一致
   （A2 查到它被 `report-share.ts:43`、`report-history.ts:288`、`report-history-item.ts:20/43/67`
   带进行契约；A1 查到它没有任何展示 / 缓存 / 闸门消费）—— 两种读法下「不动它」都是更安全的一边，
-  所以按不动写，并配一条与摘要行成对的用例（标记落地而 `updated_at` 逐字节不变）。
+  所以按不动写。用例条目化进 §6（第 vii）条，不再只留在这里。
   不带金额这条不是权宜，有三条源码依据（第 7 轮两席独立打到同一处，因为我上一版在这里
   同时写了「刻意不带」和「保留它」，是改上半段没删下半段的残骸）：
-  1. 选页 SQL 本身没有金额条件，UPDATE 若带 `cost_usd = 0` 会多数命中 0 行**而游标照常推进**，
-     整个阶段会「跑完而零标记」，并按新的日志口径看起来像正常收敛；
+  1. 选页 SQL 本身没有金额条件：UPDATE 若带 `cost_usd = 0`，**绝大多数**目标行不会被标
+     （只有顶层金额恰为 0 的纯 DSH 报告还会命中）而游标照常推进 —— 于是阶段会「跑完、日志正常」，
+     漏标面却几乎是全部（第 8 轮 B 席指出我原写「零标记」把话说死了）；
   2. `daily_report_history.cost_usd` 是跨来源总额（`report-queries.ts:159` 的
      `SUM(aggregate_usage.cost_usd)`、`db/schema.ts:212`），真实用户几乎必有别的有价来源，
      加了金额条件就恰好跳过「claude 有价 + DSH 无价」这批本阶段的目标；
@@ -353,10 +357,18 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   不再重引来源硬编码列表（B 路 P2-3 的冲突展示由此收敛，而不是靠改历史数据）。
 - **可观测面（第 6 轮 A1-P2-2）**：runner 必须留最小日志，否则「整轮跑完」与
   「每 tick 报错被 `Promise.allSettled` 吞掉、游标原地不动」在外部看是同一个样子。
-  口径：每页一行 `info`（`phase` / 本页命中键数 / 实际标记行数 / **游标位置的
-  `usage_date` 与键序号**），整轮结束一行总数与累计耗时。
+  口径（「键序号」两席都说没定义：状态表只有四列游标 + `completed_at`/`updated_at`，
+  没有计数器列，我也不打算为日志加列）：每页一行 `info` 记 `phase` / 本页命中键数 /
+  实际标记行数 / `cursor_usage_date` / **`cursorAdvanced`（布尔）**，整轮结束一行总数与累计耗时。
+  停滞判据据此可算：**连续 20 个 tick `cursorAdvanced = false` 且本页命中键数 > 0**
+  —— 即「有活可干却一步没走」，这是报错被 `Promise.allSettled` 吞掉的唯一外部特征。
+  不用「游标位置 20 tick 未变」那种写法：单个 `usage_date` 下可能有几百个键，正常推进本来就会跨
+  20 tick 不动，那种判据会把健康扫描误报成停滞。若要把位置也记进日志，只能记四列游标的摘要
+  （如 sha256 前 8 位），不能记原值。
   脱敏按 `AGENTS.md` §16：只记计数与日期边界，**不记 `user_id`、不记模型名原值**
-  （全仓 20 处 `console.*` 无一处带 userId，这里要与现状一致 —— 我原稿写「记游标末值」，
+  （实测 `apps/web/app` 非测试代码 23 处、`skills/tokenboard/scripts` 非测试 `.mjs` 58 处
+  `console.*`，两处**均无一处**带 userId —— 原稿那个「20 处」是没取源的数，第 8 轮两席都点到；
+  这里要与现状一致 —— 我原稿写「记游标末值」，
   而 usage 游标末值就是 `(user_id, usage_date, source, model)`，同句自相矛盾，第 7 轮 A1-P3-3）。
   停滞信号：连续 20 个 tick 游标位置未推进要能从日志看出来（`*/15` 节奏下约 5 小时）。
   谁来读这条信号：**私人 CF 上看 `wrangler tail` / 日志控制台**；chaosyn 侧本机账号读不到日志，
@@ -568,13 +580,15 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （ii）`instr` 命中的是**顶层** `source_split` 而不是 `top_models` 的嵌套 `sourceSplit` ——
   夹具必须造一份「只在 `top_models` 里出现 DSH、顶层没有」的对照行，选错列的用例才会红；
   （iii）「一条 UPDATE 覆盖同键全部 `device_id`」与「行级谓词只标 cost 0 的行」两条要在同一个用例里成立。
-  另补两条（第 6 轮 B 席 P3）：（iv）`done` 之后的 tick 必须**零写**（断言 `db.batch`/`run` 未被调用，
+  另补三条（第 6 轮 B 席 P3，第 8 轮 B 席指出「另补两条」实际挂了三条）：（iv）`done` 之后的 tick 必须**零写**（断言 `db.batch`/`run` 未被调用，
   而不是只断言返回值 0 —— 否则「短路后仍然扫一遍」这种实现不会被抓住）；
   （v）阶段切换发生在同一次调用内还是下一次调用内要说清并钉住（本设计取「同一次调用内只推进一个阶段，
   切换留到下一次 tick」，与 `repository/daily-self-heal.ts:88/:109/:121` 的每 tick 一阶段一致）。
   （vi）**顶层 `cost_usd > 0` 且 `source_split` 含 DSH 的报告必须被标**（第 7 轮 A1-P3-4）：
   这条用例专门挡住「日后有人为了与 `usage` 阶段对称，把 `cost_usd = 0` 加回 report 的 UPDATE」——
   加了它这条用例就会红（现在的用例两边都不红）。
+  （vii）**report 的 UPDATE 不得改 `updated_at` / `generated_at`**：断言标记落地而这两列逐字节不变
+  —— §2 的写形状承诺，第 8 轮 B 席指出它原先只写在正文、没条目化成可写的用例。
 - **旧状态行永不清理**，列为接受项（第 6 轮 A1-P3-4 / A2-P3-2：全仓没有删
   `usage_summary_backfill_state` 行的路径，`backfill.ts` 与 `daily-self-heal.ts` 都只 upsert）。
   换代次会留下一枚历史行，最多几枚，量级无害；不去新建清理逻辑（多一条删除路径的风险大于收益）。
