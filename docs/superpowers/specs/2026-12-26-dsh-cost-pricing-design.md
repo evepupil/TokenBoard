@@ -376,7 +376,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `cursor_usage_date`（本次载入的游标值）—— 放在写之前，只为让「这页确实被读到、命中多少键」
   这条事实活过写阶段的崩溃。写后行记 **`marks`（本页实际标记行数）** / **`cursorAdvanced`** / 本页耗时；
   整轮结束再加一行总数与累计耗时。`marks` 按既有 `statementChanged`（`repository/types.ts:48-51`）
-  同一口径从 batch 结果的 `meta.changes` 累加，不要另发明一套计数。
+  同一口径从 batch 结果的 `meta.changes` 累加，不要另发明一套计数。**缺值口径**（第 11 轮 B-P3-2）：
+  某条 UPDATE 的结果里 `meta.changes` 为 `undefined` 或非数值时，该条**按 1 计** —— 与 `statementChanged`
+  对这两种输入返回 `true` 的保守方向一致（引擎没回报数不等于整页不命中，宁可漏报停滞也不误报）。
   **`cursorAdvanced` 只能在写之后判**（第 10 轮 B-P2-1：我上一版把两行合并成一行、还要求它在写前发，
   自相矛盾）：选页 SQL 带 `(user_id,usage_date,source,model) > (?,?,?,?)`，本页末键必然严格领先载入
   游标，所以「算出的新游标 ≠ 载入游标」在命中键数 > 0 时**写前恒为真**，那样的判据在任何实现下
@@ -786,7 +788,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 9 | 同上 | 833 | B 席（第 5–9 轮同一席） | `/tmp/dsh-design-review/round9-B.md` | P0 0 / P1 0 / P2 0 / P3 4 |
 | 9 | 同上 | 833 | A2 席**未跑**（确认轮，两席足够） | 无 | 不适用 |
 | 10 | `b0905a590c7defb9d07ac33b51370b81bc294846` | 874 | A1 原评审者续跑（确认性：只判第 9 轮八条） | `/tmp/dsh-design-review/round10-A1.md` | P0 0 / P1 0 / P2 1 / P3 4 |
-| 10 | 同上 | 874 | B 席（第 5–10 轮同一席） | `/tmp/dsh-design-review/round10-B.md` | P0 0 / P1 0 / P2 1 / P3 1 |
+| 10 | 同上 | 874 | B 席（第 5–10 轮同一席） | `/tmp/dsh-design-review/round10-B.md` | P0 0 / P1 0 / P2 1 / P3 2 |
 | 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有**独立的计划评审席**同轮并行，评的是 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（`b0905a59` 那份 blob，见 §附录基线变更） | `/tmp/dsh-design-review/round10-plan.md` | 另计，不并入本 doc 的清零判据 |
 | 11 | `70ab7352`（本轮 delta = `2a689a69..70ab7352`，只动 §2 可观测面与 §6(viii)） | 912 | A1 原评审者续跑（只判 §2 可观测面 + 三处 `server.ts` 区间） | `/tmp/dsh-design-review/round11-A1.md` | 待收 |
 | 11 | 同上 | 907 | B 席（第 5–11 轮同一席） | `/tmp/dsh-design-review/round11-B.md` | 待收 |
