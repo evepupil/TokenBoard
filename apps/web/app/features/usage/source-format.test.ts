@@ -5,9 +5,11 @@ import {
   formatCostUnavailableNotice,
   formatCostUnavailableSourceName,
   formatCostWithAvailability,
+  formatModelCostWithAvailability,
   formatSource,
   formatSourceCostNote,
-  hasUnavailableCostSource
+  hasUnavailableCostSource,
+  unpricedCostNotice
 } from './source-format'
 
 describe('source-format', () => {
@@ -54,7 +56,9 @@ describe('source-format', () => {
     expect(formatSource('zcode')).toBe('ZCode')
   })
 
-  test('does not mark ccusage tool sources as cost-unavailable', () => {
+  test('does not mark cost-reporting sources as cost-unavailable', () => {
+    // The twelve ccusage tool sources self-report cost, and DeepSeek Harness does too, so none of
+    // them may take the `费用不可用` treatment that the Antigravity family and Grok Build get.
     for (const source of [
       'amp',
       'droid',
@@ -67,20 +71,28 @@ describe('source-format', () => {
       'kimi',
       'qwen',
       'openclaw',
-      'zcode'
+      'zcode',
+      'deepseek-harness'
     ]) {
       expect(formatSourceCostNote(source)).toBe('')
       expect(hasUnavailableCostSource([{ source }])).toBe(false)
     }
   })
 
-  test('treats Grok Build and DeepSeek Harness cost as unavailable', () => {
+  test('treats Grok Build cost as unavailable', () => {
     expect(hasUnavailableCostSource([{ source: 'grok-build' }])).toBe(true)
-    expect(hasUnavailableCostSource([{ source: 'deepseek-harness' }])).toBe(true)
     expect(hasUnavailableCostSource([{ source: 'opencode' }, { source: 'pi' }])).toBe(false)
 
     expect(formatCostWithAvailability(0.42, [{ source: 'grok-build' }])).toBe('$0.42 (Grok Build 费用不可用)')
-    expect(formatSourceCostNote('deepseek-harness')).toBe('DeepSeek Harness 费用不可用')
+  })
+
+  // An install on an older client uploads DeepSeek Harness rows that carry no `unpriced` mark and a
+  // zero cost; the row must read as a plain figure, not as an unavailable-cost source.
+  test('renders an unmarked deepseek-harness row as a plain figure', () => {
+    expect(formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], false)).toBe('$0.00')
+    expect(formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], true)).toContain(
+      unpricedCostNotice
+    )
   })
 
   test('stays generic when unavailable sources span different families', () => {
@@ -106,7 +118,7 @@ describe('source-format', () => {
   })
 
   test('lists every cost-unavailable source family once', () => {
-    expect(costUnavailableSourceNames()).toEqual(['Antigravity', 'Grok Build', 'DeepSeek Harness'])
+    expect(costUnavailableSourceNames()).toEqual(['Antigravity', 'Grok Build'])
   })
 
   test('derives unavailable-cost detection from the shared source contract', () => {

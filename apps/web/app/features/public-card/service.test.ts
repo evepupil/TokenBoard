@@ -116,19 +116,17 @@ describe('public card service', () => {
     expect(sqlStatements[1]).toContain('month_usage AS')
     expect(sqlStatements[1]).toContain('source_usage AS')
     expect(sqlStatements[1]).toContain('model_usage AS')
-    expect(sqlStatements[1]).toContain(
-      "source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build', 'deepseek-harness')"
-    )
+    expect(sqlStatements[1]).toContain("source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build')")
     expect(sqlStatements[1]).toContain("'costAvailable'")
     expect(sqlStatements[1]).toContain('user_usage_totals.cost_usd')
     expect(sqlStatements[1]).toContain(
-      "COALESCE(SUM(CASE WHEN source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build', 'deepseek-harness') THEN 0 ELSE cost_usd END), 0)"
+      "COALESCE(SUM(CASE WHEN source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build') THEN 0 ELSE cost_usd END), 0)"
     )
     expect(sqlStatements[1]).toContain(
-      "COALESCE(SUM(CASE WHEN month_usage.usage_date = params.today THEN CASE WHEN month_usage.source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build', 'deepseek-harness') THEN 0 ELSE month_usage.cost_usd END ELSE 0 END), 0) as todayCostUsd"
+      "COALESCE(SUM(CASE WHEN month_usage.usage_date = params.today THEN CASE WHEN month_usage.source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build') THEN 0 ELSE month_usage.cost_usd END ELSE 0 END), 0) as todayCostUsd"
     )
     expect(sqlStatements[1]).toContain(
-      "COALESCE(SUM(CASE WHEN month_usage.source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build', 'deepseek-harness') THEN 0 ELSE month_usage.cost_usd END), 0) as monthCostUsd"
+      "COALESCE(SUM(CASE WHEN month_usage.source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build') THEN 0 ELSE month_usage.cost_usd END), 0) as monthCostUsd"
     )
     expect(sqlStatements[1]).not.toContain('COALESCE(SUM(effective_daily_usage_summary.cost_usd), 0)')
     expect(sqlStatements[1]).toContain('user_usage_totals.updated_at')

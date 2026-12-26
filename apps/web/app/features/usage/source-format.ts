@@ -5,8 +5,7 @@ const costUnavailableLabels: Record<string, string> = {
   'antigravity-cli': 'Antigravity CLI 费用不可用',
   antigravity: 'Antigravity 费用不可用',
   'antigravity-ide': 'Antigravity IDE 费用不可用',
-  'grok-build': 'Grok Build 费用不可用',
-  'deepseek-harness': 'DeepSeek Harness 费用不可用'
+  'grok-build': 'Grok Build 费用不可用'
 }
 const costUnavailableSourceSet = new Set<string>(costUnavailableSources)
 const antigravityCollectiveLabel = 'Antigravity 费用不可用'

@@ -165,7 +165,7 @@ describe('LeaderboardPanel', () => {
       />
     )
 
-    expect(html).toContain('Antigravity、Grok Build、DeepSeek Harness 费用不可用，费用列和费用排名不包含这些来源成本。')
+    expect(html).toContain('Antigravity、Grok Build 费用不可用，费用列和费用排名不包含这些来源成本。')
     expect(html).toContain('费用不可用')
     expect(html).not.toContain('$0.00')
   })
