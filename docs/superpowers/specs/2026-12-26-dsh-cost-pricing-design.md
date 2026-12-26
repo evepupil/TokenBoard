@@ -1,6 +1,6 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1–12 轮评审修订，第 10、12 轮为确认轮）。判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
+日期：2026-12-26 · 状态：draft（已按第 1–13 轮评审修订，第 10、12、13 轮为确认轮）。判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
 第 7 轮两席判「改完那两处即可进开发」（都是**附条件**），第 8 轮两席判「无 P0/P1/P2，同意进入开发」；
 第 9 轮两席**不一致** —— B 席判「无 P0/P1/P2，可进开发」（4 条 P3），A1 判「有 P2 一条」：
 停滞信号的成因被我写成「报错被 `Promise.allSettled` 吞掉」，而 `server.ts:276-284` 对每条 rejection
@@ -11,9 +11,17 @@
 P3 2（落 `89566fe8`）、A1 席 **P2 1 / P3 5** —— 那条 P2 出自我按 B 席可选强化写下的 `updated_at`
 复核指引，方向与 `daily-self-heal.ts:34-46` 相反（游标四列与 `updated_at` 由同一条 UPSERT 写，
 在前进既可能是空转推进也可能是反复重做同一页，据此关告警会把真停滞判成非停滞），连同五条 P3
-在本批落文。两席都判「清掉这些单句即可签，不必再开全量轮」，第 13 轮只做这一批的 delta 确认。
+在本批落文。该轮 B 席直接签「可进开发」（只挂 P3 2），A1 席判「清掉 P2-1 与五条 P3 即可签」——
+**两席的判定不一样，别写成「都签了」**（第 13 轮 B 席指出我这句把它的无条件签收窄成了条件式）。
+第 13 轮（确认轮）：A1 判 **P1 1 / P2 2 / P3 7 并暂不签**，B 判 **P3 6 并签**。A1 的 P1 与 B 的 P3-1 是同一处
+—— 我第 12 轮给 B-P3-1 加的「空 tick 不发页行」与上一版留在后面的「空页也要发两行」直接相反，本轮并成
+一条按 `phase` 定发行数的口径；两条 P2 是引用指向不实（我写了 DSH 路径里不存在的 `provider.go` 区间与
+本文没有的「§3.3」）与 §1 全将来时（PR-1 的前两条半其实已落分支）。B 另有两条 A1 没抓到：
+偶数下标规则没圈定 `dsh-usage` 阶段（report 阶段每键只有一条 UPDATE，照字面会少算一半）、
+`sweep-complete` / `no-work` 两个名字没分工。以上连同台账的两处事实错（我把第 12 轮基线 hash 的尾巴写成
+一串不存在的字符、把比较基线记成 `0bb8f215`）全在本轮落文。
 **PR-1 / PR-2 的改动面（§1、§3、§4、§5）第 8 轮起两席均已签**。
-第 7、8、9、11、12 轮只有两席 —— A2 席未跑（不是中断：我按「改动面已缩到少数落点、两席足够」逐轮收窄，
+第 7–13 轮只有两席 —— A2 席未跑（不是中断：我按「改动面已缩到少数落点、两席足够」逐轮收窄，
 这条缺席理由按 §13 写在这里并落进台账，不能记成三席一致）。
 第 3 轮的裁定是**缩范围**：存量标记回填从 PR-1 拆出成独立 PR-1b，排在 v0.10.0 发版之后（理由见 §2 首段与 §附录）。
 需求来源：用户指令「deepseek harness 的价格不能再说不可用了，不管你用什么手段，注意要适配最新版本的情况」。
@@ -113,6 +121,15 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 
 按版本兼容规则「服务端先宽化、后收紧」，以下改动先合入 master（Workers Builds 自动部署 chaosyn），客户端后发。
 
+> **本节当前落地状态**（第 13 轮 A1-P2-2：全节写将来时，读者会以为一条没动，而实际上前两条半已落进分支）：
+> 第 1 条已落地（`72ae02c7` + `a785089a`，未进 master，在 `feat/dsh-server-widening`）、第 2 条已落地
+> （`2353fafa` + `e573825c`）、第 3 条的派生标签与测试面已落地（`c28bb3ae`）。
+> **仍未动的正是第 3 条里那四处硬编码文案**：`README.md:46`、`README.md:128`、
+> `apps/web/app/routes/index.tsx:252-253`、`skills/tokenboard/SKILL.md:128` —— 它们此刻仍与分支上的代码相反。
+> 全文反查的要求写在 §1 第 3 条末尾（「落地时对这类文案做一次全文反查再逐条归类」那条），
+> 并把反查设成 PR-1 验收门禁的那条写在 §6（「PR-1 的验收必须包含文案全文反查」）——
+> 落地时按它们逐条归类，别把上面这段当成已完成。（不写裸行号：本文件每改一轮内部指针就漂一次。）
+
 1. `packages/usage-core/src/schema.ts`：`costUnavailableSources` 移除 `'deepseek-harness'`，
    `costUnavailableMessages` 删除该条目；把该常量上方注释（`:69-74`）按原因分写两类——Antigravity 三类与
    Grok Build 是「本地记录里没有成本字段且政策禁止推算」，DSH 改后不属于任一（不再列举）。
@@ -121,7 +138,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    注释（`:111-113`）；`contract_test.go` 的 `usageCoreCostUnavailableSources` 镜像同步；
    补「dsh costUsd>0 通过 Validate」用例。
 3. Web 展示与文案：
-   - `apps/web/app/features/usage/source-format.ts`：`costUnavailableLabels`（`:9`）删除 dsh 行，
+   - `apps/web/app/features/usage/source-format.ts`：`costUnavailableLabels` 删除 dsh 行 ——
+     **已由 `c28bb3ae` 落地**（该表现占 `:4-9`，原引的 `:9` 现在是收尾的 `}`；第 13 轮 B-P3-6：
+     这条删除没有可观测红绿，理由见 §2 与本节末尾，别把它当成待改项）；
      同文件 `source-format.test.ts:79,83` 的 DSH 断言一并改。
    - 硬编码文案点名 DSH「不提供费用」的地方必须改写（它们不派生自常量）：
      `apps/web/app/routes/index.tsx:252-253`、`README.md:46`（首屏说明）、`README.md:128`
@@ -132,12 +151,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      其中 `docs/research/2026-11-13-s5-migration-diff-ledger.md` **不改**：它是带日期的迁移差异台账，
      属于过程记录，改它等于伪造当时的结论；当前口径由 `AGENTS.md` 与 README 承担。
    - **测试层写死来源列表与文案的断言必须同步**，否则 `pnpm test` 直接红（第 3 轮 A2-P3 补的
-     `source-format.test.ts:108-110` 已回源码确认，原稿漏了这条整表断言）：
-     `apps/web/app/features/usage/source-format.test.ts:79,83`（`hasUnavailableCostSource`、
-     `formatSourceCostNote`）与 `:108-110`（`costUnavailableSourceNames()` 断言
-     `['Antigravity', 'Grok Build', 'DeepSeek Harness']`）、
-     `apps/web/app/lib/usage-cost.test.ts:7`、`apps/web/app/features/leaderboards/queries.test.ts:123,127`、
-     `apps/web/app/features/public-card/service.test.ts:120,125,128,131`、
+     `source-format.test.ts` 的整表断言已回源码确认，原稿漏了它）—— 下列行号是**首过（分支落地前）**的位置，
+     `c28bb3ae` 之后的现值写在括号里（第 13 轮 A1-P3-1）：
+     `apps/web/app/features/usage/source-format.test.ts:79,83`（现 `:75` 的「cost-reporting sources」循环 +
+     新增用例 `:91-96`）、`:108-110`（`costUnavailableSourceNames()` 整表断言，现移到 `:120-122`；
+     首过期望是 `['Antigravity', 'Grok Build', 'DeepSeek Harness']`，`c28bb3ae` 后为 `['Antigravity', 'Grok Build']`）、
+     `apps/web/app/lib/usage-cost.test.ts:7`（未偏移）、`leaderboards/queries.test.ts:123,127`（现 `:122`、`:124-125`）、
+     `public-card/service.test.ts:120,125,128,131`（现 `:119`、`:122-123`、`:125-126`、`:128-129`）、
      `apps/web/app/features/leaderboards/components/leaderboard-panel.test.tsx:168`。
    - 实现层的费用消费方确实全部由 `costUnavailableSourcesSql` / `billableCostSql`
      （`apps/web/app/lib/usage-cost.ts:4,8`）派生，无需逐处改：trend / summary / leaderboards /
@@ -379,7 +399,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   口径（「键序号」两席都说没定义：状态表只有四列游标 + `completed_at`/`updated_at`，
   没有计数器列，我也不打算为日志加列）：**每页两行 `info`**。写前行记 `phase` / 本页命中键数 /
   `cursor_usage_date`（本次载入的游标值）—— 放在写之前，只为让「这页确实被读到、命中多少键」
-  这条事实活过写阶段的崩溃。写后行记 **`marks`（本页实际标记行数）** / **`cursorAdvanced`** / 本页耗时；
+  这条事实活过写阶段的崩溃。写后行记 **`marks`（本页实际标记行数；缺值与非数值按 1 计，所以走到兜底时它是「至少这么多」而非精确行数）** / **`cursorAdvanced`** / 本页耗时；
   整轮结束再加一行总数与累计耗时。**`marks` 的定义**（第 11 轮 A1-P3-3）：对页内每条行级 UPDATE 结果取
   `const raw = Number(result?.meta?.changes); marks += Number.isFinite(raw) ? raw : 1` 求和 ——
   **不能写成 `?? 1`**（第 12 轮 A1-P3-3：`??` 只挡 `undefined`，非数值会经 `Number()` 变 `NaN` 并把整页的和污染成
@@ -388,13 +408,16 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   它是**布尔**判定（`:52` 才是决定性的 `changes > 0`），给不出行数；且一条 UPDATE 覆盖同键全部 `device_id`，
   `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2），与 `statementChanged` 对这两种输入
   返回 `true` 的保守方向一致：引擎没回报数不等于整页不命中，宁可漏报停滞也不误报。
-  **求和只数行级 UPDATE，不能把整页 80 条一起加**（第 12 轮 A1-P3-2）：页写语句是每键两条交错
-  （行级 UPDATE + summary refresh，`:442-443`），所以正文同时写死构造顺序 —— **每键先 append UPDATE、再 append
+  **求和只数行级 UPDATE，不能把整页 80 条一起加**（第 12 轮 A1-P3-2；**下面的偶数下标规则只管 `dsh-usage`
+  阶段** —— 第 13 轮 B-P3-2：`dsh-report` 阶段每键就一条 UPDATE（`:344-346` 没有配对的 summary refresh），
+  照字面取偶数下标会把 marks 少算一半。该阶段每条写语句都是行级 UPDATE，直接全数求和）：`dsh-usage` 的
+  页写语句是每键两条交错
+  （行级 UPDATE + summary refresh，`:449-450`），所以正文同时写死构造顺序 —— **每键先 append UPDATE、再 append
   refresh**，`marks` 于是取 `results` 的偶数下标（0、2、4 …）。少了这条顺序约定，下标无从认定；把 refresh 改到的
   摘要行也算进 `marks`，第二维就在它唯一该响的场景里不响。状态 UPSERT 与任何读语句的结果同样不计。
   下标能对上是因为 `runStatementBatches` 按传入顺序把每批 `db.batch` 的结果摊平进同一个数组
-  （`repository/types.ts:38-46`，决定性的是 `:43` 的 `results.push(...batchResults)`），`results[i]` 与
-  `writeStatements[i]` 一一对应。
+  （`repository/types.ts:38-46`，决定性的是 `:43` 的 `results.push(...batchResults)`），
+  `results[i]` 与送进 `db.batch` 的那条写语句数组按同一下标一一对应。
   **`cursorAdvanced` 只能在写之后判**（第 10 轮 B-P2-1：我上一版把两行合并成一行、还要求它在写前发，
   自相矛盾）：选页 SQL 带 `(user_id,usage_date,source,model) > (?,?,?,?)`，本页末键必然严格领先载入
   游标，所以「算出的新游标 ≠ 载入游标」在命中键数 > 0 时**写前恒为真**，那样的判据在任何实现下
@@ -406,13 +429,19 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `cursorAdvanced = false`（游标没真落库），或连续 20 行满足 `marks = 0`（有活可干却一行没改）。
   每 tick 一页，`*/15` 节奏下约 5 小时。
   **第一维为什么也要 `命中键数 > 0`**（第 12 轮 B-P3-1：我原先写成无条件，那会把「本来没活」当成停滞）：
-  载入即为空的 tick 四列游标写回还是空，重读比出来就是 `false` —— 这种 tick **不发页行**，
-  改发一行 `sweep-complete` / `no-work`，并且**把两维计数清零**。
+  载入即为空的 tick 四列游标写回还是空，重读比出来就是 `false` —— 这种 tick **不发页级两行**，
+  改发**一行**，并把**两维计数清零**。两个名字要有分工，不能当同义词轮着用（第 13 轮 B-P3-1）：
+  `phase != done` 而本页无键 = `no-work`（阶段还没走完、这页没活）；
+  `phase == done` 后的 tick = `sweep-complete`（整轮已扫尽，§6(iv) 要求它**零写**，所以它连状态行都不碰）。
   同理下面那句「扫尽那一 tick 重读比出 `cursorAdvanced = true`」只在**本轮处理过至少一个键**时成立，不是无条件。
   三个口径要写死（第 11 轮 A1 对任务书第 3 条的直答）：**「本页命中键数」按 `keysToRefresh.length` 计**
   （照 `repository/backfill.ts:64-67`，为判 `hasMore` 多取的 `limit + backfillLookahead` 那一行不得计入）；
-  **「连续 20 行」限定在同一个 `phase` 内**，出现一次 `命中键数 = 0` 就清零重数；
-  **空页与扫尽那一 tick 也要发两行**（否则读日志的一方分不清「没活」与「没跑」）。
+  **「连续 20 行」限定在同一个 `phase` 内**，出现一行 `no-work` / `sweep-complete` 就把两维计数清零；
+  **发几行由「这一 tick 有没有活」定**（第 13 轮 A1-P1-1：上一版这里写「空页与扫尽那一 tick 也要发两行」，
+  与上面那句「不发页行」直接相反，两句按哪边写都会做出不同实现）—— 本轮处理过键的 tick（含把最后一个键
+  做完、顺带扫尽的那一 tick）发写前/写后两行；载入即为空的 tick 只发上面那一行（`no-work` 或
+  `sweep-complete`，按 `phase` 定）。
+  读日志的一方靠**有没有那一行**区分「没活」与「没跑」，不靠页行里的某个 0 —— 空 tick 已经没有页行了。
   后一维不会误报尾页与并发抢改：选页谓词与行级 UPDATE 谓词同源（usage 侧 `unpriced = 0 AND cost_usd = 0`、
   report 侧 `unpriced = 0`），所以键既然进了页，让它进页的那一行在同 tick 内必被标、`marks ≥ 1`；
   真出现 `marks = 0` 只有两种来源 —— 页读到页写之间几百毫秒的并发抢改（该键下一轮就不再被选中，连不到 20 次），
@@ -428,8 +457,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   照它值守会把真告警关掉）：状态行的四列游标与 `updated_at` 由**同一条 UPSERT** 写
   （`repository/daily-self-heal.ts:34-46` 的 `writeStateSql`，`updated_at = excluded.updated_at` 与游标列并列），
   所以「`updated_at` 每 tick 前进、四列游标不动」**恰恰就是**每 tick 重做同一页 —— 它是本判据要报的形状，
-  不是排除条件。要分清「没活干」与「有活不推进」，看的是页行的 `命中键数`（0 表示没活），
-  `updated_at` 只能用来确认「runner 确实还在跑」。
+  不是排除条件。要分清「没活干」与「有活不推进」，看的是那一 tick 发的是 `no-work` / `sweep-complete`
+  一行（没活）还是页级两行（有活）；`updated_at` 只能用来确认「runner 确实还在跑」。
   **计数由读日志的一方做**：runner 不持久计数器、也不自己报警 —— 状态表没有计数器列，
   为「连续 20」加一列不值当，看的人按该 lane 最近 20 行判断即可（第 9 轮 A1-P3-3）。
   不用「游标位置 20 tick 未变」那种写法：单个 `usage_date` 下可能有几百个键，正常推进本来就会跨
@@ -563,9 +592,12 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      计价客户端发布之前产生的历史 0 成本行仍显示为精确 0，标记回填随后落地」。
      同批改 `docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md`
      （新增一条：DSH 是第 **7** 处非测试的嵌入式目录计价调用点，见 §调研结论 5 的 6 处枚举，
-     exact-only 与目录行选择规则同样适用），以及 `deepseekharness.go:6-8`、`contract.go:111-113`、
+     exact-only 与目录行选择规则同样适用），以及 `deepseekharness.go:6-8`、`contract.go:111-115`（`2353fafa` 后该注释已改写成
+     「the three Antigravity histories and Grok Build」，map 从 `:116` 起）、
      `schema.ts:69-74` 三处注释与 `TestNeverReportsCostForDeepSeekHarness`（`:398-408`）
-     这条会随行为失效的测试；CHANGELOG 落 `[0.10.0]`，同提交改 `clientVersion = 0.10.0`、
+     这条会随行为失效的测试 —— 其中 **`schema.ts:69-74` 与 `contract.go:111-115` 两处注释已在 PR-1
+     改完（`72ae02c7`、`2353fafa`），不属发版提交待办**（第 12 轮 A1-P3-1 的后半句，本轮补落文）；
+     发版提交真正要改的只剩 `deepseekharness.go:6-8` 包注释与该测试（Task 6 Step 5）；CHANGELOG 落 `[0.10.0]`，同提交改 `clientVersion = 0.10.0`、
      README Client 徽章、SKILL.md latest release 行。
   3. **PR-1b**（原先没有归属，A1-P1-1 附带指出）：标记真正落地时要再改一次同一批文案，把
      「仍显示为精确 0，回填随后」换成最终口径「历史 0 成本行按未定价下界显示」，并在 CHANGELOG
@@ -615,9 +647,16 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   root `defaults.mode: "display"` 下仍按目录计价；`overrides` 命中改价；exact-only 键不被别的键顶替；
   空名 / 超长被截断名 -> 打标不静默记 0；cacheWrite 全按 5m 档；Prepare / WithCatalogueOverrides
   任一失败 -> 来源失败；跨峰谷窗口的同模型多事件 -> 各自按发生时刻计价。
-  **`LoadEmbeddedCorpus` 失败这条只做行为、不做用例**：三个入口的失败都向上抛、都不静默回退零成本
-  （`provider.go:91-94,99-101,105-112`），但真实目录已 embed 进二进制、加载失败是构建问题，给它加测试
-  注入点就是往生产路径塞 var 接缝，§3.3 明确不做（用例落在另两个真能注入的入口）。
+  **`LoadEmbeddedCorpus` 失败这条只做行为、不做用例**：三支的 error 都必须向上抛、都不静默回退零成本，
+  要求写在 §3 第 3 条（`:499`）；先例实测是 `ccusagetool/native.go:333-336`（`LoadEmbeddedCorpus` 的 error
+  直接 return）与 `:337-342`（`WithCatalogueOverrides` 同形），`nativepricing/corpus.go:186-190` 的注释写明
+  「every failure is returned as an error」，`pricing/config.go:102` 的 `Prepare` 在 `:115-116` 抛错。
+  真实目录已 embed 进二进制、加载失败是构建问题，给它加测试注入点就是往生产路径塞 var 接缝 —— 这条裁定写在
+  计划 Task 6 Step 1 的用例表里，所以用例只落另两支真能注入的入口：坏 `TOKENBOARD_CCUSAGE_CONFIG` 触发
+  `Prepare`、被 `nativepricing/overrides.go:56` 转 `:60-70` 逐条拒的条目触发 `WithCatalogueOverrides`，
+  `LoadEmbeddedCorpus` 一支记为**未覆盖 + 代码走查**
+  （第 13 轮 A1-P2-1：我上一版把依据写成 `provider.go:91-94,99-101,105-112` 与「§3.3 明确不做」——
+  DSH 路径没有 `provider.go`，本文也没有 §3.3 这个小节号，两处都没法复查）。
 - 共享层回归：`sessionusage` 的 pi（`costAvailable=true`，无 miss）与 grokbuild（`false`）行为不变，
   且 `costAvailable=false` 时绝不发出 `unpriced`（否则 `contract.Validate` 该拒绝）。
   同一 `(date, model)` 内一行 miss、一行有价 -> 快照打标且 `costUsd` 只是已定价部分。
@@ -654,8 +693,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （ii）`instr` 命中的是**顶层** `source_split` 而不是 `top_models` 的嵌套 `sourceSplit` ——
   夹具必须造一份「只在 `top_models` 里出现 DSH、顶层没有」的对照行，选错列的用例才会红；
   （iii）「一条 UPDATE 覆盖同键全部 `device_id`」与「行级谓词只标 cost 0 的行」两条要在同一个用例里成立。
-  另补五条（第 6 轮 B 席 P3 起逐轮累积；第 8 轮 B 席指出「另补两条」实际挂了三条，第 9 轮 B 席又指出改成
-  「三条」后已挂 (iv)–(vii) 四条，第 10 轮 B 席新增 (viii) —— 这类计数必须按条目数数出来，不能抄上一轮的数）：（iv）`done` 之后的 tick 必须**零写**（断言 `db.batch`/`run` 未被调用，
+  另补六条（第 6 轮 B 席 P3 起逐轮累积；第 8 轮 B 席指出「另补两条」实际挂了三条，第 9 轮 B 席又指出改成
+  「三条」后已挂 (iv)–(vii) 四条，第 10 轮 B 席新增 (viii)，第 13 轮 A1-P3-7 新增 (ix)
+  —— 这类计数必须按条目数数出来，不能抄上一轮的数）：（iv）`done` 之后的 tick 必须**零写**（断言 `db.batch`/`run` 未被调用，
   而不是只断言返回值 0 —— 否则「短路后仍然扫一遍」这种实现不会被抓住）；
   （v）阶段切换发生在同一次调用内还是下一次调用内要说清并钉住（本设计取「同一次调用内只推进一个阶段，
   切换留到下一次 tick」，与 `repository/daily-self-heal.ts:88/:109/:121` 的每 tick 一阶段一致）。
@@ -675,6 +715,10 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   并断言某条命名消息出现 / 不出现）。`marks` 取数口径按 §2 的可观测面（对每条 UPDATE 求和，缺值按 1 计），
   不是 `statementChanged`（那是布尔）。
   同时断言写前那行在命中键数 > 0 时已发出（崩在写阶段也留痕）。
+  （ix）**空 tick 与有活 tick 的发行数必须是可断言的两种形状**（守第 13 轮 A1-P1-1 并出来的那条口径）：
+  造一份「载入游标已指向末页之后、本页无键」的状态行，断言那一 tick 的 `console.info` 里**只出现**
+  `sweep-complete` / `no-work`、**不出现**页级两行；再造一份「本页有 N 个键且这是本轮最后一页」的状态，
+  断言它照发两行。缺这条守卫的话，实现给空 tick 照旧印页行也不会变红，第 12 轮 B-P3-1 那个假停滞链就回来了。
 - **旧状态行永不清理**，列为接受项（第 6 轮 A1-P3-4 / A2-P3-2：全仓没有删
   `usage_summary_backfill_state` 行的路径，`backfill.ts` 与 `daily-self-heal.ts` 都只 upsert）。
   换代次会留下一枚历史行，最多几枚，量级无害；不去新建清理逻辑（多一条删除路径的风险大于收益）。
@@ -758,7 +802,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   与 `internal/collect/routing/`，provider 侧只有 `providers/claudecode` 导入了 `collect/routing`
   （`native.go:24`、`routing.go:9`），`deepseekharness` 包无该依赖。本次逐事件计价不改变这一点；
   反过来说，路由归因引入的 model 别名也不会流进 DSH 的计价键。
-- **chaosyn 侧的回填可观测面为零**：§2 的每页两行日志与那条二维停滞判据（`cursorAdvanced = false` / `marks = 0 且命中键数 > 0`），
+- **chaosyn 侧的回填可观测面为零**：§2 的页级两行日志与那条二维停滞判据（两维都以「本页命中键数 > 0」为前提：
+  连续 20 行 `cursorAdvanced = false`，或连续 20 行 `marks = 0`；载入即为空的 tick 只发一行
+  `sweep-complete` / `no-work` 并把两维清零，不参与计数），
   在本机账号够不到 Worker 日志的上游部署上**没有读者**，那边只能靠本人账号历史行是否变成下界间接判。
   也就是说「PR-1b 在 chaosyn 静默卡住」是一个已知且无法主动发现的状态，接受它是因为没有权限通道，
   而不是因为它不会发生（第 7 轮 B 席 P3 / A1-P3-3 同点）。
@@ -831,13 +877,17 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 9 | 同上 | 833 | A2 席**未跑**（确认轮，两席足够） | 无 | 不适用 |
 | 10 | `b0905a590c7defb9d07ac33b51370b81bc294846` | 874 | A1 原评审者续跑（确认性：只判第 9 轮八条） | `/tmp/dsh-design-review/round10-A1.md` | P0 0 / P1 0 / P2 1 / P3 4 |
 | 10 | 同上 | 874 | B 席（第 5–10 轮同一席） | `/tmp/dsh-design-review/round10-B.md` | P0 0 / P1 0 / P2 1 / P3 2 |
-| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有独立**计划评审席**并行评 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（只覆盖 `b0905a59` 那份 blob `f04b434a…`；此后计划又改了多笔，笔数按 `git log --oneline b0905a59..HEAD -- <plan 路径>` 现取），已按新 blob 补 delta 复核 | `/tmp/dsh-design-review/round10-plan.md` | P1 2 / P2 6 / P3 10 |
+| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有独立**计划评审席**并行评 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（只覆盖 `b0905a59` 那份 blob `f04b434a…`；此后计划又改了多笔，笔数按 `git log --oneline b0905a59..HEAD -- <plan 路径>` 现取），已按新 blob 补 delta 复核 | `/tmp/dsh-design-review/round10-plan.md` | 首过 P1 2 / P2 6 / P3 10；**delta 复核另引 P2 3（N1/N2/N3）+ P3 4（R1–R4），并判 P2-2 半改、P2-5 处理一半** —— 全部落文于 `42decd76` 与 `fc7cc3fe`，第 2 轮复核基线 `fc7cc3fe`（blob `a2e902ba…`，612 行） |
 | 11 | `8af474714cca138bc36bdacf104b82ceac27524b`（blob `4b63d79d…`，912 行；delta 比较基线 `2a689a69`） | 912 | A1 原评审者续跑（只判 §2 可观测面 + §6(viii) + 三处 `server.ts` 区间） | `/tmp/dsh-design-review/round11-A1.md` | P0 0 / P1 0 / P2 0 / P3 5 |
 | 11 | 同上 | 912 | B 席（第 5–11 轮同一席） | `/tmp/dsh-design-review/round11-B.md` | P0 0 / P1 0 / P2 0 / P3 3 |
+| 11 | 同上 | 912 | A2 席**未跑**（收口轮，范围只有 §2 可观测面 + §6(viii)，两席足够；第 13 轮 A1-P3-5：文档头把 11 并进两席轮次时漏了这行，现补） | 无 | 不适用 |
 | 11 | 同上 | 912 | 基线之后我自改若干笔（doc 侧 `0bb8f215`/`23ab3d64`/`435db83c`，另有源码与计划侧提交）—— **完整清单按 `git log --oneline 8af47471..HEAD` 现取，不在表里手写**（第 12 轮 B-P3-2 与 A1-P3-5：我手写两次都数错，第二次漏了 `06ce2718` 与 `72ae02c7`），两席当轮判定不覆盖它们 | 无 | 第 12 轮基线 = `435db83c` |
-| 12 | `435db83ca4c7f2a6c4a0daf5f1a74420ee5ec2a0`（blob `2bc144ea…`，933 行；delta 比较基线 `0bb8f215`） | 933 | B 席（第 5–12 轮同一席，只判第 11 轮八条） | `/tmp/dsh-design-review/round12-B.md` | P0 0 / P1 0 / P2 0 / P3 2 |
+| 12 | `435db83ce2accc4f268b531356bd0b6541197ffc`（blob `2bc144ea…`，933 行；delta 比较基线 `8af47471`，见任务书 `brief-round12.md:6`；第 13 轮 A1-P3-3 / B-P3-5：我原先把 hash 尾巴写成 `a4c7f2a6…`——`git rev-parse` 查无此串，并把 `0bb8f215` 记成比较基线，那只是窗口里第一笔动 doc 的提交） | 933 | B 席（第 5–12 轮同一席，只判第 11 轮八条） | `/tmp/dsh-design-review/round12-B.md` | P0 0 / P1 0 / P2 0 / P3 2 |
 | 12 | 同上 | 933 | A1 原评审者续跑（只判第 11 轮八条 + 窗口内源码提交的引用漂移） | `/tmp/dsh-design-review/round12-A1.md` | P0 0 / P1 0 / **P2 1** / P3 5 |
 | 12 | 同上 | 933 | A2 席**未跑**（确认轮，两席足够，理由同第 7–9 轮）；本批修订（P2-1 + 五条 P3）落在 `89566fe8` 之后的一笔 doc 提交，其提交号与 blob 记在 `/tmp/dsh-design-review/rounds.md`（第 13 轮基线不能自指，故不写进本表） | 无 | 第 13 轮只做这一批的 delta 确认 |
+| 13 | `42decd76296c19e688007c09cae1d3ac0aca4d07`（blob `0df1c2d2…`，962 行；比较基线 `435db83c`，两席 brief 同口径） | 962 | A1 原评审者续跑（确认轮：只判第 12 轮七条 + 窗口内源码提交带出的引用漂移） | `/tmp/dsh-design-review/round13-A1.md` | **P1 1 / P2 2 / P3 7**，暂不签「可进开发」 |
+| 13 | 同上 | 962 | B 席（第 5–13 轮同一席） | `/tmp/dsh-design-review/round13-B.md` | P0 0 / P1 0 / P2 0 / P3 6，签「可进开发」 |
+| 13 | 同上 | 962 | A2 席**未跑**（确认轮，两席足够）；本批落文（A1 十一条 + B 六条，两者重叠五处）在 `42decd76` 之后的一笔提交，提交号与 blob 记在 `/tmp/dsh-design-review/rounds.md` | 无 | 第 14 轮只做这一批的 delta 确认 |
 
 ### 各轮结论与裁定
 
