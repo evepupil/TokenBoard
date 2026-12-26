@@ -53,7 +53,7 @@
 
 **Files:**
 - Modify: `packages/usage-core/src/schema.ts:69-82`（注释 `:69-74`、常量 `:75`、消息表 `:77-82`）
-- Test: `packages/usage-core/src/schema.test.ts:142-155`
+- Test: `packages/usage-core/src/schema.test.ts:142-154`
 
 **Interfaces:**
 - Consumes: 无（这是定义点）
@@ -61,7 +61,7 @@
 
 - [x] **Step 1: 改 `schema.test.ts` 的拒绝用例，让它先红**
 
-把 `test('rejects costs from sources that cannot report one')`（`:142-153`）里 DSH 的两处断言反转，并保留 grok-build 与 Antigravity 三类仍被拒：
+把 `test('rejects costs from sources that cannot report one')`（`:142-154`）里 DSH 的两处断言反转，并保留 grok-build 与 Antigravity 三类仍被拒：
 
 ```ts
 expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source: 'grok-build', costUsd: 0.01 })).toThrow(
@@ -112,7 +112,7 @@ git commit -m "feat(usage-core): let deepseek-harness report a cost"
 
 ---
 
-### Task 1b: 显式钉住「DSH 的零成本行仍被接受」（补漏，排在 Task 4 之后跑）
+### Task 1b: 显式钉住「DSH 的零成本行仍被接受」（补漏，落在 **Task 4 Step 6 开 PR-1 之前**）
 
 **为什么单独一支**：Review Focus 第 1 条要求「老客户端（v0.9.0 及更早）上报的 DSH `costUsd: 0` 行必须照收」。
 展示侧 Task 3 已钉，**接收侧**在 Task 1/2 里没有对应用例 —— 两侧当时只测了 DSH 的正成本。
@@ -147,13 +147,27 @@ Expected: PASS —— 这两条是**回归护栏**，不是新功能，落地即
 
 - [ ] **Step 2: 做坏一次，确认它真能变红**
 
-在临时副本里把 `schema.ts` 的校验改成「DSH 也要求 `costUsd > 0`」（或直接把它塞回 `costUnavailableSources`），
-跑 Step 1 两条命令，**必须**看到新断言红；改完还原并用 `git diff` 确认还原干净。
-（与本机 [[mutation-test-restore-discipline]] 一致：副本变异、还原、核对。）
+**两侧各要一个自己的注入点**（第 2 轮复核 三-1：只写 TS 侧的话，Go 那条断言在这个变异下必绿，
+「必须看到新断言红」会被满足一半当成全过）：
 
-- [ ] **Step 3: 提交**
+- TS 侧：把 `deepseek-harness` 塞回 `packages/usage-core/src/schema.ts:75` 的 `costUnavailableSources`；
+- Go 侧：在 `clients/go/internal/contract/contract.go:116-121` 的 map 里加回
+  `SourceDeepSeekHarness: "DeepSeek source costs are unavailable; costUsd must be 0",` 一行
+  （改 `schema.ts` 动不到 Go 的 `Validate` —— DSH 的零成本在 Go 侧从来不被拦）。
+
+跑 Step 1 两条命令，**必须两侧各红一条**才算验证过。做坏路径二选一并写进报告，别两句并存：
+**在本仓工作树里改、还原后用 `git diff` 确认干净**（本任务取这条 —— 副本不在仓里时 `git diff` 看不到它），
+或仓外副本 + `cmp` 逐字节核对（[[mutation-test-restore-discipline]]）。
+
+- [ ] **Step 3: 提交（分支写死，别让执行席自己拍）**
+
+本步在 **`feat/dsh-server-widening`** 上提交，**必须在 Task 4 Step 6 开 PR-1 之前完成** —— 这两个文件正是
+PR-1 那批（Task 1/2 改的就是它们）；拖到 Task 5 Step 0 切出 `feat/dsh-client-pricing` 之后就变成
+「PR-1 带着接收侧无断言的状态合入」，而这条补漏要防的恰是那个形状（第 2 轮复核 三-2）。
+若确实因席位冲突延后，就同时在本节标题与 Step 3 写明「接收侧护栏随 PR-2 落地」，别留给 reviewer 误判。
 
 ```bash
+git branch --show-current           # 必须是 feat/dsh-server-widening，不是就先停下
 git add packages/usage-core/src/schema.test.ts clients/go/internal/contract/contract_test.go
 git commit -m "test(contract): pin zero-cost acceptance for deepseek-harness rows"
 ```
@@ -309,8 +323,12 @@ comm -12 <(rg -l 'deepseek-harness|DeepSeek Harness' | sort) \
          <(rg -l '费用不可用|report no cost|不提供费用|cost.*unavailable' -i | sort)
 ```
 
-Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」。控制者已在 `0bb8f215` 之前跑过一遍，
-命中 19 个文件，归类如下（落地时重跑一遍，若命中集变大再补）：
+Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」。**命中集会随落地涨跌，别拿固定数字当验收**
+（第 2 轮复核 三-8：我在 `0bb8f215` 之前跑到 19 个；`fc7cc3fe` 上是 16 个，因为 Task 3 恰好改掉了
+`queries.test.ts`、`leaderboard-panel.test.tsx`、`service.test.ts` 三个文件的 DSH 期望、交集随之消失；
+`1a42e757` 之后又回到 18 个，新增 `index.test.tsx` 与 `CHANGELOG.md` 两条本文自写的文案）。
+落地时重跑一遍，规则改成两条：**新增命中必须归类**；**已消失的命中在表里标「已被 Task N 消化」而不是删行**，
+否则下一轮没人知道那三行是消失了还是漏了。下表是 19 行的原始归类：
 
 | 命中文件 | 归属 |
 | --- | --- |
@@ -340,8 +358,12 @@ Expected: PASS（`version.test.ts` 同时钉 README 徽章、SKILL.md latest rel
 - [ ] **Step 5: 更新 CHANGELOG 与 spec 索引**
 
 `CHANGELOG.md` 的 `[Unreleased]` 加服务端段（`Changed`）：只写宽化本身，并写明中间态是显示精度的退步。`docs/specs/README.md` 加一行**到「设计记录（`docs/superpowers/specs/`）」那张表**（该文件 `:16` 起，不是上面
-`:10` 的实施规格表）：`2026-12-26-dsh-cost-pricing-design.md` | draft（PR-1 落地后改「部分实现」，
-v0.10.0 与 PR-1b 全部落地后改 implemented） | DSH 费用计价改造：服务端宽化 + 客户端逐事件目录计价 + 存量标记回填（PR-1b）。
+`:10` 的实施规格表）：`2026-12-26-dsh-cost-pricing-design.md` —— **状态取 `approved`，不是本行原先写的 `draft`**
+ （控制者裁定：设计稿经 13 轮评审 P0–P3 清零后已签字开工，`approved` 才是现值；`draft`/「部分实现」是旧措辞，
+ 见 Task 4 报告 §267 与本台账 14:5x）。整行写成：
+ `2026-12-26-dsh-cost-pricing-design.md` | approved（PR-1 已落分支待合并；v0.10.0 客户端计价与 PR-1b 存量标记回填未落地） |
+ DSH 费用计价改造：服务端宽化 + 客户端逐事件目录计价 + 存量标记回填（PR-1b）。
+ v0.10.0 与 PR-1b 全部落地后再改 implemented。
 
 - [ ] **Step 6: 全量门禁后提交并开 PR-1**
 
@@ -350,7 +372,19 @@ pnpm test && pnpm typecheck && cd clients/go && go test ./... -race -count=1 && 
 node --test skills/tokenboard/scripts/*.test.mjs
 ```
 
-Expected: 全绿。`git status` 与 `git diff --cached` 自查后按仓库约定提交（`docs:` 或 `feat(web):` 视主改动面），分支 `feat/dsh-server-widening`，PR 描述附 Step 2 的反查清单与验证命令输出。合并 master 即由 Workers Builds 自动部署 chaosyn。
+Expected: 全绿。`git status` 与 `git diff --cached` 自查后按仓库约定提交（`docs:` 或 `feat(web):` 视主改动面）。
+
+**开 PR 是显式动作，且要先拿到用户授权**（第 2 轮复核 三-7：这一段原先只写「分支 `feat/dsh-server-widening`、
+PR 描述附反查清单」，没有推送与建 PR 的动作，而本仓 `origin` 的 fetch 指 evepupil、**push 指 MisonL 的 fork**
+（N3 实测），不写比写错更容易出事）。写死成：
+
+```bash
+git push origin feat/dsh-server-widening                     # 推到 fork，PR 从 fork 开
+gh pr create --repo evepupil/TokenBoard --base master --title '…' --body-file <PR 描述文件>
+```
+
+远端是 **evepupil/TokenBoard**、base 是 **master**；PR 描述附 Step 2 的反查清单与验证命令输出。
+**未获授权不得推送、不得建 PR**（全局 §「没得到明确同意，不发布」）。合并 master 即由 Workers Builds 自动部署 chaosyn。
 
 - [ ] **Step 7: 部署证据（合并后）**
 
@@ -447,7 +481,7 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
 | `TestExactOnlyKeyIsNotReplaced` | exact-only 键不被别的键顶替 |
 | `TestBoundedOrUnknownModelMarksUnpriced` | 空名与被截断的超长名都落 `unpriced: true`，不静默记 0 |
 | `TestCacheWriteBilledAsFiveMinuteTier` | `cacheWriteTokens` 全进 `CacheCreate5m`，`CacheCreate1h` 为 0 |
-| `TestPricingPrepareFailureFailsSource` | `Prepare` 与 `WithCatalogueOverrides` 两条**可注入**的失败：Prepare 用一份坏的 `TOKENBOARD_CCUSAGE_CONFIG`，overrides 用一个被 `overrides.go:56` 拒的条目；断言 `Collect` 返回 error 且不回退 0。**`LoadEmbeddedCorpus` 一支不做用例** —— 它读 `go:embed` 的静态数据（`corpus.go:189`），没有注入缝，为它加包内 var 属于计划外重构；实现仍要把它的 error 向上抛（代码走查覆盖），并把这条差异写进报告的「未覆盖」，同步给设计稿 §6 收窄措辞 |
+| `TestPricingPrepareFailureFailsSource` | `Prepare` 与 `WithCatalogueOverrides` 两条**可注入**的失败：Prepare 用一份坏的 `TOKENBOARD_CCUSAGE_CONFIG`，overrides 用一个被 `internal/nativepricing/overrides.go:56` 拒的条目；断言 `Collect` 返回 error 且不回退 0。**`LoadEmbeddedCorpus` 一支不做用例** —— 它读 `go:embed` 的静态数据（`corpus.go:189`），没有注入缝，为它加包内 var 属于计划外重构；实现仍要把它的 error 向上抛（代码走查覆盖），并把这条差异写进报告的「未覆盖」，同步给设计稿 §6 收窄措辞 |
 | `TestEventsAcrossPeakBoundaryUseOwnTimestamps` | 同模型跨峰谷窗口的两个事件各自按自己的 `OccurredAt` 计价 |
 
 Run: `cd clients/go && go test ./internal/collect/providers/deepseekharness -count=1`
@@ -455,7 +489,7 @@ Expected: FAIL（编译期即红：`Options` 无 `StateDir` / `PricingFetcher`�
 
 - [ ] **Step 2: 补齐 wiring**
 
-`Options`（`deepseekharness.go:79-95`，已有 `Stderr` 与 `Env`）新增 `StateDir string`、`HomeDir string`、`PricingFetcher func(request *http.Request) (*http.Response, error)` 三个字段 —— **不加 `Endpoint` 字段**：计价端点照 claude 的口径在 provider 内用 `strings.TrimSpace(o.Env("TOKENBOARD_ENDPOINT"))` 读（`claudecode/native.go:187`），`collect.Options.EndpointOrigin`（`collect.go:48-51`）是路由状态的桶键、与计价端点无关，DSH 不参与路由，接它就是把两个概念焊在一起（第 1 轮评审 P2-2/N1）。`StateDir` 为空时走与 claudecode 相同的回退 `state.ResolveDir(env, homeDir(o))`（`claudecode/native.go:184-186`），否则 preview 指向空目录、拿不到 catalogue 缓存；`homeDir(options Options) string` 各 provider 各自持有一份私有实现（`claudecode.go:158-166`、`codex/provider.go:192`、`pi`、`grokbuild` 同形），DSH 也要自己加一份，没有共享 helper 可用。`deepseekharness/register.go:18-23` 把 `collect.Options` 的 `StateDir`（`collect.go:32`）、`HomeDir`（`:35`）与 `EnvValue`（`:122-124` 的方法）接进去。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
+`Options`（`deepseekharness.go:79-95`，已有 `Stderr` 与 `Env`）新增 `StateDir string`、`HomeDir string`、`PricingFetcher func(request *http.Request) (*http.Response, error)` 三个字段 —— **不加 `Endpoint` 字段**：计价端点照 claude 的口径在 provider 内用 `strings.TrimSpace(o.Env("TOKENBOARD_ENDPOINT"))` 读（`claudecode/native.go:188`），`collect.Options.EndpointOrigin`（`collect.go:48-51`）是路由状态的桶键、与计价端点无关，DSH 不参与路由，接它就是把两个概念焊在一起（第 1 轮评审 P2-2/N1）。`StateDir` 为空时走与 claudecode 相同的回退 `state.ResolveDir(env, homeDir(o))`（`claudecode/native.go:184-186`），否则 preview 指向空目录、拿不到 catalogue 缓存；`homeDir(options Options) string` 各 provider 各自持有一份私有实现 —— 全仓就四处：`claudecode/claudecode.go:158-166`、`codex/provider.go:192`、`antigravitygui/provider.go:632`、`antigravitycli/provider.go:302`（第 2 轮复核 三-3：我上一版写的 `pi`、`grokbuild` **没有**这个函数，它们只在 `pi.go:290` / `grokbuild.go:239` 裸调 `os.UserHomeDir()`）。DSH 也要自己加一份，没有共享 helper 可用。**别复用本包已有的 `defaultHome()`**（`deepseekharness.go:1193-1199`）—— 它返回 `filepath.Join(home, ".dsh")` 而不是家目录，喂给 `state.ResolveDir` 会算出 `~/.dsh/.tokenboard`（`state.go:34` 只做 `Join(homeDir, ".tokenboard")`），catalogue 缓存静默取不到。`deepseekharness/register.go:18-23` 把 `collect.Options` 的 `StateDir`（`collect.go:32`）、`HomeDir`（`:35`）与 `EnvValue`（`:122-124` 的方法）接进去。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
 
 - [ ] **Step 3: 在 `Collect` 里建一次计价上下文并向下传**
 
