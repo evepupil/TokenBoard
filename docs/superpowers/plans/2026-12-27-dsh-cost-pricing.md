@@ -120,7 +120,7 @@ git commit -m "feat(usage-core): let deepseek-harness report a cost"
 而一次收紧只要改一行校验就会让老客户端整批 400（G1 的 24h 暂停路径）。
 
 **Files:**
-- Test: `packages/usage-core/src/schema.test.ts:142-155`（既有 `rejects costs from sources that cannot report one`）
+- Test: `packages/usage-core/src/schema.test.ts:142-160`（既有 `rejects costs from sources that cannot report one`；Task 1b 插入 6 行后区间尾部从 `:155` 移到 `:160`）
 - Test: `clients/go/internal/contract/contract_test.go:587-`（既有 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker`）
 
 - [ ] **Step 1: 两侧各补一条零成本接受断言，先跑确认它们当下就绿**
@@ -147,19 +147,48 @@ Expected: PASS —— 这两条是**回归护栏**，不是新功能，落地即
 
 - [ ] **Step 2: 做坏一次，确认它真能变红**
 
-**两侧各要一个自己的注入点，而且必须是「拒零形状」**（两笔账：第 2 轮复核 三-1 要求两侧各有一个注入点；
-Task 1b 席实测纠正**我原先给的两个注入点根本无效** —— 两侧成本闸的谓词都只拦正数：
-`schema.ts:158` 是 `isCostUnavailableSource(source) && snapshot.costUsd > 0`、
-`contract.go:534` 是 `blocked && s.CostUSD > 0`，所以把 DSH 塞回集合**永远拒不掉 `costUsd: 0` 的行**，
-新断言在该变异下不红；何况 vitest 与 `t.Fatalf` 首个失败即停，新行可能压根没被执行到）：
+**注入点必须是「DSH 专属拒零」形状。** 两种看着自然的写法都打不到新断言，各自都实测/推导过：
 
-- TS 侧：把 `packages/usage-core/src/schema.ts:158` 的 `snapshot.costUsd > 0` 改成 `>= 0`；
-- Go 侧：把 `clients/go/internal/contract/contract.go:534` 的 `s.CostUSD > 0` 改成 `>= 0`。
+- 「把 DSH 塞回集合」——**无效**（Task 1b 席注入 1/2 实测，`task-1b-report.md` §3.2、§3.3）：
+  两侧成本闸只拦正数（`schema.ts:158` = `isCostUnavailableSource(snapshot.source) && snapshot.costUsd > 0`、
+  `contract.go:534` = `blocked && s.CostUSD > 0`），放回集合永远拒不掉 `costUsd: 0` 的行。
+  「两侧测试函数都红」是字面满足，红的是既有钉，新断言没被证明。
+- 「只把 `> 0` 改成 `>= 0`」——**同样无效**，这是我上一版（`46333186`）留下的错，被第 3 轮复评判为 P1：
+  谓词是**合取式**，DSH 不在四源集合里（`schema.ts:75`、`contract.go:116-121`），首项已为假，
+  改第二个连词对 DSH 行完全不起作用。「新断言排在前面」也救不回来 —— 变异本身不产生失败，
+  挪到最前只是先绿一遍。
 
-这两支才是「将来真会被写出来的那次收紧」的形状，也正是本护栏要挡的东西。
-跑 Step 1 两条命令，**必须是新加的那两行各自变红**，不是「文件里有断言红」—— 报告要写清红点的文件与行号。
-另外**新断言要放在同用例既有断言之前**（或单独立一条用例），否则 fail-fast 会让它跑不到、
-红也就不是它红的。做坏路径二选一并写进报告，别两句并存：
+真正能红的形状是「今后有人以『DSH 现在必须报成本』为由把零当成非法值」那一次收紧。两侧各写一条：
+
+```ts
+// packages/usage-core/src/schema.ts 的 superRefine 内
+if (snapshot.source === 'deepseek-harness' && snapshot.costUsd === 0) {
+  ctx.addIssue({ code: 'custom', path: ['costUsd'], message: 'deepseek-harness rows must report a cost' })
+}
+```
+
+```go
+// clients/go/internal/contract/contract.go 的 Validate 内
+if s.Source == SourceDeepSeekHarness && s.CostUSD == 0 {
+    return errors.New("deepseek-harness rows must report a cost")
+}
+```
+
+跑 Step 1 两条命令，红点必须落在**新增的那两行**上（TS 侧 `rejects costs from sources that cannot report one`
+里新加的 DSH 零成本 `parse`；Go 侧 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker` 里新加的 `zero` 段），
+不是「文件里有断言红」—— 报告要写清红点的文件与行号。
+同一用例里被 `t.Fatalf` 挡在后面的断言属**未执行**、不是通过（Go 侧 `priced` 通过、`marked` 两条没跑就是这个形状），
+写报告时分开说。
+
+Web 侧的标注断言另要两个注入点，形状也必须专打各自那一面（按内容认，别写死行号，它会随增删位移）：
+把 `formatCostIncompleteNotice` 里 unpriced 那半丢掉 → 只红「聚合标注等于 `unpricedCostNotice`」那条；
+把 `source-format.ts:109` 的 `modelSourceSplit?.length` 松成 `!== undefined`（空数组也算有答案）→
+只红 `reportSourceSplit` 含真不可用来源的那条对照用例。
+**写动机时注意跨文件已有间接覆盖**：`formatCostIncompleteNotice` 的输出被 `dashboard-preview.test.tsx`
+与 `usage-details-panel.test.tsx` 断过，空数组回退分支 `adapters.test.ts:294-305` 也钉过 —— 新用例的独占价值在
+「失败点落在本函数」，别说成「此前无人可抓」（第 3 轮复评第 5 条）。
+
+做坏路径二选一并写进报告，别两句并存：
 **在本仓工作树里改、还原后用 `git diff` 确认干净**（本任务取这条 —— 副本不在仓里时 `git diff` 看不到它），
 或仓外副本 + `cmp` 逐字节核对（[[mutation-test-restore-discipline]]）。
 
@@ -172,7 +201,8 @@ PR-1 那批（Task 1/2 改的就是它们）；拖到 Task 5 Step 0 切出 `feat
 
 ```bash
 git branch --show-current           # 必须是 feat/dsh-server-widening，不是就先停下
-git add packages/usage-core/src/schema.test.ts clients/go/internal/contract/contract_test.go
+git add packages/usage-core/src/schema.test.ts clients/go/internal/contract/contract_test.go \
+        apps/web/app/features/usage/source-format.test.ts
 git commit -m "test(contract): pin zero-cost acceptance for deepseek-harness rows"
 ```
 
