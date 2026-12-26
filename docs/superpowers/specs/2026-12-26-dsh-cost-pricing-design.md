@@ -387,8 +387,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   **重新读一次状态行**比四列游标（这次读是单行读，不计入下面的页写语句预算）；它挡的是**将来有人**
   给游标写加 `catch` 吞掉失败，不是今天的 D1 行为 —— 按上一条，今天写失败会抛。
   停滞判据因此是**二维**的（第 10 轮 A1-P2-1：只写 `cursorAdvanced` 一维会漏掉本设计最怕的那种静默），
-  **两维各自独立计数**：连续 20 行写后日志满足 `cursorAdvanced = false`（游标没真落库），
-  或连续 20 行满足 `marks = 0 且命中键数 > 0`（有活可干却一行没改）。每 tick 一页，`*/15` 节奏下约 5 小时。
+  **两维各自独立计数，且都以「本页命中键数 > 0」为前提**：连续 20 行写后日志满足
+  `cursorAdvanced = false`（游标没真落库），或连续 20 行满足 `marks = 0`（有活可干却一行没改）。
+  每 tick 一页，`*/15` 节奏下约 5 小时。
+  **第一维为什么也要 `命中键数 > 0`**（第 12 轮 B-P3-1：我原先写成无条件，那会把「本来没活」当成停滞）：
+  载入即为空的 tick 四列游标写回还是空，重读比出来就是 `false` —— 这种 tick **不发页行**，
+  改发一行 `sweep-complete` / `no-work`，并且**把两维计数清零**。
+  同理下面那句「扫尽那一 tick 重读比出 `cursorAdvanced = true`」只在**本轮处理过至少一个键**时成立，不是无条件。
   三个口径要写死（第 11 轮 A1 对任务书第 3 条的直答）：**「本页命中键数」按 `keysToRefresh.length` 计**
   （照 `repository/backfill.ts:64-67`，为判 `hasMore` 多取的 `limit + backfillLookahead` 那一行不得计入）；
   **「连续 20 行」限定在同一个 `phase` 内**，出现一次 `命中键数 = 0` 就清零重数；
@@ -804,11 +809,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 9 | 同上 | 833 | A2 席**未跑**（确认轮，两席足够） | 无 | 不适用 |
 | 10 | `b0905a590c7defb9d07ac33b51370b81bc294846` | 874 | A1 原评审者续跑（确认性：只判第 9 轮八条） | `/tmp/dsh-design-review/round10-A1.md` | P0 0 / P1 0 / P2 1 / P3 4 |
 | 10 | 同上 | 874 | B 席（第 5–10 轮同一席） | `/tmp/dsh-design-review/round10-B.md` | P0 0 / P1 0 / P2 1 / P3 2 |
-| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有**独立的计划评审席**同轮并行，评的是 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（`b0905a59` 那份 blob `f04b434a…`；我在派发后自检修订过两次，blob 已变，故该席报告只覆盖 `f04b434a…`，
+| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有**独立的计划评审席**同轮并行，评的是 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（`b0905a59` 那份 blob `f04b434a…`；派发后我又自检修订过多笔 —— **笔数不在此手写，按 `git log --oneline b0905a59..HEAD -- docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md` 现取**，blob 已变，故该席报告只覆盖 `f04b434a…`，
   需按新 blob 补一次 delta 复核） | `/tmp/dsh-design-review/round10-plan.md`（派发时未产出，回收后补记） | 另计，不并入本 doc 的清零判据 |
 | 11 | `8af474714cca138bc36bdacf104b82ceac27524b`（blob `4b63d79d…`，912 行；delta 比较基线 `2a689a69`） | 912 | A1 原评审者续跑（只判 §2 可观测面 + §6(viii) + 三处 `server.ts` 区间） | `/tmp/dsh-design-review/round11-A1.md` | P0 0 / P1 0 / P2 0 / P3 5 |
 | 11 | 同上 | 912 | B 席（第 5–11 轮同一席） | `/tmp/dsh-design-review/round11-B.md` | P0 0 / P1 0 / P2 0 / P3 3 |
-| 11 | 同上 | 912 | **基线之后我自改三笔**（`0bb8f215` 二维各自计数、`23ab3d64` marks 缺值口径、`61a4dec8`/`08405217` 计划侧），两席当轮判定不覆盖它们 | 无 | 第 12 轮基线 = 本轮修订后的提交 |
+| 11 | 同上 | 912 | **基线之后我自改若干笔**（含 `0bb8f215` 二维各自计数、`23ab3d64` marks 缺值口径，以及计划侧几笔）—— **清单与笔数按 `git log --oneline 8af47471..HEAD -- <本 doc>` 现取，不在表里手写**（第 12 轮 B-P3-2：我手写两次都数错），两席当轮判定不覆盖它们 | 无 | 第 12 轮基线 = `435db83c` |
 
 ### 各轮结论与裁定
 
