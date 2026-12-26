@@ -1,6 +1,7 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1 轮三路评审修订，待复评）
+日期：2026-12-26 · 状态：draft（已按第 1–3 轮三路评审修订，待第 4 轮复评）
+第 3 轮的裁定是**缩范围**：存量标记回填从 PR-1 拆出成独立 PR-1b，排在 v0.10.0 发版之后（理由见 §2 首段与 §附录）。
 需求来源：用户指令「deepseek harness 的价格不能再说不可用了，不管你用什么手段，注意要适配最新版本的情况」。
 本指令覆盖仓库既有口径「Grok Build 和 DSH 不提供费用，costUsd 只能置 0」（用户当次指令优先于项目约定）。
 
@@ -55,7 +56,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 - 新采集的 DSH 行按动态定价目录逐事件计算 `costUsd`；目录 miss 的行落 `unpriced: true` 下界。
 - 服务端与 Web 不再把 DSH 列为费用不可用来源；展示消费方由 `costUnavailableSources` 常量派生。
 - **存量** DSH 行（历史上由采集端无条件写 0）与引用它们的历史日报标成 `unpriced`，让界面显示
-  「未定价/下界」而不是伪造的精确 `$0.00`。
+  「未定价/下界」而不是伪造的精确 `$0.00`。这一条排在 v0.10.0 发版之后单独落地（PR-1b），
+  不与前两条捆在同一个 PR 里，理由见 §2 首段。
 - 适配最新 dsh（0.3.0-rc.5 与 0.4.0-alpha.2 均已核实）；未来格式 >4 仍 fail-closed。
 
 ## 非目标
@@ -67,7 +69,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 
 ## 方案对比
 
-- **A（选定）：采集端逐事件目录计价 + `unpriced` 兜底 + cron 通道有界回填历史标记。** 计费面仍在采集端，
+- **A（选定）：采集端逐事件目录计价 + `unpriced` 兜底，历史标记另走 cron 通道有界回填（独立 PR-1b）。** 计费面仍在采集端，
   与 `snapshotHash`、upsert、`/check` 的全部既有假设一致；miss 行不猜价；历史行只改「是否完整」这个标记。
 - B（否决）：服务端在**读**侧按 token 桶现算成本。会造成第二个计价面：报表生成时刻的牌价与采集时刻不一致
   （历史日报随目录漂移），leaderboards/CSV/卡片/通知的 SQL 要再长一套计价分支，且与其余来源
@@ -95,12 +97,22 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 3. Web 展示与文案：
    - `apps/web/app/features/usage/source-format.ts`：`costUnavailableLabels`（`:9`）删除 dsh 行，
      同文件 `source-format.test.ts:79,83` 的 DSH 断言一并改。
-   - 首页说明 `apps/web/app/routes/index.tsx:252-253`、`README.md:46`、`skills/tokenboard/SKILL.md:128`
-     三处硬编码文案点名 DSH 为「不提供费用」，必须改写（不派生自常量，是常量之外唯一的口径残留）。
-   - **测试层三处展开的 SQL 字面量必须同步**，否则 `pnpm test` 直接红：
+   - 硬编码文案点名 DSH「不提供费用」的地方必须改写（它们不派生自常量）：
+     `apps/web/app/routes/index.tsx:252-253`、`README.md:46`（首屏说明）、`README.md:128`
+     （核心来源表里 `deepseek-harness` 行的「费用不可用（固定 `0` 并显式标注）」—— 第 3 轮 B 路 P1-3
+     指出原清单只列了 `:46`，漏改会让来源矩阵继续给用户相反结论）、`skills/tokenboard/SKILL.md:128`。
+     落地时对这类文案做一次全文反查再逐条归类（`rg -l 'deepseek-harness|DeepSeek Harness'` 与
+     `rg -l '费用不可用|report no cost|不提供费用'` 取交集），本节不声称已经列全。
+     其中 `docs/research/2026-11-13-s5-migration-diff-ledger.md` **不改**：它是带日期的迁移差异台账，
+     属于过程记录，改它等于伪造当时的结论；当前口径由 `AGENTS.md` 与 README 承担。
+   - **测试层写死来源列表与文案的断言必须同步**，否则 `pnpm test` 直接红（第 3 轮 A2-P3 补的
+     `source-format.test.ts:108-110` 已回源码确认，原稿漏了这条整表断言）：
+     `apps/web/app/features/usage/source-format.test.ts:79,83`（`hasUnavailableCostSource`、
+     `formatSourceCostNote`）与 `:108-110`（`costUnavailableSourceNames()` 断言
+     `['Antigravity', 'Grok Build', 'DeepSeek Harness']`）、
      `apps/web/app/lib/usage-cost.test.ts:7`、`apps/web/app/features/leaderboards/queries.test.ts:123,127`、
-     `apps/web/app/features/public-card/service.test.ts:120,125,128,131`；
-     另 `leaderboards/components/leaderboard-panel.test.tsx:168` 断言含 DSH 的整串文案。
+     `apps/web/app/features/public-card/service.test.ts:120,125,128,131`、
+     `apps/web/app/features/leaderboards/components/leaderboard-panel.test.tsx:168`。
    - 实现层的费用消费方确实全部由 `costUnavailableSourcesSql` / `billableCostSql`
      （`apps/web/app/lib/usage-cost.ts:4,8`）派生，无需逐处改：trend / summary / leaderboards /
      report-queries / public-card totals / deduped-daily-usage / usage service。
@@ -108,42 +120,50 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 4. `apps/web/app/lib/version.ts`：`serverVersion` `0.5.0 -> 0.6.0`（新面 MINOR），README Server 徽章随动，
    `version.test.ts` 钉住。
 
-### 2. 存量标记回填：独立的 cron 分页 runner（PR-1）
+### 2. 存量标记回填：拆成独立 PR-1b，本节只定契约与判据
 
-**不新增 migration、不进 worker-schema、也不改 `runDailyUsageSelfHeal` 的三阶段。**
-第 1 轮评审否掉 worker-schema 的四条依据保留在 §附录；第 2 轮评审又否掉了「挂进日扫描」这个折中，
-理由同样已在源码核实（写在下面，避免第三次反复）：
+**范围裁定（第 3 轮评审后）**：「让 DSH 费用可用」与「把历史 0 成本行标成下界」是两件事。用户点名的是前者，
+落在 PR-1（服务端宽化）+ PR-2（客户端逐事件计价）。存量标记是我为了不让历史行显示成伪造的精确 `$0.00`
+而加的，价值真实，但它的载体已连续三轮被独立评审否掉（第 1 轮：worker-schema 数据步骤；第 2 轮：挂进
+既有日扫描；第 3 轮：独立 runner 的代价与回归面被我高估/低估各一半）。继续把它捆在 PR-1 里，只会让
+「价格能不能用」被一轮历史数据清理的评审循环拖住，也违背「一个 PR 只做一件事」。因此拆成 **PR-1b**，
+在 v0.10.0 发版之后单独评审、单独上线。被否掉的载体与理由保留在 §附录，避免第四次重走。
 
-- `0018_usage_summary_backfill_state.sql:3-7` 的游标只有 `cursor_user_id / cursor_usage_date /
-  cursor_source / cursor_model` 四列，**没有 `device_id`** → 五列键集游标存不下。
-- `daily-self-heal.ts:68/91/112` 每个阶段各自 `return`：一个 tick 只推进一个阶段，
-  所以「打完标记后紧接的 summaries 阶段会推到派生值」不成立。
-- 跨天重启入口 `:57-60` 硬编码 `phase = 'summaries'`，`readState:146` 又把未知阶段静默退回
-  `'summaries'` → 新增阶段跑完后永不重入。
-- 现有 `apps/web/app/features/ingest/daily-self-heal.sqlite.test.ts:80-100` 明确断言
-  「三阶段、三次调用后 done」，改阶段序要动的是别人已钉住的语义，不值。
+拆分顺带解决第 3 轮最难的一条：PR-1b 在**计价客户端已经发布**之后实现，`dshPricingCutoverDate`
+在写代码时就是真实发布日，不再需要「哨兵值 `9999-12-31` + 成对常量 + 不变式测试」这套自我约束
+（A1-P2-4 / A2-P2-2 指出的「`clientVersion` 一变，字符串比较的断言就成空断言、全历史被多标」的失效面
+直接消失）。PR-1 里也不再出现任何回填代码，因此 `apps/web/app/server.test.ts:1003/:1099` 那两条针对
+`runScheduledTasks` 路径的 `db.batch` 精确计数断言在 PR-1 不会被动到 —— A2-P1-2 指出的回归面
+整体随本节移出 PR-1，改由 PR-1b 承担（见 §6）。
 
-**改法：新建同形兄弟 runner** `apps/web/app/features/ingest/repository/dsh-unpriced-backfill.ts`，
-在 `runScheduledTasks` 的 `Promise.allSettled` 列表里加一路（`server.ts:257-282` 的形状，
-自带错误隔离与 15 分钟节奏），照抄 `backfill.ts:34` 的 `completedAt` 短路 + `limit+lookahead`
-分页 + `runStatementBatches` 范式：
+**PR-1b 的实现契约**：
 
-- 状态行：`usage_summary_backfill_state` 里 `id = 'dsh-unpriced-backfill@' + dshPricingCutoverDate`。
-  `id` 是自由文本主键，**零迁移**；cutover 常量一变就是新代次，自动重开一轮（这是唯一的再跑开关，
-  不靠每天重扫）。
-- **cutover 常量**：与 runner 同文件导出 `dshPricingCutoverDate`，PR-1 落哨兵值 `9999-12-31`
-  （含义：还没有任何会计价的客户端，全部历史都该标），v0.10.0 发版提交改成该 release 的 UTC 日期。
-  不变式测试**不能用字符串比版本号**（`'0.9.0' > '0.10.0'` 会反向判错）：同文件再放成对常量
-  `dshPricingClientVersion = '0.10.0'`，测试断言 `clientVersion === dshPricingClientVersion` 时
-  `dshPricingCutoverDate` 不得仍是哨兵值——发版提交同处改两个常量，漏改会在 PR 上红，而不是静默多标。
-- 阶段 `usage` -> `report` -> `done`；`done` 之后每 30 天重开一次
-  （`completed_at` 超 30 天则清游标重入），用来把旧客户端在窗口内反复覆回 `unpriced = 0` 的行重新标注。
-- **`usage` 阶段按逻辑键分页**，游标正好用现有四列：
+- 载体：新建 `apps/web/app/features/ingest/repository/dsh-unpriced-backfill.ts`，加进 `runScheduledTasks`
+  的 `Promise.allSettled` 列表（`server.ts:257` 的定义、`:262-275` 的六路形状），**每 tick 都跑、
+  不受 `isDailyMaintenanceWindow` 门控** —— 理由写在 `server.ts:267-272` 的既有注释里：门控会让一轮
+  大于单页预算的键空间永远只重扫第一页。照抄 `repository/backfill.ts:36` 的 `completedAt` 短路 +
+  `limit + lookahead` 分页 + `runStatementBatches` 范式。
+- 状态行：`usage_summary_backfill_state` 里 `id = 'dsh-unpriced-backfill@' + <代次标签>`。
+  **零迁移**，且这是该表的既有用法：既有日扫描用的就是 `id = 'daily-self-heal'`
+  （`daily-self-heal.sqlite.test.ts:81`），两处状态读写都按 `WHERE id = ?`（`backfill.ts:150-153`），
+  所以另开一行不会干扰既有 backfill 与自愈的状态。
+- **重开只靠换代次，不做定时重扫**。原设计的「`done` 之后每 30 天清游标重入」取消：谓词
+  `unpriced = 0 AND cost_usd = 0` 在非覆盖索引上是一次扫描（见下条），为一个已经收敛的历史清理
+  永久占一份 D1 读不划算。需要再扫一轮时（例如发布后跨过重扫窗口），由后续提交把代次标签改掉，
+  新 `id` 自然重开一轮 —— 这与「cutover 常量一变就是新代次」是同一个开关，只是不再自动触发。
+- **cutover 判据按本地日期，且用 `<=`**（B 路 P1-2）：`daily_usage.usage_date` 是**用户本地日**
+  （`sessionusage.go:91` 按事件时区生成；`db/schema.ts:37-38` 同时存本地 `usage_date` 与 `timezone`），
+  而发布日是 UTC 时刻。UTC+ 时区的用户在发布前就已经进入同名的本地日期，严格 `<` 会把这批旧客户端
+  产生的行永久漏在回填之外。改成 `usage_date <= ?` 后漏标窗口消失，代价是发布当日本地日期上
+  v0.10.0 客户端写下的**真免费价**行可能与「从没算过钱」同形而被误标（`nativepricing/cost.go:160-172`：
+  命中目录后 `CostFromPricing` 返回的 0 是有效价、`missingPricing` 为 false）。误标的方向是保守的
+  （把精确 0 说成下界，不算错钱），漏标是撒谎，所以取 `<=`。`report` 阶段的 `report_date` 同理用 `<=`。
+- **`usage` 阶段按逻辑键分页**（游标只有四列，`0018_usage_summary_backfill_state.sql:3-7`）：
 
   ```sql
-  SELECT user_id, usage_date, source, model
+  SELECT DISTINCT user_id, usage_date, source, model
   FROM daily_usage
-  WHERE source = 'deepseek-harness' AND unpriced = 0 AND cost_usd = 0 AND usage_date < ?
+  WHERE source = 'deepseek-harness' AND unpriced = 0 AND cost_usd = 0 AND usage_date <= ?
     AND (input_tokens > 0 OR output_tokens > 0 OR cache_creation_tokens > 0
          OR cache_read_tokens > 0 OR total_tokens > 0)
     AND (user_id, usage_date, source, model) > (?, ?, ?, ?)
@@ -151,40 +171,67 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   LIMIT ?
   ```
 
+  `DISTINCT` 是必需的，不是修饰：`device_id` 是主键成员（`db/schema.ts:35` 列、`:55-56` 主键声明），同一逻辑键有
+  多设备行时会重复出现在一页里，把页预算和 UPDATE 次数按设备数放大（B 路 P2-1），
+  「每个键一条 UPDATE」的说法也就不成立。补一条多设备分页用例。
   键序与 `daily_usage_logical_key_device_idx(user_id, usage_date, source, model, device_id)` 的左缀一致，
-  分页可走索引序（`source` 不是左缀这件事仍是接受项：整轮回填 = 一次索引序遍历，摊在多个 tick）。
+  但该索引不含 `unpriced` / `cost_usd` / 四个桶列（非覆盖），且 `usage_date <= cutover` 会命中发布之前的全部历史 ——
+  **不能声称「一轮 = 一次索引序遍历」**。原稿这句撤掉，改为动手前的硬门禁：用 Miniflare 本地 D1
+  （与生产同引擎，见 AGENTS.md 的平台行为验证口径）跑
+  `wrangler d1 execute <db> --local --persist-to /tmp/<dir> --file <explain.sql>`，
+  对上面这条 SELECT 取 `EXPLAIN QUERY PLAN`，确认不是每页全表扫；若只能全扫，改成分片方案
+  （按 `usage_date` 区间推进）或另建覆盖索引（另建索引本身要过 worker-schema 登记门禁）。
   每个键一条按主键前缀的参数化 UPDATE（覆盖该键下所有 `device_id`），**只写 `unpriced`，不动金额**。
   `cost_usd = 0` 必须留在谓词里：它是「这行从来没被算过钱」的判别位，去掉后会把 v0.10.0
-  已经正确计价的历史行永久错标（`upsert.ts:266-268` 的 hash 守卫说明未变化行不会重写，
-  错标不会被纠正）。
-- **同一页里调用既有 `prepareSummaryRefresh(db, key)` 推摘要**，不手写 summary 的 UPDATE：
-  该函数的键形状正是这四列，`unpriced` 取 `COALESCE(MAX(设备行), 0)`（`refresh.ts:84/220`），
-  且「只差 unpriced 也会重写」已被 `aggregate-write-guards.sqlite.test.ts:152` 钉住。
-  这样唯一写入方仍是派生链，回填只是提前触发它。
-- **`report` 阶段标历史日报**（B 路 P0）：`daily_report_history` 是 point-in-time 快照，
+  已正确计价的历史行永久错标（`upsert.ts:265-268` 的 hash 守卫意味着未变化行不会重写，错标不会被纠正）。
+- **同一页里调用既有 `prepareSummaryRefresh(db, key, tickTimestamp)` 推摘要**（`refresh.ts:11-16`，
+  键形状正是这四列），不手写 summary 的 UPDATE。理由要说准：摘要的 `unpriced` 取
+  `COALESCE(MAX(设备行), 0)`（`refresh.ts:84/220`），且「只差 unpriced 也会重写」已被
+  `apps/web/app/features/ingest/aggregate-write-guards.sqlite.test.ts:152` 钉住；理论上既有日扫描
+  每 UTC 日会重扫全键空间（`repository/daily-self-heal.ts:57-61`）并通过 `summaryRefreshCheckSql`
+  发现这层差异，但靠它补摘要会引入最多一天的滞后、且受另一路 runner 自己的页预算约束，
+  所以回填同页显式触发，唯一写入方仍是派生链。
+  **副作用要写明**：`refresh.ts:232-247` 的 upsert 会一并刷 `daily_usage_summary.updated_at`，
+  而公开卡片的 freshness 读的就是它（`usage/queries/totals.ts:92/114`、`profile.ts:177`）——
+  回填会让受影响用户的公开卡片「最近同步」时间前移。这是可观察的行为变化，写进 Release Notes 与
+  本设计的边界，不能当作无副作用。
+- **`report` 阶段标历史日报**（第 1 轮 B 路的 P0）：`daily_report_history` 是 point-in-time 快照，
   0043 注释写着「reports generated before this column read as 0」，解析器把缺键读成 priced
-  （`report-history-parser.ts:47-50`），展示只看 `unpriced`（`report-history-card.tsx:164-168`、
-  `report-page.tsx:126,144-145`）。按 `(user_id, report_date, id)` 分页（游标列映射写进注释并被测试钉住）：
+  （`report-history-parser.ts:47-49`）。分页键改用 `(user_id, report_date, schedule_slot)`
+  （B 路 P2-2 成立：只有 `0015_daily_report_history.sql:20-21` 的
+  `daily_report_history_user_date_slot_idx` 与 `:26-27` 的 `report_date` 索引，没有按 `id` 的匹配索引；
+  这三列 NOT NULL 且唯一，正好走索引序，无需新建索引）：
 
   ```sql
-  SELECT id, user_id, report_date
+  SELECT user_id, report_date, schedule_slot
   FROM daily_report_history
-  WHERE unpriced = 0 AND report_date < ? AND instr(source_split, 'deepseek-harness') > 0
-    AND (user_id, report_date, id) > (?, ?, ?)
-  ORDER BY user_id, report_date, id
+  WHERE unpriced = 0 AND report_date <= ? AND instr(source_split, 'deepseek-harness') > 0
+    AND (user_id, report_date, schedule_slot) > (?, ?, ?)
+  ORDER BY user_id, report_date, schedule_slot
   LIMIT ?
   ```
 
-  匹配的列是 `daily_report_history.source_split`（顶层 JSON 数组，元素形如
-  `{"source": …, "totalTokens": …}`，`report-queries.ts:162-180` 无截断），**不是** `top_models` 里
-  每个模型自带的 `sourceSplit`（`:132-140`）——选错列会静默漏标。`deepseek-harness` 也不是其它 21 个
-  slug 的子串（已核），不会误命中。
-  用 `instr` 而不是 LIKE，绕开 D1 的 50 字节模式串上限；只置标记，不重算任何金额
-  （语义是「当时这份报告的费用是下界」）。
-  **只修聚合口径**：`report-page.tsx:126` 的行级费用会跟着变下界，但 `report-page.tsx:131-141` 与
-  `report-history-card.tsx:155-157` 读的是 `top_models` JSON 里每个模型自己的 `unpriced`，本次不重写
-  那份 JSON（改历史快照里的嵌套 JSON 属另一类风险，要单独论证），所以历史日报的 DSH 那一行模型明细
-  仍以精确值列出。这是明确声明的边界，不是遗漏。
+  游标列映射（`cursor_user_id` / `cursor_usage_date` ← `report_date` / `cursor_source` ← `schedule_slot`）
+  写进注释并被测试钉住（这里的三列本身唯一，不需要 `DISTINCT`，与 `usage` 阶段不同）。
+  匹配的列是**顶层** `daily_report_history.source_split`（`report-queries.ts:162-180` 生成，无截断），
+  不是嵌套在 `top_models` 里每模型自带的 `sourceSplit`（`:190`）—— 选错列会静默漏标。
+  用 `instr` 不用 LIKE，绕开 D1 的 50 字节模式串上限。
+- **只修聚合口径，不重写 `top_models` 的嵌套 JSON**。仓库里确实有一次先例
+  （`0027_daily_report_model_sources.sql:36-77` 用 `json_each` + `json_group_array` 重建 `top_models`），
+  所以原稿「属另一类风险」说轻了；真正的区别是执行通道：0027 是操作员一次性评审、可 dry-run 的迁移，
+  PR-1b 的同类改写要由 cron runner 逐行执行，写坏快照后没有任何回滚通道。因此 PR-1b 保留边界：
+  历史日报的 DSH 模型明细仍以精确值列出。缓解走展示侧 —— `report-page.tsx:126,144-145` 与
+  `report-history-card.tsx:164-168` 已有报告级下界注记，追加一句脚注「模型明细金额为快照当时口径」，
+  不再重引来源硬编码列表（B 路 P2-3 的冲突展示由此收敛，而不是靠改历史数据）。
+- **页预算**：`d1MaxBatchStatements = 100`（`repository/types.ts:15`），每键两条语句
+  （UPDATE + summary refresh），再加同事务里的状态行写入，所以页大小取 **40 键**（81 条语句），
+  保证「一页不跨事务」。算法与既有 `repository/daily-self-heal.ts:13-15` 一致
+  （`dailySelfHealOrphanLimit = 50`：两语句一键，取 batch 上限的一半），这里多留一条状态写的余量。
+- **验收**（B 路 P2-5，按可用通道收窄）：chaosyn 的 D1 与 Worker 日志本机账号都够不到，
+  「整轮跑完」在那边不可证明 —— 这条写进边界，不假装能验收。可证明的两件事：
+  （1）部署证据用 `/api/public/version` 与页面 footer 的 `serverVersion`，不是「页面看着正常」；
+  （2）runner 的完整收敛（谓词不再命中、分页推进、换代次重开）在私人 CF
+  （`tokenboard.431695.xyz`，本机有 D1 权限）上用只读计数脚本证明，chaosyn 上只做本人账号的抽样。
 
 ### 3. 客户端计价（PR-2，发版 v0.10.0）
 
@@ -216,8 +263,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    prepared.CatalogueExactOnlyModelIDs)` → `nativepricing.Cost(...)`。
    两处返回的 error 都要判（`corpus.go:189` / `overrides.go:56`），Prepare 失败让来源失败而不是回退 0。
    `WithCatalogueOverrides` 按 `codex/native.go:225` 与 `ccusagetool/native.go:336` 的写法加
-   `len(scope.Overrides) > 0` 守卫（只有 `cli.go:1381` 无条件调用）：它是 Corpus 的方法，每次调用
-   要深拷贝 9909 条目录，无 override 时没理由付这份钱。
+   `len(scope.Overrides) > 0` 守卫：它是 Corpus 的方法，每次调用要深拷贝 9909 条目录，无 override 时
+   没理由付这份钱。已核实**没有**该守卫的既有调用点是三处（第 3 轮 A1-P1-1：我原稿写「只有
+   `cli.go:1381`」，是同一个穷举论断第三次出错）—— `cli.go:1381`、`claudecode/routing.go:292`、
+   `adapters/claude/cost.go:56`。只报已核实实例，不声称列全。PR-2 不顺带给它们补守卫
+   （那会把「DSH 计价」扩成一次跨 provider 的重构），三处记进 §已知边界。
    `Scope{Agent: "dsh"}` 未知 agent 命中 root defaults 层，用户仍可用 `commands["dsh daily"]`
    （`scope.go:107` 按 `Agent + " " + Report` 取键）单独给 DSH 配 overrides。
 4. **mode 恒用 `nativepricing.ModeCalculate`，不沿用 `toolCostMode`。** 实现里 `ModeDisplay` 在
@@ -232,7 +282,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    这个口径的方向**分两种情形**：目录未发布 `cache_write` 时 5m 档取 `input * 1.25`
    （`corpus.go:612`）、1h 档恒为 `input * 2.0`（`cost.go:51/70`），故全部记 5m 会偏低（下界方向）；
    目录**发布了** `cache_write` 时两个档没有大小关系，方向不确定，不能写成「下界」。
-   本机实测 cache_write 为 0，两种情形今天都还是零流量分支，方向性影响只存在于别的网关配置。`occurredAt` 进 `FindAt` 后自动吃 deepseek-v4 峰谷牌价
+   本机实测 cache_write 为 0，两种情形今天都还是零流量分支，方向性影响只存在于别的网关配置。
+   `occurredAt` 进 `FindAt` 后自动吃 deepseek-v4 峰谷牌价
    （`pricing_at.go:34-40` 只认 `deepseek-v4-flash` / `-pro`；`deepseek-v4.1-flash` 不在表内 → 静态价）。
 6. **计价用的模型名要与入库名一致**：传 `sessionusage.BoundedModel(event.Model)` 的结果
    （`Add` 内部也是这个名字，`sessionusage.go:92`）。`Cost` 对空名返回 `(0, false)` 不是 miss
@@ -258,7 +309,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 ### 4. 文档与版本面
 
 - **PR-1 内**改 `AGENTS.md` 的两句（费用可用性那句 + DSH 约束小节那句）与
-  `skills/tokenboard/SKILL.md:128`、`README.md:46`、`index.tsx:252` 三处文案为同时为真的措辞：
+  `skills/tokenboard/SKILL.md:128`、`README.md:46`、`README.md:128`、`index.tsx:252-253` 四处文案为同时为真的措辞：
   「DSH 自 serverVersion 0.6.0 起接受上报成本；客户端自 v0.10.0 起按目录逐事件计价，
   更早客户端上报的 0 成本行按未定价下界显示」。Grok Build 维持费用不可用。
 - **发版提交**再把它收紧成最终口径（「DSH 按目录计价，miss 落 unpriced」），同批改
@@ -267,25 +318,29 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   以及 `deepseekharness.go:6-8`、`contract.go:111-113`、`schema.ts:69-73` 三处注释与
   `TestNeverReportsCostForDeepSeekHarness`（`:398-408`）这条会随行为失效的测试。
 - `docs/specs/README.md` 索引加本设计行（状态先 draft，实现完改 implemented）。
-- CHANGELOG：PR-1 落 `[Unreleased]` 的服务端段（宽化 + 历史标记回填），发版提交落 `[0.10.0]`
-  （客户端计价），同提交 `clientVersion = 0.10.0`、README Client 徽章、SKILL.md latest release 行。
+- CHANGELOG：PR-1 落 `[Unreleased]` 的服务端段（只写宽化，回填已拆到 PR-1b，见 §5 末条），
+  发版提交落 `[0.10.0]`（客户端计价），同提交 `clientVersion = 0.10.0`、README Client 徽章、
+  SKILL.md latest release 行。PR-1b 的标记回填单独占一个 `[Unreleased]` 段，随它自己的部署落地。
 
 ### 5. 发布顺序与验收
 
-1. PR-1（宽化 + 回填阶段 + serverVersion 0.6.0 + 文档）合 master -> Workers Builds 自动部署 chaosyn。
-2. **先在私人 CF 上验回填**（`tokenboard.431695.xyz`，本机有 D1 权限）：`pnpm run deploy` 前后各跑一次
-   `wrangler d1 execute ... --file` 的只读计数（DSH 设备行 `unpriced` 命中数、历史日报命中数），
-   并等若干 tick 确认扫描推进到谓词不再命中。chaosyn 的 D1 本机账号够不到，不能拿它做 SQL 验收。
-3. chaosyn 部署后验收（走可见面，不依赖 D1）：`/api/v1/health` 的 `schema.ready === true`
-   （只作 schema 侧 sanity，回填不在其语义内）；本人账号打开 dashboard 与历史日报，
-   确认 DSH 行的费用列变成「未定价 / 含未定价模型，未计入费用」而不是 `$0.00` 精确值，
-   且月度费用仍为 0 时带下界注记。
-4. PR-2（Go 逐事件计价 + 共享层标记 + 测试 + goldens 重铸）过全部门禁后合 master。
-5. 发版提交（四处版本面 + `dshPricingCutoverDate` 改成真实发布日 + AGENTS.md 收紧）->
-   annotated tag `v0.10.0` -> release -> 从 release 装一遍验证 -> Release Notes 回写 ->
-   本机 `tokenboard self-update --tag v0.10.0` 实测一轮 sync：DSH 行 `costUsd > 0`，
-   与目录单价手算对得上（本机 25 个 session 的粗算 = 632.8 + 8.4 + 25.1 = **666.3 美元**，
-   cache_write 档贡献 0 是因为该桶本身为 0，不是「未计入」；只做数量级对照，不做逐位对照）。
+1. PR-1（宽化 + `serverVersion 0.6.0` + 文档）合 master -> Workers Builds 自动部署 chaosyn。
+   **PR-1 里不含任何回填代码**（第 3 轮裁定，见 §2）。
+2. chaosyn 的部署证据走可见面：`/api/public/version` 与页面 footer 的 `serverVersion` 报 0.6.0
+   —— 这才是「目标提交已上线」的证据；`/api/v1/health` 的 `schema.ready === true` 只是 schema 侧
+   sanity（回填不在其语义内）。此时本人账号 dashboard 上的历史 DSH 行仍是精确 `$0.00`
+   （旧客户端还在上传 `costUsd = 0` 且不带标记的行），这是 PR-1 到 PR-2 之间的已知中间态，见 §已知边界。
+3. PR-2（Go 逐事件计价 + `sessionusage` 标记 + 测试 + goldens 重铸）过全部门禁后合 master。
+4. 发版提交（四处版本面 + `AGENTS.md` 收紧成最终口径）-> annotated tag `v0.10.0` -> release ->
+   从 release 装一遍验证 -> Release Notes 回写 -> 本机 `tokenboard self-update --tag v0.10.0`
+   实测一轮 sync：DSH 行 `costUsd > 0`，与目录单价手算对得上（本机 25 个 session 粗算
+   632.8 + 8.4 + 25.1 = **666.3 美元**；cache_write 档贡献 0 是因为该桶本身为 0，不是「未计入」；
+   只做数量级对照，不做逐位对照）。
+5. **PR-1b（历史标记回填）在 v0.10.0 发布之后单独评审、单独上线**：那时 cutover 常量就是真实发布日，
+   不需要哨兵。先在私人 CF（`tokenboard.431695.xyz`，本机有 D1 权限）过完 §2 的四道硬门禁
+   （`EXPLAIN QUERY PLAN`、`<=` 边界、页预算、`db.batch` 计数回归），再用 `wrangler d1 execute` 的只读
+   计数证明整轮收敛（谓词不再命中、分页推进、换代次重开）。chaosyn 的 D1 与 Worker 日志本机账号
+   都够不到，那边只做本人账号抽样；「整轮在 chaosyn 跑完」无法证明，写进边界而不是假装验收得下来。
 6. 任何一步失败按发版规则回滚或修复重发，不留不可下载版本。
 
 ### 6. 测试与门禁清单
@@ -299,17 +354,25 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 - 共享层回归：`sessionusage` 的 pi（`costAvailable=true`，无 miss）与 grokbuild（`false`）行为不变，
   且 `costAvailable=false` 时绝不发出 `unpriced`（否则 `contract.Validate` 该拒绝）。
   同一 `(date, model)` 内一行 miss、一行有价 -> 快照打标且 `costUsd` 只是已定价部分。
-- 回填用例（新文件 `apps/web/app/features/ingest/dsh-unpriced-backfill.sqlite.test.ts`，先红后绿）：
-  cutover 前且 `cost_usd = 0` 的 DSH 设备行被标；cutover 之后、或 `cost_usd > 0`（v0.10.0 已计价）的行
-  一律不动；四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；同键多设备行一次覆盖；
-  分页推进与游标续跑（含 `report` 阶段的游标列映射）；`done` 后 30 天内不再重跑；未知 phase 不被静默
-  退回（新 runner 自己解析状态，不复用 `daily-self-heal.ts` 的 `readState` 白名单）；
-  同页调用 `prepareSummaryRefresh` 后 `daily_usage_summary.unpriced` 与派生值一致；
-  历史日报按 `instr(source_split, 'deepseek-harness')` 命中并打标，且不使用 LIKE 模式串。
-- **不改** `runDailyUsageSelfHeal` 的三阶段，也不动既有
-  `apps/web/app/features/ingest/daily-self-heal.sqlite.test.ts:80-100`（那里写死「three phases over
-  three calls」与多处 `toBe('done')`）；本设计只往 `runScheduledTasks` 的 `Promise.allSettled` 列表
-  里加一路，跑完即返回，不与既有阶段争同一个状态行。
+- **PR-1b 的回填用例**（新文件 `apps/web/app/features/ingest/dsh-unpriced-backfill.sqlite.test.ts`，
+  先红后绿；整个文件随 PR-1b 走，不在 PR-1）：cutover **当日**及其之前且 `cost_usd = 0` 的 DSH 设备行
+  被标（钉 `<=`，堵住 UTC+ 时区的漏标窗口）；cutover 之后、或 `cost_usd > 0` 的行一律不动；
+  四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；同键多设备行在一页里只出现一次
+  （钉 `DISTINCT`）且一条 UPDATE 覆盖该键全部 `device_id`；分页推进与游标续跑（含 `report` 阶段
+  `(user_id, report_date, schedule_slot)` 到四列游标的映射）；40 键一页时单页语句数小于
+  `d1MaxBatchStatements`；换掉代次标签就重开一轮（不再有 30 天自动重入，也别把它加回来）；
+  未知 phase 不被静默退回（新 runner 自己解析状态，不复用 `repository/daily-self-heal.ts:144` 的白名单）；
+  同页调用 `prepareSummaryRefresh` 后 `daily_usage_summary.unpriced` 与派生值一致，且该行 `updated_at`
+  前移（钉住「公开卡片 freshness 被推动」是有意副作用）。
+- **PR-1b 的收敛用例**（A2-P1-1 与 B-P1-1 要求把竞态写成可验证规则）：同一 payload
+  （token 桶、`costUsd`、`unpriced` 全同）重传后，服务端已标的 `unpriced = 1` 必须保留
+  —— `upsert.ts:265-268` 的 WHERE 让 UPDATE 整条跳过，所以「旧客户端每轮把标记覆回 0」不成立；
+  行内容真的变了，就以客户端自己发的标记为准，v0.10.0 已计价的行不得被回填结果挡住。
+- **PR-1 不动** `runDailyUsageSelfHeal` 的三阶段，也不动既有
+  `apps/web/app/features/ingest/daily-self-heal.sqlite.test.ts:81-93`（写死「walks its three phases
+  over three calls」与多处 `toBe('done')`）。PR-1b 往 `runScheduledTasks` 加一路 runner 时，
+  `apps/web/app/server.test.ts:1003`（`db.batch` 恰好 1 次，注释 "One batch from the summary backfill"）
+  与 `:1099`（`(4)` 次）的精确计数断言会受影响，必须一并改 —— 原稿「零回归、不动既有测试」的说法撤回。
 - preview goldens：`clients/go/internal/cli/testdata/preview-goldens/deepseek-harness.json` 必须重铸
   （`UPDATE_PREVIEW_GOLDENS=1 go test ./internal/cli -run TestPreviewGoldensMatchFixtures`）并逐行 diff 审查；
   夹具语料现在全部早于 `deepSeekV4PricingCutoffMillis = 1786896000000`（2026-08-16T16:00Z），
@@ -323,22 +386,39 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 
 ## 已知边界与接受项
 
-- **服务端窗口**（PR-1 落地到客户端升级到 v0.10.0 之间）：旧客户端继续上传 `costUsd = 0` 且不带标记的
-  DSH 行，这些行会按精确 `$0.00` 显示。cutover 之前的 `usage_date` 会被回填 runner 的 `usage` 阶段补标
-  （每 tick 一页，整轮跑完进入 30 天空窗），所以「窗口结束后仍在精确 0」只剩 cutover 之后写入、
-  且客户端始终没升级的那批。
+- **三段窗口**，方向各不相同，逐条写清（A1-P2-3：原稿把最后一段写成「cutover 之后写入的行」，
+  按 `usage_date` 说才是 `usage_date > cutover`）：
+  1. PR-1 合入到 v0.10.0 发布之间：旧客户端继续上传 `costUsd = 0` 且不带标记的 DSH 行，全部按精确
+     `$0.00` 显示 —— 此时回填还没上线（它已拆到 PR-1b，排在发版之后）。
+  2. v0.10.0 发布到 PR-1b 上线之间：新客户端的行正常，未升级用户的行仍是精确 `$0.00`。
+  3. PR-1b 之后仍剩下的：`usage_date > cutover` 且由未升级客户端写入的行，回填谓词按 cutover 收口，
+     不会补标。这一批只能靠客户端升级消除。
   接受：不做服务端按来源特例（会硬编码来源列表），也不为此推迟宽化（会违反「先宽化后收紧」）。
-- **服务端改 `unpriced` 会让行值与该行 `snapshot_hash` 的 payload 不再一致**，而 `/check` 只比哈希
-  （`service.ts:35-42`），这条差异不会被任何修复路径发现或回滚。这是本设计有意造成的例外：
-  动的是「完整性标记」而不是 token 或金额，`snapshotHash` 的用途仍是行身份，不改身份/金额语义。
-  若将来有代码假设「行业务值 == 该 hash 的 payload」，这批行会绊倒它——写在这里作为该假设的例外清单。
-- **哨兵期与发版后是两个方向**：PR-1 到发版之间谓词覆盖全部历史（宁多勿漏，这段时间确实没有任何
-  计价客户端）；发版后按 cutover 收口，代价是「旧客户端在 cutover 之后写入的 pre-cutover 用量」
-  不会被标——两个方向都写清，不能只承认误标那一边。
-- **cutover 边界上的真实免费价**：谓词保留 `cost_usd = 0`，所以只有「目录牌价确为 0」的行可能与
-  「从没算过钱」同形。v0.10.0 客户端在重扫窗口内重传 `usage_date < cutover` 的真 0 价行时会被误标；
-  影响是把一个精确 0 说成下界（保守方向），不是算错钱。重扫窗口由 `--since` 决定并可配
-  `--since all`，所以不能按固定 7 天承诺，只能按「发布后一个发版周期内」描述并写清 cutover 取值。
+- **服务端改 `unpriced` 会让行值与该行 `snapshot_hash` 的 payload 不再一致**（`snapshotHashPayload`
+  含 `unpriced`，`schema.ts:201-216`），而 `/check` 只比哈希（`ingest/service.ts:35-42`）。
+  第 3 轮 B-P1-1 要求把竞态规则写全，而不是只声明例外。三条收敛规则（两条已被 §6 的用例钉住）：
+  1. 同 payload 重传：`upsert.ts:265-268` 要求哈希不同才更新 -> UPDATE 整条跳过 -> 服务端的标记存活，
+     `/check` 也不会把它判成缺失，不产生重复上传（B-P1-1 的「反复覆盖、重复上传」在两处守卫下不成立，
+     我回源码核过）。
+  2. 行内容变化（新客户端计价、或该日继续产生用量）：以客户端自己发的标记为准，这是正确的让位。
+  3. 被 2 改回 0 且确实该标的行：靠下一次换代次的回填重扫（不做定时重扫，见 §2）。
+  这是本设计有意造成的例外：动的是「完整性标记」，不是 token 或金额，`snapshotHash` 仍是行身份，
+  不改身份/金额语义。这也是它与被否决的 B2 的区别 —— B2 改的是**入账金额**，会让行值与自身哈希在
+  每次 ingest 上都不一致，且金额随目录同步漂移。若将来有代码假设「行业务值 == 该 hash 的 payload」，
+  这批行会绊倒它：写在这里作为该假设的例外清单。
+- **哨兵值取消**：回填拆到 PR-1b 之后，实现时已有真实发布日，`dshPricingCutoverDate` 不再取
+  `9999-12-31`，也就不需要「成对常量 + 不变式测试」这套自我约束。代价是历史标记的落地时间整体后移：
+  PR-1 到 PR-1b 之间，历史行一律按精确 `$0.00` 显示（见上条第 1、2 段）。
+  两个方向都写清：`usage_date <= cutover` 会把发布当日本地日期的真免费行也可能标成下界（保守），
+  而 `usage_date > cutover` 的未升级客户端行不会被标（漏标）。
+- **`cost_usd = 0` 与「真实免费价」同形**（B-P2-4）：`nativepricing/cost.go:160-172` 命中目录后
+  走 `CostFromPricing`，算出 0 也是有效价且 `missingPricing` 为 false，所以一个真免费模型的行与
+  「从没算过钱」的行在 D1 里长得一样。改用 `<=` 之后，发布当日本地日期上 v0.10.0 客户端写入的
+  真免费行会被误标成下界。影响方向是保守的（把精确 0 说成下界，不算错钱）。
+  能消除它的判据是 `device_installations.client_version`（migration 0044 起随 ingest 刷新）join
+  `daily_usage.device_id`，但 SQL 里要比 semver（`'0.10.0' < '0.9.0'` 字符串序是反的），
+  且没有 installation 行的设备会被整批漏掉 —— 所以 PR-1b 先用「谓词窄 + 方向保守」承担，
+  版本判据作为可选改进记在这里。
 - **历史日报只补标记、不重算金额**：0043 已确立日报是 point-in-time 快照、标记无法事后重算，
   所以这里只把「当时这份报告的费用是下界」补上，报告里的金额保持当时的口径。
 - **峰谷与 v4.1 静态价是待核项，不是结论**：`deepseek-v4.1-flash` 不在 schedule 表内 → 走静态目录价
@@ -346,9 +426,46 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   发版前对照官方价页核一次，结果写进发版说明；纠错走目录侧，不在 DSH provider 里做例外。
 - **目录里 deepseek 系价格若有误**，本方案按目录面值入账，不在采集端打补丁。
 - 未来 dsh 会话格式 >4：继续 fail-closed 报来源失败，发版周期跟 npm latest 核对。
-- 未覆盖：线上 models.dev 当前条目、chaosyn 生产库行数与回填实际耗时、`mode: "display"` 的真实用户触达面。
+- **PR-2 不顺带给既有调用点补守卫**：`cli.go:1381`、`claudecode/routing.go:292`、
+  `adapters/claude/cost.go:56` 三处 `WithCatalogueOverrides` 无 override 时也照付深拷贝
+  9909 条目录的钱。改它们属另一件事（跨 provider 的性能修整），本次只做「新代码带守卫」。
+- **DSH 不参与 v0.8.0 的网关路由归因**：开关与账本 join 在 `internal/collect/routing_switch.go`
+  与 `internal/collect/routing/`，provider 侧只有 `providers/claudecode` 导入了 `collect/routing`
+  （`native.go:24`、`routing.go:9`），`deepseekharness` 包无该依赖。本次逐事件计价不改变这一点；
+  反过来说，路由归因引入的 model 别名也不会流进 DSH 的计价键。
+- 未覆盖：线上 models.dev 当前条目、chaosyn 生产库行数与回填实际耗时、`mode: "display"` 的真实用户
+  触达面、chaosyn 上回填整轮是否跑完（本机账号无 D1 与日志权限，见 §5 第 5 条）。
 
 ## 附录：评审轮次记录
+
+### 被否掉的载体（三轮独立评审各自否掉一版，留原文避免第四次重走）
+
+第 1 轮否掉的 **worker-schema 托管步骤承载回填**，四条依据：
+
+1. `worker-schema.ts:227` 无条件给每步生成 `probeSql(step.targets)`，数据步骤没有「表 + 列」可填，
+   产出的探针是 `SELECT () AS ok`（语法错误）-> 探针抛错 -> `schema.ready` 变 `null`，
+   把一条告警通道变成常红。
+2. 与 `worker-schema.sqlite.test.ts:240/291-303/322-329` 三道断言正面冲突（每步必须声明 targets、
+   探针必须可跑、门禁集合必须与 `verify-worker-schema.sql` 整集合相等）。
+3. 与 `apps/web/deploy-config.test.ts:548` 的门禁集合比对冲突。
+4. 该机制的语义是「补列」，被设计成在**每个请求入口**与每个 cron tick 幂等应用（`health.ts:20-40`），
+   把一次历史 UPDATE 放进去等于把它挂进读热路径。
+
+第 2 轮否掉的 **给 `runDailyUsageSelfHeal` 加第四个阶段**，四条依据（路径已修正为
+`apps/web/app/features/ingest/repository/daily-self-heal.ts`，原稿引文漏了 `repository/`）：
+
+1. `0018_usage_summary_backfill_state.sql:3-7` 的游标只有四列、无 `device_id`，五元组键集游标存不下。
+2. 每个阶段各自 `return`（`:88/:109/:121`），一个 tick 只推进一个阶段，
+   所以「标完紧接着推到摘要」不成立。
+3. 跨天重启入口硬编码 `phase = 'summaries'`（`:57-61`），`readState` 又把未知阶段静默退回
+   `'summaries'`（`:144`）-> 新阶段跑完永不重入。
+4. 新阶段若排在 `summaries` 前，会让全平台自愈停摆若干天；既有
+   `daily-self-heal.sqlite.test.ts:81-93` 明确钉着「三阶段、三次调用后 done」。
+
+第 3 轮不再换载体，而是**换范围**：回填整体拆成 PR-1b，排在 v0.10.0 发版之后
+（裁定与理由见 §2 首段）。顺带消失的三个复杂度：哨兵常量、成对版本号不变式测试、30 天自动重入。
+
+### 轮次台账
 
 | 轮次 | 被评稿基线 | 行数 | 评审者 | 报告 | 结论计数 |
 | --- | --- | --- | --- | --- | --- |
@@ -358,7 +475,12 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 
 | 2 | `e2c6f876e0e53833d4aa02c9b05533419d725f5f` | 327 | A1 原评审者续跑（只读 delta + 新内容） | `/tmp/dsh-design-review/round2-A1.md` | P0 2 / P1 4 / P2 5 / P3 3 |
 | 2 | 同上 | 327 | A2 原评审者续跑（只读 delta + 新内容） | `/tmp/dsh-design-review/round2-A2.md` | P0 0 / P1 5 / P2 7 / P3 4 |
-| 2 | 同上 | 327 | B codex 原会话 resume（只读） | `/tmp/dsh-design-review/round2-B.out` | 见该文件 |
+| 2 | 同上 | 327 | B codex 原会话 resume（只读） | `/tmp/dsh-design-review/round2-B.out` | **未产出**：0.180.0 在 748,994 token 处 `stream disconnected`，退出码 1、无报告 —— 按约定该轮 B 座不算完成，第 3 轮换**新 codex 会话**顶替并在下表注明 |
+| 3 | `44ca952eaf162214a60fa7e23aac0482e471890d` | 382 | A1 原评审者续跑（只读 delta + 新内容） | `/tmp/dsh-design-review/round3-A1.md` | P0 0 / P1 1 / P2 4 / P3 3 |
+| 3 | 同上 | 382 | A2 原评审者（中途 `API Error: unexpected EOF`，按指令只补写报告、不重做核证） | `/tmp/dsh-design-review/round3-A2.md` | P0 0 / P1 3 / P2 3 / P3 4 |
+| 3 | 同上 | 382 | B 新 codex 会话顶替（0.180.0，read-only，`-c project_doc_max_bytes=0`） | `/tmp/dsh-design-review/round3-B.out` | P0 0 / P1 3 / P2 5 / P3 0 |
+
+### 各轮结论与裁定
 
 第 2 轮的两条 P0 与 A2 的 P1 独立收敛在同一处：我第 1 轮改出来的 §2 载体仍不成立
 （五元组游标装不进四列游标列；谓词丢掉 `cost_usd = 0` 会把已计价的历史行永久错标）。
@@ -380,3 +502,16 @@ A1 并撤回它自己第 1 轮的一条误报（`WithCatalogueOverrides` 并非�
 新阶段前置于 `summaries` 会让全平台自愈停摆若干天），最终定为 §2 的独立 cron runner。B 路的 P1-5（`total_tokens > 0` 漏行）与
 A1 的 P2-1（`lnSql` 应为 `billableCostSql`）等逐条修订见正文；A1 的 P3-2（"全包 0 命中"口径过宽）
 与 B 的 P1-7（外部证据不可复核）通过收窄表述与在 §调研结论 1 写入包内文件 sha256 解决。
+
+第 3 轮没有新的 P0，剩下的全是「我对自己的机制论述不严格」这一类：A1-P1-1 是我第三次把同一个
+穷举论断（`WithCatalogueOverrides` 谁没加守卫）写错，A2-P1-1 是同一段里拿 `upsert.ts:265-268` 的
+hash 守卫同时论证两件相反的事（`contract.go:200-232` 的 `HashPayload` 不含 `collectedAt`，
+同 payload 重传根本不会触发 UPDATE，所以「30 天重开」的理由不成立），A2-P1-2/B-P1-3 是我把
+「零回归」与「文案清单已列全」当成结论写而没有取证。逐条裁定与修订见
+`/tmp/dsh-design-review/rounds.md`；落到正文的主要是：§2 整体拆成 PR-1b 并把「一轮 = 一次索引序遍历」
+换成 `EXPLAIN QUERY PLAN` 硬门禁、谓词改 `<=` 并说明 UTC+ 漏标与真免费价的取舍、
+`report` 阶段改按 `(user_id, report_date, schedule_slot)` 走既有唯一索引、SELECT 补 `DISTINCT`、
+页大小定 40 键、`source-format.test.ts:108-110` 与 `README.md:128` 补进改动面、
+`server.test.ts:1003/:1099` 的计数回归从「无」改成「有、归 PR-1b」。
+B-P1-1 提出的「不要用第二个列承载 / 存 `collectedAt` 重算 hash」不采纳：那要动 schema、hash 语义
+与所有 hash 守卫，代价远大于一个历史标记；改为把三条收敛规则写全并补两条用例（§已知边界第 2 条）。
