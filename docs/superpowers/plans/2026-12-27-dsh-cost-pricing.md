@@ -28,16 +28,20 @@
   - Go 跨平台：`go vet ./...`、`GOOS=windows go build ./...`
   - skill：`node --test skills/tokenboard/scripts/*.test.mjs`
 - 密钥、upload token、`~/.tokenboard/config.json` 内容不得进入代码、提交、日志或输出。
+- 本计划两个 PR 都**不碰**回填：不动 `runDailyUsageSelfHeal` 的三阶段，不动
+  `apps/web/app/features/ingest/daily-self-heal.sqlite.test.ts:81-93`，不往 `runScheduledTasks` 的
+  `Promise.allSettled` 列表加一路 runner。往该列表加一路是 PR-1b 的活，届时 `apps/web/app/server.test.ts:1003`
+  与 `:1099` 的 `db.batch` 精确计数断言要一并改（设计稿 §6）。
 
 ## Review Focus
 
 设计稿的判据覆盖不到、但真会伤到用户输入形态的分支。每行在下面对应任务的步骤里钉一条用例。
 
-- 老客户端（v0.9.0 及更早）在 PR-1 上线后仍上报 DSH `costUsd: 0`：服务端必须照收不误，且这批行会显示为精确 `$0.00` —— 这是设计稿有意接受的中间态（§4 第 1 版、§已知边界第 1 段），实现不得偷偷加「零成本即下界」的推断。
-- 配了 root `defaults.mode: "display"` 的机器：DSH 没有自报成本，`ModeDisplay` 在 `nativepricing/cost.go:146-149` 直接返回 `(0, false)`，会把全部行写成精确 `$0.00` 且不打标。DSH 必须恒用 `ModeCalculate`。
-- 目录查不到价、模型名被 `sessionusage.BoundedModel` UTF-16 截断、或模型名归到 `unknown`：三种都必须落 `unpriced: true`，不得静默记 0，也不得被 fuzzy 匹配顶替成别的键。
-- 定价准备链（`pricing.Prepare` / `LoadEmbeddedCorpus` / `WithCatalogueOverrides`）任一步失败：DSH 来源必须失败并可见，不得回退成 `costUsd = 0` 继续上传。
-- 同一 `(usage_date, model)` 里既有有价行又有缺价行，以及跨 DeepSeek 峰谷窗口（`deepseek-v4` 目录价按发生时刻分档）：成本只累加已定价部分，标记取 OR，且每个事件用它自己的 `OccurredAt` 计价。
+- 老客户端（v0.9.0 及更早）在 PR-1 上线后仍上报 DSH `costUsd: 0`：服务端必须照收不误，且这批行会显示为精确 `$0.00` —— 这是设计稿有意接受的中间态（§4 第 1 版、§已知边界第 1 段），实现不得偷偷加「零成本即下界」的推断。钉在 Task 3 Step 1：断言 DSH 的 `formatSourceCostNote` 为空、且 `unpriced = false` 的行不带任何下界标注。
+- 配了 root `defaults.mode: "display"` 的机器（Task 6）：DSH 没有自报成本，`ModeDisplay` 在 `nativepricing/cost.go:146-149` 直接返回 `(0, false)`，会把全部行写成精确 `$0.00` 且不打标。DSH 必须恒用 `ModeCalculate`。
+- 目录查不到价、模型名被 `sessionusage.BoundedModel` UTF-16 截断、或模型名归到 `unknown`（Task 6）：三种都必须落 `unpriced: true`，不得静默记 0，也不得被 fuzzy 匹配顶替成别的键。
+- 定价准备链（`pricing.Prepare` / `LoadEmbeddedCorpus` / `WithCatalogueOverrides`）任一步失败（Task 6）：DSH 来源必须失败并可见，不得回退成 `costUsd = 0` 继续上传。
+- 同一 `(usage_date, model)` 里既有有价行又有缺价行（Task 5），以及跨 DeepSeek 峰谷窗口（Task 6）：成本只累加已定价部分，标记取 OR，且每个事件用它自己的 `OccurredAt` 计价。
 
 ---
 
@@ -150,19 +154,35 @@ git commit -m "feat(contract): drop deepseek-harness from the cost-unavailable s
 
 **Files:**
 - Modify: `apps/web/app/features/usage/source-format.ts:4-10`
-- Test: `apps/web/app/features/usage/source-format.test.ts:79,83,108-110`、`apps/web/app/lib/usage-cost.test.ts:7`、`apps/web/app/features/leaderboards/queries.test.ts:123,127`、`apps/web/app/features/public-card/service.test.ts:120,125,128,131`、`apps/web/app/features/leaderboards/components/leaderboard-panel.test.tsx:168`
+- Test: `apps/web/app/features/usage/source-format.test.ts:60-84,108-110`、`apps/web/app/lib/usage-cost.test.ts:7`、`apps/web/app/features/leaderboards/queries.test.ts:123,127`、`apps/web/app/features/public-card/service.test.ts:120,125,128,131`、`apps/web/app/features/leaderboards/components/leaderboard-panel.test.tsx:168`
 
 **Interfaces:**
 - Consumes: Task 1 导出的 `costUnavailableSources`
 - Produces: `costUnavailableSourceNames()` 返回 `['Antigravity', 'Grok Build']`；`formatSourceCostNote('deepseek-harness')` 返回空串；`hasUnavailableCostSource` / `formatUnavailableCostLabel` / `formatCostUnavailableNotice` 对 DSH 一律不再报「费用不可用」。实现层（`usage-cost.ts:4,8` 的 `costUnavailableSourcesSql` / `billableCostSql`）由常量自动派生，不需要逐处改。
 
-- [ ] **Step 1: 改 `source-format.test.ts` 的三处断言，让它先红**
+- [ ] **Step 1: 改 `source-format.test.ts` 的既有断言，让它先红**
 
-`:79`（`hasUnavailableCostSource`）与 `:83`（`formatSourceCostNote`）里 DSH 的期望从「有标注」改成「无标注」；`:108-110` 的整表断言改成：
+`:77-84` 的用例（`treats Grok Build and DeepSeek Harness cost as unavailable`）里删掉 DSH 两条 ——
+`:79` 的 `hasUnavailableCostSource([{ source: 'deepseek-harness' }])` 与 `:83` 的 `formatSourceCostNote('deepseek-harness')`，
+把 `'deepseek-harness'` 加进 `:60-71` 那个「`formatSourceCostNote` 返回空串且 `hasUnavailableCostSource` 为 false」的来源列表，
+用例名随之改成只提 Grok Build。`:108-110` 的整表断言改成：
 
 ```ts
 expect(costUnavailableSourceNames()).toEqual(['Antigravity', 'Grok Build'])
 ```
+
+再加一条用例，钉住 Review Focus 第 1 行（老客户端上报的 DSH 行就是这个形态）：
+
+```ts
+test('renders an unmarked deepseek-harness row as a plain figure', () => {
+  expect(formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], false)).toBe('$0.00')
+  expect(
+    formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], true)
+  ).toContain(unpricedCostNotice)
+})
+```
+
+`formatModelCostWithAvailability` / `unpricedCostNotice` 若未在该文件顶部 import，从 `./source-format` 补上。
 
 - [ ] **Step 2: 跑 web 定向测试确认失败**
 
@@ -235,10 +255,13 @@ Expected: 全绿。`git status` 与 `git diff --cached` 自查后按仓库约定
 - [ ] **Step 7: 部署证据（合并后）**
 
 ```bash
-curl -fsS --max-time 20 https://tokenboard.431695.xyz/api/public/version
+curl -fsS --max-time 20 https://tokenboard.chaosyn.com/api/public/version
 ```
 
-Expected: `serverVersion` 报 `0.6.0`。这一步才算「目标提交已上线」；`/api/v1/health` 的 `schema.ready` 只是 schema 侧 sanity，不覆盖本改动。若查私人 CF 目标，用本人部署域名；chaosyn 的域名按线上实际。
+Expected: `serverVersion` 报 `0.6.0`。合 master 即由上游 Workers Builds 自动部署 chaosyn（`tokenboard.chaosyn.com`，见
+`apps/web/wrangler.jsonc:27`），这一步才算「目标提交已上线」；`/api/v1/health` 的 `schema.ready` 只是 schema 侧
+sanity，不覆盖本改动。私人 CF（`tokenboard.431695.xyz`）是另一套目标，只在 PR-1b 的 D1 门禁里用，别拿它的版本号
+当 chaosyn 的部署证据。
 
 ### Task 5: `sessionusage` 承载 `unpriced` 标记
 
@@ -292,8 +315,14 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
 - Test: `clients/go/internal/collect/providers/deepseekharness/deepseekharness_test.go`（含替换 `:398` 的 `TestNeverReportsCostForDeepSeekHarness`）
 
 **Interfaces:**
-- Consumes: Task 1/2 放宽后的契约；Task 5 的 `Event.Unpriced` 与 `NewAggregate(..., true)`；`nativepricing.Cost(corpus *Corpus, model string, u nativepricing.Usage, at time.Time, mode nativepricing.CostMode, fast, flex bool) (float64, bool)`；`pricing.Prepare(pricing.PrepareInput{Endpoint, StateDir, HookMode, ExplicitConfig, Fetcher, Stderr})`、`prepared.ResolveScope(pricing.Scope{Agent: "dsh", Report: "daily"})`、`nativepricing.LoadEmbeddedCorpus()`、`corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)`
-- Produces: `deepseekharness.Options` 新增 `StateDir string` / `Endpoint string` / `PricingFetcher`（测试注入，形状照 `claudecode.go:37-38`），`Collect` 在计价链失败时返回 error；`register.go` 把 `collect.Options` 的 `StateDir` / `EndpointOrigin` / `EnvValue` 传下来。
+- Consumes: Task 1/2 放宽后的契约；Task 5 的 `Event.Unpriced` 与 `NewAggregate(..., true)`；
+  `nativepricing.Cost(c Corpus, model string, u Usage, at time.Time, mode CostMode, fast, flex bool) (cost float64, missingPricing bool)`（`internal/nativepricing/cost.go:146`，第二返回值就是打标依据）；
+  `pricing.Prepare(pricing.PrepareInput{Endpoint, StateDir, HookMode, ExplicitConfig, Fetcher, Stderr}) -> (pricing.PreparedConfig, error)`、
+  `prepared.ResolveScope(pricing.Scope{Agent: "dsh", Report: "daily"})`、`nativepricing.LoadEmbeddedCorpus()`、
+  `corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)`
+- Produces: `deepseekharness.Options` 新增 `StateDir string` / `Endpoint string` /
+  `PricingFetcher func(request *http.Request) (*http.Response, error)`（形状照 `claudecode/claudecode.go:37-38`），
+  `Collect` 在计价链失败时返回 error；`register.go` 把 `collect.Options` 的 `StateDir` / `EndpointOrigin` / `EnvValue` 传下来。
 
 - [ ] **Step 1: 用 wiring 与计价用例把行为先钉红**
 
@@ -339,7 +368,7 @@ nativepricing.Usage{
 // at = e.OccurredAt，fast/flex = false；reasoningTokens 已含在 outputTokens 内，不重复累加
 ```
 
-模型名必须与入库名一致：传 `sessionusage.BoundedModel(e.Model)` 的结果（`Add` 内部用的就是它，`sessionusage.go:92`）。`Cost` 返回 `found == false` 时置 `event.Unpriced = true` 并保持该行成本贡献为 0；`found == true` 时把成本写进 `event.CostUSD`。`NewAggregate` 的第 4 参从 `false` 改 `true`（`:165`）。
+模型名必须与入库名一致：传 `sessionusage.BoundedModel(e.Model)` 的结果（`Add` 内部用的就是它，`sessionusage.go:92`）。`Cost` 返回 `missingPricing == true` 时置 `event.Unpriced = true` 并保持该行成本贡献为 0；`missingPricing == false` 时把 `cost` 累加进 `event.CostUSD`。计价上下文的结构体照 `ccusagetool/native.go:85-88` 的 `nativeToolPricing{corpus nativepricing.Corpus, mode nativepricing.CostMode}` 取值语义（`Corpus` 是值类型，别传指针）。`NewAggregate` 的第 4 参从 `false` 改 `true`（`:165`）。
 
 - [ ] **Step 5: 更新包注释与每日提示**
 
@@ -404,21 +433,38 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 - [ ] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
 
 `AGENTS.md` 只改 `:183` 一句（`:184` 是通用派生不变量、`:174` 讲 Antigravity，都不动）：「DSH 按内置目录逐事件计价，目录 miss 落 `unpriced` 下界；计价客户端发布之前产生的历史 0 成本行仍显示为精确 0，标记回填随后落地」。`clientVersion = '0.10.0'`、README Client 徽章、SKILL.md latest release 行、CHANGELOG 把 `[Unreleased]` 服务端/客户端相关条目落成 `[0.10.0]` + 日期。`docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md` 同步（exact-only 与目录行选择规则对 DSH 同样适用）。
+设计稿 §4 第 2 版还把 `schema.ts:69-73` 与 `contract.go:111-113` 两处注释列了进来 —— 那两处已在 Task 1 Step 3 与
+Task 2 Step 3 按最终口径写好，本步只回读核对、不再改一遍；若读出问题，改动记回对应任务的分支，不要塞进发版提交。
 
 - [ ] **Step 2: 跑钉住版本面的门禁**
 
 Run: `pnpm --filter @tokenboard/web test -- version && node --test skills/tokenboard/scripts/*.test.mjs`
 Expected: PASS（`version.test.ts` 同时钉 README 徽章与 SKILL.md 行）
 
-- [ ] **Step 3: 提交、打 tag、发布**
+- [ ] **Step 3: 发版提交、合并、打 tag、发布**
+
+发版提交里版本号与 CHANGELOG 必须同提交落地（`AGENTS.md` 发版顺序）：
 
 ```bash
-git commit -am "chore(release): v0.10.0"   # 实际用显式 git add 后提交，别用 -a 跳过核对
-git tag -a v0.10.0 -m "v0.10.0"
-git push origin <发版分支>   # 按仓库流程走 PR 合并，合并后在 master 上打 tag
+git add apps/web/app/lib/version.ts README.md skills/tokenboard/SKILL.md CHANGELOG.md \
+  AGENTS.md apps/web/app/routes/index.tsx docs/specs/go-client-spec.md docs/model-pricing.md
+git diff --cached --name-only      # 确认没有范围外文件、没有密钥与大文件
+git commit -m "chore(release): v0.10.0"
+git push origin <发版分支>
 ```
 
-Expected: Goreleaser 矩阵（3 OS × 2 arch）产出 release，tag 只接受裸 `vX.Y.Z`。
+PR 合并进 master 后，在**已快进到远端**的本地 master 上打 annotated tag 并推 tag：
+
+```bash
+git fetch origin refs/heads/master:refs/remotes/origin/master
+TARGET=$(git rev-parse refs/remotes/origin/master)
+git merge --ff-only "$TARGET"
+git tag -a v0.10.0 -m "v0.10.0"
+git push origin v0.10.0
+```
+
+Expected: Goreleaser 矩阵（3 OS × 2 arch）产出 release；release 工作流只接受裸 `vX.Y.Z`，带预发布后缀会被拒。
+已发布的 tag 不得移动或删除。
 
 - [ ] **Step 4: 从 release 装一遍并回写 Release Notes**
 
@@ -432,10 +478,14 @@ tokenboard self-update --tag v0.10.0 && tokenboard --version
 - [ ] **Step 5: 真机验收一轮 sync**
 
 ```bash
-tokenboard sync --source deepseek-harness 2>&1 | tail -20
+tokenboard sync --source deepseek-harness > /tmp/dsh-sync.out 2> /tmp/dsh-sync.err
+echo "exit=$?"
 ```
 
-Expected: DSH 行 `costUsd > 0`，与目录单价手算对得上数量级（本机 25 个 session 粗算 666.3 美元量级，只做数量级对照）；dashboard / 排行榜 / CSV / 公开卡片 / 历史日报抽查一遍展示口径。失败按发版规则立即回滚 `clientVersion` 或修复重发，不留不可下载版本。
+先取退出码再看日志（`| tail` 只会给你 `tail` 的退出码）。Expected: 退出码 0；DSH 行 `costUsd > 0`，与目录单价手算
+对得上数量级（本机 25 个 session 粗算 666.3 美元量级，只做数量级对照，不做逐位）；`/tmp/dsh-sync.err` 里未定价行的
+提示只在 endpoint 存在时出现。再抽查 dashboard / 排行榜 / CSV / 公开卡片 / 历史日报的展示口径。失败按发版规则立即
+回滚 `clientVersion` 或修复重发，不留不可下载版本。
 
 - [ ] **Step 6: 登记 PR-1b**
 
