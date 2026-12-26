@@ -12,10 +12,12 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-26
+
 ### Added
 
-- **阶段 2 的开关走进配置文件：`gatewayRouting`。** 之前 `TOKENBOARD_ROUTING=on` 只认环境变量，而计划任务（launchd / systemd / Windows 计划任务）与 hook 事件都不继承 shell export，等于没有能覆盖全部启动路径的开关面。现在 `config.json` 可记 `gatewayRouting: "on"|"off"`——`setup.mjs --gateway-routing on|off` 写入（或 `TOKENBOARD_ROUTING=… setup.mjs` 间接写入），`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING` 交给客户端（继承的 env 仍优先，同 `codexSymlinkRoots` 规则）；值严格校验，拼错在 setup 与 sync 即报错，不像 env 那样静默按 off。计划任务文件不需要重装（翻译发生在每轮 env 构造里）。`status.mjs` 的报告新增 `gatewayRouting` 字段（按将生效的归一值报——文件里写 `" ON "` 报 `on`；无法归一的非法值报 `invalid` 而不是省略，因为每轮 sync 都会因它失败，省略会把「卡死的开关」误报成「未配置」）。校验发生在配对请求之前：拼错的 `--gateway-routing` 不再先烧掉一次性配对码、丢掉响应里的 uploadToken 再报错。
-- **`TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`**：单轮 magpie/CC Switch 账本读取的墙钟预算覆盖（毫秒；字段值优先，其次环境变量）。语义收紧：只接受**上调**——低于默认 2000 的值（含误写 `"500"` 想要 500000 的手滑）回落默认而不是缩短预算，因为「预算太小导致永不改名」正是这个旋钮要治的症状；≥60000 钳到 60s 上限；超大值先比毫秒再乘，不再回绕成负数（旧实现在 `9999999999999` 一类输入下算出已过期的 deadline，每轮第一行就 ledger-budget 停摆，且永远修不好）。默认值未变。环境变量在计划任务/hook 路径不可达（调度文件不继承 shell export），所以另有下一条配置文件键。
+- **阶段 2 的开关走进配置文件：`gatewayRouting`。** 之前 `TOKENBOARD_ROUTING=on` 只认环境变量，而计划任务（launchd / systemd / Windows 计划任务）与 hook 事件都不继承 shell export，等于没有能覆盖全部启动路径的开关面。现在 `config.json` 可记 `gatewayRouting: "on"|"off"`——`setup.mjs --gateway-routing on|off` 写入（或 `TOKENBOARD_ROUTING=… setup.mjs` 间接写入），`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING` 交给客户端（继承的 env 仍优先，同 `codexSymlinkRoots` 规则）；值严格校验，拼错在 setup 与 sync 即报错，不像 env 那样静默按 off。计划任务文件不需要重装（翻译发生在每轮 env 构造里）。`status.mjs` 的报告新增 `gatewayRouting` 字段（按配置文件记录值归一后报告——文件里写 `" ON "` 报 `on`；无法归一的非法值报 `invalid` 而不是省略，因为每轮 sync 都会因它失败，省略会把「卡死的开关」误报成「未配置」。显著继承的 `TOKENBOARD_ROUTING` 会在 sync 里压过配置，status 报告的是配置侧的值，不含这层 env 覆盖）。校验发生在配对请求之前：拼错的 `--gateway-routing` 不再先烧掉一次性配对码、丢掉响应里的 uploadToken 再报错。
+- **`TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`**：单轮 magpie/CC Switch 账本读取的墙钟预算覆盖（毫秒；生效顺序：继承的本环境变量 > config.json 的 `gatewayRoutingBudgetMs`（下一条，由 sync.mjs 每轮翻译成本变量）> 默认 2000；Go 内部调用字段还能压过本变量，但没有用户入口）。语义收紧：只接受**上调**——低于默认 2000 的值（含误写 `"500"` 想要 500000 的手滑）回落默认而不是缩短预算，因为「预算太小导致永不改名」正是这个旋钮要治的症状；≥60000 钳到 60s 上限；超大值先比毫秒再乘，不再回绕成负数（旧实现在 `9999999999999` 一类输入下算出已过期的 deadline，每轮第一行就 ledger-budget 停摆，且永远修不好）。默认值未变。环境变量在计划任务/hook 路径不可达（调度文件不继承 shell export），所以另有下一条配置文件键。
 - **`gatewayRoutingBudgetMs`（config.json，2000–60000 整数）**：上一条的可达面。触顶 ledger-budget 的宽窗轮恰恰是计划同步轮，而调度文件里没有 TOKENBOARD_* 环境——预算旋钮必须住在每条启动路径都读的配置文件里。`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`（继承的 env 仍优先），范围外/非整数在 setup 之外手改配置文件也会被 sync 报错拒绝而不是静默钳位；`status.mjs` 同 `gatewayRouting` 形状报告（归一值 / `invalid` / 省略）。不加 setup 旗标：调预算是排障动作，不是每次重装都该问的选项。
 
 ### Fixed

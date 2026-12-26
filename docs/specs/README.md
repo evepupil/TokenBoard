@@ -18,7 +18,7 @@
 | `2026-11-03-native-usage-sources-design.md` | draft（实现已按后续 spec/记录落地） | 用 Go 原生实现取代 ccusage 的总体设计（G1–G2 判据、D6–D8 决策）。 |
 | `2026-11-26-batch-a-correctness-design.md` | 已评审并实现（PR #34 等） | 批次 A：可诊断的 400、skill 换装自愈、已投递水位（A1–A3）。 |
 | `2026-11-27-batch-b-d1-optimization-design.md` | 已实现并上线生产（PR #32/#40，2026-12-04 部署 chaosyn；C1 strict 读模式随 2026-12-05 的合并部署切换） | 批次 B/C/D：D1 读写优化（增量 totals、行值核对、自愈、边缘限流、outcomes/counts、deferral 等）。 |
-| `2026-12-22-gateway-routing-attribution-design.md` | 已实现（PR #98 随 v0.8.0 发布；第 38 轮循环评审 P0–P3 清零，另经三轮 Windows CI 修复；阶段 1 只读检测随本版生效，阶段 2 改名需显式 `TOKENBOARD_ROUTING=on`，缺省关闭） | 网关路由归因：读 magpie / CC Switch 账本按 `response_id` 精确 join，把别名改名成真正应答的模型并重算价（L1–L287 判据、补记 1–16 条含登记不修项）。 |
+| `2026-12-22-gateway-routing-attribution-design.md` | 已实现（PR #98 随 v0.8.0 发布，第 38 轮循环评审 P0–P3 清零，另经三轮 Windows CI 修复；阶段 2 的两条 go/no-go 实现前提（账本预算证人条件、sharedIds 撞号判据）由 PR #100 随 v0.9.0 收口、三轮循环评审 P0–P3 清零；CC Switch 装载路径由 fixture 库契约测试钉住，但真机 join 命中率与 `data_source` 分布仍是默认开启的前置条件（§「兼容与风险」未解除项）；阶段 1 只读检测已生效，阶段 2 改名需显式开——配置文件 `gatewayRouting: "on"` 或 `TOKENBOARD_ROUTING=on`，缺省关闭） | 网关路由归因：读 magpie / CC Switch 账本按 `response_id` 精确 join，把别名改名成真正应答的模型并重算价（L1–L287 判据、补记 1–16 条含登记不修项）。 |
 
 ## 相关索引
 
