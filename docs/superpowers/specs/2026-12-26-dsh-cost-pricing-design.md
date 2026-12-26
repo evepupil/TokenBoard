@@ -320,8 +320,12 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   用 `instr` 不用 LIKE，绕开 D1 的 50 字节模式串上限。
   **写形状与摘要行同策**（第 6 轮 A2-P2-1）：一条
   `UPDATE daily_report_history SET unpriced = 1 WHERE user_id = ? AND report_date = ?
-  AND schedule_slot = ? AND unpriced = 0 AND cost_usd = 0`，**不动 `updated_at`、不动 `generated_at`、
-  不重写 `source_split` / `top_models`**。`updated_at` 这列两位评审读得不一致
+  AND schedule_slot = ? AND unpriced = 0`，**不动 `updated_at`、不动 `generated_at`、
+  不重写 `source_split` / `top_models`**。
+  这里**刻意不带** `cost_usd = 0` —— 与 `usage` 阶段相反：混合来源的报告顶层金额本就非零
+  （claude 有价 + DSH 无价），拿它当判别位会恰好跳过最需要标的那批（见 §已知边界
+  「report 阶段没有金额判别位」）；`usage` 阶段用它是为了保住已计价行，两处的判据不同源，
+  不要为了对称而对称。`updated_at` 这列两位评审读得不一致
   （A2 查到它被 `report-share.ts:43`、`report-history.ts:288`、`report-history-item.ts:20/43/67`
   带进行契约；A1 查到它没有任何展示 / 缓存 / 闸门消费）—— 两种读法下「不动它」都是更安全的一边，
   所以按不动写，并配一条与摘要行成对的用例（标记落地而 `updated_at` 逐字节不变）。
