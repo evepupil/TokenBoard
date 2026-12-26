@@ -596,8 +596,8 @@ func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
 	}
 	// Rows written by an older client carry no cost. This is the collector-side mirror of the
 	// server's widened rule (the cost rule inside packages/usage-core/src/schema.ts:158, reached
-	// from apps/web/app/features/ingest/schema.ts). On this side a rejected snapshot aborts the
-	// whole parse or normalize call rather than dropping one row, at every call site: see
+	// from apps/web/app/features/ingest/schema.ts:34). On this side a rejected snapshot aborts the
+	// enclosing collect or parse call rather than dropping one row, at every call site: see
 	// clients/go/internal/collect/sessionfile/parser.go:405 and
 	// clients/go/internal/ccusage/normalize.go:181.
 	zero := goldenSnapshotByName(t, "base")
