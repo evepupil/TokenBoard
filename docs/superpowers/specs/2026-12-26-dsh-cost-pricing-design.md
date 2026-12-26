@@ -1,6 +1,9 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1–13 轮评审修订，第 10、12、13 轮为确认轮）。判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
+日期：2026-12-26 · 状态：**approved**（已按第 1–14 轮评审修订，第 10、12、13、14 轮为确认轮。
+取 approved 而非 draft 的理由与 `docs/specs/README.md` 设计记录行同源：设计稿已签字开工、PR-1 改动面已落分支，
+只有可观测面一处仍在收口；两处状态必须互相对得上 —— 第 14 轮 A1-P2-1 就是打这个不一致的）。
+判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
 第 7 轮两席判「改完那两处即可进开发」（都是**附条件**），第 8 轮两席判「无 P0/P1/P2，同意进入开发」；
 第 9 轮两席**不一致** —— B 席判「无 P0/P1/P2，可进开发」（4 条 P3），A1 判「有 P2 一条」：
 停滞信号的成因被我写成「报错被 `Promise.allSettled` 吞掉」，而 `server.ts:276-284` 对每条 rejection
@@ -20,6 +23,15 @@ P3 2（落 `89566fe8`）、A1 席 **P2 1 / P3 5** —— 那条 P2 出自我按 
 偶数下标规则没圈定 `dsh-usage` 阶段（report 阶段每键只有一条 UPDATE，照字面会少算一半）、
 `sweep-complete` / `no-work` 两个名字没分工。以上连同台账的两处事实错（我把第 12 轮基线 hash 的尾巴写成
 一串不存在的字符、把比较基线记成 `0bb8f215`）全在本轮落文。
+第 14 轮 A1 又把我这条偶数下标规则**推翻**了（P1-2）：回填只对**已有摘要行**的键调 refresh，
+页内语句条数本就不相等，奇偶取样在第一个缺行键之后整体错位 —— 会把某条 refresh 计入、同时漏掉它后面那条真
+UPDATE，而缺摘要行的键恰恰是存量回填最典型的形状。改成构造时登记 `updateIndexes` 下标集合，
+并给 §6(viii) 补一条混合页用例守它。**教训不只是这条规则错，而是「按席位记谁对谁错」不够：
+落文的每一条规则本身都要能被下一轮推翻，尤其是我拿别人的修法当答案的时候。**
+同一轮 A1 还判我 P1-1：我第 13 轮新加的 §1「当前落地状态」块，写的「四处硬编码文案仍未动」在
+`1a42e757` 之后已经反了 —— 一个会过期的状态块比没有更坏，照它去补做会把派生句改回硬编码；
+而我在同一段刚立了「不写裸行号」的规矩，本批却又写了三个错的内部锚。§1 状态块现改为只记
+「哪个提交做了什么」这种不会失效的事实，剩余项一律靠 §6 的反查门禁现跑。
 **PR-1 / PR-2 的改动面（§1、§3、§4、§5）第 8 轮起两席均已签**。
 第 7–13 轮只有两席 —— A2 席未跑（不是中断：我按「改动面已缩到少数落点、两席足够」逐轮收窄，
 这条缺席理由按 §13 写在这里并落进台账，不能记成三席一致）。
@@ -121,14 +133,22 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 
 按版本兼容规则「服务端先宽化、后收紧」，以下改动先合入 master（Workers Builds 自动部署 chaosyn），客户端后发。
 
-> **本节当前落地状态**（第 13 轮 A1-P2-2：全节写将来时，读者会以为一条没动，而实际上前两条半已落进分支）：
-> 第 1 条已落地（`72ae02c7` + `a785089a`，未进 master，在 `feat/dsh-server-widening`）、第 2 条已落地
-> （`2353fafa` + `e573825c`）、第 3 条的派生标签与测试面已落地（`c28bb3ae`）。
-> **仍未动的正是第 3 条里那四处硬编码文案**：`README.md:46`、`README.md:128`、
-> `apps/web/app/routes/index.tsx:252-253`、`skills/tokenboard/SKILL.md:128` —— 它们此刻仍与分支上的代码相反。
-> 全文反查的要求写在 §1 第 3 条末尾（「落地时对这类文案做一次全文反查再逐条归类」那条），
-> 并把反查设成 PR-1 验收门禁的那条写在 §6（「PR-1 的验收必须包含文案全文反查」）——
-> 落地时按它们逐条归类，别把上面这段当成已完成。（不写裸行号：本文件每改一轮内部指针就漂一次。）
+> **本节当前落地状态**（第 13 轮 A1-P2-2 起写，第 14 轮 A1-P1-1 更新：上一版说「四处硬编码文案仍未动」，
+> 而 `1a42e757` 已经把它们改完了 —— 一个会过期的状态块比没有更坏，照它去「补做」会把派生句改回硬编码）：
+>
+> - 第 1 条已落地：`72ae02c7` + `a785089a`（usage-core 常量与用例）。
+> - 第 2 条已落地：`2353fafa` + `e573825c`（Go 契约层镜像与 parity）。
+> - 第 3 条已落地：派生标签与测试面 `c28bb3ae`；四处硬编码文案与版本面 `1a42e757`
+>   （落地页那份来源清单改成由 `costUnavailableSourceNames()` 渲染，并新增一条 route 级用例守它；
+>   `README.md` 的两处、`SKILL.md` 段末一句、CHANGELOG 的 `[Unreleased]` 服务端两条、
+>   `docs/specs/README.md` 的设计记录行、`version.ts` 的 `serverVersion = 0.6.0` 全在该提交里）。
+> - **仍未落地的只有**：PR-1 本身没合 master、没部署（以上都在 `feat/dsh-server-widening` 上，
+>   `git merge-base --is-ancestor` 验过不在 master）；第 1b 条（DSH 零成本接受的接收侧断言，计划 Task 1b）；
+>   以及本节之后各节属于 PR-2 / PR-1b 的全部内容。
+>
+> 这一段的规矩：**状态块只写「哪个提交做了什么」这种不会失效的事实，不写「还剩哪几处没改」** ——
+> 后者每落地一笔就错一次。反查本身按 §1 第 3 条末尾那句「落地时对这类文案做一次全文反查再逐条归类」重跑，
+> 门禁见 §6 的「PR-1 的验收必须包含文案全文反查」条。（本文件内部指针一律用符号名不用裸行号：每改一轮就漂一次。）
 
 1. `packages/usage-core/src/schema.ts`：`costUnavailableSources` 移除 `'deepseek-harness'`，
    `costUnavailableMessages` 删除该条目；把该常量上方注释（`:69-74`）按原因分写两类——Antigravity 三类与
@@ -142,7 +162,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      **已由 `c28bb3ae` 落地**（该表现占 `:4-9`，原引的 `:9` 现在是收尾的 `}`；第 13 轮 B-P3-6：
      这条删除没有可观测红绿，理由见 §2 与本节末尾，别把它当成待改项）；
      同文件 `source-format.test.ts:79,83` 的 DSH 断言一并改。
-   - 硬编码文案点名 DSH「不提供费用」的地方必须改写（它们不派生自常量）：
+   - 硬编码文案点名 DSH「不提供费用」的地方必须改写（除落地页那处已改成派生，其余三处是静态文档、不派生自常量）：
      `apps/web/app/routes/index.tsx:252-253`、`README.md:46`（首屏说明）、`README.md:128`
      （核心来源表里 `deepseek-harness` 行的「费用不可用（固定 `0` 并显式标注）」—— 第 3 轮 B 路 P1-3
      指出原清单只列了 `:46`，漏改会让来源矩阵继续给用户相反结论）、`skills/tokenboard/SKILL.md:128`。
@@ -159,6 +179,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      `apps/web/app/lib/usage-cost.test.ts:7`（未偏移）、`leaderboards/queries.test.ts:123,127`（现 `:122`、`:124-125`）、
      `public-card/service.test.ts:120,125,128,131`（现 `:119`、`:122-123`、`:125-126`、`:128-129`）、
      `apps/web/app/features/leaderboards/components/leaderboard-panel.test.tsx:168`。
+   - **`1a42e757` 之后这条链上新增、且目前唯一能挡住「落地页文案退回硬编码」的守卫是
+     `apps/web/app/routes/index.test.tsx` 的 `names the cost-unavailable sources from the shared contract`**
+     （第 14 轮 A1-P3-2：原清单没有它）。改落地页那段文案必须同时改它。
+     注意它钉的是**渲染值等于集合**，不是「页面确实从常量渲染」——把字面量写成当前同值它照样绿；
+     这条局限写在计划 Task 4 的评审结论里，别再把它当结构守卫。
    - 实现层的费用消费方确实全部由 `costUnavailableSourcesSql` / `billableCostSql`
      （`apps/web/app/lib/usage-cost.ts:4,8`）派生，无需逐处改：trend / summary / leaderboards /
      report-queries / public-card totals / deduped-daily-usage / usage service。
@@ -408,13 +433,20 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   它是**布尔**判定（`:52` 才是决定性的 `changes > 0`），给不出行数；且一条 UPDATE 覆盖同键全部 `device_id`，
   `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2），与 `statementChanged` 对这两种输入
   返回 `true` 的保守方向一致：引擎没回报数不等于整页不命中，宁可漏报停滞也不误报。
-  **求和只数行级 UPDATE，不能把整页 80 条一起加**（第 12 轮 A1-P3-2；**下面的偶数下标规则只管 `dsh-usage`
-  阶段** —— 第 13 轮 B-P3-2：`dsh-report` 阶段每键就一条 UPDATE（`:344-346` 没有配对的 summary refresh），
-  照字面取偶数下标会把 marks 少算一半。该阶段每条写语句都是行级 UPDATE，直接全数求和）：`dsh-usage` 的
-  页写语句是每键两条交错
-  （行级 UPDATE + summary refresh，`:449-450`），所以正文同时写死构造顺序 —— **每键先 append UPDATE、再 append
-  refresh**，`marks` 于是取 `results` 的偶数下标（0、2、4 …）。少了这条顺序约定，下标无从认定；把 refresh 改到的
-  摘要行也算进 `marks`，第二维就在它唯一该响的场景里不响。状态 UPSERT 与任何读语句的结果同样不计。
+  **求和只数行级 UPDATE，不能把整页写语句一起加**（第 12 轮 A1-P3-2），
+  而**「哪几条是 UPDATE」不能靠奇偶下标判定**（第 14 轮 A1-P1-2：我上一版写的偶数下标规则是错的 ——
+  回填只对**已有摘要行**的键调 refresh（见 §2「所以回填只对已有摘要行的键调 refresh」那句），
+  缺摘要行的键只产生一条语句，页内不是整齐交错；一个缺行键之后的下标全体移一位，
+  偶数规则会把某条 refresh 当成 UPDATE 计入、同时漏掉它后面那条真 UPDATE。存量回填里缺摘要行的键
+  不是边角情况，正是 PR-1b 要处理的那批历史数据）。
+  **正确载体**：构造页写语句的同时登记一个 `updateIndexes` 数组 —— 每 append 一条行级 UPDATE 就
+  `push(当前下标)`，`marks = Σ results[i].meta.changes`（i 取自 `updateIndexes`，缺值/非数值按上面那条兜底）。
+  这样判定由构造处一次说清，不依赖「每键条数相等」这个不成立的假设，也不动「一页不跨事务」的前提
+  （见「页预算与非原子性」那条：`d1MaxBatchStatements = 100`、`dsh-usage` 每键最多两条）。
+  两个阶段各自的情形：`dsh-usage` 的 `updateIndexes` 是每键第一条（有摘要行时后面跟一条 refresh）；
+  `dsh-report` 每键只有一条 UPDATE（上面那条 `UPDATE daily_report_history SET unpriced = 1 …`，
+  没有配对的 refresh），`updateIndexes` 就是全部下标，等价于直接全数求和。
+  把 refresh 改到的摘要行也算进 `marks`，第二维就在它唯一该响的场景里不响；状态 UPSERT 与任何读语句不计。
   下标能对上是因为 `runStatementBatches` 按传入顺序把每批 `db.batch` 的结果摊平进同一个数组
   （`repository/types.ts:38-46`，决定性的是 `:43` 的 `results.push(...batchResults)`），
   `results[i]` 与送进 `db.batch` 的那条写语句数组按同一下标一一对应。
@@ -648,7 +680,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   空名 / 超长被截断名 -> 打标不静默记 0；cacheWrite 全按 5m 档；Prepare / WithCatalogueOverrides
   任一失败 -> 来源失败；跨峰谷窗口的同模型多事件 -> 各自按发生时刻计价。
   **`LoadEmbeddedCorpus` 失败这条只做行为、不做用例**：三支的 error 都必须向上抛、都不静默回退零成本，
-  要求写在 §3 第 3 条（`:499`）；先例实测是 `ccusagetool/native.go:333-336`（`LoadEmbeddedCorpus` 的 error
+  要求写在 §3 第 3 条「计价接线与 `ccusagetool/native.go:324-346` 同形，但错误一律向上抛」；先例实测是 `ccusagetool/native.go:333-336`（`LoadEmbeddedCorpus` 的 error
   直接 return）与 `:337-342`（`WithCatalogueOverrides` 同形），`nativepricing/corpus.go:186-190` 的注释写明
   「every failure is returned as an error」，`pricing/config.go:102` 的 `Prepare` 在 `:115-116` 抛错。
   真实目录已 embed 进二进制、加载失败是构建问题，给它加测试注入点就是往生产路径塞 var 接缝 —— 这条裁定写在
@@ -712,9 +744,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （或加一条永不成立的条件），使选页命中 N 个键而 UPDATE 命中 0 行，断言这行报 `marks = 0` 而不是键数。
   观察通道沿用本仓既有写法：`vi.spyOn(console, 'info'/'error')` 捕获后按消息内容断言，
   先例见 `apps/web/app/db/worker-schema.sqlite.test.ts:462,469-470,488`（那里 spy `console.error`
-  并断言某条命名消息出现 / 不出现）。`marks` 取数口径按 §2 的可观测面（对每条 UPDATE 求和，缺值按 1 计），
+  并断言某条命名消息出现 / 不出现）。`marks` 取数口径按 §2 的可观测面（只对构造时登记进 `updateIndexes` 的那些语句求和，缺值按 1 计），
   不是 `statementChanged`（那是布尔）。
   同时断言写前那行在命中键数 > 0 时已发出（崩在写阶段也留痕）。
+  **并且必须有一页把「有摘要行的键」和「缺摘要行的键」混在一起**（守第 14 轮 A1-P1-2：页内条数不等时，
+  任何按奇偶或每 N 条取样的实现都会错位）：断言这一页的 `marks` 等于两条真 UPDATE 影响的行数之和，
+  既不是键数的一半、也不是把 refresh 计入后的偏大值。缺这条，奇偶取样那种写法能通过前面所有用例，
+  却在存量回填最典型的形状上报错数。
   （ix）**空 tick 与有活 tick 的发行数必须是可断言的两种形状**（守第 13 轮 A1-P1-1 并出来的那条口径）：
   造一份「载入游标已指向末页之后、本页无键」的状态行，断言那一 tick 的 `console.info` 里**只出现**
   `sweep-complete` / `no-work`、**不出现**页级两行；再造一份「本页有 N 个键且这是本轮最后一页」的状态，
