@@ -185,11 +185,13 @@ func TestLedgerBudgetEnvOverridesTheDefault(t *testing.T) {
 		want  time.Duration
 	}{
 		{name: "a positive millisecond value is honoured", value: "5000", want: 5 * time.Second},
-		{name: "surrounding space is trimmed", value: " 1500 ", want: 1500 * time.Millisecond},
+		{name: "surrounding space is trimmed", value: " 2500 ", want: 2500 * time.Millisecond},
 		{name: "garbage falls back to the default", value: "soon", want: defaultLedgerBudget},
 		{name: "zero falls back to the default", value: "0", want: defaultLedgerBudget},
 		{name: "a negative value falls back to the default", value: "-5", want: defaultLedgerBudget},
+		{name: "a value below the default falls back to the default", value: "1500", want: defaultLedgerBudget},
 		{name: "an oversized ask is capped", value: "999999999", want: maxLedgerBudget},
+		{name: "a value that would wrap the nanosecond product is capped", value: "9223372036855", want: maxLedgerBudget},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

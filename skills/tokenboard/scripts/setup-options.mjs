@@ -146,11 +146,17 @@ export function resolveSetupInstallOptions({
 // file), and nothing set leaves the key absent. The value is validated here, before
 // pairing is consumed, for the same reason the client type is: a typo that reached
 // the profile would otherwise be refused later, by every single sync round.
-function resolveSetupGatewayRouting({ flags = {}, env = process.env, profile = {} } = {}) {
+export function resolveSetupGatewayRouting({ flags = {}, env = process.env, profile = {} } = {}) {
   if (Object.prototype.hasOwnProperty.call(flags, 'gateway-routing')) {
     return normalizeGatewayRouting(flags['gateway-routing'], '--gateway-routing')
   }
-  if (Object.prototype.hasOwnProperty.call(env, 'TOKENBOARD_ROUTING')) {
+  // An empty or blank TOKENBOARD_ROUTING means "unset", the same convention the config
+  // value uses: a leftover export must not silently outrank the recorded profile. An
+  // invalid non-blank value still throws.
+  if (
+    Object.prototype.hasOwnProperty.call(env, 'TOKENBOARD_ROUTING') &&
+    String(env.TOKENBOARD_ROUTING ?? '').trim() !== ''
+  ) {
     return normalizeGatewayRouting(env.TOKENBOARD_ROUTING, 'TOKENBOARD_ROUTING')
   }
   return normalizeGatewayRouting(profile.gatewayRouting, 'profile gatewayRouting')

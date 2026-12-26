@@ -2095,6 +2095,71 @@ func TestLoadMagpieRotationKeepsEveryNeededRow(t *testing.T) {
 	}
 }
 
+// TestLoadMagpieResumeKeepsADaysTailBehindTheRotation is the shape a per-date start cannot
+// prove: a day whose run crosses a rotation boundary keeps its position in the volume where
+// it began, while the next day's start sits inside the *newer* volume behind that tail. A
+// round that honours the newer volume's own offset never reads the bytes between its head and
+// that offset, so the second sighting of a duplicated response id is skipped - and the id a
+// full scan retires as ambiguous comes back as a trusted candidate, permanently, in
+// routing.json.
+func TestLoadMagpieResumeKeepsADaysTailBehindTheRotation(t *testing.T) {
+	f := newFixture(t)
+	dayOne := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	dayTwo := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+	// Volume 1 ends inside 12-23 and volume 2 opens with that day's tail, so 12-23 is the
+	// day that straddles the boundary.
+	f.volumes["usage-000001.jsonl"] = lines(baseRow(dayOne, "msg_dup", "alias/one", "model-one", "served-one"))
+	f.volumes["usage-000002.jsonl"] = lines(
+		baseRow(dayOne, "msg_dup", "alias/one", "model-second", "served-second"),
+		baseRow(dayTwo, "msg_next", "alias/two", "model-two", "served-two"))
+	f.omitActive = true
+	f.write(t)
+
+	options := loadOptions(f)
+	options.Now = dayTwo
+	options.Since = dayOne
+	options.Until = dayTwo
+	options.LedgerBudget = time.Minute
+
+	full, err := routing.LoadMagpie(options)
+	if err != nil {
+		t.Fatalf("positionless pass: %v", err)
+	}
+	// The fixture must be the straddle shape: 12-23's start is in volume 1 and 12-24's start
+	// is behind volume 2's head, which is the only reason a resume can lose a row here.
+	if got := full.State.Dates[dateKey(dayOne)].Volume; got != "1" {
+		t.Fatalf("12-23 start volume = %q, want 1: %+v", got, full.State.Dates)
+	}
+	nextStart := full.State.Dates[dateKey(dayTwo)]
+	if nextStart.Volume != "2" || nextStart.Offset == 0 {
+		t.Fatalf("12-24 must start inside volume 2 behind its head: %+v", nextStart)
+	}
+	if got := full.Counts[routing.CounterAmbiguous]; got != 1 {
+		t.Fatalf("the positionless pass must retire msg_dup: %v", full.Counts)
+	}
+
+	resumeOptions := options
+	resumeOptions.PriorPositions = full.State
+	resumed, err := routing.LoadMagpie(resumeOptions)
+	if err != nil {
+		t.Fatalf("resumed pass: %v", err)
+	}
+	if got := resumed.Counts[routing.CounterAmbiguous]; got != 1 {
+		t.Errorf("ambiguous = %v, want 1 (volume 2's head was skipped, so the duplicate went unseen): %v",
+			got, resumed.Counts)
+	}
+	if _, ok := resumed.Usable("msg_dup"); ok {
+		t.Errorf("an id a full scan retires was answered after the resume: %v", indexedIDs(resumed))
+	}
+	if !indexedEquals(resumed, full) {
+		t.Errorf("the resumed join differs from a full read: resumed=%v full=%v",
+			indexedIDs(resumed), indexedIDs(full))
+	}
+	if diff := positionsDiff(resumed.State, full.State); diff != "" {
+		t.Errorf("positions after the resume differ from a full read: %s", diff)
+	}
+}
+
 // TestLoadMagpieWideWindowDoesNotResumePastUnpositionedDays is F2: the
 // positionsCoverWindow guard was wired to the whole-volume rule only, so a back-dated
 // window still resumed each stream past a day it had never positioned - and because that

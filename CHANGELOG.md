@@ -14,17 +14,19 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ### Added
 
-- **阶段 2 的开关走进配置文件：`gatewayRouting`。** 之前 `TOKENBOARD_ROUTING=on` 只认环境变量，而计划任务（launchd / systemd / Windows 计划任务）与 hook 事件都不继承 shell export，等于没有能覆盖全部启动路径的开关面。现在 `config.json` 可记 `gatewayRouting: "on"|"off"`——`setup.mjs --gateway-routing on|off` 写入（或 `TOKENBOARD_ROUTING=… setup.mjs` 间接写入），`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING` 交给客户端（继承的 env 仍优先，同 `codexSymlinkRoots` 规则）；值严格校验，拼错在 setup 与 sync 即报错，不像 env 那样静默按 off。计划任务文件不需要重装（翻译发生在每轮 env 构造里）。`status.mjs` 的报告新增 `gatewayRouting` 字段（只报 on/off，未配置省略）。
-- **`TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`**：单轮 magpie/CC Switch 账本读取的墙钟预算覆盖（毫秒，正数，上限 60000；字段值优先，其次环境变量，非法值回落默认 2s）。为超大账本机器与带载测量而设，默认值未变。
+- **阶段 2 的开关走进配置文件：`gatewayRouting`。** 之前 `TOKENBOARD_ROUTING=on` 只认环境变量，而计划任务（launchd / systemd / Windows 计划任务）与 hook 事件都不继承 shell export，等于没有能覆盖全部启动路径的开关面。现在 `config.json` 可记 `gatewayRouting: "on"|"off"`——`setup.mjs --gateway-routing on|off` 写入（或 `TOKENBOARD_ROUTING=… setup.mjs` 间接写入），`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING` 交给客户端（继承的 env 仍优先，同 `codexSymlinkRoots` 规则）；值严格校验，拼错在 setup 与 sync 即报错，不像 env 那样静默按 off。计划任务文件不需要重装（翻译发生在每轮 env 构造里）。`status.mjs` 的报告新增 `gatewayRouting` 字段（按将生效的归一值报——文件里写 `" ON "` 报 `on`；无法归一的非法值报 `invalid` 而不是省略，因为每轮 sync 都会因它失败，省略会把「卡死的开关」误报成「未配置」）。校验发生在配对请求之前：拼错的 `--gateway-routing` 不再先烧掉一次性配对码、丢掉响应里的 uploadToken 再报错。
+- **`TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`**：单轮 magpie/CC Switch 账本读取的墙钟预算覆盖（毫秒；字段值优先，其次环境变量）。语义收紧：只接受**上调**——低于默认 2000 的值（含误写 `"500"` 想要 500000 的手滑）回落默认而不是缩短预算，因为「预算太小导致永不改名」正是这个旋钮要治的症状；≥60000 钳到 60s 上限；超大值先比毫秒再乘，不再回绕成负数（旧实现在 `9999999999999` 一类输入下算出已过期的 deadline，每轮第一行就 ledger-budget 停摆，且永远修不好）。默认值未变。环境变量在计划任务/hook 路径不可达（调度文件不继承 shell export），所以另有下一条配置文件键。
+- **`gatewayRoutingBudgetMs`（config.json，2000–60000 整数）**：上一条的可达面。触顶 ledger-budget 的宽窗轮恰恰是计划同步轮，而调度文件里没有 TOKENBOARD_* 环境——预算旋钮必须住在每条启动路径都读的配置文件里。`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`（继承的 env 仍优先），范围外/非整数在 setup 之外手改配置文件也会被 sync 报错拒绝而不是静默钳位；`status.mjs` 同 `gatewayRouting` 形状报告（归一值 / `invalid` / 省略）。不加 setup 旗标：调预算是排障动作，不是每次重装都该问的选项。
 
 ### Fixed
 
 - **阶段 2 的撞号判据按 usageDate 收窄**：`resolveRound` 曾把「本轮同一 `messageID` 出现在多个 dedupe 类」写进机器全局的 `sharedIds`，而 dedupe 类按 `(usageDate, model)` 分——跨日窗口的长会话天然把同一个 id 判成多类，一次宽窗轮就把该机器绝大多数 id 永久标成共享（隔离实测单日 `shared-id 41`、跨日 `8,067`）。现在只在同一 usageDate 内判撞号：同一调用在另一天复现时两个类都改名到账本同一答案；持久 `sharedIds` 仍是扁平 id 列表，状态格式不变、无需迁移。
+- **magpie 续读不再跳过跨界日的尾巴行（阶段 2 未发布代码的 P1，复审发现）**：一个日期的行跨分卷边界时（vol1 开头、vol2 头部有尾巴），索引记的位置指向 vol1；只要另一日期的位置落在 vol2 的偏移 >0 处，旧 `planReads` 就会在 vol2 从该偏移续读，跳过 vol2 头部这些尾巴行。被跳过的恰是「同一 response id 的第二次出现」——本该按 ambiguous 淘汰的 id 因此变成可信候选并被永久记账，改名内容取决于轮次启动顺序。现在只有持有最早需要的 start 的那个 stream 允许按证人续读，其后的每个 stream 一律从 head 读（与 N5 对 bound-day 许可的裁决同一思想：没作证的 stream 不许跳过字节）；首 start 之前整卷丢弃的逻辑不变。红测 `TestLoadMagpieResumeKeepsADaysTailBehindTheRotation` 钉住。
 - **阶段 2 的账本窗口左端抬到 `max(since, frozenThrough + 1 天)`**：`frozenThrough` 以内（含）的日期不产生新改名，但账本的文件 mtime 下限与续读证人（`positionsCoverWindow`）仍取调用方窗口的 `since`——`since ≤ 下界` 时（激活后头几天、`--since all`、宽回填）下界之后最早的已定位日期永远够不到左端，每轮退回全量头读并撞 2s 预算（隔离演练的「宽窗两轮 `ledger-budget 1 / decisions 0`」）。现在 magpie 侧窗口左端随下界抬起：被索引的行集逐行不变（与 `neededDate` 同一个半轴），mtime 下限随之上移、该区间内的续读证人得以生效；CC Switch 侧窗口保持调用方口径（其行按自身 `created_at` 入窗，跨下界日期的 join 仍合法）。阶段 1 只读诊断（`routing-status`）不受影响，仍读整窗。
 
 ### Known boundaries
 
-- 跨日复用同一 `messageID` 的**真**撞号（不同调用恰好同 id、落在两天）现在会被当作复现副本放过；需要时另开淘汰/重判通道。
+- 跨日复用同一 `messageID` 的**真**撞号（两个不同调用恰好同 id、落在两天、且只有一笔经网关）现在会被当作复现副本放过，两笔都按账本的单一答案改名。误改名需要上游铸造 id 的客户端制造 id 复用——现实不发生；且同一 id 若两次都进网关账本，loader 见到第二次即按 ambiguous 永久淘汰（`indexById`），不会走到误改名。接受行为由测试显式钉住（`resolve_test.go` 的 `an id reused by another session on another date follows the ledger answer`），需要时另开按日期/身份收窄的淘汰通道。
 - 稳态（`since > frozenThrough`）下窗口左端日恰好没有账本行的安静日，仍会触发一次无证人拒绝（头读一轮，窗口滑过该日后自愈）；`ledger-budget` 可见。
 
 ## [0.8.0] - 2026-12-25

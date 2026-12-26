@@ -776,10 +776,7 @@ test('setup persists the gateway routing switch from flag, environment or profil
     resolveSetupInstallOptions({ flags: {}, env: {}, profile: { gatewayRouting: 'off' } }).gatewayRouting,
     'off'
   )
-  assert.equal(
-    resolveSetupInstallOptions({ flags: {}, env: {}, profile: {} }).gatewayRouting,
-    undefined
-  )
+  assert.equal(resolveSetupInstallOptions({ flags: {}, env: {}, profile: {} }).gatewayRouting, undefined)
 })
 
 test('setup gateway routing precedence is the flag, then the environment, then the profile', () => {
@@ -817,5 +814,28 @@ test('setup normalizes a recorded gateway routing spelling and refuses a misspel
   assert.throws(
     () => resolveSetupInstallOptions({ flags: {}, env: {}, profile: { gatewayRouting: 1 } }),
     /gatewayRouting/
+  )
+})
+
+test('setup reads a blank TOKENBOARD_ROUTING environment as unset and keeps the profile value', () => {
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: { TOKENBOARD_ROUTING: '' },
+      profile: { gatewayRouting: 'on' }
+    }).gatewayRouting,
+    'on'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: { TOKENBOARD_ROUTING: '   ' },
+      profile: { gatewayRouting: 'off' }
+    }).gatewayRouting,
+    'off'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_ROUTING: '' }, profile: {} }).gatewayRouting,
+    undefined
   )
 })

@@ -152,20 +152,24 @@ func (o LoadOptions) location() *time.Location {
 
 // budget resolves the pass budget: the caller's explicit value (negative means an
 // already-expired deadline and passes through untouched), then the environment override,
-// then the default. A missing, unparseable or non-positive override falls back to the
-// default - a typo must not disable the valve - and an oversized one is clamped to
-// maxLedgerBudget.
+// then the default. The override only raises: a missing, unparseable, non-positive or
+// sub-default value falls back to the default - the knob is for a machine whose ledger
+// outgrew it, and a typo like 500 for 500000 would otherwise pin every round to a budget
+// stop, which is the very symptom the knob exists to cure. An oversized value is compared
+// in milliseconds before the multiplication so it is clamped to maxLedgerBudget instead
+// of wrapping negative, which would read as an already-expired deadline.
 func (o LoadOptions) budget() time.Duration {
 	if o.LedgerBudget != 0 {
 		return o.LedgerBudget
 	}
 	if o.Env != nil {
 		if raw := strings.TrimSpace(o.Env(LedgerBudgetEnvKey)); raw != "" {
-			if millis, err := strconv.Atoi(raw); err == nil && millis > 0 {
-				if budget := time.Duration(millis) * time.Millisecond; budget <= maxLedgerBudget {
-					return budget
+			if millis, err := strconv.Atoi(raw); err == nil &&
+				int64(millis) >= defaultLedgerBudget.Milliseconds() {
+				if int64(millis) >= maxLedgerBudget.Milliseconds() {
+					return maxLedgerBudget
 				}
-				return maxLedgerBudget
+				return time.Duration(millis) * time.Millisecond
 			}
 		}
 	}
@@ -1047,25 +1051,34 @@ func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 		return headReads()
 	}
 	first := -1
+	for _, start := range starts {
+		if first < 0 || start.stream < first {
+			first = start.stream
+		}
+	}
 	resume := make([]int64, len(streams))
 	hashes := make([]string, len(streams))
 	for index := range resume {
 		resume[index] = -1
 	}
-	for _, start := range starts {
-		if first < 0 || start.stream < first {
-			first = start.stream
-		}
-		if licence.resumeAtHeads {
-			// N5: a bound-day licence still walks the honoured starts, because the drop may
-			// not pass a stream one of them is in, but it honours none of their offsets: the
-			// round cannot tell what sits between the era's entrance and those starts, so
-			// every surviving stream keeps resume -1, which the loop below clamps to its head.
-			continue
-		}
-		if resume[start.stream] < 0 || start.offset < resume[start.stream] {
-			resume[start.stream] = start.offset
-			hashes[start.stream] = start.hash
+	// A recorded start is a claim about the stream it points into, and only the stream that
+	// holds the earliest needed start can satisfy it: a day whose run crosses a rotation
+	// boundary keeps its start in the volume where it began while its tail sits at the head
+	// of the next one, so a later date's start in that next stream would skip those tail
+	// rows (and with them a second sighting of a duplicated response id). N5 decided the
+	// same thing for the bound-day licence - the witness may not skip bytes in a stream it
+	// did not vouch for - and it holds for a needed-date licence too. Every stream after
+	// the first is therefore read from its head; the drop of the volumes behind the first
+	// start is untouched.
+	if !licence.resumeAtHeads && first >= 0 {
+		for _, start := range starts {
+			if start.stream != first {
+				continue
+			}
+			if resume[first] < 0 || start.offset < resume[first] {
+				resume[first] = start.offset
+				hashes[first] = start.hash
+			}
 		}
 	}
 	if licence.licensed && licence.dropFloor >= 0 && (first < 0 || licence.dropFloor < first) {

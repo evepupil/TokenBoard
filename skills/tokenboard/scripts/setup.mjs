@@ -30,6 +30,7 @@ import {
   pinnedSetupSource,
   readSetupBaseUrl,
   resolveSetupClientType,
+  resolveSetupGatewayRouting,
   resolveSetupInstallOptions,
   shouldUseDeviceLink,
   shouldWarmHookCursorsBeforeInstall
@@ -84,6 +85,10 @@ try {
   const targetProfileObject = savedTargetProfile(currentConfig, serverOrigin)
   const setupClientType = resolveSetupClientType({ flags, env: process.env, profile: targetProfileObject })
   assertReleaseInputs({ flags, clientType: setupClientType, env: process.env })
+  // The stage-2 switch is validated here too: the profile write that would
+  // otherwise catch it runs after the pair request, and a refusal there burns
+  // a one-shot pairing code and loses the upload token the response carried.
+  resolveSetupGatewayRouting({ flags, env: process.env, profile: targetProfileObject })
   if (setupClientType === 'git') {
     throw tsCollectorRetiredError({
       surface: 'setup',

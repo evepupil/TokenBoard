@@ -491,6 +491,7 @@ const profileScopedRootKeys = new Set([
   'scheduleTimes',
   'codexSymlinkRoots',
   'gatewayRouting',
+  'gatewayRoutingBudgetMs',
   'createdAt',
   'updatedAt'
 ])
@@ -515,6 +516,34 @@ export function normalizeGatewayRouting(value, source = 'gatewayRouting') {
   if (normalized === '') return undefined
   if (gatewayRoutingValues.has(normalized)) return normalized
   throw new Error(`Invalid ${source}: expected "on" or "off"`)
+}
+
+// gatewayRoutingBudgetMs raises the collector's per-round magpie ledger budget
+// (TOKENBOARD_ROUTING_LEDGER_BUDGET_MS). It lives in the config beside the switch
+// because the rounds that hit the budget stop are the scheduled wide-window ones:
+// the schedule files carry no TOKENBOARD_* environment, so a knob that only lived
+// in the shell could never reach the run that needs it. sync.mjs translates it on
+// every launch path. The accepted range is what the Go side can honour: it floors
+// values below its 2s default back to the default and caps anything above 60s, so
+// this refuses both instead of recording a number that changes nothing.
+const routingBudgetFloorMs = 2000
+const routingBudgetCapMs = 60000
+
+export function normalizeRoutingLedgerBudgetMs(value, source = 'gatewayRoutingBudgetMs') {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    throw new Error(`Invalid ${source}: expected an integer between ${routingBudgetFloorMs} and ${routingBudgetCapMs}`)
+  }
+  const raw = typeof value === 'number' ? String(value) : value.trim()
+  if (raw === '') return undefined
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid ${source}: expected an integer between ${routingBudgetFloorMs} and ${routingBudgetCapMs}`)
+  }
+  const millis = Number(raw)
+  if (!Number.isSafeInteger(millis) || millis < routingBudgetFloorMs || millis > routingBudgetCapMs) {
+    throw new Error(`Invalid ${source}: expected an integer between ${routingBudgetFloorMs} and ${routingBudgetCapMs}`)
+  }
+  return millis
 }
 
 // Boolean flags whose readers compare with `=== true`. The inline spelling
