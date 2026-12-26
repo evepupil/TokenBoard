@@ -1,9 +1,12 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：**approved**（已按第 1–15 轮评审修订，第 10、12、13、14、15 轮为确认轮。
+日期：2026-12-26 · 状态：**approved**（已按第 1–17 轮评审修订，第 10、12、13、14、15、16 轮为确认轮，
+第 17 轮为两席各自的 delta 自查。
 取 approved 而非 draft 的理由与 `docs/specs/README.md` 设计记录行同源：设计稿已签字开工、PR-1 改动面已落分支，
-剩余未收口项与未落地范围一律现跑，本头既不写数量、也不指向文中某个位置 ——
-`git log --oneline master..HEAD` 取未合入的改动，§6 的「文案全文反查」门禁取文案落点，附录台账取每轮判定。
+剩余未收口项与未落地范围一律现跑，本头不写数量 —— 取法是三条命令：`git log --oneline master..HEAD`
+取未合入的改动，§6 的「文案全文反查」门禁取文案落点，附录「轮次台账」取每轮判定。
+（第 17 轮 B-M1：上一版这里写「也不指向文中某个位置」，可同一句就点名了 §6 与附录 —— 又是一条穷举句打脸
+自己的例子；这三处是**取法**的落点，不是被引用的状态值。）
 第 15 轮两席打到旧句「只有可观测面一处」（该轮一条 P2 其实就在 §1，A1-P2-2 / B-F9）；第 16 轮两席又打到
 我替换上来的「以台账最后一行为准」—— 台账末行是「A2 未跑」行，不含任何未清项，而且本文的标题是
 「附录：评审轮次记录 / 轮次台账」，根本没有叫「评审轮次台账」的节（A1-P2-1 / B-N1）。
@@ -190,14 +193,16 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      属于过程记录，改它等于伪造当时的结论；当前口径由 `AGENTS.md` 与 README 承担。
    - **测试层写死来源列表与文案的断言必须同步**，否则 `pnpm test` 直接红（第 3 轮 A2-P3 补的
      `source-format.test.ts` 的整表断言已回源码确认，原稿漏了它）—— 下列行号是**首过（分支落地前）**的位置，
-     之后的位置**按用例名认、不再写「现值」行号**（第 13 轮 A1-P3-1 让我补现值，第 16 轮两席同时打到这些现值
-     又被本批三笔测试提交顶偏 —— `d44a84af`/`54878c31`/`24a96927` 把该文件从 145 行涨到 176 行；
-     同一批我还在下面把 `index.tsx` 的行号漂移写成「裸行号每改一轮就漂」的实证，却照抄了这类现值不动）：
+     其中**只有 `source-format.test.ts` 改成按用例名认**（第 13 轮 A1-P3-1 让我补现值，第 16 轮两席同时打到这些
+     现值又被本批三笔测试提交顶偏 —— `d44a84af`/`54878c31`/`24a96927` 把该文件从 145 行涨到 176 行；同一批我还在
+     下面把 `index.tsx` 的行号漂移写成「裸行号每改一轮就漂」的实证，却照抄了这类现值不动）；
+     **其余四组的现值予以保留**，因为本批没动那四个文件，且第 17 轮两席逐处实测仍命中（B 席 sed 逐组核过）：
      `apps/web/app/features/usage/source-format.test.ts:79,83`（现属用例
-     `does not mark cost-reporting sources as cost-unavailable`，DSH 就在该用例循环的来源清单里；本批另加三支
-     同类：`renders an unmarked deepseek-harness row as a plain figure`、
-     `falls back to the report split when the model row carries none`、
-     `labels a marked deepseek-harness zero as a lower bound`）、`:108-110`（`costUnavailableSourceNames()`
+     `does not mark cost-reporting sources as cost-unavailable`，DSH 就在该用例循环的来源清单里；本批另加**两支**
+     同类：`falls back to the report split when the model row carries none`、
+     `labels a marked deepseek-harness zero as a lower bound`（第三支
+     `renders an unmarked deepseek-harness row as a plain figure` 是 `c28bb3ae` 所加，`git log -S` 单命中，
+     不属本批 —— 第 17 轮两席同时打到我把来历记错）、`:108-110`（`costUnavailableSourceNames()`
      整表断言，现属用例 `lists every cost-unavailable source family once`；
      首过期望是 `['Antigravity', 'Grok Build', 'DeepSeek Harness']`，`c28bb3ae` 后为 `['Antigravity', 'Grok Build']`）、
      `apps/web/app/lib/usage-cost.test.ts:7`（未偏移）、`leaderboards/queries.test.ts:123,127`（现 `:122`、`:124-125`）、
@@ -643,7 +648,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   在 PR-1 落地那一刻两个子句都是假的 —— `version.ts:26` 的 `clientVersion` 还是 `0.9.0`，
   而写标记的 PR-1b 已被拆到发版之后）。同四个落点
   （`AGENTS.md` 两句、`skills/tokenboard/SKILL.md:128`、`README.md:46` 与 `README.md:128`、
-  `apps/web/app/routes/index.tsx` 的落地页成本段，现 `:255-258`）各自在三个阶段改一次：
+  `apps/web/app/routes/index.tsx` 的落地页成本段 —— 整段现 `:252-259`，其中派生清单在 `:253`、
+  要改的 DSH 例外句在 `:255-258`）各自在三个阶段改一次（第 17 轮 B-M4：上一版把「成本段」写成 `:255-258`，
+  名与区间不对齐）：
   1. **PR-1**：只说服务端能力，并**明写这是中间态**。口径：
      「DSH 不再是费用不可用来源：`serverVersion 0.6.0` 起服务端接受它上报的成本；
      计价客户端尚未发布，此间 DSH 行显示为 0 成本且**不再带「费用不可用」标注**，
@@ -652,6 +659,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      （`apps/web/app/lib/usage-cost.ts:8-14` 的 `CASE WHEN source IN (…) THEN 0`）与
      `formatSourceCostNote` 两道保护，历史行是从「诚实的不可用」退到「伪精确的 `$0.00`」，
      不是延续现状 —— §已知边界第 1 段按这个措辞写。
+     **本版的实际落地文案比上面这段口径多写了两层**（第 17 轮两席都把这条列为未覆盖，我本轮自己逐句对齐）：
+     (a) 明确「也不再享受把不可用来源从**费用合计与排名**里剔出的计价口径」（`README.md:46`、
+     `skills/tokenboard/SKILL.md:128` 都写了；§已知边界第 1 段本来就有这条，此前只有 §边界有、§4 没有）；
+     (b) 明确「**金额本身不变**（存量行的 `cost_usd` 一直是 0），变的是『这不代表完整账单』那层披露」
+     （`README.md:46` 括注、CHANGELOG 第二条同此）。另外 `SKILL.md` 那份是**英文**段落，
+     改写时别按中文句对位。Task 8 与 PR-1b 改这四处时要按**已落地的这版**为基准增删，不要退回本节
+     这段更短的口径 —— 那会把两道保护的披露删掉。
   2. **发版提交（v0.10.0）**：`AGENTS.md` 只改 **`:183`** 一句（「Grok Build 和 DSH 不提供费用…」）——
      原稿说「两句」不准：`:184` 是通用的 `costUnavailableSources` 派生不变量、`:174` 讲 Antigravity，
      两句都不该动（第 6 轮 A2-P3 指出）。改成「DSH 按内置目录逐事件计价，目录 miss 落 `unpriced` 下界；
@@ -963,10 +977,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 14 | 同上 | 1012 | A2 席未跑（确认轮收窄） | 无 | 不适用 |
 | 15 | `71ccee23022afda7f41c382d4581303e659b41b1`（blob `afa3c734…`，1048 行；比较基线 `42decd76`，**合并覆盖第 13、14 两批落文**） | 1048 | A1 原评审者续跑 | `/tmp/dsh-design-review/round15-A1.md` | P0 0 / P1 0 / P2 2 / P3 6，**条件式签**：落掉这 8 处即签「可进开发」，不再开全量轮 |
 | 15 | 同上 | 1048 | B 席（第 5–13、15 轮同一席） | `/tmp/dsh-design-review/round15-B.md` | P0 0 / P1 0 / P2 2 / P3 7，**不签（差三处点名，落掉即签）**；F2/F7/F8 是 A1 清单外独立扫到 |
-| 15 | 同上 | 1048 | A2 席未跑（确认轮收窄） | 无 | 本批落文 = doc `0500260b`（blob `fa0571b051c55cac9429b8b4b492b0d6a48c4b79`，1070 行）；同一窗口另有测试三笔（`d44a84af`、`54878c31`、`24a96927`）与计划两笔（`46333186`、`c1296df6`、`46efafb1` 共三笔），完整清单现取 `git log --oneline 71ccee23..HEAD`。**落文提交一律写在仓库里**，不再押仓库外的进度文件 —— 第 14 轮那次「记录与实情不一致」正是靠外部副本兜的（第 16 轮 A1-P2-2） |
+| 15 | 同上 | 1048 | A2 席未跑（确认轮收窄） | 无 | 本批落文 = doc `0500260b`（blob `fa0571b051c55cac9429b8b4b492b0d6a48c4b79`，1070 行）；同一窗口另有测试三笔（`d44a84af`、`54878c31`、`24a96927`）与计划三笔（`46333186`、`c1296df6`、`46efafb1`），完整清单现取**闭区间** `git log --oneline 71ccee23..0500260b`（第 17 轮两席同时打到两处：原写「计划两笔」却列三个哈希，且窗口用 `..HEAD` 会随 HEAD 前移而多算 —— 现在取给 9 笔而非该行的 7 笔）。**落文提交一律写在仓库里**，不再押仓库外的进度文件 —— 第 14 轮那次「记录与实情不一致」正是靠外部副本兜的（第 16 轮 A1-P2-2） |
 | 16 | `0500260b92b0f869f4f55019b9332620920c2432`（blob `fa0571b0…`，1070 行；比较基线 `71ccee23`） | 1070 | A1 原评审者续跑（delta 确认：只判第 15 轮那批 13 处落点） | `/tmp/dsh-design-review/round16-A1.md` | P0 0 / P1 0 / **P2 2** / P3 6，**条件式签**：落掉 P2-1、P2-2 两句即无条件签，P3 顺手清，不必再开全量轮 |
 | 16 | 同上 | 1070 | B 席（第 5–13、15、16 轮同一席） | `/tmp/dsh-design-review/round16-B.md` | P0 0 / P1 0 / P2 0 / P3 4，**条件式签**：落掉 N1–N4 即签，不再开全量轮 |
-| 16 | 同上 | 1070 | A2 席未跑（确认轮收窄） | 无 | 本批落文 = 下一轮行的基线格（自指写不了，故按此约定；窗口现取 `git log --oneline 0500260b..HEAD`） |
+| 16 | 同上 | 1070 | A2 席未跑（确认轮收窄） | 无 | 本批落文 = 下一轮行的基线格（自指写不了，故按此约定；窗口现取闭区间 `git log --oneline 0500260b..9e9d914f`） |
+| 17 | `9e9d914fd609cc5fc57f51df31a6fe42fc4e58cb`（blob `a73dce9f914eebcf02280e1a7fee63fc5b6dbc95`，1091 行；比较基线 `0500260b`，**只发 delta 自查、不重扫整稿** —— 两席第 16 轮各自承诺「落掉即签、不必再开全量轮」） | 1091 | A1 原评审者续跑 | `/tmp/dsh-design-review/round17-A1.md` | P0 0 / P1 0 / P2 0 / P3 5，**无条件签「可进开发」**；三处「更进一步」处置全判对，并自证「本批 blob 写不进自己」这条约定无更优解 |
+| 17 | 同上 | 1091 | B 席（第 5–13、15–17 轮同一席） | `/tmp/dsh-design-review/round17-B.md` | P0 0 / P1 0 / P2 0 / P3 6，**无条件签「可进开发」**；M1（穷举句自打）与 M4（锚名不副实）是 A1 清单外独立扫到 |
+| 17 | 同上 | 1091 | A2 席未跑（确认轮收窄） | 无 | 本批落文 = 下一轮行的基线格；窗口现取闭区间 `git log --oneline 9e9d914f..HEAD` |
 
 ### 各轮结论与裁定
 
