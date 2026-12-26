@@ -149,6 +149,7 @@ describe('usage snapshot schema', () => {
       expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0.01 })).toThrow(
         'source costs are unavailable'
       )
+      expect(usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0 }).source).toBe(source)
     }
   })
 
@@ -257,8 +258,8 @@ describe('usage snapshot schema', () => {
     ).toThrow('unpriced is only valid for sources that report a cost')
   })
 
-  // A deepseek-harness row prices from the catalogue, so it may carry part-priced usage:
-  // the marker and a positive cost coexist exactly as in the merged-row case above.
+  // deepseek-harness is not a cost-unavailable source, so the schema lets the marker and
+  // a positive cost coexist on one row, exactly as in the merged-row case above.
   test('accepts an unpriced marker alongside a deepseek-harness cost', () => {
     expect(() =>
       usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 1.5, unpriced: true })
