@@ -23,7 +23,7 @@
 - 提交信息用仓库历史风格（`feat(...)` / `fix(...)` / `test(...)` / `docs:`），标题祈使句；不在 master 上开发，一个分支只做一件事。
 - 代码与注释不使用 emoji；用户可见标签沿用现有中文措辞（`费用不可用`、`未定价`、`含未定价模型，未计入费用`）。
 - 验证命令（白天只跑与本任务相关的定向测试，全量留到提交前）：
-  - TS：`pnpm --filter @tokenboard/usage-core test`、`pnpm test`、`pnpm typecheck`
+  - TS：`pnpm --filter @tokenboard/usage-core test`、`pnpm test`、`pnpm typecheck`；**跑单个 web 文件必须用** `pnpm --filter @tokenboard/web exec vitest run <相对 apps/web 的路径>` —— `pnpm --filter @tokenboard/web test -- <pattern>` 不过滤（实测展开成 `vitest run --passWithNoTests -- <pattern>` 后 148 个文件全跑）
   - Go：`cd clients/go && go test ./... -race -count=1`（`-count=1` 不可省：镜像测试读模块外源文件，Go 测试缓存不追踪）
   - Go 跨平台：`go vet ./...`、`GOOS=windows go build ./...`
   - skill：`node --test skills/tokenboard/scripts/*.test.mjs`
@@ -190,7 +190,8 @@ test('renders an unmarked deepseek-harness row as a plain figure', () => {
 
 - [ ] **Step 2: 先确认红是 Task 1 带进来的（本任务不是「先写红再改绿」）**
 
-Run: `pnpm --filter @tokenboard/web test -- source-format usage-cost queries service leaderboard-panel`
+Run: `pnpm --filter @tokenboard/web exec vitest run app/features/usage/source-format.test.ts app/lib/usage-cost.test.ts app/features/leaderboards/queries.test.ts app/features/public-card/service.test.ts app/features/leaderboards/components/leaderboard-panel.test.tsx`
+（**不要用** `pnpm --filter @tokenboard/web test -- <pattern>`：实测它会展开成 `vitest run --passWithNoTests -- <pattern>`、把 148 个文件全跑一遍，只有 `exec vitest run <路径>` 才是定向。）
 Expected: FAIL —— 而且**这些红在你动手之前就已经存在**：`packages/usage-core/package.json` 的 `exports` 直指
 `./src/index.ts`，`source-format.ts:1` 直接 import `costUnavailableSources`，标签与 SQL
 （`costUnavailableSourcesSql` / `billableCostSql`）全部实时从常量派生，所以 Task 1（`72ae02c7`）一落地，
@@ -210,9 +211,9 @@ Task 1 之后 DSH 已经进不了集合，所以它当场就是死条目 —— 
 `source-format.test.ts:77` 的 `treats Grok Build and DeepSeek Harness cost as unavailable` → 只提 Grok Build；
 `usage-cost.test.ts:5` 的 `uses zero cost for every Antigravity source` → 描述它实际断言的集合。
 
-- [ ] **Step 4: 跑受影响包的全部测试**
+- [ ] **Step 4: 跑 web 全包测试与类型检查**
 
-Run: `pnpm test && pnpm typecheck`
+Run: `pnpm --filter @tokenboard/web test && pnpm --filter @tokenboard/web typecheck`
 Expected: PASS（若仍有 `DeepSeek Harness` 相关断言红，说明 Task 4 的反查清单漏了落点，按报错定位补上）
 
 - [ ] **Step 5: 提交**
@@ -270,7 +271,7 @@ Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」�
 
 - [ ] **Step 4: 跑版本面门禁**
 
-Run: `pnpm --filter @tokenboard/web test -- version deploy-config`
+Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts app/db/deploy-config.test.ts`
 Expected: PASS（`version.test.ts` 同时钉 README 徽章、SKILL.md latest release 行与 CHANGELOG 版本段）
 
 - [ ] **Step 5: 更新 CHANGELOG 与 spec 索引**
@@ -452,7 +453,7 @@ git commit -m "feat(collect): price deepseek-harness usage per event from the bu
 ```bash
 pnpm --filter @tokenboard/usage-core test
 pnpm test && pnpm typecheck
-pnpm --filter @tokenboard/web test -- app/db/worker-schema.sqlite.test.ts
+pnpm --filter @tokenboard/web exec vitest run app/db/worker-schema.sqlite.test.ts
 cd clients/go && go test ./... -race -count=1 && go vet ./... && GOOS=windows go build ./...
 node --test skills/tokenboard/scripts/*.test.mjs
 ```
@@ -485,7 +486,7 @@ Task 2 Step 3 按最终口径写好，本步只回读核对、不再改一遍；
 
 - [ ] **Step 2: 跑钉住版本面的门禁**
 
-Run: `pnpm --filter @tokenboard/web test -- version && node --test skills/tokenboard/scripts/*.test.mjs`
+Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts && node --test skills/tokenboard/scripts/*.test.mjs`
 Expected: PASS（`version.test.ts` 同时钉 README 徽章与 SKILL.md 行）
 
 - [ ] **Step 3: 发版提交、合并、打 tag、发布**
