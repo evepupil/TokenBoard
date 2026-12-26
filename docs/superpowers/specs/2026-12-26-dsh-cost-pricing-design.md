@@ -447,7 +447,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `daily_usage_summary.updated_at` **不变**，并顺带断言公开卡片仍走 rollup 缓存分支
   （`public-card/service/totals.ts:92/114` 的闸门为假）—— 三路评审都撞在这个坑上，
   只断言「派生值一致」挡不住时间戳被推走；摘要行缺失的键才用 tick 时间戳建行；
-  历史日报侧只补标记：断言 `top_models` 的嵌套 JSON 逐字节未被改写（这条边界是被声明的，不是巧合）。
+  历史日报侧只补标记：断言 `top_models` 的嵌套 JSON 逐字节未被改写（这条边界是被声明的，不是巧合）；
+  同键下「legacy 行 + 已计价的现役设备行」时，标 legacy 行**不改变**摘要
+  （钉 `refresh.ts:92-101` 的遮蔽语义，防止后来人把它当 bug 修成来源特例）；
+  取现有摘要时间戳的读按 `summaryRefreshCheckChunkSize = 24` 分块（钉每条语句 100 绑定上限，
+  不是一页一条读完 40 键）。
 - **PR-1b 的收敛用例**（A2-P1-1 与 B-P1-1 要求把竞态写成可验证规则）：同一 payload
   （token 桶、`costUsd`、`unpriced` 全同）重传后，服务端已标的 `unpriced = 1` 必须保留
   —— `upsert.ts:265-268` 的 WHERE 让 UPDATE 整条跳过，所以「旧客户端每轮把标记覆回 0」不成立；
