@@ -147,15 +147,19 @@ Expected: PASS —— 这两条是**回归护栏**，不是新功能，落地即
 
 - [ ] **Step 2: 做坏一次，确认它真能变红**
 
-**两侧各要一个自己的注入点**（第 2 轮复核 三-1：只写 TS 侧的话，Go 那条断言在这个变异下必绿，
-「必须看到新断言红」会被满足一半当成全过）：
+**两侧各要一个自己的注入点，而且必须是「拒零形状」**（两笔账：第 2 轮复核 三-1 要求两侧各有一个注入点；
+Task 1b 席实测纠正**我原先给的两个注入点根本无效** —— 两侧成本闸的谓词都只拦正数：
+`schema.ts:158` 是 `isCostUnavailableSource(source) && snapshot.costUsd > 0`、
+`contract.go:534` 是 `blocked && s.CostUSD > 0`，所以把 DSH 塞回集合**永远拒不掉 `costUsd: 0` 的行**，
+新断言在该变异下不红；何况 vitest 与 `t.Fatalf` 首个失败即停，新行可能压根没被执行到）：
 
-- TS 侧：把 `deepseek-harness` 塞回 `packages/usage-core/src/schema.ts:75` 的 `costUnavailableSources`；
-- Go 侧：在 `clients/go/internal/contract/contract.go:116-121` 的 map 里加回
-  `SourceDeepSeekHarness: "DeepSeek source costs are unavailable; costUsd must be 0",` 一行
-  （改 `schema.ts` 动不到 Go 的 `Validate` —— DSH 的零成本在 Go 侧从来不被拦）。
+- TS 侧：把 `packages/usage-core/src/schema.ts:158` 的 `snapshot.costUsd > 0` 改成 `>= 0`；
+- Go 侧：把 `clients/go/internal/contract/contract.go:534` 的 `s.CostUSD > 0` 改成 `>= 0`。
 
-跑 Step 1 两条命令，**必须两侧各红一条**才算验证过。做坏路径二选一并写进报告，别两句并存：
+这两支才是「将来真会被写出来的那次收紧」的形状，也正是本护栏要挡的东西。
+跑 Step 1 两条命令，**必须是新加的那两行各自变红**，不是「文件里有断言红」—— 报告要写清红点的文件与行号。
+另外**新断言要放在同用例既有断言之前**（或单独立一条用例），否则 fail-fast 会让它跑不到、
+红也就不是它红的。做坏路径二选一并写进报告，别两句并存：
 **在本仓工作树里改、还原后用 `git diff` 确认干净**（本任务取这条 —— 副本不在仓里时 `git diff` 看不到它），
 或仓外副本 + `cmp` 逐字节核对（[[mutation-test-restore-discipline]]）。
 
