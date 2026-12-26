@@ -340,7 +340,7 @@ git commit -m "feat(web): stop labelling deepseek-harness cost as unavailable"
 ### Task 4: 硬编码文案与版本面（PR-1 收口）
 
 **Files:**
-- Modify: `apps/web/app/routes/index.tsx:252-253`、`README.md:46`、`README.md:128`、`skills/tokenboard/SKILL.md:128`、`apps/web/app/lib/version.ts:25`、`README.md`（Server 徽章）、`docs/specs/README.md`（索引行）、`CHANGELOG.md`（`[Unreleased]` 服务端段）
+- Modify: `apps/web/app/routes/index.tsx:255-258`（DSH 那三句；`:253-254` 是常量渲染的通用句，不动）、`README.md:46`、`README.md:128`、`skills/tokenboard/SKILL.md:128`、`apps/web/app/lib/version.ts:25`、`README.md`（Server 徽章）、`docs/specs/README.md`（索引行）、`CHANGELOG.md`（`[Unreleased]` 服务端段）
 
 **Interfaces:**
 - Consumes: Task 1–3 的落地口径
@@ -348,7 +348,7 @@ git commit -m "feat(web): stop labelling deepseek-harness cost as unavailable"
 
 - [ ] **Step 1: 按设计稿 §4 第 1 版口径改四处文案**
 
-四处（`index.tsx:252-253`、`README.md:46`、`README.md:128`、`SKILL.md:128`）统一写成中间态：DSH 不再是费用不可用来源，`serverVersion 0.6.0` 起服务端接受它上报的成本；计价客户端尚未发布，此间 DSH 行显示为 0 成本且不再带「费用不可用」标注，待 v0.10.0 客户端与标记回填落地后转为下界显示。措辞必须把「变差」讲白（撤 `costUnavailableSources` 同时撤掉 `billableCostSql` 与 `formatSourceCostNote` 两道保护），不得写成「仍是不可用」。
+四处（`index.tsx:255-258`、`README.md:46`、`README.md:128`、`SKILL.md:128`）统一写成中间态：DSH 不再是费用不可用来源，`serverVersion 0.6.0` 起服务端接受它上报的成本；计价客户端尚未发布，此间 DSH 行显示为 0 成本且不再带「费用不可用」标注，待 v0.10.0 客户端与标记回填落地后转为下界显示。措辞必须把「变差」讲白（撤 `costUnavailableSources` 同时撤掉 `billableCostSql` 与 `formatSourceCostNote` 两道保护），不得写成「仍是不可用」。
 
 - [ ] **Step 2: 全文反查并归类（这条是本任务的验收，不是可选项）**
 
@@ -386,7 +386,7 @@ Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」�
 
 - [ ] **Step 4: 跑版本面门禁**
 
-Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts app/db/deploy-config.test.ts`
+Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts deploy-config.test.ts`（`deploy-config.test.ts` 在**包根** `apps/web/`，不在 `app/db/` 下 —— 写错会让这条定向只跑到一个文件，Step 4 的验收失真）
 Expected: PASS（`version.test.ts` 同时钉 README 徽章、SKILL.md latest release 行与 CHANGELOG 版本段）
 
 - [ ] **Step 5: 更新 CHANGELOG 与 spec 索引**
@@ -515,7 +515,7 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
 | `TestExactOnlyKeyIsNotReplaced` | exact-only 键不被别的键顶替 |
 | `TestBoundedOrUnknownModelMarksUnpriced` | 空名与被截断的超长名都落 `unpriced: true`，不静默记 0 |
 | `TestCacheWriteBilledAsFiveMinuteTier` | `cacheWriteTokens` 全进 `CacheCreate5m`，`CacheCreate1h` 为 0 |
-| `TestPricingPrepareFailureFailsSource` | `Prepare` 与 `WithCatalogueOverrides` 两条**可注入**的失败：Prepare 用一份坏的 `TOKENBOARD_CCUSAGE_CONFIG`，overrides 用一个被 `internal/nativepricing/overrides.go:56` 拒的条目；断言 `Collect` 返回 error 且不回退 0。**`LoadEmbeddedCorpus` 一支不做用例** —— 它读 `go:embed` 的静态数据（`corpus.go:189`），没有注入缝，为它加包内 var 属于计划外重构；实现仍要把它的 error 向上抛（代码走查覆盖），并把这条差异写进报告的「未覆盖」，同步给设计稿 §6 收窄措辞 |
+| `TestPricingPrepareFailureFailsSource` | `Prepare` 与 `WithCatalogueOverrides` 两条**可注入**的失败：Prepare 用一份坏的 `TOKENBOARD_CCUSAGE_CONFIG`，overrides 用一个被 `internal/nativepricing/overrides.go:56` 拒的条目；断言 `Collect` 返回 error 且不回退 0。**`LoadEmbeddedCorpus` 一支不做用例** —— 同包内确有 `loadCorpus(fsys)` 这个缝（`internal/nativepricing/corpus.go:189` 调它、`:193` 的注释自称 test seam），**但它未导出**，DSH 的包外测试用不到；要让这条路失败必须给 `LoadEmbeddedCorpus` 加包内 var，属计划外重构；实现仍要把它的 error 向上抛（代码走查覆盖），并把这条差异写进报告的「未覆盖」，同步给设计稿 §6 收窄措辞 |
 | `TestEventsAcrossPeakBoundaryUseOwnTimestamps` | 同模型跨峰谷窗口的两个事件各自按自己的 `OccurredAt` 计价 |
 
 Run: `cd clients/go && go test ./internal/collect/providers/deepseekharness -count=1`
@@ -523,7 +523,7 @@ Expected: FAIL（编译期即红：`Options` 无 `StateDir` / `PricingFetcher`�
 
 - [ ] **Step 2: 补齐 wiring**
 
-`Options`（`deepseekharness.go:79-95`，已有 `Stderr` 与 `Env`）新增 `StateDir string`、`HomeDir string`、`PricingFetcher func(request *http.Request) (*http.Response, error)` 三个字段 —— **不加 `Endpoint` 字段**：计价端点照 claude 的口径在 provider 内用 `strings.TrimSpace(o.Env("TOKENBOARD_ENDPOINT"))` 读（`claudecode/native.go:188`），`collect.Options.EndpointOrigin`（`collect.go:48-51`）是路由状态的桶键、与计价端点无关，DSH 不参与路由，接它就是把两个概念焊在一起（第 1 轮评审 P2-2/N1）。`StateDir` 为空时走与 claudecode 相同的回退 `state.ResolveDir(env, homeDir(o))`（`claudecode/native.go:184-186`），否则 preview 指向空目录、拿不到 catalogue 缓存；`homeDir(options Options) string` 各 provider 各自持有一份私有实现 —— 全仓就四处：`claudecode/claudecode.go:158-166`、`codex/provider.go:192`、`antigravitygui/provider.go:632`、`antigravitycli/provider.go:302`（第 2 轮复核 三-3：我上一版写的 `pi`、`grokbuild` **没有**这个函数，它们只在 `pi.go:290` / `grokbuild.go:239` 裸调 `os.UserHomeDir()`）。DSH 也要自己加一份，没有共享 helper 可用。**别复用本包已有的 `defaultHome()`**（`deepseekharness.go:1193-1199`）—— 它返回 `filepath.Join(home, ".dsh")` 而不是家目录，喂给 `state.ResolveDir` 会算出 `~/.dsh/.tokenboard`（`state.go:34` 只做 `Join(homeDir, ".tokenboard")`），catalogue 缓存静默取不到。`deepseekharness/register.go:18-23` 把 `collect.Options` 的 `StateDir`（`collect.go:32`）、`HomeDir`（`:35`）与 `EnvValue`（`:122-124` 的方法）接进去。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
+`Options`（`deepseekharness.go:79-95`，已有 `Stderr` 与 `Env`）新增 `StateDir string`、`HomeDir string`、`PricingFetcher func(request *http.Request) (*http.Response, error)` 三个字段 —— **不加 `Endpoint` 字段**：计价端点照 claude 的口径在 provider 内用 `strings.TrimSpace(o.Env("TOKENBOARD_ENDPOINT"))` 读（`claudecode/native.go:188`；claude 那份写的是函数内局部闭包 `env(...)`，由 `:154-157` 从 `input.env` 兜底 `os.Getenv`、`:59` 由 `options.EnvValue` 喂进来 —— DSH 侧没有这层闭包，直接 `o.Env`，语义相同），`collect.Options.EndpointOrigin`（`clients/go/internal/collect/collect.go:48-51`）是路由状态的桶键、与计价端点无关，DSH 不参与路由，接它就是把两个概念焊在一起（第 1 轮评审 P2-2/N1）。`StateDir` 为空时走与 claudecode 相同的回退 `state.ResolveDir(env, homeDir(o))`（`claudecode/native.go:184-186`），否则 preview 指向空目录、拿不到 catalogue 缓存；`homeDir(options Options) string` 各 provider 各自持有一份私有实现 —— 全仓就四处：`claudecode/claudecode.go:158-166`、`codex/provider.go:192`、`antigravitygui/provider.go:632`、`antigravitycli/provider.go:302`（第 2 轮复核 三-3：我上一版写的 `pi`、`grokbuild` **没有**这个函数，它们只在 `pi.go:290` / `grokbuild.go:239` 裸调 `os.UserHomeDir()`）。DSH 也要自己加一份，没有共享 helper 可用。**别复用本包已有的 `defaultHome()`**（`deepseekharness.go:1195-1201`，`return filepath.Join(home, ".dsh")` 在 `:1200`）—— 它返回 `filepath.Join(home, ".dsh")` 而不是家目录，喂给 `state.ResolveDir` 会算出 `~/.dsh/.tokenboard`（`internal/state/state.go:34` 只做 `Join(homeDir, ".tokenboard")`；同名文件另有 `collect/routing/state.go` 与 `providers/antigravitycli/state.go`），catalogue 缓存静默取不到。`deepseekharness/register.go:18-23` 把 `collect.Options` 的 `StateDir`（`clients/go/internal/collect/collect.go:32`）、`HomeDir`（同文件 `:35`）与 `EnvValue`（同文件 `:122-124` 的方法）接进去 —— 裸名 `collect.go` 在本仓有两个，另一份 `collect/adapters/claude/collect.go:32` 是 import 里的 `"strings"`。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
 
 - [ ] **Step 3: 在 `Collect` 里建一次计价上下文并向下传**
 
@@ -533,7 +533,7 @@ Expected: FAIL（编译期即红：`Options` 无 `StateDir` / `PricingFetcher`�
 
 v0/v1 分支（`:391`，`event.usageEvent(sessionID)`）与 v2+ 分支（`:401`，`foldUsage` 返回的 `contribution.event`）都要接。按折叠后的行计价会拿单一时刻套全天量，峰谷模型误差可达 2 倍 —— 这就是落点必须在折叠之前的原因，写在注释里一句即可。
 
-映射（`nativepricing.Usage`，`cost.go:34-41`）：
+映射（`nativepricing.Usage`，`internal/nativepricing/cost.go:34-41`；`adapters/claude/cost.go:34-41` 是签名极像的 `CostFunc`，别读那份）：
 
 ```go
 nativepricing.Usage{
@@ -564,7 +564,7 @@ cd clients/go && UPDATE_PREVIEW_GOLDENS=1 go test ./internal/cli -run TestPrevie
 git diff -- clients/go/internal/cli/testdata/preview-goldens/deepseek-harness.json
 ```
 
-Expected: `deepseek-harness.json` 出现非零成本与 `unpriced` 标记；diff 里 DSH 之外的文件不应有改动。夹具语料目前全部早于 `deepSeekV4PricingCutoffMillis = 1786896000000`（2026-08-16T16:00Z），要补一条 cutoff 之后、跨峰谷窗口的 `deepseek-v4-pro` 事件，否则金样本永远覆盖不到峰谷分支（设计稿 §6）。落点是 `clients/go/internal/fixtures/fixtures.go:216` 的 `writeDeepSeekHarness` —— 现有两条事件的毫秒戳是 `1785528000000` / `1785528060000`，模型已经是 `deepseek-v4-pro`，照同样的形状加一条 `> 1786896000000` 且落在峰谷另一侧的即可。补完再重铸一次并审查。
+Expected: `deepseek-harness.json` 出现非零成本与 `unpriced` 标记；diff 里 DSH 之外的文件不应有改动。夹具语料目前全部早于 `deepSeekV4PricingCutoffMillis = 1786896000000`（2026-08-16T16:00Z），要补一条 cutoff 之后、跨峰谷窗口的 `deepseek-v4-pro` 事件，否则金样本永远覆盖不到峰谷分支（设计稿 §6）。落点是 `clients/go/internal/fixtures/fixtures.go:216` 的 `writeDeepSeekHarness`（函数体到 `:347`）—— **它不是「两条事件」**：现有 6 个 session 目录、约 14 条 `assistant/message` + 1 条 `assistant/attempt`，毫秒戳从 `1785528000000` 一直排到 `1785787201000`（session-2 多帧 zstd、session-3 双编码重叠、session-4 迁移代、session-5 seeded fork、session-6 重试各自一组），全部早于 cutoff；模型统一是 `deepseek-v4-pro`（`:229` 的 `message` 闭包）。照 session-1（`:238` 起，独立目录、形状最简）另起一个**新 session 目录**加一条 `> 1786896000000` 且落在峰谷另一侧的事件，别往既有目录里塞（那会同时改动去重/代际/ fork 三条既有断言的形状，金样本 diff 就看不出是「加了一条 cutoff 后事件」）。补完再重铸一次并审查。
 
 - [ ] **Step 8: 提交**
 
@@ -602,7 +602,7 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 ### Task 8: v0.10.0 发版提交与上线验证
 
 **Files:**
-- Modify: `apps/web/app/lib/version.ts:26`、`README.md`（Client 徽章 + `:46`/`:128` 第 2 版口径）、`skills/tokenboard/SKILL.md`（latest release 行 + `:128`）、`CHANGELOG.md`（`[0.10.0]`）、`AGENTS.md:183`、`apps/web/app/routes/index.tsx:252-253`
+- Modify: `apps/web/app/lib/version.ts:26`、`README.md`（Client 徽章 + `:46`/`:128` 第 2 版口径）、`skills/tokenboard/SKILL.md`（latest release 行 + `:128`）、`CHANGELOG.md`（`[0.10.0]`）、`AGENTS.md:183`、`apps/web/app/routes/index.tsx:255-258`
 - Modify: `docs/specs/go-client-spec.md`（DSH 段）、`docs/model-pricing.md`（DSH 是第 7 处非测试的嵌入式目录计价调用点）、`docs/specs/README.md`（把本设计那一行从 `draft` 改成 `implemented`；`AGENTS.md` 发版顺序要求「本版改变 spec 状态就同步状态行」，该行不受 `version.test.ts` 钉住，漏了无人报警）
 
 **Interfaces:**
@@ -612,7 +612,7 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 - [ ] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
 
 `AGENTS.md` 只改 `:183` 一句（`:184` 是通用派生不变量、`:174` 讲 Antigravity，都不动）：「DSH 按内置目录逐事件计价，目录 miss 落 `unpriced` 下界；计价客户端发布之前产生的历史 0 成本行仍显示为精确 0，标记回填随后落地」。`clientVersion = '0.10.0'`、README Client 徽章、SKILL.md latest release 行、CHANGELOG 把 `[Unreleased]` 服务端/客户端相关条目落成 `[0.10.0]` + 日期。`docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md` 同步（exact-only 与目录行选择规则对 DSH 同样适用）。
-设计稿 §4 第 2 版还把 `schema.ts:69-74` 与 `contract.go:111-115` 两处注释列了进来 —— 那两处已在 Task 1 Step 3 与
+设计稿 §4 第 2 版还把 `packages/usage-core/src/schema.ts:69-74` 与 `clients/go/internal/contract/contract.go:111-115` 两处注释列了进来（裸名 `schema.ts` 本仓有 8 份） —— 那两处已在 Task 1 Step 3 与
 Task 2 Step 3 按最终口径写好，本步只回读核对、不再改一遍；若读出问题，改动记回对应任务的分支，不要塞进发版提交。
 
 - [ ] **Step 2: 跑钉住版本面的门禁**
