@@ -227,10 +227,27 @@ git commit -m "feat(web): stop labelling deepseek-harness cost as unavailable"
 
 ```bash
 comm -12 <(rg -l 'deepseek-harness|DeepSeek Harness' | sort) \
-         <(rg -l '费用不可用|report no cost|不提供费用' | sort)
+         <(rg -l '费用不可用|report no cost|不提供费用|cost.*unavailable' -i | sort)
 ```
 
-Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」。已知必须排除的一项：`docs/research/2026-11-13-s5-migration-diff-ledger.md` —— 带日期的迁移差异台账属过程记录，改它等于伪造当时的结论。把这份清单贴进 PR 描述（`pnpm test` 绿不能替代它：这些文案不派生自常量）。
+Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」。控制者已在 `0bb8f215` 之前跑过一遍，
+命中 19 个文件，归类如下（落地时重跑一遍，若命中集变大再补）：
+
+| 命中文件 | 归属 |
+| --- | --- |
+| `packages/usage-core/src/schema.ts` / `schema.test.ts` | Task 1 |
+| `clients/go/internal/contract/contract.go` / `contract_test.go` | Task 2 |
+| `apps/web/app/features/usage/source-format.ts` / `.test.ts`、`leaderboards/queries.test.ts`、`leaderboards/components/leaderboard-panel.test.tsx`、`public-card/service.test.ts` | Task 3 |
+| `apps/web/app/routes/index.tsx`、`README.md`、`skills/tokenboard/SKILL.md` | 本任务 Step 1（第 1 版口径） |
+| `clients/go/internal/collect/providers/deepseekharness/deepseekharness.go` | Task 6 Step 5（包注释随行为改） |
+| `docs/specs/go-client-spec.md` | **不在本任务改**：它写的是客户端契约，PR-2 之前 DSH 客户端仍上报 0，改它等于提前承诺；随 Task 8 的第 2 版一起改 |
+| `docs/research/2026-11-13-s5-migration-diff-ledger.md`、`docs/research/audit-2026-10-27-ledger.md` | **不改**：带日期的迁移/审计台账属过程记录，改它等于伪造当时的结论（设计稿 §1.3 只点名了前者，后者是反查新捞出的同类） |
+| `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md`、`docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md` | 设计与计划本身，描述的是改造前后口径，不改 |
+
+`AGENTS.md` 也在命中集里：PR-1 阶段**不改**它（`:183` 那句讲的是客户端能力，到 Task 8 发版提交才成立），
+这一点写进 PR 描述的归类表，别让 reviewer 以为漏了。
+
+把这份清单贴进 PR 描述（`pnpm test` 绿不能替代它：这些文案不派生自常量）。
 
 - [ ] **Step 3: bump `serverVersion` 并跟着改 README 徽章**
 
