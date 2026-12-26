@@ -41,7 +41,7 @@
 
 设计稿的判据覆盖不到、但真会伤到用户输入形态的分支。每行在下面对应任务的步骤里钉一条用例。
 
-- 老客户端（v0.9.0 及更早）在 PR-1 上线后仍上报 DSH `costUsd: 0`：服务端必须照收不误，且这批行会显示为精确 `$0.00` —— 这是设计稿有意接受的中间态（§4 第 1 版、§已知边界第 1 段），实现不得偷偷加「零成本即下界」的推断。钉在 Task 3 Step 1：断言 DSH 的 `formatSourceCostNote` 为空、且 `unpriced = false` 的行不带任何下界标注。
+- 老客户端（v0.9.0 及更早）在 PR-1 上线后仍上报 DSH `costUsd: 0`：服务端必须照收不误，且这批行会显示为精确 `$0.00` —— 这是设计稿有意接受的中间态（§4 第 1 版、§已知边界第 1 段），实现不得偷偷加「零成本即下界」的推断。**展示侧**钉在 Task 3 Step 1（`formatSourceCostNote` 为空、`unpriced = false` 的行不带下界标注），**接收侧**钉在 Task 1b（usage-core 与 Go 契约各一条零成本接受断言 + 一次做坏验证）。
 - 配了 root `defaults.mode: "display"` 的机器（Task 6）：DSH 没有自报成本，`ModeDisplay` 在 `nativepricing/cost.go:146-149` 直接返回 `(0, false)`，会把全部行写成精确 `$0.00` 且不打标。DSH 必须恒用 `ModeCalculate`。
 - 目录查不到价、模型名被 `sessionusage.BoundedModel` UTF-16 截断、或模型名归到 `unknown`（Task 6）：三种都必须落 `unpriced: true`，不得静默记 0，也不得被 fuzzy 匹配顶替成别的键。
 - 定价准备链（`pricing.Prepare` / `LoadEmbeddedCorpus` / `WithCatalogueOverrides`）任一步失败（Task 6）：DSH 来源必须失败并可见，不得回退成 `costUsd = 0` 继续上传。
@@ -52,8 +52,8 @@
 ### Task 1: usage-core 撤销 DSH 的费用不可用声明
 
 **Files:**
-- Modify: `packages/usage-core/src/schema.ts:69-88`
-- Test: `packages/usage-core/src/schema.test.ts:142-153`
+- Modify: `packages/usage-core/src/schema.ts:69-82`（注释 `:69-74`、常量 `:75`、消息表 `:77-82`）
+- Test: `packages/usage-core/src/schema.test.ts:142-155`
 
 **Interfaces:**
 - Consumes: 无（这是定义点）
@@ -73,8 +73,13 @@ for (const source of ['antigravity-cli', 'antigravity', 'antigravity-ide', 'grok
   expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0.01 })).toThrow(
     'source costs are unavailable'
   )
+  // a785089a 落地时还多了一行：这四个来源的零成本必须被接受（守卫不是把 0 也拒掉）。
+  expect(usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0 }).source).toBe(source)
 }
 ```
+
+**注意这支循环不含 DSH**：`schema.test.ts` 里 DSH 只有 `costUsd: 0.01` 的正向接受，**没有**零成本接受断言
+（第 1 轮复核 R3）。Review Focus 第 1 条的接收侧由 **Task 1b** 显式补上，别以为这里已经有了。
 
 同文件 `:256` 那条 `grok-build` + `unpriced: true` 的用例保持不动，另加一条 DSH 的对照（DSH 允许标记与正成本共存，`schema.ts` 只拒把标记安在费用不可用来源上）：
 
@@ -91,7 +96,7 @@ Expected: FAIL，失败信息含 `DeepSeek Harness source costs are unavailable`
 
 - [x] **Step 3: 从常量与消息表里删掉 DSH，并按原因重写注释**
 
-`schema.ts:74-80` 删除 `'deepseek-harness'` 一项，`:82-88` 的 `costUnavailableMessages` 删除该条目。`:69-73` 的注释按设计稿 §1.1 分两类重写（Antigravity 三类与 Grok Build 属「本地记录里没有成本字段，且政策禁止从定价表推算」；已宽化的来源不再列举）。注释只写现行结论，不留「DSH 曾经在这里」的变更史。
+常量 `:75` 删除 `'deepseek-harness'` 一项，`:77-82` 的 `costUnavailableMessages` 删除该条目。`:69-74` 的注释按设计稿 §1.1 分两类重写（Antigravity 三类与 Grok Build 属「本地记录里没有成本字段，且政策禁止从定价表推算」；已宽化的来源不再列举）。注释只写现行结论，不留「DSH 曾经在这里」的变更史。
 
 - [x] **Step 4: 跑测试确认通过**
 
@@ -105,11 +110,63 @@ git add packages/usage-core/src/schema.ts packages/usage-core/src/schema.test.ts
 git commit -m "feat(usage-core): let deepseek-harness report a cost"
 ```
 
+---
+
+### Task 1b: 显式钉住「DSH 的零成本行仍被接受」（补漏，排在 Task 4 之后跑）
+
+**为什么单独一支**：Review Focus 第 1 条要求「老客户端（v0.9.0 及更早）上报的 DSH `costUsd: 0` 行必须照收」。
+展示侧 Task 3 已钉，**接收侧**在 Task 1/2 里没有对应用例 —— 两侧当时只测了 DSH 的正成本。
+这不是推断能补的：设计稿「服务端先宽化、后收紧」那条规则要防的正是后来的收紧把老客户端的行挡掉，
+而一次收紧只要改一行校验就会让老客户端整批 400（G1 的 24h 暂停路径）。
+
+**Files:**
+- Test: `packages/usage-core/src/schema.test.ts:142-155`（既有 `rejects costs from sources that cannot report one`）
+- Test: `clients/go/internal/contract/contract_test.go:587-`（既有 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker`）
+
+- [ ] **Step 1: 两侧各补一条零成本接受断言，先跑确认它们当下就绿**
+
+```ts
+// schema.test.ts，紧接 :146 那条 0.01 正向断言之后
+expect(usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0 }).source).toBe(
+  'deepseek-harness'
+)
+```
+
+```go
+// contract_test.go，同一用例里再加一个 zero 快照（沿用 priced 的构造）
+zero := goldenSnapshotByName(t, "base")
+zero.Source = SourceDeepSeekHarness
+zero.CostUSD = 0
+if err := zero.Validate(); err != nil {
+	t.Fatalf("zero-cost DSH snapshot rejected: %v", err)
+}
+```
+
+Run: `pnpm --filter @tokenboard/usage-core test`；`cd clients/go && go test ./internal/contract -count=1`
+Expected: PASS —— 这两条是**回归护栏**，不是新功能，落地即绿是正确的。
+
+- [ ] **Step 2: 做坏一次，确认它真能变红**
+
+在临时副本里把 `schema.ts` 的校验改成「DSH 也要求 `costUsd > 0`」（或直接把它塞回 `costUnavailableSources`），
+跑 Step 1 两条命令，**必须**看到新断言红；改完还原并用 `git diff` 确认还原干净。
+（与本机 [[mutation-test-restore-discipline]] 一致：副本变异、还原、核对。）
+
+- [ ] **Step 3: 提交**
+
+```bash
+git add packages/usage-core/src/schema.test.ts clients/go/internal/contract/contract_test.go
+git commit -m "test(contract): pin zero-cost acceptance for deepseek-harness rows"
+```
+
+**Interfaces:** 无新增导出；只加断言。
+
+---
+
 ### Task 2: Go 契约层镜像同步
 
 **Files:**
-- Modify: `clients/go/internal/contract/contract.go:111-120`
-- Test: `clients/go/internal/contract/contract_test.go:545-555`（镜像表）与同文件的成本校验用例
+- Modify: `clients/go/internal/contract/contract.go:111-121`（注释 `:111-115`、map `:116-121`）
+- Test: `clients/go/internal/contract/contract_test.go:540-549`（镜像表）与同文件的成本校验用例
 
 **Interfaces:**
 - Consumes: Task 1 的集合口径（四处来源）
@@ -117,7 +174,7 @@ git commit -m "feat(usage-core): let deepseek-harness report a cost"
 
 - [x] **Step 1: 先改镜像表与用例，让它红**
 
-`contract_test.go:549-555` 的 `usageCoreCostUnavailableSources` 删掉 `"deepseek-harness"`。新增一条用例，钉「DSH 上报正成本与 `unpriced` 都通过 `Validate`」（这是 Task 6/7 客户端计价能上传的前提）：
+`contract_test.go:544-549` 的 `usageCoreCostUnavailableSources` 删掉 `"deepseek-harness"`。新增一条用例，钉「DSH 上报正成本与 `unpriced` 都通过 `Validate`」（这是 Task 6/7 客户端计价能上传的前提）：
 
 ```go
 func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
@@ -142,7 +199,7 @@ Expected: FAIL（两条都红：parity 用例报 DSH 期望被拒、新用例报
 
 - [x] **Step 3: 删除 map 条目并重写注释**
 
-`contract.go:114-120` 删 `SourceDeepSeekHarness` 一行；`:111-113` 注释与 Task 1 的 `schema.ts` 注释同义改写（两侧口径必须一致）。
+map `:116-121` 删 `SourceDeepSeekHarness` 一行；`:111-115` 注释与 Task 1 的 `schema.ts` 注释同义改写（两侧口径必须一致）。
 
 - [x] **Step 4: 跑包测试确认通过**
 
@@ -189,8 +246,10 @@ test('renders an unmarked deepseek-harness row as a plain figure', () => {
 ```
 
 `formatModelCostWithAvailability` / `unpricedCostNotice` 若未在该文件顶部 import，从 `./source-format` 补上。
-（Review Focus 第 1 条的另一半 —— 「服务端照收老客户端上报的 DSH 零成本行」—— 由 Task 1 的
-`schema.test.ts` 零成本通过断言与 Task 2 的 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker` 共同钉住。）
+（Review Focus 第 1 条的另一半 —— 「服务端照收老客户端上报的 DSH 零成本行」—— **展示侧**由上面这条
+`formatModelCostWithAvailability(0, …, false)` 断言钉住；**接收侧**目前没有用例（Task 1 的循环不含 DSH、
+Task 2 的 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker` 只测 `CostUSD = 2.25`），改由 **Task 1b** 补，
+见 Task 1 末尾的说明与台账 13:6x。）
 
 - [x] **Step 2: 先确认红是 Task 1 带进来的（本任务不是「先写红再改绿」）**
 
@@ -212,7 +271,7 @@ Task 1 之后 DSH 已经进不了集合，所以它当场就是死条目 —— 
 `public-card/service.test.ts:120,125,128,131`、`leaderboard-panel.test.tsx:168`（SQL 字面量里删 `, 'deepseek-harness'`；
 面板那条是拼出来的中文，删 `、DeepSeek Harness`，别改生产代码迁就旧串）。这些断言是 SQL 分支与面板标注的回归面，
 **改期望值而不是删用例**。改完顺手把两个名实不符的用例名改掉（第 10 轮计划评审 P3-6）：
-`source-format.test.ts:77` 的 `treats Grok Build and DeepSeek Harness cost as unavailable` → 只提 Grok Build；
+`source-format.test.ts:77` 的 `treats Grok Build and DeepSeek Harness cost as unavailable` → 只提 Grok Build（落地后该用例在 `:81`）；
 `usage-cost.test.ts:5` 的 `uses zero cost for every Antigravity source` → 描述它实际断言的集合。
 
 - [x] **Step 4: 跑 web 全包测试与类型检查**
@@ -311,7 +370,7 @@ sanity，不覆盖本改动。私人 CF（`tokenboard.431695.xyz`）是另一套
 - Test: `clients/go/internal/collect/sessionusage/sessionusage_test.go`
 
 **Interfaces:**
-- Consumes: `contract.Snapshot.Unpriced`（`contract.go:147-153`，wire 字段 `unpriced`、`omitempty`）
+- Consumes: `contract.Snapshot.Unpriced`（`contract.go:148-154`，wire 字段 `unpriced`、`omitempty`）
 - Produces: `sessionusage.Event.Unpriced bool`；`NewAggregate(source, timezone, collectedAt, costAvailable)` 的 `costAvailable = true` 时 `Snapshots()` 才可能带出 `Unpriced`；`Add` 对标记取 OR。Task 6 靠这两条写 DSH 的缺价行。
 
 - [ ] **Step 0: 等 PR-1 合入 master，再从最新 master 切 PR-2 的分支**
@@ -342,7 +401,7 @@ Expected: FAIL，编译报 `unknown field Unpriced in struct literal`
 
 - [ ] **Step 3: 加字段并接通**
 
-`Event` 与 `aggregateRow` 各加 `Unpriced bool` / `unpriced bool`；`Add` 的新建行与累加分支都取 OR（`current.unpriced = current.unpriced || event.Unpriced`）；`Snapshots()` 仅在 `a.costAvailable` 为真时把 `row.unpriced` 写进 `contract.Snapshot.Unpriced`。注释按设计稿 §3.2 写清「为什么不向 `costAvailable=false` 的来源发标记」（`contract.go:540-542` 对该组合 fail-closed）。
+`Event` 与 `aggregateRow` 各加 `Unpriced bool` / `unpriced bool`；`Add` 的新建行与累加分支都取 OR（`current.unpriced = current.unpriced || event.Unpriced`）；`Snapshots()` 仅在 `a.costAvailable` 为真时把 `row.unpriced` 写进 `contract.Snapshot.Unpriced`。注释按设计稿 §3.2 写清「为什么不向 `costAvailable=false` 的来源发标记」（`contract.go:541-545` 对该组合 fail-closed）。
 
 - [ ] **Step 4: 跑包测试确认通过**
 
@@ -485,7 +544,7 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 - [ ] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
 
 `AGENTS.md` 只改 `:183` 一句（`:184` 是通用派生不变量、`:174` 讲 Antigravity，都不动）：「DSH 按内置目录逐事件计价，目录 miss 落 `unpriced` 下界；计价客户端发布之前产生的历史 0 成本行仍显示为精确 0，标记回填随后落地」。`clientVersion = '0.10.0'`、README Client 徽章、SKILL.md latest release 行、CHANGELOG 把 `[Unreleased]` 服务端/客户端相关条目落成 `[0.10.0]` + 日期。`docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md` 同步（exact-only 与目录行选择规则对 DSH 同样适用）。
-设计稿 §4 第 2 版还把 `schema.ts:69-73` 与 `contract.go:111-113` 两处注释列了进来 —— 那两处已在 Task 1 Step 3 与
+设计稿 §4 第 2 版还把 `schema.ts:69-74` 与 `contract.go:111-115` 两处注释列了进来 —— 那两处已在 Task 1 Step 3 与
 Task 2 Step 3 按最终口径写好，本步只回读核对、不再改一遍；若读出问题，改动记回对应任务的分支，不要塞进发版提交。
 
 - [ ] **Step 2: 跑钉住版本面的门禁**
