@@ -237,6 +237,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   例外：该键在摘要表里还没有行（派生行缺失），此时用 tick 时间戳建行 —— 这与自愈自己补行等价，
   且这种用户本来就已经在重算分支里。
   「最近同步」那条链不在此列：它来自 `devices.last_synced_at`，回填不碰（A1-P2-1 的字段名纠正）。
+- **legacy 设备行会被摘要遮蔽，标记对它不可见**（自己回源码发现，不是评审提的）：
+  派生逻辑只取 `device_id <> 'legacy'` 的行，除非该键下完全没有非 legacy 行
+  （`refresh.ts:92-101`），`unpriced` 也在这个子集上取 `COALESCE(MAX(...), 0)`。
+  所以同键下「legacy 行未计价 + 现役设备行已计价」时，即使回填把 legacy 行标了 1，
+  摘要仍是 0。这不是漏防：那批行本来就不进聚合、也不进任何展示面；
+  回填仍标它是为了数据一致性（避免同一来源在库里一半有一半没有），并在 §6 里显式钉住
+  「标 legacy 行不改变摘要」这条语义，免得后来人以为是 bug 去加特例。
 - **`report` 阶段标历史日报**（第 1 轮 B 路的 P0）：`daily_report_history` 是 point-in-time 快照，
   0043 注释写着「reports generated before this column read as 0」，解析器把缺键读成 priced
   （`report-history-parser.ts:49-50`）。分页键改用 `(user_id, report_date, schedule_slot)`
@@ -269,8 +276,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 - **页预算与非原子性**：`d1MaxBatchStatements = 100`（`repository/types.ts:15`），每键两条写语句
   （行级 UPDATE + summary refresh），所以页大小取 **40 键 = 80 条**，保证「一页不跨事务」。
   算法与既有 `repository/daily-self-heal.ts:13-15` 一致（`dailySelfHealOrphanLimit = 50`：两语句一键，
-  取 batch 上限的一半）。取 40 而不是 50 是为了给「每页一条读」留位：取现有摘要时间戳的那条 SELECT
-  走 `.all()`、不进 batch，但它占单页的一次 D1 往返。
+  取 batch 上限的一半）。取 40 而不是 50 是为了给「每页的读」留位。
+  **但读语句受的是另一条上限**：`d1MaxBoundParameters = 100` 是**每条语句**的绑定数上限
+  （`repository/types.ts:14`），按既有键集合谓词的形状（`refresh.ts:63` 的
+  `(user_id = ? AND usage_date = ? AND source = ? AND model = ?)` 串 `OR`，每键 4 个绑定）
+  算，仓库自己定的分块是 `summaryRefreshCheckChunkSize = 24`（`types.ts:30-32`，
+  `(100 - 1) / 4` 取整）。所以「取现有摘要时间戳」不能一条读完 40 键，要按 24 分块 = **每页两次读**；
+  写 batch 里每条语句自己的绑定数（UPDATE 约 7、refresh 是 9，`refresh.ts:15`）都远小于 100，不受影响。
   **状态行写是 batch 之后独立的 `.run()`**（照 `daily-self-heal.ts:79` 的 `writeState` 形状，
   原稿「同事务里的状态行写入」说法撤回，A2-P3）：页写与游标写不原子，崩在中间会重跑同一页 ——
   这必须无害，所以两条写都要幂等：设备行 UPDATE 自带 `unpriced = 0` 谓词（重跑命中 0 行），
