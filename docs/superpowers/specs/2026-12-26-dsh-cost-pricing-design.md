@@ -1,6 +1,6 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1–4 轮三路评审修订，待第 5 轮复评）
+日期：2026-12-26 · 状态：draft（已按第 1–5 轮评审修订，待第 6 轮收口复评）
 第 3 轮的裁定是**缩范围**：存量标记回填从 PR-1 拆出成独立 PR-1b，排在 v0.10.0 发版之后（理由见 §2 首段与 §附录）。
 需求来源：用户指令「deepseek harness 的价格不能再说不可用了，不管你用什么手段，注意要适配最新版本的情况」。
 本指令覆盖仓库既有口径「Grok Build 和 DSH 不提供费用，costUsd 只能置 0」（用户当次指令优先于项目约定）。
@@ -43,7 +43,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    `WithCatalogueOverrides()` + `Cost()` 的组合见 `providers/codex/native.go:221-230`、
    `providers/ccusagetool/native.go:333-341`、`cli.go:1377-1381`、`providers/claudecode/routing.go:288-292`
    与两个 adapter（`adapters/claude/cost.go:52-56`、`adapters/codex/aggregate.go:381`）——
-   非测试的 `LoadEmbeddedCorpus()` 调用点共 6 处（上轮 A1-P3-3 指出少列两处，已补）。
+   非测试的 `LoadEmbeddedCorpus()` 调用点共 6 处（上轮 A1-P3-4 指出少列两处，已补；第 5 轮 A2 自行枚举复核为 6 处）。
    `claudecode/native.go:200/224` 只做 `Prepare` + `ResolveScope`，目录计价走 adapter。
    DSH 与 Pi/Grok Build 共用 `sessionusage.Aggregate` 折叠 `(usage_date, model)`，该层当前
    **既不承载 unpriced 标记、也会在 `costAvailable=false` 时丢弃成本**（见改动面 §3）。
@@ -80,6 +80,15 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   但仍有三处硬伤：`snapshotHash` 由客户端按自己的 `costUsd` 计算，服务端改值会让行值与自身哈希不一致
   （`/check` 只比哈希，`service.ts:35-42`，此后永不修复）；ingest 是 D1 写热路径，把 9909 条目录的
   解析放进 Worker CPU 预算；目录同步延迟会直接改变同一份上报的入账金额。
+- B4（第 5 轮 A2-P2-3 要求补的比较项，**否决**）：PR-1 只放开 ingest 入账，把「费用不可用」标注留到
+  PR-1b 之后再撤，从而消除中间态的显示退步。这条路不是没想过，而是**做不到**：只要 DSH 还在
+  `costUnavailableSources` 里，`contract.go:533` 与 `schema.ts:164-170` 会继续对 `costUsd > 0` 的上传
+  fail-closed —— v0.10.0 客户端上报的计价行会被**拒收**，不只是少个标注；`billableCostSql`
+  也会把已计价的金额重新归零。要走通它就得把一个常量拆成「入账可用性」与「展示可用性」两个集合，
+  而项目不变量是「费用不可用来源统一由 `costUnavailableSources` 声明、消费方必须由它派生」
+  （`AGENTS.md`），拆开后 leaderboards / CSV / 卡片 / 日报每一处都要决定跟哪个集合 —— 那正是这条
+  不变量当初要防的硬编码。窗口改用**时序**压：PR-1b 与发版并行开发、发布后立即上线，
+  并把 §5 第 1、3、4 步紧接排列，使「伪精确」只存在于发版到 PR-1b 之间。
 - C（否决）：等 DSH 上游自报成本。两版实证零字段，被动等待不满足需求；若上游将来加了 cost，
   `nativepricing` 的 ModeAuto 本就优先采信上报成本，届时接上 `ReportedCost` 另起变更。
 
@@ -186,9 +195,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   LIMIT ?
   ```
 
-  `DISTINCT` 是必需的，不是修饰：`device_id` 是主键成员（`db/schema.ts:35` 列、`:55-56` 主键声明），同一逻辑键有
-  多设备行时会重复出现在一页里，把页预算和 UPDATE 次数按设备数放大（B 路 P2-1），
-  「每个键一条 UPDATE」的说法也就不成立。补一条多设备分页用例。
+  `DISTINCT` 是必需的（第 5 轮两路指出我这段前后打脸：上一句说不去重会让「每键一条 UPDATE」不成立，
+  下一句又写「每键一条 UPDATE 覆盖该键所有 device_id」）。正确的说法是：`device_id` 是主键成员
+  （`db/schema.ts:35` 列、`:55-56` 主键声明），**选页**不去重会让同一逻辑键按设备行数重复出现、
+  把页预算和写次数按设备数放大；加了 `DISTINCT` 之后才是「每个逻辑键选出来一次、
+  一条 UPDATE 覆盖该键下所有 `device_id`」。补一条多设备分页用例（含「一条语句标完同键多设备行」的断言）。
   代价要说准（第 3 轮 A2-P1-3 撤掉了「一轮 = 一次索引序遍历」这句无据断言，第 4 轮 A2-P2-1 又指出
   新写的门禁判据太弱）。实测结论：四列 row-value 游标**能**走索引 seek —— 本机 sqlite3 3.44.3 上按
   `daily_usage` 的表形与索引跑 `EXPLAIN QUERY PLAN` 得到
@@ -197,13 +208,22 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `repository/daily-self-heal.ts:182-195`，它每 UTC 日就这么跑一次。
   但 seek 不等于便宜：没有任何索引以 `source` 打头（`0000`、`0004:57-59`、`0016:1-2` 三条都不是），
   `usage_date <= ?` 也不在索引约束里、只是过滤，所以**一整代 = 一次前向索引遍历，遍历量按全部来源的行计**。
-  这既是「只做一代、不自动重入」的理由，也是门禁必须证明的东西。动手前的硬门禁两条判据，
-  用 Miniflare 本地 D1（与生产同引擎）对**两个阶段的分页 SELECT 分别**跑
+  这既是「只做一代、不自动重入」的理由，也是门禁必须证明的东西。
+  **门禁判据要按页型分开写**（第 5 轮两路都打在这里：我原来笼统写「计划里必须出现 `SEARCH`」，
+  而首页没有下界可 seek，照字面执行会把首页判成失败）：用 Miniflare 本地 D1（与生产同引擎）
+  对**两个阶段各跑三种形态** —— 无游标首页、带游标中间页、接近末尾的页 ——
   `wrangler d1 execute <db> --local --persist-to /tmp/<dir> --file <explain.sql>`：
-  1. 计划里出现 `SEARCH ... USING INDEX ... ((...)>(?,?,?,?))`，即游标是索引范围约束，
-     而不是 `SCAN` + 逐行过滤（否则每页重扫，整轮代价变成页数的平方）；
-  2. 承认并接受「遍历量按全来源计」这个前提；若实测显示每页都重扫，改成分片方案
-     （按 `usage_date` 区间推进）或另建覆盖索引（另建索引本身要过 worker-schema 登记门禁）。
+  1. 带游标页必须出现 `SEARCH ... USING INDEX ... ((...)>(?,?,?,?))`（游标是索引范围约束），
+     不能是 `SCAN` + 逐行过滤；
+  2. 无游标首页允许有序索引扫描（实测 `SCAN daily_usage USING INDEX daily_usage_logical_key_device_idx`；
+     我的另一份探针在自建库上拿到 `daily_usage_user_date_idx (ANY(user_id) AND usage_date < ?)`，
+     说明计划会随索引统计量选路 —— 但绝不允许 `SCAN TABLE daily_usage` 这种无序全表扫）；
+  3. 三种形态的计划形状对同一页型稳定（换几个游标深度复跑），且 `report` 阶段的游标页拿到唯一索引、
+     无 `USE TEMP B-TREE FOR ORDER BY`；
+  4. 承认并接受「遍历量按全来源的行计」—— 计划形状证明不了每页扫多少行，所以还要一条量化判据：
+     在私人 CF 上按真实数据量跑一次 `sqlite3` 侧的 `EXPLAIN QUERY PLAN` 加一次带 `LIMIT` 的实测耗时，
+     若单 tick 明显吃紧就改分片（按 `usage_date` 区间推进）或另建覆盖索引
+     （另建索引本身要过 worker-schema 登记门禁）。
   每个逻辑键一条参数化 UPDATE 覆盖该键下所有 `device_id`，**只写 `unpriced`，不动金额**。
   「按主键前缀」这个说法撤掉（A2-P2-6 / A1 上轮同点）：主键第二列就是 `device_id`
   （`db/schema.ts:55-56`），四条逻辑列不是主键前缀。
@@ -221,27 +241,43 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   重扫理论上也会经 `summaryRefreshCheckSql` 发现这层差异，但那样会引入最多一天的滞后，且受另一路
   runner 自己的页预算约束。
 - **为什么必须传原有时间戳**（第 4 轮三路各自撞到这个坑，链条已回源码逐段核）：
-  `refresh.ts:236/244` 的 upsert 把 `updated_at` 写成传入的 stamp，而 `daily_usage_summary.updated_at`
+  `refresh.ts:236` 的 `updated_at = excluded.updated_at`（守卫里 `unpriced` 那条在 `:245`）
+  意味着写入会把 `updated_at` 落成传入的 stamp，而 `daily_usage_summary.updated_at`
   有三个下游 ——
   1. `public-card/service/totals.ts:92/114` 用
      `effective_daily_usage_summary.updated_at > user_usage_totals.updated_at` 作 rollup 缓存的新鲜度闸门；
-  2. `public-card/service/profile.ts:175-180` 用 `MAX(daily_usage_summary.updated_at)` 当
-     `usageUpdatedAt` / `summaryUpdatedAt`，最终渲染成卡片上的 `updatedAtLabel`（`service/output.ts:98`）；
+  2. `public-card/service/profile.ts:175-180` 取 `MAX(daily_usage_summary.updated_at)` 作
+     `summaryUpdatedAt`，它进的是**缓存键**（见 3）；卡片上可见的 `updatedAtLabel`
+     （`service/output.ts:98`）读的是 `profile.dataUpdatedAt`（`profile.ts:151` ←
+     `totals.ts:85` 的 rollup 分支 `user_usage_totals.updated_at`，或 `totals.ts:102` 重算分支的
+     `MAX(effective_daily_usage_summary.updated_at)`）—— 我原稿把这两条接成一跳，接错了；
   3. `server.ts:186-194` 把这两个戳拼进 Worker Cache 的 key。
-  如果回填用 tick 时间戳刷新它：闸门成立而 `user_usage_totals` **永远追不平** —— 该表没有 `unpriced` 列
-  （`db/schema.ts:104-114`），且它的 upsert 只在四个数值列真的变了才写
-  （`refresh.ts:277-286`），而回填不动任何数值。结果是这批用户的公开卡片永久走重算聚合分支
-  （`totals.ts:96-116` 的 `UNION ALL` 另一侧），每次请求多一层 D1 读。这不是「时间戳前移」这么轻的事。
+  如果回填用 tick 时间戳刷新它：闸门成立而 `user_usage_totals` **不会被写回** —— 该表没有
+  `unpriced` 列（`db/schema.ts:104-114`），且它的 upsert 只在四个数值列真的变了才写
+  （`refresh.ts:277-286`），而回填不动任何数值。结果是这批用户的公开卡片走重算聚合分支
+  （`totals.ts:96-116` 的 `UNION ALL` 另一侧），每次请求多一层 D1 读，
+  **持续到他下一次产生真正的数值变化**为止（那时 totals 被重写、闸门自然合上）——
+  不是「永久」，但对一个不再产生用量的账号就是永久（第 5 轮 A1 要求的限定）。
+  无论哪种，这都不是「时间戳前移」这么轻的事。
   传原有 `updated_at` 则标记落地、时间戳不动，三个下游全都不受影响；语义上也说得通：
   `user_usage_totals` 不依赖 `unpriced`，这次改写对它而言不是新数据。
-  例外：该键在摘要表里还没有行（派生行缺失），此时用 tick 时间戳建行 —— 这与自愈自己补行等价，
-  且这种用户本来就已经在重算分支里。
+  **摘要行缺失的键不建行**（第 5 轮 A1-P2-1：我原来写「缺行的用户本来就在重算分支，所以建行无害」，
+  方向正好说反）。闸门 `totals.ts:88-95` 的 `NOT EXISTS` 只看得见**已存在**的摘要行，
+  没有摘要行的用户走的是 rollup 缓存分支；插一条带 tick 时间戳的新行会把他**推进**重算分支，
+  而 `user_usage_totals` 的 upsert 只在四个数值真变了才写（`refresh.ts:283-286`），
+  纯标记不产生数值变化 —— 于是这批用户也要等到下一次数值变化才追得平。
+  回填「先读现有摘要时间戳、再带这个戳写」之间若有并发 ingest 把该行刷成了新戳，这次写会用旧戳覆盖
+  新戳（B 席 P3-6）：判为无害 —— 该键的数值在同一批 ingest 里已被 refresh 过，标记落位后派生值正确，
+  时间戳回退一格只影响「最近重算时间」这一列，下一次数值变化即恢复；不为它加锁。
+  所以回填只对**已有摘要行**的键调 refresh；缺行的键仍然标设备行（这才是目标），
+  摘要行交给既有派生链（ingest 或自愈）在真正产生数值变化时补出来，那时 `MAX(unpriced)` 自然带上标记。
   「最近同步」那条链不在此列：它来自 `devices.last_synced_at`，回填不碰（A1-P2-1 的字段名纠正）。
 - **legacy 设备行会被摘要遮蔽，标记对它不可见**（自己回源码发现，不是评审提的）：
   派生逻辑只取 `device_id <> 'legacy'` 的行，除非该键下完全没有非 legacy 行
   （`refresh.ts:92-101`），`unpriced` 也在这个子集上取 `COALESCE(MAX(...), 0)`。
   所以同键下「legacy 行未计价 + 现役设备行已计价」时，即使回填把 legacy 行标了 1，
-  摘要仍是 0。这不是漏防：那批行本来就不进聚合、也不进任何展示面；
+  摘要仍是 0。这不是漏防：那批行在这个键下本来就不进聚合（只有在「该键没有任何非 legacy 行」时
+  才参与摘要，`refresh.ts:92-101`），所以也不影响任何展示数字；
   回填仍标它是为了数据一致性（避免同一来源在库里一半有一半没有），并在 §6 里显式钉住
   「标 legacy 行不改变摘要」这条语义，免得后来人以为是 bug 去加特例。
 - **`report` 阶段标历史日报**（第 1 轮 B 路的 P0）：`daily_report_history` 是 point-in-time 快照，
@@ -249,8 +285,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （`report-history-parser.ts:49-50`）。分页键改用 `(user_id, report_date, schedule_slot)`
   （B 路 P2-2 成立：`0015_daily_report_history.sql:20-21` 的
   `daily_report_history_user_date_slot_idx` 恰为这三列、`:26-27` 是 `report_date` 单列；
-  按 `id` 只有 TEXT 主键的隐式 autoindex，能满足 `> (?, ?, ?)` 里那一列、但满足不了这三列的
-  `ORDER BY`，所以要按 `id` 分页仍需排序 —— 原稿「没有按 id 的匹配索引」说法不准，改为这句）：
+  按 `id` 只有 TEXT 主键的单列隐式 autoindex，撑不起这三列的 `ORDER BY`，也撑不起三列元组游标 ——
+  真要按 `id` 分页得新建索引；而这三列的唯一索引现成，所以用它。原稿「没有按 id 的匹配索引」
+  这句失准（隐式 autoindex 是有的，只是不匹配），第 5 轮 B 路再次指出，按上面改写）：
 
   ```sql
   SELECT user_id, report_date, schedule_slot
@@ -276,7 +313,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 - **页预算与非原子性**：`d1MaxBatchStatements = 100`（`repository/types.ts:15`），每键两条写语句
   （行级 UPDATE + summary refresh），所以页大小取 **40 键 = 80 条**，保证「一页不跨事务」。
   算法与既有 `repository/daily-self-heal.ts:13-15` 一致（`dailySelfHealOrphanLimit = 50`：两语句一键，
-  取 batch 上限的一半）。取 40 而不是 50 是为了给「每页的读」留位。
+  取 batch 上限的一半）。取 40 而不是 50 是给每页的**两次分块读**留吞吐余量
+  （读走 `.all()`、不占 batch 的 100 条语句预算，所以这不是语句数约束，是单 tick 工作量约束）
+  —— 原稿说「给读留位」把两件事混成一件，第 5 轮 B 路指出。
   **但读语句受的是另一条上限**：`d1MaxBoundParameters = 100` 是**每条语句**的绑定数上限
   （`repository/types.ts:14`），按既有键集合谓词的形状（`refresh.ts:63` 的
   `(user_id = ? AND usage_date = ? AND source = ? AND model = ?)` 串 `OR`，每键 4 个绑定）
@@ -322,7 +361,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    → `LoadEmbeddedCorpus()` → `corpus.WithCatalogueOverrides(scope.Overrides,
    prepared.CatalogueExactOnlyModelIDs)` → `nativepricing.Cost(...)`。
    两处返回的 error 都要判（`corpus.go:189` / `overrides.go:56`），Prepare 失败让来源失败而不是回退 0。
-   `WithCatalogueOverrides` 按 `codex/native.go:225` 与 `ccusagetool/native.go:336` 的写法加
+   `WithCatalogueOverrides` 按 `codex/native.go:225`（调用在 `:226`）与 `ccusagetool/native.go:337`（调用在 `:338`）的写法加
    `len(scope.Overrides) > 0` 守卫：它是 Corpus 的方法，每次调用要深拷贝 9909 条目录，无 override 时
    没理由付这份钱。已核实**没有**该守卫的既有调用点是三处（第 3 轮 A1-P1-1：我原稿写「只有
    `cli.go:1381`」，是同一个穷举论断第三次出错）—— `cli.go:1381`、`claudecode/routing.go:292`、
@@ -392,8 +431,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      README Client 徽章、SKILL.md latest release 行。
   3. **PR-1b**（原先没有归属，A1-P1-1 附带指出）：标记真正落地时要再改一次同一批文案，把
      「仍显示为精确 0，回填随后」换成最终口径「历史 0 成本行按未定价下界显示」，并在 CHANGELOG
-     该段写明受影响范围（DSH 的存量行与引用它们的历史日报）与「摘要时间戳保持不变、
-     公开卡片与通知不受影响」这条承诺（依据见 §2 的传原有 `updated_at`）。
+     该段写明受影响范围（DSH 的存量行与引用它们的历史日报）。
+     承诺要限定，别写「公开卡片不受影响」这种整句（第 5 轮 A1-P2-1 / B 席同点）：
+     标记本身**就是要**改展示（费用变成下界标注）；不受影响的只是
+     **摘要 `updated_at`、公开卡片的新鲜度闸门与缓存键**这条链，依据是 §2 的
+     「传摘要行原有 `updated_at`」+「缺摘要行的键不建行」。
 - `docs/specs/README.md` 索引加本设计行（状态先 draft，实现完改 implemented）。
 - CHANGELOG：PR-1 落 `[Unreleased]` 的服务端段（只写宽化，并**写明中间态是显示精度的退步**，
   见上面第 1 版口径），发版提交的 `[0.10.0]` 段见上面第 2 版；PR-1b 的标记回填单独占一个
@@ -409,7 +451,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    「费用不可用」标注** —— 这是 PR-1 有意造成的显示精度退步（诚实的不可用 -> 伪精确），
    窗口一直持续到 v0.10.0 客户端铺开与 PR-1b 回填落地，见 §4 第 1 版口径与 §已知边界第 1 段。
 3. PR-2（Go 逐事件计价 + `sessionusage` 标记 + 测试 + goldens 重铸）过全部门禁后合 master。
-4. 发版提交（四处版本面 + `AGENTS.md` 收紧成最终口径）-> annotated tag `v0.10.0` -> release ->
+4. 发版提交（四处版本面 + 按 §4 第 2 版改文案，含「历史行暂显精确 0、回填随后」）
+   -> annotated tag `v0.10.0` -> release ->
    从 release 装一遍验证 -> Release Notes 回写 -> 本机 `tokenboard self-update --tag v0.10.0`
    实测一轮 sync：DSH 行 `costUsd > 0`，与目录单价手算对得上（本机 25 个 session 粗算
    632.8 + 8.4 + 25.1 = **666.3 美元**；cache_write 档贡献 0 是因为该桶本身为 0，不是「未计入」；
@@ -434,7 +477,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   同一 `(date, model)` 内一行 miss、一行有价 -> 快照打标且 `costUsd` 只是已定价部分。
 - **PR-1b 的回填用例**（新文件 `apps/web/app/features/ingest/dsh-unpriced-backfill.sqlite.test.ts`，
   先红后绿；整个文件随 PR-1b 走，不在 PR-1）：cutover **当日**及其之前且 `cost_usd = 0` 的 DSH 设备行
-  被标（钉 `<=`，堵住 UTC+ 时区的漏标窗口）；cutover 之后、或 `cost_usd > 0` 的行一律不动；
+  被标（钉 `<=`，把 UTC+ 时区的漏标窗口缩小、不是消除，见 §2 与 §已知边界第 3 段）；
+  cutover 之后、或 `cost_usd > 0` 的行一律不动；
   四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；同键多设备行在一页里只出现一次
   （钉 `DISTINCT`）；**混合值键**（同键下 A 设备行 `cost_usd = 0`、B 设备行 `cost_usd > 0`）只标 A ——
   钉的是 §2 新加的 UPDATE 行级谓词，光靠选页时判一次挡不住（B 路 P2-1，缺这条用例就是漏防）；
@@ -456,6 +500,16 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （token 桶、`costUsd`、`unpriced` 全同）重传后，服务端已标的 `unpriced = 1` 必须保留
   —— `upsert.ts:265-268` 的 WHERE 让 UPDATE 整条跳过，所以「旧客户端每轮把标记覆回 0」不成立；
   行内容真的变了，就以客户端自己发的标记为准，v0.10.0 已计价的行不得被回填结果挡住。
+- **PR-1b 还要钉的三条**（第 5 轮 B 席 P3-6 / P3-7 与 A1-P3-7）：
+  （i）runner **每 tick 都跑、不受 `isDailyMaintenanceWindow` 门控** —— 这条要能被测试抓住
+  （断言一个非维护窗口的 tick 也会推进游标），否则实现里顺手加门控不会变红；
+  （ii）`instr` 命中的是**顶层** `source_split` 而不是 `top_models` 的嵌套 `sourceSplit` ——
+  夹具必须造一份「只在 `top_models` 里出现 DSH、顶层没有」的对照行，选错列的用例才会红；
+  （iii）「一条 UPDATE 覆盖同键全部 `device_id`」与「行级谓词只标 cost 0 的行」两条要在同一个用例里成立。
+- **PR-1 的验收必须包含文案全文反查**（A1 上轮提的口径，第 5 轮指出我只写在 §1 没进 §6）：
+  改完后跑 `rg -l 'deepseek-harness|DeepSeek Harness'` 与
+  `rg -l '费用不可用|report no cost|不提供费用'` 取交集，命中集逐条归类为「已改」或
+  「不改 + 理由」，并把这份清单贴进 PR 描述；`pnpm test` 绿不能替代它（文案不派生自常量）。
 - **PR-1 不动** `runDailyUsageSelfHeal` 的三阶段，也不动既有
   `apps/web/app/features/ingest/daily-self-heal.sqlite.test.ts:81-93`（写死「walks its three phases
   over three calls」与多处 `toBe('done')`）。PR-1b 往 `runScheduledTasks` 加一路 runner 时，
@@ -547,17 +601,18 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 2. 与 `worker-schema.sqlite.test.ts:240/291-303/322-329` 三道断言正面冲突（每步必须声明 targets、
    探针必须可跑、门禁集合必须与 `verify-worker-schema.sql` 整集合相等）。
 3. 与 `apps/web/deploy-config.test.ts:548` 的门禁集合比对冲突。
-4. 该机制的语义是「补列」，被设计成在**每个请求入口**与每个 cron tick 幂等应用（`health.ts:20-40`），
-   把一次历史 UPDATE 放进去等于把它挂进读热路径。
+4. 该机制的语义是「补列」，被设计成在**每个请求入口**与每个 cron tick 幂等应用
+   （`apps/web/app/server.ts:50` 在任何路由读列之前、`server.ts:260` 在 cron 开头；
+   `health.ts:33` 只是只读探针的上报侧），把一次历史 UPDATE 放进去等于把它挂进读热路径。
 
 第 2 轮否掉的 **给 `runDailyUsageSelfHeal` 加第四个阶段**，四条依据（路径已修正为
 `apps/web/app/features/ingest/repository/daily-self-heal.ts`，原稿引文漏了 `repository/`）：
 
-1. `0018_usage_summary_backfill_state.sql:3-7` 的游标只有四列、无 `device_id`，五元组键集游标存不下。
+1. `0018_usage_summary_backfill_state.sql:4-7` 的游标只有四列、无 `device_id`，五元组键集游标存不下。
 2. 每个阶段各自 `return`（`:88/:109/:121`），一个 tick 只推进一个阶段，
    所以「标完紧接着推到摘要」不成立。
 3. 跨天重启入口硬编码 `phase = 'summaries'`（`:57-61`），`readState` 又把未知阶段静默退回
-   `'summaries'`（`:144`）-> 新阶段跑完永不重入。
+   `'summaries'`（`:146`）-> 新阶段跑完永不重入。
 4. 新阶段若排在 `summaries` 前，会让全平台自愈停摆若干天；既有
    `daily-self-heal.sqlite.test.ts:81-93` 明确钉着「三阶段、三次调用后 done」。
 
@@ -582,14 +637,17 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 4 | 同上 | 517 | A2 原评审者续跑（只读 delta） | `/tmp/dsh-design-review/round4-A2.md` | P0 0 / P1 0 / P2 5 / P3 7 |
 | 4 | 同上 | 517 | B 座 codex 0.180.0 整份 delta：218,709 token 处 `stream disconnected`、无报告 —— 该次不算完成 | `/tmp/dsh-design-review/round4-B.out`（空） | 未产出 |
 | 4 | 同上 | 517 | B 座换窄口径重试（只评 §2）：59,435 token 后同样断流（`Reconnecting 1/5…5/5`）—— 仍不算完成 | `/tmp/dsh-design-review/round4-B2.out`（空） | 未产出 |
-| 4 | 同上 | 517 | **B 座换人**：按全局 §13（同一轮反复中断就换 Claude Code 顶上）改用 Claude 新只读子代理，brief 不带任何前席结论 | `/tmp/dsh-design-review/round4-B3.md` | P0 0 / P1 1 / P2 3 / P3 6 |
+| 4 | 同上 | 517 | **B 座换人**：按全局 §13（同一轮反复中断就换 Claude Code 顶上）改用 Claude 新只读子代理，brief 不带任何前席结论 | `/tmp/dsh-design-review/round4-B3.md` | P0 0 / P1 1 / P2 3 / P3 7 |
+| 5 | `004d7a97ce45242d8af66ad93f53de65db8cc31c` | 636 | A1 原评审者续跑（只读 delta，比较基线 `1f9f76a3`） | `/tmp/dsh-design-review/round5-A1.md` | P0 0 / P1 0 / P2 1 / P3 7 |
+| 5 | 同上 | 636 | A2 原评审者续跑（只读 delta） | `/tmp/dsh-design-review/round5-A2.md` | P0 0 / P1 0 / P2 3 / P3 6 |
+| 5 | 同上 | 636 | B 席（续用第 4 轮换人的 Claude 只读子代理；codex 连续两轮 0 字节未产出） | `/tmp/dsh-design-review/round5-B.md` | P0 0 / P1 0 / P2 0 / P3 9 |
 
 ### 各轮结论与裁定
 
 第 2 轮的两条 P0 与 A2 的 P1 独立收敛在同一处：我第 1 轮改出来的 §2 载体仍不成立
 （五元组游标装不进四列游标列；谓词丢掉 `cost_usd = 0` 会把已计价的历史行永久错标）。
 A1 并撤回它自己第 1 轮的一条误报（`WithCatalogueOverrides` 并非三处都无条件调用），
-我回源码确认 `codex/native.go:225`、`ccusagetool/native.go:336` 确有守卫。
+我回源码确认 `codex/native.go:225`、`ccusagetool/native.go:337` 确有守卫（调用点分别在 `:226`、`:338`）。
 
 三路独立收敛、且我已回源码逐条复核成立的三条：
 
@@ -625,8 +683,9 @@ B-P1-1 提出的「不要用第二个列承载 / 存 `collectedAt` 重算 hash�
 读起来像延续现状。修法是按阶段拆三版口径，并把 PR-1b 自己的文案与 CHANGELOG 归属补上。
 其余修订：§2 的 UPDATE 必须带行级谓词（选页判一次挡不住混合值键与 ingest 竞态，B 路 P2-1）、
 `prepareSummaryRefresh` 改为传入摘要行**原有**的 `updated_at`（三路从不同角度撞到这个坑：
-推时间戳会让公开卡片永久走重算分支，而 `user_usage_totals` 既没有 `unpriced` 列、
-其 upsert 又只在四个数值变化时才写，追不平）、状态机补全 `phase` 词表与切换时清游标、
+推时间戳会让公开卡片走重算分支（到他下一次产生数值变化为止；不再产生用量的账号即为永久），
+而 `user_usage_totals` 既没有 `unpriced` 列、其 upsert 又只在四个数值变化时才写）、
+状态机补全 `phase` 词表与切换时清游标、
 页写与游标写不原子所以两条写都要幂等、`<=` 的措辞从「消除漏标」改成「缩小」、
 EXPLAIN 门禁改成两条写实判据并把 report 阶段一并纳入、若干路径与行号更正
 （`public-card/service/`、`daily-self-heal.ts:146`、`report-history-parser.ts:49-50`、
@@ -634,3 +693,18 @@ EXPLAIN 门禁改成两条写实判据并把 report 阶段一并纳入、若干�
 代价与判据取证：四列 row-value 游标能走索引 seek（本机 sqlite3 3.44.3 实测，第 4 轮 B 席用 sqlite 3.55 复核同结论，
 仓内先例 `repository/daily-self-heal.ts:182-195`），但没有任何索引以 `source` 打头，
 所以「一整代 = 一次按全来源计的前向遍历」，这正是「只做一代、不自动重入」的根据。
+
+第 5 轮三路都没有 P0/P1，P2 全部集中在「我把机制说得太满」这一类，且第三次出现同一形状：
+结论正确但边界夸大。具体是 —— 首页没有下界可 seek，我却把门禁写成「计划必须出现 `SEARCH`」，
+照字面执行会把首页判成失败；「摘要行缺失的用户本来就在重算分支」方向说反（`totals.ts:88-95` 的
+`NOT EXISTS` 只看得见已有行，插一条带新戳的行反而把他**推进**重算分支），
+于是 §4 的 CHANGELOG 承诺也不成立，改成「缺摘要行的键不建行」；「永远追不平」要限定成
+「到下一次数值变化为止，不再产生用量的账号才是永久」。另外 §5 第 4 步仍留着「发版提交收紧成最终口径」，
+是第 4 轮那条 P1 的同一错误类换了位置复发 —— 我改了 §4 正文没改 §5 摘要。
+B 席判 §2 契约已闭合到可开工（行级谓词与四逻辑列可一条 UPDATE 表达、传原有 `updated_at` 做得到、
+分块 24 的算术成立、状态机自洽），并把 EXPLAIN 结论逐字复现。
+我自己回源码另补两处：`refresh.ts:236/:245` 的行号、legacy 行的遮蔽语义
+（`refresh.ts:92-101` 只在「该键无任何非 legacy 行」时才纳入 legacy 行）。
+A2 提的「只放开 ingest、标注留到 PR-1b」补成 §方案对比 B4 并否决：只要 DSH 还在
+`costUnavailableSources` 里，`contract.go:533` 会直接**拒收**计价行而不只是少标注，
+要走通必须把一个常量拆成两个，违背「消费方由单一常量派生」的项目不变量。
