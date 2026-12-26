@@ -567,6 +567,15 @@ func TestCostUnavailableSourcesMatchUsageCore(t *testing.T) {
 			if err == nil {
 				t.Errorf("%s must reject a non-zero cost", source)
 			}
+			// The collector side of the contract is costUsd=0 (see
+			// costUnavailableSources in contract.go), so a zero must stay
+			// acceptable — rejecting it would fail every real upload.
+			zero := goldenSnapshotByName(t, "base")
+			zero.Source = Source(source)
+			zero.CostUSD = 0
+			if zerr := zero.Validate(); zerr != nil {
+				t.Errorf("%s must accept a zero cost: %v", source, zerr)
+			}
 			continue
 		}
 		if err != nil {
@@ -575,9 +584,8 @@ func TestCostUnavailableSourcesMatchUsageCore(t *testing.T) {
 	}
 }
 
-// deepseek-harness prices from the model catalogue, so Validate must accept a
-// reported cost and the unpriced marker, alone or together — the premise for
-// the provider pricing rows in later milestones.
+// Task 6 will price DSH events from the built-in catalogue; Validate must
+// already accept a reported cost and the unpriced marker, alone or together.
 func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
 	priced := goldenSnapshotByName(t, "base")
 	priced.Source = SourceDeepSeekHarness
