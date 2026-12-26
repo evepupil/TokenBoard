@@ -1,6 +1,7 @@
 import { renderToString } from 'hono/jsx/dom/server'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { getOptionalUser } from '../features/auth/middleware'
+import { costUnavailableSourceNames } from '../features/usage/source-format'
 import handler from './index'
 
 vi.mock('../features/auth/middleware', () => ({
@@ -84,6 +85,22 @@ describe('home route', () => {
     expect(html).toContain('flex flex-wrap justify-between gap-2')
     expect(html).toContain('[overflow-wrap:anywhere] sm:max-w-4xl')
     expect(html).toContain('[overflow-wrap:anywhere] sm:max-w-2xl')
+  })
+
+  // The cost paragraph must name whatever the shared contract declares unavailable. A written-out
+  // list would still print DeepSeek Harness here after the server widened the set, and the page
+  // would then promise a label the surfaces no longer render.
+  test('names the cost-unavailable sources from the shared contract', async () => {
+    mockedGetOptionalUser.mockResolvedValue(null)
+
+    const response = (await handler[0](homeContext() as never, async () => undefined)) as Response
+    const html = await response.text()
+
+    const listed = html.match(/对于 (.*?) 等不提供官方费用的来源/)?.[1]
+    expect(listed).toBe('Antigravity、Grok Build')
+    expect(listed).toBe(costUnavailableSourceNames().join('、'))
+    // The widened source is described as the exception it is, not as part of that list.
+    expect(html).toContain('DeepSeek Harness 自服务端 v')
   })
 })
 
