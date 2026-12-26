@@ -1,4 +1,4 @@
-import { perSourceConsensusClient } from './config.mjs'
+import { normalizeGatewayRouting, perSourceConsensusClient } from './config.mjs'
 import { defaultRepoUrl } from './upgrade.mjs'
 
 // A ref that names a default branch is not a source pin. The deployed install
@@ -124,6 +124,7 @@ export function resolveSetupInstallOptions({
   const scheduleTimes =
     flags['schedule-times'] || env.TOKENBOARD_SCHEDULE_TIMES || profile.scheduleTimes || defaultScheduleTimes
   const codexSymlinkRoots = readCodexSymlinkRoots({ flags, env, profile })
+  const gatewayRouting = resolveSetupGatewayRouting({ flags, env, profile })
   return {
     repoUrl: flags['repo-url'] || env.TOKENBOARD_REPO_URL || profile.repoUrl,
     repoRef: flags['repo-ref'] || env.TOKENBOARD_REPO_REF || profile.repoRef,
@@ -134,8 +135,31 @@ export function resolveSetupInstallOptions({
     // the binary and break its all-source runs.
     clientType: resolveSetupClientType({ flags, env, profile }),
     scheduleTimesInput: Array.isArray(scheduleTimes) ? scheduleTimes.join(',') : scheduleTimes,
-    ...(codexSymlinkRoots === undefined ? {} : { codexSymlinkRoots })
+    ...(codexSymlinkRoots === undefined ? {} : { codexSymlinkRoots }),
+    ...(gatewayRouting === undefined ? {} : { gatewayRouting })
   }
+}
+
+// resolveSetupGatewayRouting resolves the stage-2 switch setup records: the flag
+// outranks the environment, the environment outranks the recorded profile (so a
+// one-off `TOKENBOARD_ROUTING=off setup.mjs` can turn it off without editing the
+// file), and nothing set leaves the key absent. The value is validated here, before
+// pairing is consumed, for the same reason the client type is: a typo that reached
+// the profile would otherwise be refused later, by every single sync round.
+export function resolveSetupGatewayRouting({ flags = {}, env = process.env, profile = {} } = {}) {
+  if (Object.prototype.hasOwnProperty.call(flags, 'gateway-routing')) {
+    return normalizeGatewayRouting(flags['gateway-routing'], '--gateway-routing')
+  }
+  // An empty or blank TOKENBOARD_ROUTING means "unset", the same convention the config
+  // value uses: a leftover export must not silently outrank the recorded profile. An
+  // invalid non-blank value still throws.
+  if (
+    Object.prototype.hasOwnProperty.call(env, 'TOKENBOARD_ROUTING') &&
+    String(env.TOKENBOARD_ROUTING ?? '').trim() !== ''
+  ) {
+    return normalizeGatewayRouting(env.TOKENBOARD_ROUTING, 'TOKENBOARD_ROUTING')
+  }
+  return normalizeGatewayRouting(profile.gatewayRouting, 'profile gatewayRouting')
 }
 
 function readCodexSymlinkRoots({ flags, env, profile }) {

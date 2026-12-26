@@ -842,6 +842,68 @@ func TestResolveRoundSharedID(t *testing.T) {
 			t.Fatalf("collided id was not persisted: %v", state.SharedIDs)
 		}
 	})
+	t.Run("the same id replayed on another date is not a collision", func(t *testing.T) {
+		// A long session re-emits an earlier assistant message under a later date, so
+		// dedupe's (usageDate, model) keying splits one call into one class per date
+		// with the same member identity. The ledger holds a single answer for that id,
+		// so both copies rename to it; judging this a collision let one wide window
+		// mark thousands of ids shared forever (spec 未决, measured 41 vs 8,067).
+		state := rState()
+		answers := &rAnswers{byID: map[string][]routing.Candidate{
+			"msg_replay": rOne(rMemberCandidate(rOther)),
+		}}
+		cfg := rConfig(t, state, answers)
+
+		got := routing.ResolveRound([]routing.Class{
+			rClassOn(t, "msg_replay", "s1", rAlias, rDate),
+			rClassOn(t, "msg_replay", "s1", rAlias, rDayAfter),
+		}, rDisplayOf, cfg)
+
+		rWant(t, got[0], rOther, rOther)
+		rWant(t, got[1], rOther, rOther)
+		rNoCounts(t, cfg.Counters, routing.CounterSharedID)
+		if len(state.SharedIDs) != 0 {
+			t.Fatalf("cross-date replay recorded as a collision: %v", state.SharedIDs)
+		}
+		rWantBucket(t, state, rDate, map[string]routing.Decision{
+			rIdentity(t, "msg_replay", "s1"): rDecision(rOther, rOther),
+		})
+		rWantBucket(t, state, rDayAfter, map[string]routing.Decision{
+			rIdentity(t, "msg_replay", "s1"): rDecision(rOther, rOther),
+		})
+	})
+	t.Run("an id reused by another session on another date follows the ledger answer", func(t *testing.T) {
+		// Registered boundary (spec 已接受的边界): collision scoping is per usage date and
+		// Candidates() keys the ledger by message id alone, so a genuinely reused id - two
+		// different calls, two dates, only one of them routed - renames BOTH classes to the
+		// ledger's single answer. Upstream clients mint unique response ids, and a reuse
+		// that crosses two gateway-routed calls retires the id as ambiguous instead, so
+		// the mis-rename needs a coincidence upstream does not produce. This test pins the
+		// accepted shape; a future date- or identity-scoped ledger lookup must change it.
+		state := rState()
+		answers := &rAnswers{byID: map[string][]routing.Candidate{
+			"msg_reused": rOne(rMemberCandidate(rOther)),
+		}}
+		cfg := rConfig(t, state, answers)
+
+		got := routing.ResolveRound([]routing.Class{
+			rClassOn(t, "msg_reused", "s1", rAlias, rDate),
+			rClassOn(t, "msg_reused", "s2", rAlias, rDayAfter),
+		}, rDisplayOf, cfg)
+
+		rWant(t, got[0], rOther, rOther)
+		rWant(t, got[1], rOther, rOther)
+		rNoCounts(t, cfg.Counters, routing.CounterSharedID)
+		if len(state.SharedIDs) != 0 {
+			t.Fatalf("cross-date reuse recorded as a collision: %v", state.SharedIDs)
+		}
+		rWantBucket(t, state, rDate, map[string]routing.Decision{
+			rIdentity(t, "msg_reused", "s1"): rDecision(rOther, rOther),
+		})
+		rWantBucket(t, state, rDayAfter, map[string]routing.Decision{
+			rIdentity(t, "msg_reused", "s2"): rDecision(rOther, rOther),
+		})
+	})
 	t.Run("already recorded on the machine", func(t *testing.T) {
 		state := rState()
 		state.AddSharedID("msg_stale")

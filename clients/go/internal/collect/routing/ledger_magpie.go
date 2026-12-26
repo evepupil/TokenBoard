@@ -57,8 +57,23 @@ const (
 	magpieArchiveDir = "usage-archive"
 	// defaultLedgerBudget caps one pass. The live ledger is around 260k rows and a
 	// full parse measures 1-2s, which is tolerable once a day and not per hook
-	// event, so the budget is the safety valve rather than a tuning knob.
+	// event, so the budget is the safety valve rather than a tuning knob - except on
+	// a machine whose ledger outgrew that assumption, which is what the override
+	// below is for.
 	defaultLedgerBudget = 2 * time.Second
+	// LedgerBudgetEnvKey raises the pass budget, in milliseconds of wall clock, for a
+	// machine whose ledger makes the default too tight (measured: 1.6M rows, one
+	// ledger-budget stop on a wide window). A budget stop discards the whole round's
+	// index for the round (a truncated scan cannot prove an id unambiguous), so a
+	// ledger that consistently exceeds the default never renames anything - the knob
+	// lets the operator give it room without a rebuild. It only takes effect where no
+	// caller set LoadOptions.LedgerBudget; the skill translates a config-file switch
+	// into it the same way it does TOKENBOARD_ROUTING.
+	LedgerBudgetEnvKey = "TOKENBOARD_ROUTING_LEDGER_BUDGET_MS"
+	// maxLedgerBudget caps the override. The valve exists to bound a slow disk; an
+	// operator asking for more than a minute once a day is a typo far more often
+	// than an intention, so the ask is clamped rather than honoured or refused.
+	maxLedgerBudget = time.Minute
 	// maxLedgerLineBytes bounds one row. Measured rows are about 1.2 KiB, so this
 	// leaves three orders of magnitude of headroom; past it a line is damage, and
 	// buffering it would let a corrupt stream make the collector allocate freely.
@@ -135,9 +150,28 @@ func (o LoadOptions) location() *time.Location {
 	return o.Now.Location()
 }
 
+// budget resolves the pass budget: the caller's explicit value (negative means an
+// already-expired deadline and passes through untouched), then the environment override,
+// then the default. The override only raises: a missing, unparseable, non-positive or
+// sub-default value falls back to the default - the knob is for a machine whose ledger
+// outgrew it, and a typo like 500 for 500000 would otherwise pin every round to a budget
+// stop, which is the very symptom the knob exists to cure. An oversized value is compared
+// in milliseconds before the multiplication so it is clamped to maxLedgerBudget instead
+// of wrapping negative, which would read as an already-expired deadline.
 func (o LoadOptions) budget() time.Duration {
 	if o.LedgerBudget != 0 {
 		return o.LedgerBudget
+	}
+	if o.Env != nil {
+		if raw := strings.TrimSpace(o.Env(LedgerBudgetEnvKey)); raw != "" {
+			if millis, err := strconv.Atoi(raw); err == nil &&
+				int64(millis) >= defaultLedgerBudget.Milliseconds() {
+				if int64(millis) >= maxLedgerBudget.Milliseconds() {
+					return maxLedgerBudget
+				}
+				return time.Duration(millis) * time.Millisecond
+			}
+		}
 	}
 	return defaultLedgerBudget
 }
@@ -174,6 +208,42 @@ func (o LoadOptions) windowBounds() (since, until string) {
 		if today := o.Now.In(o.location()).Format(dateLayout); until == "" || today < until {
 			until = today
 		}
+	}
+	return since, until
+}
+
+// magpieWindowBounds is the magpie pass's window: windowBounds with its left end raised to
+// the first date this round can still rename.
+//
+// A date at or inside frozenThrough is not indexed, not positioned and never joined
+// (neededDate, spec L267), so narrowing the window to the day after the bound cannot remove
+// a row the pass would have used: the two filters are the same half-line, and what is left
+// of the caller's window past the bound is untouched. The CC Switch side keeps the caller's
+// window because its rows are keyed by their own created_at and a class just past the bound
+// can legitimately join a row just inside it; the magpie ledger has no such cross-bound day
+// - a row at or inside the bound is already dropped by neededDate before it could join.
+//
+// What the raise buys is everything downstream of the row filter, which is where a wide
+// window's cost lives. volumeMTimeFloor stops opening archive volumes that end inside the
+// bound, and positionsCoverWindow's `lower` lands on a date the round can hold a position
+// for, so a bounded round is judged the way a narrow one always was: an earlier round's
+// start anchors the read instead of every surviving stream being re-walked from its head.
+// Without this, a machine whose collection window reaches behind its bound re-reads days of
+// ledger on every round, trips the budget, and degrades to no renames indefinitely.
+func (o LoadOptions) magpieWindowBounds() (since, until string) {
+	since, until = o.windowBounds()
+	bound := strings.TrimSpace(o.SkipThrough)
+	if bound == "" {
+		return since, until
+	}
+	parsed, err := time.ParseInLocation(dateLayout, bound, o.location())
+	if err != nil {
+		// A bound this pass cannot place on a calendar is not a licence to move anything:
+		// neededDate still refuses its dates, and the window stays as the caller drew it.
+		return since, until
+	}
+	if first := parsed.AddDate(0, 0, 1).Format(dateLayout); since == "" || first > since {
+		since = first
 	}
 	return since, until
 }
@@ -435,7 +505,7 @@ func LoadMagpie(opts LoadOptions) (MagpieIndex, error) {
 	}
 	index.Presence = PresenceOK
 
-	sinceDate, untilDate := opts.windowBounds()
+	sinceDate, untilDate := opts.magpieWindowBounds()
 	loader := &magpieLoader{options: opts, index: &index, deadline: time.Now().Add(opts.budget()),
 		sinceDate: sinceDate, untilDate: untilDate, skipThrough: strings.TrimSpace(opts.SkipThrough)}
 	if !loader.indexesAnything() {
@@ -981,25 +1051,34 @@ func (l *magpieLoader) planReads(streams []ledgerStream) []streamRead {
 		return headReads()
 	}
 	first := -1
+	for _, start := range starts {
+		if first < 0 || start.stream < first {
+			first = start.stream
+		}
+	}
 	resume := make([]int64, len(streams))
 	hashes := make([]string, len(streams))
 	for index := range resume {
 		resume[index] = -1
 	}
-	for _, start := range starts {
-		if first < 0 || start.stream < first {
-			first = start.stream
-		}
-		if licence.resumeAtHeads {
-			// N5: a bound-day licence still walks the honoured starts, because the drop may
-			// not pass a stream one of them is in, but it honours none of their offsets: the
-			// round cannot tell what sits between the era's entrance and those starts, so
-			// every surviving stream keeps resume -1, which the loop below clamps to its head.
-			continue
-		}
-		if resume[start.stream] < 0 || start.offset < resume[start.stream] {
-			resume[start.stream] = start.offset
-			hashes[start.stream] = start.hash
+	// A recorded start is a claim about the stream it points into, and only the stream that
+	// holds the earliest needed start can satisfy it: a day whose run crosses a rotation
+	// boundary keeps its start in the volume where it began while its tail sits at the head
+	// of the next one, so a later date's start in that next stream would skip those tail
+	// rows (and with them a second sighting of a duplicated response id). N5 decided the
+	// same thing for the bound-day licence - the witness may not skip bytes in a stream it
+	// did not vouch for - and it holds for a needed-date licence too. Every stream after
+	// the first is therefore read from its head; the drop of the volumes behind the first
+	// start is untouched.
+	if !licence.resumeAtHeads && first >= 0 {
+		for _, start := range starts {
+			if start.stream != first {
+				continue
+			}
+			if resume[first] < 0 || start.offset < resume[first] {
+				resume[first] = start.offset
+				hashes[first] = start.hash
+			}
 		}
 	}
 	if licence.licensed && licence.dropFloor >= 0 && (first < 0 || licence.dropFloor < first) {

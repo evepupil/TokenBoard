@@ -382,6 +382,38 @@ test('setup refuses a bad release flag before it pairs the device', async () => 
     assert.equal(bareClient.status, 1)
     assert.match(bareClient.stderr, /Unsupported client type: true/)
 
+    // A typo in the stage-2 switch must be refused before pairing consumes the
+    // code, by the same rule as --client above: the profile write that validated
+    // it used to run after the pair request.
+    const badRouting = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--gateway-routing',
+      'maybe',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(badRouting.status, 1)
+    assert.match(badRouting.stderr, /Invalid --gateway-routing/)
+
+    const bareRouting = await runSetup([
+      '--base-url',
+      baseUrl,
+      '--pairing-code',
+      'tb_pair_preflight',
+      '--gateway-routing',
+      '--skip-collector',
+      '--skip-schedule',
+      '--skip-initial-sync',
+      '--skip-hook'
+    ])
+    assert.equal(bareRouting.status, 1)
+    assert.match(bareRouting.stderr, /Invalid --gateway-routing/)
+
     assert.equal(requests, 0)
     assert.equal(existsSync(join(directory, 'config.json')), false)
   } finally {
@@ -1136,6 +1168,88 @@ test('setup refuses a pinned checkout source with the release-feed recovery', as
     assert.equal(result.status, 1)
     assert.match(result.stderr, /pinned checkout source/)
     assert.match(result.stderr, /--release-repo/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// The pairing branch carries the same gatewayRouting spread as reactivation; without
+// a CLI case here, deleting it from the pair write would pass every suite.
+test('setup records --gateway-routing in the pairing profile write', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-pair-routing-'))
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'application/json')
+    response.end(
+      JSON.stringify({
+        endpoint: 'https://paired.example/api/v1/ingest',
+        uploadToken: 'paired-token',
+        deviceId: 'dev',
+        installationId: 'inst',
+        timezone: 'UTC'
+      })
+    )
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--pairing-code',
+        'tb_pair_routing_write',
+        '--gateway-routing',
+        'on',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 0, result.stderr)
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.equal(config.servers['https://paired.example'].gatewayRouting, 'on')
+    assert.equal(config.gatewayRouting, 'on')
+  } finally {
+    server.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('setup records --gateway-routing when reactivating a saved server profile', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-setup-routing-reattach-'))
+  writeFileSync(
+    join(directory, 'config.json'),
+    JSON.stringify({
+      activeServer: 'https://routing.example.com',
+      servers: {
+        'https://routing.example.com': {
+          endpoint: 'https://routing.example.com/api/v1/ingest',
+          uploadToken: 'routing-token',
+          clientType: 'binary'
+        }
+      }
+    })
+  )
+  try {
+    const result = await runSetupCli(
+      [
+        '--base-url',
+        'https://routing.example.com',
+        '--gateway-routing',
+        'on',
+        '--skip-collector',
+        '--skip-schedule',
+        '--skip-initial-sync',
+        '--skip-hook'
+      ],
+      { PATH: process.env.PATH, TOKENBOARD_CONFIG_DIR: directory }
+    )
+    assert.equal(result.status, 0, result.stderr)
+    const config = JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8'))
+    assert.equal(config.servers['https://routing.example.com'].gatewayRouting, 'on')
+    assert.equal(config.gatewayRouting, 'on')
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

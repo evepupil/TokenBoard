@@ -2095,6 +2095,71 @@ func TestLoadMagpieRotationKeepsEveryNeededRow(t *testing.T) {
 	}
 }
 
+// TestLoadMagpieResumeKeepsADaysTailBehindTheRotation is the shape a per-date start cannot
+// prove: a day whose run crosses a rotation boundary keeps its position in the volume where
+// it began, while the next day's start sits inside the *newer* volume behind that tail. A
+// round that honours the newer volume's own offset never reads the bytes between its head and
+// that offset, so the second sighting of a duplicated response id is skipped - and the id a
+// full scan retires as ambiguous comes back as a trusted candidate, permanently, in
+// routing.json.
+func TestLoadMagpieResumeKeepsADaysTailBehindTheRotation(t *testing.T) {
+	f := newFixture(t)
+	dayOne := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	dayTwo := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+	// Volume 1 ends inside 12-23 and volume 2 opens with that day's tail, so 12-23 is the
+	// day that straddles the boundary.
+	f.volumes["usage-000001.jsonl"] = lines(baseRow(dayOne, "msg_dup", "alias/one", "model-one", "served-one"))
+	f.volumes["usage-000002.jsonl"] = lines(
+		baseRow(dayOne, "msg_dup", "alias/one", "model-second", "served-second"),
+		baseRow(dayTwo, "msg_next", "alias/two", "model-two", "served-two"))
+	f.omitActive = true
+	f.write(t)
+
+	options := loadOptions(f)
+	options.Now = dayTwo
+	options.Since = dayOne
+	options.Until = dayTwo
+	options.LedgerBudget = time.Minute
+
+	full, err := routing.LoadMagpie(options)
+	if err != nil {
+		t.Fatalf("positionless pass: %v", err)
+	}
+	// The fixture must be the straddle shape: 12-23's start is in volume 1 and 12-24's start
+	// is behind volume 2's head, which is the only reason a resume can lose a row here.
+	if got := full.State.Dates[dateKey(dayOne)].Volume; got != "1" {
+		t.Fatalf("12-23 start volume = %q, want 1: %+v", got, full.State.Dates)
+	}
+	nextStart := full.State.Dates[dateKey(dayTwo)]
+	if nextStart.Volume != "2" || nextStart.Offset == 0 {
+		t.Fatalf("12-24 must start inside volume 2 behind its head: %+v", nextStart)
+	}
+	if got := full.Counts[routing.CounterAmbiguous]; got != 1 {
+		t.Fatalf("the positionless pass must retire msg_dup: %v", full.Counts)
+	}
+
+	resumeOptions := options
+	resumeOptions.PriorPositions = full.State
+	resumed, err := routing.LoadMagpie(resumeOptions)
+	if err != nil {
+		t.Fatalf("resumed pass: %v", err)
+	}
+	if got := resumed.Counts[routing.CounterAmbiguous]; got != 1 {
+		t.Errorf("ambiguous = %v, want 1 (volume 2's head was skipped, so the duplicate went unseen): %v",
+			got, resumed.Counts)
+	}
+	if _, ok := resumed.Usable("msg_dup"); ok {
+		t.Errorf("an id a full scan retires was answered after the resume: %v", indexedIDs(resumed))
+	}
+	if !indexedEquals(resumed, full) {
+		t.Errorf("the resumed join differs from a full read: resumed=%v full=%v",
+			indexedIDs(resumed), indexedIDs(full))
+	}
+	if diff := positionsDiff(resumed.State, full.State); diff != "" {
+		t.Errorf("positions after the resume differ from a full read: %s", diff)
+	}
+}
+
 // TestLoadMagpieWideWindowDoesNotResumePastUnpositionedDays is F2: the
 // positionsCoverWindow guard was wired to the whole-volume rule only, so a back-dated
 // window still resumed each stream past a day it had never positioned - and because that
@@ -3140,6 +3205,129 @@ func TestLoadMagpieOversizedLine(t *testing.T) {
 		}
 		if _, ok := second.Usable("msg_huge_tail"); ok {
 			t.Errorf("the oversized row itself stays unparsed even after completion")
+		}
+	})
+}
+
+// TestLoadMagpieBoundRaisesTheWindowItCanRename is the two consequences of
+// LoadOptions.magpieWindowBounds, measured on the ledger instead of on the date
+// arithmetic. A round carrying frozenThrough cannot rename a date at or inside the bound, so
+// reading that date's bytes is pure cost: the volume mtime floor used to sit on the
+// *caller's* first day and opened archive volumes whose rows the index then dropped, and
+// positionsCoverWindow's left end sat on the bound itself, a date no needed position can
+// ever reach - so a wide window was refused its needed-date witness and re-walked every
+// surviving stream from its head on every round. Both halves are witnessed by bytes that can
+// only surface if they are parsed: the seeded non-object line for a volume that stays shut,
+// and the line in front of a recorded start for a resume that is honoured.
+func TestLoadMagpieBoundRaisesTheWindowItCanRename(t *testing.T) {
+	reference := time.Now().UTC()
+	bound := reference.Add(-5 * 24 * time.Hour)
+	edge := reference.Add(-4 * 24 * time.Hour)
+	epoch := reference.Add(-8 * 24 * time.Hour)
+	current := reference.Add(-time.Hour)
+
+	// The wide window the scheduled round actually runs with: its first day sits behind the
+	// bound, so everything between them is read for nothing.
+	boundedOptions := func(f *magpieFixture) routing.LoadOptions {
+		o := loadOptions(f)
+		o.Now = reference
+		o.Since = reference.Add(-10 * 24 * time.Hour)
+		o.SkipThrough = dateKey(bound)
+		o.LedgerBudget = time.Minute
+		return o
+	}
+
+	t.Run("volumes that end inside the bound stay closed", func(t *testing.T) {
+		f := newFixture(t)
+		// An archived volume whose whole content predates the bound. Its mtime is later than
+		// its rows, which is the inference the floor is allowed to make about a real ledger.
+		f.volumes["usage-000001.jsonl"] = append(fillerRows(epoch, 200), unparseablePrefix(epoch)...)
+		f.volumes["usage-000002.jsonl"] = lines(baseRow(edge, "msg_edge", "alias/e", "model-e", "served-e"))
+		f.active = lines(baseRow(current, "msg_live", "alias/n", "model-n", "served-n"))
+		f.write(t)
+		volume := filepath.Join(f.root, "usage-archive", "usage-000001.jsonl")
+		if err := os.Chtimes(volume, epoch.Add(2*time.Hour), epoch.Add(2*time.Hour)); err != nil {
+			t.Fatalf("age the frozen volume: %v", err)
+		}
+
+		// Calibration: the same fixture with no bound reads that volume, so the silence below
+		// is the bound's doing and not a fixture that never carried the damage.
+		plain := boundedOptions(f)
+		plain.SkipThrough = ""
+		if _, err := routing.LoadMagpie(plain); err == nil {
+			t.Fatalf("the unbounded round must read the seeded damage: %v", err)
+		}
+
+		round, roundErr := routing.LoadMagpie(boundedOptions(f))
+		if roundErr != nil {
+			t.Errorf("a volume that ends inside the bound was opened anyway: %v", roundErr)
+		}
+		if round.Counts[routing.CounterAmbiguous] != 0 {
+			t.Errorf("ambiguous = %v, want 0 (the frozen volume was never parsed): %v",
+				round.Counts, round.Counts)
+		}
+		for _, id := range []string{"msg_edge", "msg_live"} {
+			if _, ok := round.Usable(id); !ok {
+				t.Errorf("%s was lost with the frozen volume: %v", id, indexedIDs(round))
+			}
+		}
+		if _, ok := round.State.Position(dateKey(edge)); !ok {
+			t.Errorf("the first date past the bound must be positioned: %+v", round.State)
+		}
+
+		// And it is really never opened: reads refused on that file must not disturb the round.
+		if err := os.Chmod(volume, 0o000); err != nil {
+			t.Fatalf("refuse reads on the frozen volume: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(volume, 0o600) })
+		unopened, unopenedErr := routing.LoadMagpie(boundedOptions(f))
+		if unopenedErr != nil || unopened.Counts[routing.CounterLedgerUnreadable] != 0 {
+			t.Errorf("an out-of-window volume was opened: err=%v counts=%v", unopenedErr, unopened.Counts)
+		}
+	})
+
+	t.Run("a needed date past the bound witnesses the resume", func(t *testing.T) {
+		f := newFixture(t)
+		// Damage in front of the edge day's first row, in the same volume: only a round that
+		// resumes at the recorded start keeps quiet about it.
+		f.volumes["usage-000001.jsonl"] = append(append([]string{"this line is not a ledger object"},
+			fillerRows(edge, 200)...),
+			lines(baseRow(edge, "msg_edge", "alias/e", "model-e", "served-e"))...)
+		f.active = lines(baseRow(current, "msg_live", "alias/n", "model-n", "served-n"))
+		f.write(t)
+
+		seed := boundedOptions(f)
+		seed.SkipThrough = ""
+		full, seedErr := routing.LoadMagpie(seed)
+		if seedErr == nil {
+			t.Fatalf("the seed pass must read the damage in front of the day's start")
+		}
+		edgeStart, ok := full.State.Position(dateKey(edge))
+		if !ok || edgeStart.Volume != "1" || edgeStart.Offset <= 0 {
+			t.Fatalf("the seed must place the edge day behind the damage: %+v ok=%v", full.State, ok)
+		}
+
+		roundOptions := boundedOptions(f)
+		roundOptions.PriorPositions = routing.LedgerState{Dates: map[string]routing.LedgerPosition{
+			dateKey(edge): edgeStart,
+		}}
+		round, roundErr := routing.LoadMagpie(roundOptions)
+		if roundErr != nil {
+			t.Errorf("the round re-read bytes behind the needed date's own start: %v", roundErr)
+		}
+		if _, ok := round.Usable("msg_edge"); !ok {
+			t.Errorf("the resumed round lost the day it resumed into: %v", indexedIDs(round))
+		}
+		if again, ok := round.State.Position(dateKey(edge)); !ok || again != edgeStart {
+			t.Errorf("the recorded start did not survive the round: %+v ok=%v", again, ok)
+		}
+
+		// Control: without that position the same round reads from the volume head and the
+		// damage travels again, so the silence above is the witness and not a dead branch.
+		blind := roundOptions
+		blind.PriorPositions = routing.LedgerState{}
+		if _, blindErr := routing.LoadMagpie(blind); blindErr == nil {
+			t.Errorf("a positionless bounded round must still head-read the volume it opens")
 		}
 	})
 }

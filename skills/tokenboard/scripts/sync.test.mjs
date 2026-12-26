@@ -2411,3 +2411,245 @@ test('buildSyncInvocation names the legacy checkout and perSource shapes', () =>
     /perSource entries still on ts\/git \(codex\)/
   )
 })
+
+test('sync invocation forwards the configured gateway routing switch', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})
+
+test('sync invocation forwards an explicit gatewayRouting off', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'off'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'off')
+})
+
+test('sync invocation does not override an explicitly supplied TOKENBOARD_ROUTING environment', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING: 'off' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'off')
+})
+
+test('sync invocation passes an inherited TOKENBOARD_ROUTING through without a config switch', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING: 'on' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})
+
+test('sync invocation refuses a misspelled config gatewayRouting instead of running it off', () => {
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          gatewayRouting: 'yes'
+        },
+        fileExists: () => false
+      }),
+    /gatewayRouting/
+  )
+})
+
+test('sync invocation normalizes the config gatewayRouting spelling to the canonical value', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: ' ON '
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})
+
+test('sync invocation refuses a misspelled config gatewayRouting even when TOKENBOARD_ROUTING is inherited', () => {
+  // The strict read runs before the inherited-wins short-circuit on purpose: an
+  // escape hatch for one round must not launder a typo in the recorded switch.
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        env: { TOKENBOARD_ROUTING: 'off' },
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          gatewayRouting: 'yes'
+        },
+        fileExists: () => false
+      }),
+    /gatewayRouting/
+  )
+})
+
+test('sync invocation reads a blank inherited TOKENBOARD_ROUTING as absent', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING: '' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})
+
+test('sync invocation keeps a differently cased Windows TOKENBOARD_ROUTING authoritative', () => {
+  const invocation = buildSyncInvocation({
+    env: { tokenboard_routing: 'off' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    platform: 'win32',
+    fileExists: () => false
+  })
+
+  // Windows environments are case-insensitive: the child must receive exactly one
+  // spelling, and the inherited one still wins.
+  assert.equal(invocation.env.tokenboard_routing, 'off')
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, undefined)
+})
+
+test('sync invocation replaces blank Windows TOKENBOARD_ROUTING spellings with the config value', () => {
+  const invocation = buildSyncInvocation({
+    env: { tokenboard_routing: '', TOKENBOARD_ROUTING: ' ' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    platform: 'win32',
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+  const variants = Object.keys(invocation.env).filter((name) => name.toLowerCase() === 'tokenboard_routing')
+  assert.deepEqual(variants, ['TOKENBOARD_ROUTING'])
+})
+
+test('sync invocation forwards the configured ledger budget', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on',
+      gatewayRoutingBudgetMs: 30000
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING_LEDGER_BUDGET_MS, '30000')
+})
+
+test('sync invocation does not override an inherited ledger budget', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING_LEDGER_BUDGET_MS: '50000' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on',
+      gatewayRoutingBudgetMs: 30000
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING_LEDGER_BUDGET_MS, '50000')
+})
+
+test('sync invocation reads a blank inherited ledger budget as absent', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING_LEDGER_BUDGET_MS: '' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on',
+      gatewayRoutingBudgetMs: 30000
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING_LEDGER_BUDGET_MS, '30000')
+})
+
+test('sync invocation refuses an out-of-range ledger budget instead of clamping it', () => {
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          gatewayRouting: 'on',
+          gatewayRoutingBudgetMs: 500
+        },
+        fileExists: () => false
+      }),
+    /gatewayRoutingBudgetMs/
+  )
+})

@@ -1311,3 +1311,68 @@ test('status whitelists routing diagnostics and drops paths from free text', () 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('status reports the recorded gateway routing switch and omits an unconfigured one', () => {
+  const on = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-absent-config.json'),
+    config: { timezone: 'UTC', source: 'all', clientType: 'binary', gatewayRouting: 'on' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(on.gatewayRouting, 'on')
+
+  const absent = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-absent-config.json'),
+    config: { timezone: 'UTC', source: 'all', clientType: 'binary' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(absent.gatewayRouting, undefined)
+})
+
+test('status normalizes a recorded gateway routing spelling and flags an invalid one', () => {
+  const spaced = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-spaced-routing.json'),
+    config: { timezone: 'UTC', source: 'all', clientType: 'binary', gatewayRouting: ' ON ' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(spaced.gatewayRouting, 'on')
+
+  // A value every sync round will fail on must be visible in status, not omitted as
+  // if the switch were unconfigured.
+  const invalid = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-invalid-routing.json'),
+    config: { timezone: 'UTC', source: 'all', clientType: 'binary', gatewayRouting: 'maybe' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(invalid.gatewayRouting, 'invalid')
+
+  const budget = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-budget-routing.json'),
+    config: {
+      timezone: 'UTC',
+      source: 'all',
+      clientType: 'binary',
+      gatewayRouting: 'on',
+      gatewayRoutingBudgetMs: 30000
+    },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(budget.gatewayRoutingBudgetMs, 30000)
+
+  const badBudget = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-badbudget-routing.json'),
+    config: {
+      timezone: 'UTC',
+      source: 'all',
+      clientType: 'binary',
+      gatewayRoutingBudgetMs: 'slow'
+    },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(badBudget.gatewayRoutingBudgetMs, 'invalid')
+})

@@ -36,6 +36,16 @@ func routingLedgerEnvMap(home, claudeHome, stateDir string) map[string]string {
 		"LOCALAPPDATA":        filepath.Join(home, "localappdata"),
 		"TOKENBOARD_TIMEZONE": "UTC",
 		"TOKENBOARD_ENDPOINT": "https://tokenboard.example",
+		// The detect mount cannot carry an injected LedgerBudget field (cli.go sets
+		// only env/state), so without this the fixtures all run on the 2s wall-clock
+		// default. Under `-race` with a loaded machine the mount loses that budget
+		// before reaching the last fixture line and the damage assertions flake
+		// (observed in the full suite at load ~600, invisible when the package runs
+		// alone). The budget semantics themselves are pinned by the routing
+		// package's own tests; these fixtures only require that a generous
+		// budget is never consumed (the ledger-budget counter assertion), which
+		// the override preserves - it removes real-time sensitivity, not coverage.
+		"TOKENBOARD_ROUTING_LEDGER_BUDGET_MS": "30000",
 	}
 	if claudeHome != "" {
 		env["CLAUDE_CONFIG_DIR"] = claudeHome

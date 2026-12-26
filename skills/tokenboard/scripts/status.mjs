@@ -3,7 +3,13 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { isMainModule } from './is-main.mjs'
-import { collectorDir, configPath, readConfig } from './config.mjs'
+import {
+  collectorDir,
+  configPath,
+  normalizeGatewayRouting,
+  normalizeRoutingLedgerBudgetMs,
+  readConfig
+} from './config.mjs'
 import { binaryFileName, readVersion } from './client-binary.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { errorMessage } from './error-message.mjs'
@@ -15,6 +21,20 @@ import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './schedu
 import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { readClientVersionState } from './client-version-state.mjs'
 import { listServerDeferrals } from './upload-deferral.mjs'
+
+// A recorded routing value normalizes to what the collector will see; an invalid one
+// reports the literal "invalid" so status never hides a stuck-off switch behind absence.
+// A blank/missing value stays absent.
+function statusRoutingField(normalize, key, raw) {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw === 'string' && raw.trim() === '') return {}
+  try {
+    const value = normalize()
+    return value === undefined ? {} : { [key]: value }
+  } catch {
+    return { [key]: 'invalid' }
+  }
+}
 
 // effectiveClientType mirrors sync.mjs's rule: a recorded clientType is the
 // operator's choice, and an unrecorded install with a checkout is a legacy
@@ -97,6 +117,22 @@ export function buildStatus({
     timezone: config.timezone,
     source: config.source,
     clientType,
+    // The stage-2 gateway routing switch, reported in the form sync.mjs will apply
+    // (so a recorded " ON " reads as on) rather than the raw file value. A value that
+    // does not normalize is flagged invalid instead of omitted: sync fails the round on
+    // it, and "absent" here would misreport a machine whose switch is stuck off by typo.
+    ...statusRoutingField(
+      () => normalizeGatewayRouting(config.gatewayRouting, 'config gatewayRouting'),
+      'gatewayRouting',
+      config.gatewayRouting
+    ),
+    // The ledger budget beside it: same normalize-or-flag shape, so an operator sees
+    // the widened window is actually in force on a big-ledger machine.
+    ...statusRoutingField(
+      () => normalizeRoutingLedgerBudgetMs(config.gatewayRoutingBudgetMs, 'config gatewayRoutingBudgetMs'),
+      'gatewayRoutingBudgetMs',
+      config.gatewayRoutingBudgetMs
+    ),
     // A git-mode install no longer collects at all, and nothing else in
     // status would say why: report the retirement with the migration.
     ...(tsDeprecation ? { tsCollectorDeprecated: tsDeprecation } : {}),

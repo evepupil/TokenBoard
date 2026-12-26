@@ -9,6 +9,7 @@ import {
   cleanStateDirPath,
   mergeConfig,
   normalizeActiveServerConfig,
+  normalizeRoutingLedgerBudgetMs,
   parseArgs,
   readClientType,
   readPerSource,
@@ -994,4 +995,85 @@ test('resolveClientForSource refuses an all-source run that would split clients'
     }),
     'binary'
   )
+})
+
+test('withServerProfile keeps a recorded gatewayRouting in the profile and at the root', () => {
+  const config = withServerProfile(
+    {
+      activeServer: 'https://private.example.com',
+      servers: {
+        'https://private.example.com': {
+          endpoint: 'https://private.example.com/api/v1/ingest',
+          uploadToken: 'old-token'
+        }
+      }
+    },
+    'https://private.example.com',
+    {
+      endpoint: 'https://private.example.com/api/v1/ingest',
+      uploadToken: 'new-token',
+      gatewayRouting: 'on'
+    }
+  )
+
+  assert.equal(config.servers['https://private.example.com'].gatewayRouting, 'on')
+  assert.equal(config.gatewayRouting, 'on')
+
+  // A later patch that omits the switch must not drop it: the mirror at the root
+  // is rebuilt from the profile on every write.
+  const rebuilt = withServerProfile(config, 'https://private.example.com', {
+    endpoint: 'https://private.example.com/api/v1/ingest',
+    uploadToken: 'newer-token'
+  })
+  assert.equal(rebuilt.gatewayRouting, 'on')
+  assert.equal(rebuilt.servers['https://private.example.com'].gatewayRouting, 'on')
+})
+
+test('normalizeRoutingLedgerBudgetMs accepts the meaningful range and fails loud on anything else', () => {
+  assert.equal(normalizeRoutingLedgerBudgetMs(2000), 2000)
+  assert.equal(normalizeRoutingLedgerBudgetMs(60000), 60000)
+  assert.equal(normalizeRoutingLedgerBudgetMs('30000'), 30000)
+  assert.equal(normalizeRoutingLedgerBudgetMs('  '), undefined)
+  assert.equal(normalizeRoutingLedgerBudgetMs(undefined), undefined)
+  assert.equal(normalizeRoutingLedgerBudgetMs(null), undefined)
+  // Below the collector's default the override is a no-op, and a typo like a
+  // dropped zero lands here - both must fail loudly, not read as "applied".
+  assert.throws(() => normalizeRoutingLedgerBudgetMs(1999), /gatewayRoutingBudgetMs/)
+  assert.throws(() => normalizeRoutingLedgerBudgetMs(500), /gatewayRoutingBudgetMs/)
+  // Above the collector's cap the extra would be silently clamped.
+  assert.throws(() => normalizeRoutingLedgerBudgetMs(60001), /gatewayRoutingBudgetMs/)
+  assert.throws(() => normalizeRoutingLedgerBudgetMs('2500.5'), /gatewayRoutingBudgetMs/)
+  assert.throws(() => normalizeRoutingLedgerBudgetMs('slow'), /gatewayRoutingBudgetMs/)
+  assert.throws(() => normalizeRoutingLedgerBudgetMs(true), /gatewayRoutingLedgerBudget|gatewayRoutingBudgetMs/)
+  assert.throws(() => normalizeRoutingLedgerBudgetMs(-5000), /gatewayRoutingBudgetMs/)
+})
+
+test('withServerProfile keeps a recorded gatewayRoutingBudgetMs in the profile and at the root', () => {
+  const config = withServerProfile(
+    {
+      activeServer: 'https://private.example.com',
+      servers: {
+        'https://private.example.com': {
+          endpoint: 'https://private.example.com/api/v1/ingest',
+          uploadToken: 'old-token'
+        }
+      }
+    },
+    'https://private.example.com',
+    {
+      endpoint: 'https://private.example.com/api/v1/ingest',
+      uploadToken: 'new-token',
+      gatewayRoutingBudgetMs: 30000
+    }
+  )
+
+  assert.equal(config.servers['https://private.example.com'].gatewayRoutingBudgetMs, 30000)
+  assert.equal(config.gatewayRoutingBudgetMs, 30000)
+
+  const rebuilt = withServerProfile(config, 'https://private.example.com', {
+    endpoint: 'https://private.example.com/api/v1/ingest',
+    uploadToken: 'newer-token'
+  })
+  assert.equal(rebuilt.gatewayRoutingBudgetMs, 30000)
+  assert.equal(rebuilt.servers['https://private.example.com'].gatewayRoutingBudgetMs, 30000)
 })
