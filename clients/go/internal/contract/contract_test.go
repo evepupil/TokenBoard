@@ -585,13 +585,23 @@ func TestCostUnavailableSourcesMatchUsageCore(t *testing.T) {
 }
 
 // Task 6 will price DSH events from the built-in catalogue; Validate must
-// already accept a reported cost and the unpriced marker, alone or together.
+// already accept a reported cost, the zero cost that clients up to v0.9.0
+// uploaded, and the unpriced marker, alone or together.
 func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
 	priced := goldenSnapshotByName(t, "base")
 	priced.Source = SourceDeepSeekHarness
 	priced.CostUSD = 2.25
 	if err := priced.Validate(); err != nil {
 		t.Fatalf("priced DSH snapshot rejected: %v", err)
+	}
+	// Rows written by an older client carry no cost. Rejecting a zero would fail the whole
+	// ingest batch rather than the row and pause that device for 24h, so acceptance here is
+	// the server-side widening guard, not a detail of the collector.
+	zero := goldenSnapshotByName(t, "base")
+	zero.Source = SourceDeepSeekHarness
+	zero.CostUSD = 0
+	if err := zero.Validate(); err != nil {
+		t.Fatalf("zero-cost DSH snapshot rejected: %v", err)
 	}
 	marked := priced
 	marked.Unpriced = true

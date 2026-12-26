@@ -144,6 +144,12 @@ describe('usage snapshot schema', () => {
       'Grok Build source costs are unavailable'
     )
     expect(usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0.01 }).costUsd).toBe(0.01)
+    // Clients up to v0.9.0 uploaded no cost for deepseek-harness, so the widened rule must accept a
+    // zero as readily as a positive figure: refusing it would fail-close whole ingest batches — the
+    // server rejects the batch, not the row — and pause that device's uploads for 24h.
+    expect(usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0 }).source).toBe(
+      'deepseek-harness'
+    )
 
     for (const source of ['antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build'] as const) {
       expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0.01 })).toThrow(

@@ -2,12 +2,14 @@ import { describe, expect, test } from 'vitest'
 import { costUnavailableSources } from '@tokenboard/usage-core'
 import {
   costUnavailableSourceNames,
+  formatCostIncompleteNotice,
   formatCostUnavailableNotice,
   formatCostUnavailableSourceName,
   formatCostWithAvailability,
   formatModelCostWithAvailability,
   formatSource,
   formatSourceCostNote,
+  formatUnavailableCostLabel,
   hasUnavailableCostSource,
   unpricedCostNotice
 } from './source-format'
@@ -77,6 +79,14 @@ describe('source-format', () => {
       expect(formatSourceCostNote(source)).toBe('')
       expect(hasUnavailableCostSource([{ source }])).toBe(false)
     }
+
+    // The loop pins set membership through the per-source note and the predicate. The aggregate
+    // notices have their own collective wording on top of that set, and nothing reached them for
+    // deepseek-harness: a change that swept the source into `unavailableCostSources` alone left the
+    // whole file green.
+    expect(formatCostUnavailableNotice([{ source: 'deepseek-harness' }])).toBe('')
+    expect(formatUnavailableCostLabel([{ source: 'deepseek-harness' }])).toBe('')
+    expect(formatCostIncompleteNotice([{ source: 'deepseek-harness' }], false)).toBe('')
   })
 
   test('treats Grok Build cost as unavailable', () => {
@@ -89,10 +99,17 @@ describe('source-format', () => {
   // An install on an older client uploads DeepSeek Harness rows that carry no `unpriced` mark and a
   // zero cost; the row must read as a plain figure, not as an unavailable-cost source.
   test('renders an unmarked deepseek-harness row as a plain figure', () => {
+    expect(formatModelCostWithAvailability(0, [], [{ source: 'deepseek-harness' }], false)).toBe('$0.00')
+    // Callers forward `item.sourceSplit`, and both report parsers pass an absent model split through
+    // as `undefined` (`report-queries.ts:261`, `report-history-parser.ts:54`), so the absent shape
+    // must read the same as the empty array rather than fall to the report-level split.
     expect(formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], false)).toBe('$0.00')
-    expect(formatModelCostWithAvailability(0, undefined, [{ source: 'deepseek-harness' }], true)).toContain(
-      unpricedCostNotice
-    )
+  })
+
+  // The same zero, once the row is marked `unpriced`, keeps its figure and gains the lower-bound
+  // notice instead of replacing it.
+  test('labels a marked deepseek-harness zero as a lower bound', () => {
+    expect(formatModelCostWithAvailability(0, [], [{ source: 'deepseek-harness' }], true)).toContain(unpricedCostNotice)
   })
 
   test('stays generic when unavailable sources span different families', () => {
