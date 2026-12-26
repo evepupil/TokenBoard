@@ -1,15 +1,19 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：draft（已按第 1–9 轮评审修订，第 10 轮为确认轮）。判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
+日期：2026-12-26 · 状态：draft（已按第 1–12 轮评审修订，第 10、12 轮为确认轮）。判定记录要按席位算：第 6 轮三席判「可进开发，但先清 §6/§2 对撞与可观测面」、
 第 7 轮两席判「改完那两处即可进开发」（都是**附条件**），第 8 轮两席判「无 P0/P1/P2，同意进入开发」；
 第 9 轮两席**不一致** —— B 席判「无 P0/P1/P2，可进开发」（4 条 P3），A1 判「有 P2 一条」：
 停滞信号的成因被我写成「报错被 `Promise.allSettled` 吞掉」，而 `server.ts:276-284` 对每条 rejection
 都先打错误行再抛，抛错这条路并不静默。第 10 轮两席又**同时打到我的修正本身**（B 席 P2：一页一行
 且要求写前发，与 `cursorAdvanced` 语义互斥，判据永不触发；A1 P2：只写一维会漏掉「命中键却零标记」
 那种真正的静默）—— 两处已落文成每页写前/写后两行 + 二维判据，第 11 轮只做该 bullet 的收口确认。
-所以「进入开发」目前两席都还没签，缺的是 §2 可观测面这一处；**PR-1 / PR-2 的改动面（§1、§3、§4、§5）
-第 8 轮起两席均已签**，本轮收口不阻塞它们开工。
-第 7、8、9 轮只有两席 —— A2 席未跑（不是中断：我按「改动面已缩到六处落点、两席足够」逐轮收窄，
+第 11 轮两席一致签「可进开发」（A1 P3 5、B P3 3，全部落文进 `435db83c`）。第 12 轮是确认轮：B 席
+P3 2（落 `89566fe8`）、A1 席 **P2 1 / P3 5** —— 那条 P2 出自我按 B 席可选强化写下的 `updated_at`
+复核指引，方向与 `daily-self-heal.ts:34-46` 相反（游标四列与 `updated_at` 由同一条 UPSERT 写，
+在前进既可能是空转推进也可能是反复重做同一页，据此关告警会把真停滞判成非停滞），连同五条 P3
+在本批落文。两席都判「清掉这些单句即可签，不必再开全量轮」，第 13 轮只做这一批的 delta 确认。
+**PR-1 / PR-2 的改动面（§1、§3、§4、§5）第 8 轮起两席均已签**。
+第 7、8、9、11、12 轮只有两席 —— A2 席未跑（不是中断：我按「改动面已缩到少数落点、两席足够」逐轮收窄，
 这条缺席理由按 §13 写在这里并落进台账，不能记成三席一致）。
 第 3 轮的裁定是**缩范围**：存量标记回填从 PR-1 拆出成独立 PR-1b，排在 v0.10.0 发版之后（理由见 §2 首段与 §附录）。
 需求来源：用户指令「deepseek harness 的价格不能再说不可用了，不管你用什么手段，注意要适配最新版本的情况」。
@@ -18,7 +22,8 @@
 ## 问题
 
 TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集端恒传 `costUsd: 0`，服务端 ingest 对该来源
-`costUsd > 0` fail-closed（`contract.go:533`、`schema.ts:164-170`），Web/日报/排行榜/CSV/公开卡片统一显示
+`costUsd > 0` fail-closed（`contract.go:534`、`schema.ts:157-164`；行号以符号为准 —— PR-1 的
+  `72ae02c7` / `2353fafa` 提交后两侧都各删了一行，本文引用已跟着挪过），Web/日报/排行榜/CSV/公开卡片统一显示
 「DeepSeek Harness 费用不可用」。用户要求 DSH 的费用变成可用且准确。
 
 ## 调研结论（2026-12-26 实证）
@@ -92,7 +97,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   解析放进 Worker CPU 预算；目录同步延迟会直接改变同一份上报的入账金额。
 - B4（第 5 轮 A2-P2-3 要求补的比较项，**否决**）：PR-1 只放开 ingest 入账，把「费用不可用」标注留到
   PR-1b 之后再撤，从而消除中间态的显示退步。这条路不是没想过，而是**做不到**：只要 DSH 还在
-  `costUnavailableSources` 里，`contract.go:533` 与 `schema.ts:164-170` 会继续对 `costUsd > 0` 的上传
+  `costUnavailableSources` 里，`contract.go:534` 与 `schema.ts:157-164` 会继续对 `costUsd > 0` 的上传
   fail-closed —— v0.10.0 客户端上报的计价行会被**拒收**，不只是少个标注；`billableCostSql`
   也会把已计价的金额重新归零。要走通它就得把一个常量拆成「入账可用性」与「展示可用性」两个集合，
   而项目不变量是「费用不可用来源统一由 `costUnavailableSources` 声明、消费方必须由它派生」
@@ -109,7 +114,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 按版本兼容规则「服务端先宽化、后收紧」，以下改动先合入 master（Workers Builds 自动部署 chaosyn），客户端后发。
 
 1. `packages/usage-core/src/schema.ts`：`costUnavailableSources` 移除 `'deepseek-harness'`，
-   `costUnavailableMessages` 删除该条目；把该常量上方注释（`:69-73`）按原因分写两类——Antigravity 三类与
+   `costUnavailableMessages` 删除该条目；把该常量上方注释（`:69-74`）按原因分写两类——Antigravity 三类与
    Grok Build 是「本地记录里没有成本字段且政策禁止推算」，DSH 改后不属于任一（不再列举）。
    `schema.test.ts` 同步：dsh `costUsd > 0` 与 `unpriced: true` 合法，antigravity 三类与 grok-build 仍被拒。
 2. `clients/go/internal/contract/contract.go`：`costUnavailableSources` 镜像 map 删除 dsh 条目并改写其上方
@@ -376,10 +381,20 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `cursor_usage_date`（本次载入的游标值）—— 放在写之前，只为让「这页确实被读到、命中多少键」
   这条事实活过写阶段的崩溃。写后行记 **`marks`（本页实际标记行数）** / **`cursorAdvanced`** / 本页耗时；
   整轮结束再加一行总数与累计耗时。**`marks` 的定义**（第 11 轮 A1-P3-3）：对页内每条行级 UPDATE 结果取
-  `Number(result?.meta?.changes ?? 1)` 求和 —— 不能直接用 `statementChanged`（`repository/types.ts:48-53`），
+  `const raw = Number(result?.meta?.changes); marks += Number.isFinite(raw) ? raw : 1` 求和 ——
+  **不能写成 `?? 1`**（第 12 轮 A1-P3-3：`??` 只挡 `undefined`，非数值会经 `Number()` 变 `NaN` 并把整页的和污染成
+  `NaN`，反而比它自称对齐的 `statementChanged` 更不保守 —— 后者对非数值显式返回 `true`）。
+  也不能直接用 `statementChanged`（`repository/types.ts:48-53`），
   它是**布尔**判定（`:52` 才是决定性的 `changes > 0`），给不出行数；且一条 UPDATE 覆盖同键全部 `device_id`，
-  `changes` 本就可能 > 1。缺值按 1 计（第 11 轮 B-P3-2）与 `statementChanged` 对 `undefined` / 非数值
+  `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2），与 `statementChanged` 对这两种输入
   返回 `true` 的保守方向一致：引擎没回报数不等于整页不命中，宁可漏报停滞也不误报。
+  **求和只数行级 UPDATE，不能把整页 80 条一起加**（第 12 轮 A1-P3-2）：页写语句是每键两条交错
+  （行级 UPDATE + summary refresh，`:442-443`），所以正文同时写死构造顺序 —— **每键先 append UPDATE、再 append
+  refresh**，`marks` 于是取 `results` 的偶数下标（0、2、4 …）。少了这条顺序约定，下标无从认定；把 refresh 改到的
+  摘要行也算进 `marks`，第二维就在它唯一该响的场景里不响。状态 UPSERT 与任何读语句的结果同样不计。
+  下标能对上是因为 `runStatementBatches` 按传入顺序把每批 `db.batch` 的结果摊平进同一个数组
+  （`repository/types.ts:38-46`，决定性的是 `:43` 的 `results.push(...batchResults)`），`results[i]` 与
+  `writeStatements[i]` 一一对应。
   **`cursorAdvanced` 只能在写之后判**（第 10 轮 B-P2-1：我上一版把两行合并成一行、还要求它在写前发，
   自相矛盾）：选页 SQL 带 `(user_id,usage_date,source,model) > (?,?,?,?)`，本页末键必然严格领先载入
   游标，所以「算出的新游标 ≠ 载入游标」在命中键数 > 0 时**写前恒为真**，那样的判据在任何实现下
@@ -409,8 +424,12 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   不算这条页级判据的覆盖范围，别在文档里把它记成这条判据挡住的场景。
   「有活没干」这一维从页级日志读；另一路是 `wrangler d1 execute` 直接读状态行的四列游标与
   `updated_at`（已列进 §5 第 5 步的只读计数清单），两条都只有私人 CF 够得到。
-  **判据命中后先分清是停滞还是在空转推进**（第 11 轮 B 席）：用同一条只读路径看 `updated_at` 是否每 tick
-  前进 —— 在前进说明页在被反复处理（客户端集中升级后的重传风暴会造成），不是本判据要报的「一步没走」。
+  **不要用 `updated_at` 去区分「停滞」与「反复重做同一页」**（第 12 轮 A1-P2-1：我上一版这句话给反了，
+  照它值守会把真告警关掉）：状态行的四列游标与 `updated_at` 由**同一条 UPSERT** 写
+  （`repository/daily-self-heal.ts:34-46` 的 `writeStateSql`，`updated_at = excluded.updated_at` 与游标列并列），
+  所以「`updated_at` 每 tick 前进、四列游标不动」**恰恰就是**每 tick 重做同一页 —— 它是本判据要报的形状，
+  不是排除条件。要分清「没活干」与「有活不推进」，看的是页行的 `命中键数`（0 表示没活），
+  `updated_at` 只能用来确认「runner 确实还在跑」。
   **计数由读日志的一方做**：runner 不持久计数器、也不自己报警 —— 状态表没有计数器列，
   为「连续 20」加一列不值当，看的人按该 lane 最近 20 行判断即可（第 9 轮 A1-P3-3）。
   不用「游标位置 20 tick 未变」那种写法：单个 `usage_date` 下可能有几百个键，正常推进本来就会跨
@@ -470,7 +489,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    四条改动：`Event` 加 `Unpriced bool`；`aggregateRow` 加同名字段并在 `Add` 里取 OR；
    DSH 的 `NewAggregate` 第 4 参改 `true`；`Snapshots()` 仅在 `costAvailable` 为真时把 `row.unpriced`
    带上 `contract.Snapshot.Unpriced`——只有 `costAvailable=false` 的来源会撞上 usage-core 对该标记的
-   fail-closed（`contract.go:540-542`，即 Grok Build；Pi 是 `true`，发出标记本就合法）。
+   fail-closed（`contract.go:541-545`，即 Grok Build；Pi 是 `true`，发出标记本就合法）。
 3. **计价接线**与 `ccusagetool/native.go:324-346` 同形，但错误一律向上抛，不吞：
    `pricing.Prepare(pricing.PrepareInput{Endpoint: env("TOKENBOARD_ENDPOINT"), StateDir,
    HookMode: env("TOKENBOARD_HOOK_MODE") == "1", ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
@@ -545,7 +564,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      同批改 `docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md`
      （新增一条：DSH 是第 **7** 处非测试的嵌入式目录计价调用点，见 §调研结论 5 的 6 处枚举，
      exact-only 与目录行选择规则同样适用），以及 `deepseekharness.go:6-8`、`contract.go:111-113`、
-     `schema.ts:69-73` 三处注释与 `TestNeverReportsCostForDeepSeekHarness`（`:398-408`）
+     `schema.ts:69-74` 三处注释与 `TestNeverReportsCostForDeepSeekHarness`（`:398-408`）
      这条会随行为失效的测试；CHANGELOG 落 `[0.10.0]`，同提交改 `clientVersion = 0.10.0`、
      README Client 徽章、SKILL.md latest release 行。
   3. **PR-1b**（原先没有归属，A1-P1-1 附带指出）：标记真正落地时要再改一次同一批文案，把
@@ -594,8 +613,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `go vet ./...` 与 `GOOS=windows go build ./...`。
 - DSH 新用例：可定价模型 -> `costUsd > 0`；目录 miss -> `unpriced: true`；
   root `defaults.mode: "display"` 下仍按目录计价；`overrides` 命中改价；exact-only 键不被别的键顶替；
-  空名 / 超长被截断名 -> 打标不静默记 0；cacheWrite 全按 5m 档；Prepare / LoadEmbeddedCorpus /
-  WithCatalogueOverrides 任一失败 -> 来源失败；跨峰谷窗口的同模型多事件 -> 各自按发生时刻计价。
+  空名 / 超长被截断名 -> 打标不静默记 0；cacheWrite 全按 5m 档；Prepare / WithCatalogueOverrides
+  任一失败 -> 来源失败；跨峰谷窗口的同模型多事件 -> 各自按发生时刻计价。
+  **`LoadEmbeddedCorpus` 失败这条只做行为、不做用例**：三个入口的失败都向上抛、都不静默回退零成本
+  （`provider.go:91-94,99-101,105-112`），但真实目录已 embed 进二进制、加载失败是构建问题，给它加测试
+  注入点就是往生产路径塞 var 接缝，§3.3 明确不做（用例落在另两个真能注入的入口）。
 - 共享层回归：`sessionusage` 的 pi（`costAvailable=true`，无 miss）与 grokbuild（`false`）行为不变，
   且 `costAvailable=false` 时绝不发出 `unpriced`（否则 `contract.Validate` 该拒绝）。
   同一 `(date, model)` 内一行 miss、一行有价 -> 快照打标且 `costUsd` 只是已定价部分。
@@ -690,7 +712,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      不会补标。这一批只能靠客户端升级消除。
   接受：不做服务端按来源特例（会硬编码来源列表），也不为此推迟宽化（会违反「先宽化后收紧」）。
 - **服务端改 `unpriced` 会让行值与该行 `snapshot_hash` 的 payload 不再一致**（`snapshotHashPayload`
-  含 `unpriced`，`schema.ts:201-216`），而 `/check` 只比哈希（`ingest/service.ts:35-42`）。
+  含 `unpriced`，`schema.ts:195-210`），而 `/check` 只比哈希（`ingest/service.ts:35-42`）。
   第 3 轮 B-P1-1 要求把竞态规则写全，而不是只声明例外。三条收敛规则（两条已被 §6 的用例钉住）：
   1. 同 payload 重传：`upsert.ts:265-268` 要求哈希不同才更新 -> UPDATE 整条跳过 -> 服务端的标记存活，
      `/check` 也不会把它判成缺失，不产生重复上传（B-P1-1 的「反复覆盖、重复上传」在两处守卫下不成立，
@@ -809,11 +831,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 9 | 同上 | 833 | A2 席**未跑**（确认轮，两席足够） | 无 | 不适用 |
 | 10 | `b0905a590c7defb9d07ac33b51370b81bc294846` | 874 | A1 原评审者续跑（确认性：只判第 9 轮八条） | `/tmp/dsh-design-review/round10-A1.md` | P0 0 / P1 0 / P2 1 / P3 4 |
 | 10 | 同上 | 874 | B 席（第 5–10 轮同一席） | `/tmp/dsh-design-review/round10-B.md` | P0 0 / P1 0 / P2 1 / P3 2 |
-| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有**独立的计划评审席**同轮并行，评的是 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（`b0905a59` 那份 blob `f04b434a…`；派发后我又自检修订过多笔 —— **笔数不在此手写，按 `git log --oneline b0905a59..HEAD -- docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md` 现取**，blob 已变，故该席报告只覆盖 `f04b434a…`，
-  需按新 blob 补一次 delta 复核） | `/tmp/dsh-design-review/round10-plan.md`（派发时未产出，回收后补记） | 另计，不并入本 doc 的清零判据 |
+| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有独立**计划评审席**并行评 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（只覆盖 `b0905a59` 那份 blob `f04b434a…`；此后计划又改了多笔，笔数按 `git log --oneline b0905a59..HEAD -- <plan 路径>` 现取），已按新 blob 补 delta 复核 | `/tmp/dsh-design-review/round10-plan.md` | P1 2 / P2 6 / P3 10 |
 | 11 | `8af474714cca138bc36bdacf104b82ceac27524b`（blob `4b63d79d…`，912 行；delta 比较基线 `2a689a69`） | 912 | A1 原评审者续跑（只判 §2 可观测面 + §6(viii) + 三处 `server.ts` 区间） | `/tmp/dsh-design-review/round11-A1.md` | P0 0 / P1 0 / P2 0 / P3 5 |
 | 11 | 同上 | 912 | B 席（第 5–11 轮同一席） | `/tmp/dsh-design-review/round11-B.md` | P0 0 / P1 0 / P2 0 / P3 3 |
-| 11 | 同上 | 912 | **基线之后我自改若干笔**（含 `0bb8f215` 二维各自计数、`23ab3d64` marks 缺值口径，以及计划侧几笔）—— **清单与笔数按 `git log --oneline 8af47471..HEAD -- <本 doc>` 现取，不在表里手写**（第 12 轮 B-P3-2：我手写两次都数错），两席当轮判定不覆盖它们 | 无 | 第 12 轮基线 = `435db83c` |
+| 11 | 同上 | 912 | 基线之后我自改若干笔（doc 侧 `0bb8f215`/`23ab3d64`/`435db83c`，另有源码与计划侧提交）—— **完整清单按 `git log --oneline 8af47471..HEAD` 现取，不在表里手写**（第 12 轮 B-P3-2 与 A1-P3-5：我手写两次都数错，第二次漏了 `06ce2718` 与 `72ae02c7`），两席当轮判定不覆盖它们 | 无 | 第 12 轮基线 = `435db83c` |
+| 12 | `435db83ca4c7f2a6c4a0daf5f1a74420ee5ec2a0`（blob `2bc144ea…`，933 行；delta 比较基线 `0bb8f215`） | 933 | B 席（第 5–12 轮同一席，只判第 11 轮八条） | `/tmp/dsh-design-review/round12-B.md` | P0 0 / P1 0 / P2 0 / P3 2 |
+| 12 | 同上 | 933 | A1 原评审者续跑（只判第 11 轮八条 + 窗口内源码提交的引用漂移） | `/tmp/dsh-design-review/round12-A1.md` | P0 0 / P1 0 / **P2 1** / P3 5 |
+| 12 | 同上 | 933 | A2 席**未跑**（确认轮，两席足够，理由同第 7–9 轮）；本批修订（P2-1 + 五条 P3）落在 `89566fe8` 之后的一笔 doc 提交，其提交号与 blob 记在 `/tmp/dsh-design-review/rounds.md`（第 13 轮基线不能自指，故不写进本表） | 无 | 第 13 轮只做这一批的 delta 确认 |
 
 ### 各轮结论与裁定
 
@@ -879,7 +903,7 @@ B 席判 §2 契约已闭合到可开工（行级谓词与四逻辑列可一条 
 我自己回源码另补两处：`refresh.ts:236/:245` 的行号、legacy 行的遮蔽语义
 （`refresh.ts:92-101` 只在「该键无任何非 legacy 行」时才纳入 legacy 行）。
 A2 提的「只放开 ingest、标注留到 PR-1b」补成 §方案对比 B4 并否决：只要 DSH 还在
-`costUnavailableSources` 里，`contract.go:533` 会直接**拒收**计价行而不只是少标注，
+`costUnavailableSources` 里，`contract.go:534` 会直接**拒收**计价行而不只是少标注，
 要走通必须把一个常量拆成两个，违背「消费方由单一常量派生」的项目不变量。
 
 第 6 轮三席都没有 P0，一致判「可以进开发」，但拦下的东西正好说明为什么收口轮不能省：

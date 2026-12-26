@@ -32,6 +32,10 @@
   `apps/web/app/features/ingest/daily-self-heal.sqlite.test.ts:81-93`，不往 `runScheduledTasks` 的
   `Promise.allSettled` 列表加一路 runner。往该列表加一路是 PR-1b 的活，届时 `apps/web/app/server.test.ts:1003`
   与 `:1099` 的 `db.batch` 精确计数断言要一并改（设计稿 §6）。
+- Tasks 1、2、3 已落地（`72ae02c7` + `a785089a`、`2353fafa` + `e573825c`、`c28bb3ae`），本文对应步骤已勾，
+  别重跑。「Task 1 改常量」与「Task 3 改 web 断言」之间 web 包对 DSH 的断言是**计划内的红**（usage-core 被
+  以源码消费，常量一变下游测试即红），不是回归：不许为此回退 Task 1，也不许在 Task 1 里顺手改 web 文件
+  —— 那是 Task 3 的验收范围（第 1 轮复核 R1）。
 
 ## Review Focus
 
@@ -55,7 +59,7 @@
 - Consumes: 无（这是定义点）
 - Produces: `costUnavailableSources = ['antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build']`（DSH 已移除）、`isCostUnavailableSource('deepseek-harness') === false`。Web 标签表（Task 3）与 Go 镜像（Task 2）都跟着这份集合走。
 
-- [ ] **Step 1: 改 `schema.test.ts` 的拒绝用例，让它先红**
+- [x] **Step 1: 改 `schema.test.ts` 的拒绝用例，让它先红**
 
 把 `test('rejects costs from sources that cannot report one')`（`:142-153`）里 DSH 的两处断言反转，并保留 grok-build 与 Antigravity 三类仍被拒：
 
@@ -80,21 +84,21 @@ expect(() =>
 ).not.toThrow()
 ```
 
-- [ ] **Step 2: 跑测试确认因 DSH 仍被拒而失败**
+- [x] **Step 2: 跑测试确认因 DSH 仍被拒而失败**
 
 Run: `pnpm --filter @tokenboard/usage-core test`
 Expected: FAIL，失败信息含 `DeepSeek Harness source costs are unavailable`
 
-- [ ] **Step 3: 从常量与消息表里删掉 DSH，并按原因重写注释**
+- [x] **Step 3: 从常量与消息表里删掉 DSH，并按原因重写注释**
 
 `schema.ts:74-80` 删除 `'deepseek-harness'` 一项，`:82-88` 的 `costUnavailableMessages` 删除该条目。`:69-73` 的注释按设计稿 §1.1 分两类重写（Antigravity 三类与 Grok Build 属「本地记录里没有成本字段，且政策禁止从定价表推算」；已宽化的来源不再列举）。注释只写现行结论，不留「DSH 曾经在这里」的变更史。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `pnpm --filter @tokenboard/usage-core test`
 Expected: PASS（含 `reports which sources cannot carry a cost` 派生断言仍绿）
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add packages/usage-core/src/schema.ts packages/usage-core/src/schema.test.ts
@@ -111,7 +115,7 @@ git commit -m "feat(usage-core): let deepseek-harness report a cost"
 - Consumes: Task 1 的集合口径（四处来源）
 - Produces: `contract.Validate` 对 `SourceDeepSeekHarness` 的 `costUsd > 0` 与 `Unpriced = true` 均放行；`TestCostUnavailableSourcesMatchUsageCore` 的期望集合同步为四源。
 
-- [ ] **Step 1: 先改镜像表与用例，让它红**
+- [x] **Step 1: 先改镜像表与用例，让它红**
 
 `contract_test.go:549-555` 的 `usageCoreCostUnavailableSources` 删掉 `"deepseek-harness"`。新增一条用例，钉「DSH 上报正成本与 `unpriced` 都通过 `Validate`」（这是 Task 6/7 客户端计价能上传的前提）：
 
@@ -131,21 +135,21 @@ func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认因 map 仍含 DSH 而失败**
+- [x] **Step 2: 跑测试确认因 map 仍含 DSH 而失败**
 
 Run: `cd clients/go && go test ./internal/contract -run 'TestCostUnavailableSourcesMatchUsageCore|TestDeepSeekHarnessMayReportCostAndUnpricedMarker' -count=1`
 Expected: FAIL（两条都红：parity 用例报 DSH 期望被拒、新用例报 rejected: DeepSeek Harness source costs are unavailable）
 
-- [ ] **Step 3: 删除 map 条目并重写注释**
+- [x] **Step 3: 删除 map 条目并重写注释**
 
 `contract.go:114-120` 删 `SourceDeepSeekHarness` 一行；`:111-113` 注释与 Task 1 的 `schema.ts` 注释同义改写（两侧口径必须一致）。
 
-- [ ] **Step 4: 跑包测试确认通过**
+- [x] **Step 4: 跑包测试确认通过**
 
 Run: `cd clients/go && go test ./internal/contract -race -count=1`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add clients/go/internal/contract/contract.go clients/go/internal/contract/contract_test.go
@@ -162,7 +166,7 @@ git commit -m "feat(contract): drop deepseek-harness from the cost-unavailable s
 - Consumes: Task 1 导出的 `costUnavailableSources`
 - Produces: `costUnavailableSourceNames()` 返回 `['Antigravity', 'Grok Build']`；`formatSourceCostNote('deepseek-harness')` 返回空串；`hasUnavailableCostSource` / `formatUnavailableCostLabel` / `formatCostUnavailableNotice` 对 DSH 一律不再报「费用不可用」。实现层（`usage-cost.ts:4,8` 的 `costUnavailableSourcesSql` / `billableCostSql`）由常量自动派生，不需要逐处改。
 
-- [ ] **Step 1: 改 `source-format.test.ts` 的既有断言，让它先红**
+- [x] **Step 1: 改 `source-format.test.ts` 的既有断言，让它先红**
 
 `:77-84` 的用例（`treats Grok Build and DeepSeek Harness cost as unavailable`）里删掉 DSH 两条 ——
 `:79` 的 `hasUnavailableCostSource([{ source: 'deepseek-harness' }])` 与 `:83` 的 `formatSourceCostNote('deepseek-harness')`，
@@ -188,7 +192,7 @@ test('renders an unmarked deepseek-harness row as a plain figure', () => {
 （Review Focus 第 1 条的另一半 —— 「服务端照收老客户端上报的 DSH 零成本行」—— 由 Task 1 的
 `schema.test.ts` 零成本通过断言与 Task 2 的 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker` 共同钉住。）
 
-- [ ] **Step 2: 先确认红是 Task 1 带进来的（本任务不是「先写红再改绿」）**
+- [x] **Step 2: 先确认红是 Task 1 带进来的（本任务不是「先写红再改绿」）**
 
 Run: `pnpm --filter @tokenboard/web exec vitest run app/features/usage/source-format.test.ts app/lib/usage-cost.test.ts app/features/leaderboards/queries.test.ts app/features/public-card/service.test.ts app/features/leaderboards/components/leaderboard-panel.test.tsx`
 （**不要用** `pnpm --filter @tokenboard/web test -- <pattern>`：实测它会展开成 `vitest run --passWithNoTests -- <pattern>`、把 148 个文件全跑一遍，只有 `exec vitest run <路径>` 才是定向。）
@@ -199,7 +203,7 @@ Expected: FAIL —— 而且**这些红在你动手之前就已经存在**：`pa
 **不要**因为「Expected 是 FAIL 但 source-format 的三条已经绿了」去怀疑 Task 1 没生效 —— `:79/:83/:108-110`
 改完期望就绿，这正是派生链生效的证据；真正一直没被 Step 2 的过滤抓到的是另外四个文件，别漏。
 
-- [ ] **Step 3: 删标签表条目，并同步其余四个写死列表的测试文件**
+- [x] **Step 3: 删标签表条目，并同步其余四个写死列表的测试文件**
 
 `source-format.ts:9` 删除 `'deepseek-harness'` 行。**这条删除没有红绿可验**：`formatSourceCostNote`
 （`:116-118`）与 `costUnavailableLabel`（`:160-162`）都先经过 `costUnavailableSourceSet` 过滤才会取到这张表，
@@ -211,12 +215,12 @@ Task 1 之后 DSH 已经进不了集合，所以它当场就是死条目 —— 
 `source-format.test.ts:77` 的 `treats Grok Build and DeepSeek Harness cost as unavailable` → 只提 Grok Build；
 `usage-cost.test.ts:5` 的 `uses zero cost for every Antigravity source` → 描述它实际断言的集合。
 
-- [ ] **Step 4: 跑 web 全包测试与类型检查**
+- [x] **Step 4: 跑 web 全包测试与类型检查**
 
 Run: `pnpm --filter @tokenboard/web test && pnpm --filter @tokenboard/web typecheck`
 Expected: PASS（若仍有 `DeepSeek Harness` 相关断言红，说明 Task 4 的反查清单漏了落点，按报错定位补上）
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add apps/web/app/features/usage/source-format.ts apps/web/app/features/usage/source-format.test.ts \
@@ -392,7 +396,7 @@ Expected: FAIL（编译期即红：`Options` 无 `StateDir` / `PricingFetcher`�
 
 - [ ] **Step 2: 补齐 wiring**
 
-`Options` 加 `StateDir`、`Endpoint`、`PricingFetcher`；`StateDir` 为空时走与 claudecode 相同的回退（`claudecode/native.go:184-186` 的 `state.ResolveDir(env, homeDir)`），否则 preview 指向空目录、拿不到 catalogue 缓存。`register.go:16-24` 把 `collect.Options` 的 `StateDir`（`collect.go:32`）、`EndpointOrigin`（`:48-51`）、`EnvValue`（`:122-124` 的方法）接进去。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
+`Options`（`deepseekharness.go:79-95`，已有 `Stderr` 与 `Env`）新增 `StateDir string`、`HomeDir string`、`PricingFetcher func(request *http.Request) (*http.Response, error)` 三个字段 —— **不加 `Endpoint` 字段**：计价端点照 claude 的口径在 provider 内用 `strings.TrimSpace(o.Env("TOKENBOARD_ENDPOINT"))` 读（`claudecode/native.go:187`），`collect.Options.EndpointOrigin`（`collect.go:48-51`）是路由状态的桶键、与计价端点无关，DSH 不参与路由，接它就是把两个概念焊在一起（第 1 轮评审 P2-2/N1）。`StateDir` 为空时走与 claudecode 相同的回退 `state.ResolveDir(env, homeDir(o))`（`claudecode/native.go:184-186`），否则 preview 指向空目录、拿不到 catalogue 缓存；`homeDir(options Options) string` 各 provider 各自持有一份私有实现（`claudecode.go:158-166`、`codex/provider.go:192`、`pi`、`grokbuild` 同形），DSH 也要自己加一份，没有共享 helper 可用。`deepseekharness/register.go:18-23` 把 `collect.Options` 的 `StateDir`（`collect.go:32`）、`HomeDir`（`:35`）与 `EnvValue`（`:122-124` 的方法）接进去。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
 
 - [ ] **Step 3: 在 `Collect` 里建一次计价上下文并向下传**
 
@@ -511,9 +515,14 @@ PR 合并进 master 后，在**已快进到远端**的本地 master 上打 annot
 **不等就停下问人**，别从落后或被动过的 master 打 tag。核对通过后：
 
 ```bash
+git remote -v                        # 先看清：origin 的 fetch 是 evepupil、push 是 MisonL 的 fork，两者不同
 git tag -a v0.10.0 -m "v0.10.0"
-git push origin v0.10.0
+git push upstream v0.10.0            # tag 必须推 evepupil：release 工作流与 release feed 都在上游（release.go:31 DefaultRepo），v0.4.0 起的先例也是「上游切 tag」
 ```
+
+`git push origin v0.10.0` 会把 tag 送进 MisonL 的 fork（`origin` 的 push URL），上游收不到、
+Goreleaser 不跑、`self-update` 也取不到新 release —— 第 1 轮复核 N3。上面那句
+`git push origin <发版分支>` 推分支到 fork 是**有意**的（PR 从 fork 开），只有 tag 要换远端。
 
 Expected: Goreleaser 矩阵（3 OS × 2 arch）产出 release；release 工作流只接受裸 `vX.Y.Z`，带预发布后缀会被拒。
 已发布的 tag 不得移动或删除。
