@@ -65,8 +65,10 @@ expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source: 'grok-build', 
 )
 expect(usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0.01 }).costUsd).toBe(0.01)
 
-for (const source of ['grok-build'] as const) {
-  expect(usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0 }).source).toBe(source)
+for (const source of ['antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build'] as const) {
+  expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0.01 })).toThrow(
+    'source costs are unavailable'
+  )
 }
 ```
 
