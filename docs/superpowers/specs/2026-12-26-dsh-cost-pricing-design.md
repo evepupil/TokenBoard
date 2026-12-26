@@ -361,7 +361,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   没有计数器列，我也不打算为日志加列）：每页一行 `info` 记 `phase` / 本页命中键数 /
   实际标记行数 / `cursor_usage_date` / **`cursorAdvanced`（布尔）**，整轮结束一行总数与累计耗时。
   停滞判据据此可算：**连续 20 个 tick `cursorAdvanced = false` 且本页命中键数 > 0**
-  —— 即「有活可干却一步没走」，这是报错被 `Promise.allSettled` 吞掉的唯一外部特征。
+  （`*/15` 节奏下约 5 小时）—— 即「有活可干却一步没走」。这是**页级日志**上能看出报错被
+  `Promise.allSettled` 吞掉的特征；同一次 tick 整路抛错时 `server.ts:281-284` 的失败聚合日志是并行信号，
+  所以不写成「唯一」（原稿那句是过断言，第 9 轮 B-P3-4）。
   不用「游标位置 20 tick 未变」那种写法：单个 `usage_date` 下可能有几百个键，正常推进本来就会跨
   20 tick 不动，那种判据会把健康扫描误报成停滞。若要把位置也记进日志，只能记四列游标的摘要
   （如 sha256 前 8 位），不能记原值。
@@ -370,7 +372,6 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   `console.*`，两处**均无一处**带 userId —— 原稿那个「20 处」是没取源的数，第 8 轮两席都点到；
   这里要与现状一致 —— 我原稿写「记游标末值」，
   而 usage 游标末值就是 `(user_id, usage_date, source, model)`，同句自相矛盾，第 7 轮 A1-P3-3）。
-  停滞信号：连续 20 个 tick 游标位置未推进要能从日志看出来（`*/15` 节奏下约 5 小时）。
   谁来读这条信号：**私人 CF 上看 `wrangler tail` / 日志控制台**；chaosyn 侧本机账号读不到日志，
   所以那边的停滞只能靠「本人账号的历史行是否变成下界」间接判 —— 这条写进 §已知边界，
   不当作已被观测覆盖的项。
@@ -580,7 +581,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （ii）`instr` 命中的是**顶层** `source_split` 而不是 `top_models` 的嵌套 `sourceSplit` ——
   夹具必须造一份「只在 `top_models` 里出现 DSH、顶层没有」的对照行，选错列的用例才会红；
   （iii）「一条 UPDATE 覆盖同键全部 `device_id`」与「行级谓词只标 cost 0 的行」两条要在同一个用例里成立。
-  另补三条（第 6 轮 B 席 P3，第 8 轮 B 席指出「另补两条」实际挂了三条）：（iv）`done` 之后的 tick 必须**零写**（断言 `db.batch`/`run` 未被调用，
+  另补四条（第 6 轮 B 席 P3 起逐轮累积；第 8 轮 B 席指出「另补两条」实际挂了三条，第 9 轮 B 席又指出改成
+  「三条」后已挂 (iv)–(vii) 四条 —— 这类计数必须按条目数数出来，不能抄上一轮的数）：（iv）`done` 之后的 tick 必须**零写**（断言 `db.batch`/`run` 未被调用，
   而不是只断言返回值 0 —— 否则「短路后仍然扫一遍」这种实现不会被抓住）；
   （v）阶段切换发生在同一次调用内还是下一次调用内要说清并钉住（本设计取「同一次调用内只推进一个阶段，
   切换留到下一次 tick」，与 `repository/daily-self-heal.ts:88/:109/:121` 的每 tick 一阶段一致）。
@@ -736,6 +738,10 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 6 | 同上 | 710 | B 席（Claude 换人席，第 5–6 轮同一席） | `/tmp/dsh-design-review/round6-B.md` | P0 0 / P1 1 / P2 1 / P3 4 |
 | 7 | `37f45fe6c7021ce4cca26eec84bacfb7c36c4fd5` | 774 | A1 原评审者续跑（确认性：只判第 6 轮六处修订） | `/tmp/dsh-design-review/round7-A1.md` | P0 0 / P1 1 / P2 1 / P3 4 |
 | 7 | 同上 | 774 | B 席（第 5–7 轮同一席） | `/tmp/dsh-design-review/round7-B.md` | P0 0 / P1 1 / P2 1 / P3 5 |
+| 7 | 同上 | 774 | A2 席**未跑**（非中断：我把该轮收窄成两席，理由与影响写在文档头，按 §13 记为缺席而不是漏记） | 无 | 不适用 |
+| 8 | `3edda4f5975d25f25b94a13bac7bbcd9394a4c33` | 819 | A1 原评审者续跑（确认性：只判第 7 轮六处修订） | `/tmp/dsh-design-review/round8-A1.md` | P0 0 / P1 0 / P2 0 / P3 4 |
+| 8 | 同上 | 819 | B 席（第 5–8 轮同一席） | `/tmp/dsh-design-review/round8-B.md` | P0 0 / P1 0 / P2 0 / P3 6 |
+| 8 | 同上 | 819 | A2 席**未跑**（同第 7 轮：该轮只核六处落点，两席足够，理由写在文档头） | 无 | 不适用 |
 
 ### 各轮结论与裁定
 
