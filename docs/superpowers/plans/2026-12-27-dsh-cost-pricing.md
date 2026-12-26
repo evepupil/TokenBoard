@@ -320,9 +320,10 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
   `pricing.Prepare(pricing.PrepareInput{Endpoint, StateDir, HookMode, ExplicitConfig, Fetcher, Stderr}) -> (pricing.PreparedConfig, error)`、
   `prepared.ResolveScope(pricing.Scope{Agent: "dsh", Report: "daily"})`、`nativepricing.LoadEmbeddedCorpus()`、
   `corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)`
-- Produces: `deepseekharness.Options` 新增 `StateDir string` / `Endpoint string` /
+- Produces: `deepseekharness.Options` 新增 `StateDir string` / `HomeDir string` /
   `PricingFetcher func(request *http.Request) (*http.Response, error)`（形状照 `claudecode/claudecode.go:37-38`），
-  `Collect` 在计价链失败时返回 error；`register.go` 把 `collect.Options` 的 `StateDir` / `EndpointOrigin` / `EnvValue` 传下来。
+  计价端点由 `Options.Env("TOKENBOARD_ENDPOINT")` 解析；`Collect` 在计价链失败时返回 error；
+  `register.go` 把 `collect.Options` 的 `StateDir` / `HomeDir` / `EnvValue` 传下来。
 
 - [ ] **Step 1: 用 wiring 与计价用例把行为先钉红**
 
