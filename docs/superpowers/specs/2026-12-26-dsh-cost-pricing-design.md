@@ -375,10 +375,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   没有计数器列，我也不打算为日志加列）：**每页两行 `info`**。写前行记 `phase` / 本页命中键数 /
   `cursor_usage_date`（本次载入的游标值）—— 放在写之前，只为让「这页确实被读到、命中多少键」
   这条事实活过写阶段的崩溃。写后行记 **`marks`（本页实际标记行数）** / **`cursorAdvanced`** / 本页耗时；
-  整轮结束再加一行总数与累计耗时。`marks` 按既有 `statementChanged`（`repository/types.ts:48-51`）
-  同一口径从 batch 结果的 `meta.changes` 累加，不要另发明一套计数。**缺值口径**（第 11 轮 B-P3-2）：
-  某条 UPDATE 的结果里 `meta.changes` 为 `undefined` 或非数值时，该条**按 1 计** —— 与 `statementChanged`
-  对这两种输入返回 `true` 的保守方向一致（引擎没回报数不等于整页不命中，宁可漏报停滞也不误报）。
+  整轮结束再加一行总数与累计耗时。**`marks` 的定义**（第 11 轮 A1-P3-3）：对页内每条行级 UPDATE 结果取
+  `Number(result?.meta?.changes ?? 1)` 求和 —— 不能直接用 `statementChanged`（`repository/types.ts:48-53`），
+  它是**布尔**判定（`:52` 才是决定性的 `changes > 0`），给不出行数；且一条 UPDATE 覆盖同键全部 `device_id`，
+  `changes` 本就可能 > 1。缺值按 1 计（第 11 轮 B-P3-2）与 `statementChanged` 对 `undefined` / 非数值
+  返回 `true` 的保守方向一致：引擎没回报数不等于整页不命中，宁可漏报停滞也不误报。
   **`cursorAdvanced` 只能在写之后判**（第 10 轮 B-P2-1：我上一版把两行合并成一行、还要求它在写前发，
   自相矛盾）：选页 SQL 带 `(user_id,usage_date,source,model) > (?,?,?,?)`，本页末键必然严格领先载入
   游标，所以「算出的新游标 ≠ 载入游标」在命中键数 > 0 时**写前恒为真**，那样的判据在任何实现下
@@ -388,14 +389,23 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   停滞判据因此是**二维**的（第 10 轮 A1-P2-1：只写 `cursorAdvanced` 一维会漏掉本设计最怕的那种静默），
   **两维各自独立计数**：连续 20 行写后日志满足 `cursorAdvanced = false`（游标没真落库），
   或连续 20 行满足 `marks = 0 且命中键数 > 0`（有活可干却一行没改）。每 tick 一页，`*/15` 节奏下约 5 小时。
-  `marks = 0` 单独出现不算停滞，两种正常情形都会造成它：并发上传把该行 `cost_usd` 抬到 > 0 使整页不命中
-  （但下一轮扫描该键就不再被选中，所以这种页连不到 20 次），以及扫描到边界后命中键数为 0 的页
-  （命中 0 已被判据排除）。阈值取「连续 20」而不是「出现一次」就是为了这两条。
+  三个口径要写死（第 11 轮 A1 对任务书第 3 条的直答）：**「本页命中键数」按 `keysToRefresh.length` 计**
+  （照 `repository/backfill.ts:64-67`，为判 `hasMore` 多取的 `limit + backfillLookahead` 那一行不得计入）；
+  **「连续 20 行」限定在同一个 `phase` 内**，出现一次 `命中键数 = 0` 就清零重数；
+  **空页与扫尽那一 tick 也要发两行**（否则读日志的一方分不清「没活」与「没跑」）。
+  后一维不会误报尾页与并发抢改：选页谓词与行级 UPDATE 谓词同源（usage 侧 `unpriced = 0 AND cost_usd = 0`、
+  report 侧 `unpriced = 0`），所以键既然进了页，让它进页的那一行在同 tick 内必被标、`marks ≥ 1`；
+  真出现 `marks = 0` 只有两种来源 —— 页读到页写之间几百毫秒的并发抢改（该键下一轮就不再被选中，连不到 20 次），
+  或谓词/绑定写错（**这正是本判据要抓的**）。已被抬价的行根本不进 SELECT，不会贡献假命中。
+  扫尽那一 tick 写的是「清空四列游标 + 切 `phase`」（§2 阶段机；`backfill.ts:73-79` 同形），
+  重读比出来 `cursorAdvanced = true`，所以这个字段读作「游标确实被写过（含换代清空）」而不是「往后挪了」。
   **写阶段直接抛错的页走不到写后行**，那一类靠 runner 自己的命名错误包装行（照
   `server.ts:339-346` / `:348-358` 的先例）与 `wrangler d1 execute` 读状态行发现，
   不算这条页级判据的覆盖范围，别在文档里把它记成这条判据挡住的场景。
   「有活没干」这一维从页级日志读；另一路是 `wrangler d1 execute` 直接读状态行的四列游标与
   `updated_at`（已列进 §5 第 5 步的只读计数清单），两条都只有私人 CF 够得到。
+  **判据命中后先分清是停滞还是在空转推进**（第 11 轮 B 席）：用同一条只读路径看 `updated_at` 是否每 tick
+  前进 —— 在前进说明页在被反复处理（客户端集中升级后的重传风暴会造成），不是本判据要报的「一步没走」。
   **计数由读日志的一方做**：runner 不持久计数器、也不自己报警 —— 状态表没有计数器列，
   为「连续 20」加一列不值当，看的人按该 lane 最近 20 行判断即可（第 9 轮 A1-P3-3）。
   不用「游标位置 20 tick 未变」那种写法：单个 `usage_date` 下可能有几百个键，正常推进本来就会跨
@@ -410,8 +420,8 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   所以那边的停滞只能靠「本人账号的历史行是否变成下界」间接判 —— 这条写进 §已知边界，
   不当作已被观测覆盖的项。
   同类 runner 的可见面先例是 `repository/daily-self-heal.ts:88/:109/:121` 的返回计数与
-  `server.ts:277-284` 对每条 rejection 打的错误行，以及兄弟 runner 的命名包装
-  （`server.ts:340-357` 两处）。chaosyn 侧看不到这些日志仍是既成事实（§验收）。
+  `server.ts:276-284` 对每条 rejection 打的错误行，以及两处命名包装
+  （`server.ts:339-346` / `:348-358`）。chaosyn 侧看不到这些日志仍是既成事实（§验收）。
 - **页预算与非原子性**：`d1MaxBatchStatements = 100`（`repository/types.ts:15`），每键两条写语句
   （行级 UPDATE + summary refresh），所以页大小取 **40 键 = 80 条**，保证「一页不跨事务」。
   算法与既有 `repository/daily-self-heal.ts:13-15` 一致（`dailySelfHealOrphanLimit = 50`：两语句一键，
@@ -422,7 +432,7 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （`repository/types.ts:14`），按既有键集合谓词的形状（`refresh.ts:63` 的
   `(user_id = ? AND usage_date = ? AND source = ? AND model = ?)` 串 `OR`，每键 4 个绑定）
   算，仓库自己定的分块是 `summaryRefreshCheckChunkSize = 24`（`types.ts:30-32`，
-  `(100 - 1) / 4` 取整）。所以「取现有摘要时间戳」不能一条读完 40 键，要按 24 分块 = **每页两次读**；
+  `(100 - 1) / 4` 取整）。所以「取现有摘要时间戳」不能一条读完 40 键，要按 24 分块 = **每页两次摘要读**（另有可观测面那**一次状态行重读**，单行读、不占此预算）；
   写 batch 里每条语句自己的绑定数（UPDATE 约 7、refresh 是 9，`refresh.ts:15`）都远小于 100，不受影响。
   **状态行写是 batch 之后独立的 `.run()`**（照 `daily-self-heal.ts:79` 的 `writeState` 形状，
   原稿「同事务里的状态行写入」说法撤回，A2-P3）：页写与游标写不原子，崩在中间会重跑同一页 ——
@@ -627,11 +637,16 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   加了它这条用例就会红（现在的用例两边都不红）。
   （vii）**report 的 UPDATE 不得改 `updated_at` / `generated_at`**：断言标记落地而这两列逐字节不变
   —— §2 的写形状承诺，第 8 轮 B 席指出它原先只写在正文、没条目化成可写的用例。
-  （viii）**停滞判据两维都要能被用例抓住**（第 10 轮两席）：
-  `cursorAdvanced` 必须由状态行写后**重读**得出 —— 夹具里把游标写吞掉、runner 仍正常返回时该值为 `false`
+  （viii）**停滞判据两维都要能被用例抓住**（第 10 轮两席；形状按第 11 轮 A1-P3-4 改成故障注入）：
+  `cursorAdvanced` 维 —— 夹具里把游标写吞掉、runner 仍正常返回，断言写后那行为 `false`
   （按「算出的新游标 ≠ 载入游标」写的实现这行永远为真，判据形同虚设、用例也会跟着假绿）；
-  `marks` 必须取自 batch 结果的 `meta.changes`（沿用 `statementChanged` 的口径）——
-  造一份「选页命中键、但行级 UPDATE 谓词整页不命中」的夹具，断言这行报 `marks = 0` 而不是键数。
+  `marks` 维**不能靠并发抢改造**（sqlite 测试是单线程的，而且选页与 UPDATE 谓词同源，正常实现根本产不出
+  「命中却不标」）—— 改为**故意写坏绑定**：让行级 UPDATE 的 `usage_date` 绑成页里不存在的日期
+  （或加一条永不成立的条件），使选页命中 N 个键而 UPDATE 命中 0 行，断言这行报 `marks = 0` 而不是键数。
+  观察通道沿用本仓既有写法：`vi.spyOn(console, 'info'/'error')` 捕获后按消息内容断言，
+  先例见 `apps/web/app/db/worker-schema.sqlite.test.ts:462,469-470,488`（那里 spy `console.error`
+  并断言某条命名消息出现 / 不出现）。`marks` 取数口径按 §2 的可观测面（对每条 UPDATE 求和，缺值按 1 计），
+  不是 `statementChanged`（那是布尔）。
   同时断言写前那行在命中键数 > 0 时已发出（崩在写阶段也留痕）。
 - **旧状态行永不清理**，列为接受项（第 6 轮 A1-P3-4 / A2-P3-2：全仓没有删
   `usage_summary_backfill_state` 行的路径，`backfill.ts` 与 `daily-self-heal.ts` 都只 upsert）。
@@ -789,9 +804,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
 | 9 | 同上 | 833 | A2 席**未跑**（确认轮，两席足够） | 无 | 不适用 |
 | 10 | `b0905a590c7defb9d07ac33b51370b81bc294846` | 874 | A1 原评审者续跑（确认性：只判第 9 轮八条） | `/tmp/dsh-design-review/round10-A1.md` | P0 0 / P1 0 / P2 1 / P3 4 |
 | 10 | 同上 | 874 | B 席（第 5–10 轮同一席） | `/tmp/dsh-design-review/round10-B.md` | P0 0 / P1 0 / P2 1 / P3 2 |
-| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有**独立的计划评审席**同轮并行，评的是 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（`b0905a59` 那份 blob，见 §附录基线变更） | `/tmp/dsh-design-review/round10-plan.md` | 另计，不并入本 doc 的清零判据 |
-| 11 | `70ab7352`（本轮 delta = `2a689a69..70ab7352`，只动 §2 可观测面与 §6(viii)） | 912 | A1 原评审者续跑（只判 §2 可观测面 + 三处 `server.ts` 区间） | `/tmp/dsh-design-review/round11-A1.md` | 待收 |
-| 11 | 同上 | 907 | B 席（第 5–11 轮同一席） | `/tmp/dsh-design-review/round11-B.md` | 待收 |
+| 10 | 同上 | 874 | A2 席**未跑**（确认轮）；另有**独立的计划评审席**同轮并行，评的是 `docs/superpowers/plans/2026-12-27-dsh-cost-pricing.md`（`b0905a59` 那份 blob `f04b434a…`；我在派发后自检修订过两次，blob 已变，故该席报告只覆盖 `f04b434a…`，
+  需按新 blob 补一次 delta 复核） | `/tmp/dsh-design-review/round10-plan.md`（派发时未产出，回收后补记） | 另计，不并入本 doc 的清零判据 |
+| 11 | `8af474714cca138bc36bdacf104b82ceac27524b`（blob `4b63d79d…`，912 行；delta 比较基线 `2a689a69`） | 912 | A1 原评审者续跑（只判 §2 可观测面 + §6(viii) + 三处 `server.ts` 区间） | `/tmp/dsh-design-review/round11-A1.md` | P0 0 / P1 0 / P2 0 / P3 5 |
+| 11 | 同上 | 912 | B 席（第 5–11 轮同一席） | `/tmp/dsh-design-review/round11-B.md` | P0 0 / P1 0 / P2 0 / P3 3 |
+| 11 | 同上 | 912 | **基线之后我自改三笔**（`0bb8f215` 二维各自计数、`23ab3d64` marks 缺值口径、`61a4dec8`/`08405217` 计划侧），两席当轮判定不覆盖它们 | 无 | 第 12 轮基线 = 本轮修订后的提交 |
 
 ### 各轮结论与裁定
 
@@ -866,7 +883,7 @@ B 席打到我**自己改漏**的一处正面矛盾 —— rev6 把 §2 改成�
 A1 打出我门禁里唯一管实际代价的那条判据**写成了不可执行的通道**（「在私人 CF 上跑 `sqlite3`
 的 EXPLAIN」—— `sqlite3` 连不到 D1），并指出全文没有 runner 的可观测面规格，
 于是「跑完」与「每 tick 报错被 `Promise.allSettled` 吞掉、游标原地不动」在外部同形。
-（这句成因在**第 9 轮被 A1-P2-1 推翻**：`server.ts:277-284` 对每条 rejection 都先打错误行再抛，
+（这句成因在**第 9 轮被 A1-P2-1 推翻**：`server.ts:276-284` 对每条 rejection 都先打错误行再抛，
 抛错根本不静默；判据改为针对「正常返回却不推进」，修法见 §2 可观测面与本节末。）
 A2 补上 §2 只给摘要行定了时间戳策略、没给 `report` 阶段定同一条
 （`daily_report_history.updated_at` 被 `report-share.ts:43` 等带进行契约，两席读得不一致，
@@ -897,8 +914,9 @@ autoindex 句第四次收窄。
 第 9 轮是确认轮，两席结论不同：B 席判「无 P0/P1/P2，可进开发」（4 条 P3 —— `cursorAdvanced` 段残留
 被同一 bullet 明文否决的旧判据句、§6 计数、台账缺第 8 轮行、「唯一外部特征」过断言），A1 判
 **有 P2 一条**。那条 P2 打在成因上：我把停滞信号写成「报错被 `Promise.allSettled` 吞掉」，而
-`server.ts:277-284` 对每条 rejection 先打 `TokenBoard scheduled task failed` 再抛、兄弟 runner
-还各带 `:340-357` 的命名包装 —— **抛错这条路根本不静默**，判据管的是它之外那条「正常返回却不推进」
+`server.ts:276-284` 对每条 rejection 先打 `TokenBoard scheduled task failed` 再抛；六路里五路另有命名包装
+（`:339-346` / `:348-358` 等），`runDailyUsageSelfHeal` 在 `:273` 直连仓储 —— **抛错这条路根本不静默**，
+判据管的是它之外那条「正常返回却不推进」
 （读页成功、写库分支被吞、阶段判断短路）。连带两条硬要求落进 §2：页级 `info` 必须在**写库之前**发出
 （放在写之后，一个总在写阶段炸的页会一行日志都不产生，判据恰好在最需要它的场景永不触发），
 「连续 20」由读日志的一方数、runner 不持久计数（为这一行日志给状态表加列不值当）。
