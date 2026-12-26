@@ -161,11 +161,6 @@ func TestValidateFailClosedCases(t *testing.T) {
 			wantErr: "Grok Build source costs are unavailable; costUsd must be 0",
 		},
 		{
-			name:    "dsh cost must be zero",
-			mutate:  func(s *Snapshot) { s.Source = SourceDeepSeekHarness; s.CostUSD = 0.5 },
-			wantErr: "DeepSeek Harness source costs are unavailable; costUsd must be 0",
-		},
-		{
 			name:    "antigravity cost must be zero",
 			mutate:  func(s *Snapshot) { s.Source = SourceAntigravity; s.CostUSD = 0.5 },
 			wantErr: "Antigravity source costs are unavailable; costUsd must be 0",
@@ -551,7 +546,6 @@ var usageCoreCostUnavailableSources = []string{
 	"antigravity",
 	"antigravity-ide",
 	"grok-build",
-	"deepseek-harness",
 }
 
 // The cost-unavailable set is a wire contract too: a source the Go client
@@ -578,6 +572,23 @@ func TestCostUnavailableSourcesMatchUsageCore(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s reports its own cost and must accept a non-zero one: %v", source, err)
 		}
+	}
+}
+
+// deepseek-harness prices from the model catalogue, so Validate must accept a
+// reported cost and the unpriced marker, alone or together — the premise for
+// the provider pricing rows in later milestones.
+func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
+	priced := goldenSnapshotByName(t, "base")
+	priced.Source = SourceDeepSeekHarness
+	priced.CostUSD = 2.25
+	if err := priced.Validate(); err != nil {
+		t.Fatalf("priced DSH snapshot rejected: %v", err)
+	}
+	marked := priced
+	marked.Unpriced = true
+	if err := marked.Validate(); err != nil {
+		t.Fatalf("DSH snapshot with unpriced marker rejected: %v", err)
 	}
 }
 
