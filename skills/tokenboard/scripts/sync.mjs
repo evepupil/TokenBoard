@@ -22,6 +22,7 @@ import {
   readConfig,
   parseArgs,
   collectorDir,
+  normalizeGatewayRouting,
   resolveClientForSource,
   resolveStateDir
 } from './config.mjs'
@@ -862,6 +863,12 @@ export function buildSyncInvocation({
     Array.isArray(config.codexSymlinkRoots) && config.codexSymlinkRoots.length > 0
       ? onlyWhenUnset('TOKENBOARD_CODEX_SYMLINK_ROOTS_JSON', JSON.stringify(config.codexSymlinkRoots))
       : {}
+  // The stage-2 gateway routing switch lives in the config file so every launch path
+  // carries it (scheduled, manual, hook); an inherited TOKENBOARD_ROUTING still wins,
+  // the same rule as the Codex symlink roots. Reading it throws on a misspelling: the
+  // switch is only ever written by setup, so a value that is not on or off is a typo,
+  // and silently running the whole machine with it off is what strictness prevents.
+  const gatewayRouting = normalizeGatewayRouting(config.gatewayRouting, 'config gatewayRouting')
   const untilArgs = until === undefined ? [] : ['--until', until]
   // The endpoint contract every run shares; it does not depend on which
   // client produced the snapshots.
@@ -881,6 +888,7 @@ export function buildSyncInvocation({
     // device runs (the device page labels it next to the version and runtime).
     TOKENBOARD_CLIENT_TYPE: clientType,
     ...codexSymlinkRoots,
+    ...(gatewayRouting === undefined ? {} : onlyWhenUnset('TOKENBOARD_ROUTING', gatewayRouting)),
     ...(until !== undefined ? { TOKENBOARD_UNTIL: until } : {}),
     TOKENBOARD_SINCE: since,
     TOKENBOARD_DEFAULT_SINCE: since,

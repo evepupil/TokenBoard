@@ -490,9 +490,32 @@ const profileScopedRootKeys = new Set([
   'perSource',
   'scheduleTimes',
   'codexSymlinkRoots',
+  'gatewayRouting',
   'createdAt',
   'updatedAt'
 ])
+
+// gatewayRouting is the stage-2 gateway routing switch, recorded by setup
+// (`--gateway-routing on|off`) and translated to TOKENBOARD_ROUTING by sync.mjs on
+// every run — the config file is the one surface every launch path reads (scheduled
+// run, manual run, hook run), so the switch lives here rather than in a plist or unit
+// file. Reading it strictly is the point: the Go side treats an unrecognized
+// environment value as off with one warning, but a config value is written by this
+// project, so anything that is not on or off can only be a typo — and running a whole
+// machine on a silently-off switch is the failure this strictness prevents. Missing
+// (or empty) is absent: an unconfigured install passes no env var at all.
+const gatewayRoutingValues = new Set(['on', 'off'])
+
+export function normalizeGatewayRouting(value, source = 'gatewayRouting') {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${source}: expected "on" or "off"`)
+  }
+  const normalized = value.trim().toLowerCase()
+  if (normalized === '') return undefined
+  if (gatewayRoutingValues.has(normalized)) return normalized
+  throw new Error(`Invalid ${source}: expected "on" or "off"`)
+}
 
 // Boolean flags whose readers compare with `=== true`. The inline spelling
 // (`--hook=true`) is what a user or wrapper copying a flag might write; left

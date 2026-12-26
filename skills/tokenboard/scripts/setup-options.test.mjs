@@ -762,3 +762,60 @@ test('setup forwards the inline empty form so a recorded feed can be cleared', (
     ['/repo/i.mjs', '--client', 'binary', '--release-repo=', '--release-base-url=']
   )
 })
+
+test('setup persists the gateway routing switch from flag, environment or profile', () => {
+  assert.equal(
+    resolveSetupInstallOptions({ flags: { 'gateway-routing': 'on' }, env: {}, profile: {} }).gatewayRouting,
+    'on'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_ROUTING: 'on' }, profile: {} }).gatewayRouting,
+    'on'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { gatewayRouting: 'off' } }).gatewayRouting,
+    'off'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: {} }).gatewayRouting,
+    undefined
+  )
+})
+
+test('setup gateway routing precedence is the flag, then the environment, then the profile', () => {
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: { 'gateway-routing': 'off' },
+      env: { TOKENBOARD_ROUTING: 'on' },
+      profile: { gatewayRouting: 'on' }
+    }).gatewayRouting,
+    'off'
+  )
+  assert.equal(
+    resolveSetupInstallOptions({
+      flags: {},
+      env: { TOKENBOARD_ROUTING: 'on' },
+      profile: { gatewayRouting: 'off' }
+    }).gatewayRouting,
+    'on'
+  )
+})
+
+test('setup normalizes a recorded gateway routing spelling and refuses a misspelled one', () => {
+  assert.equal(
+    resolveSetupInstallOptions({ flags: {}, env: {}, profile: { gatewayRouting: ' ON ' } }).gatewayRouting,
+    'on'
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: { 'gateway-routing': 'yes' }, env: {}, profile: {} }),
+    /gatewayRouting|gateway-routing/
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_ROUTING: 'true' }, profile: {} }),
+    /TOKENBOARD_ROUTING|gateway routing/
+  )
+  assert.throws(
+    () => resolveSetupInstallOptions({ flags: {}, env: {}, profile: { gatewayRouting: 1 } }),
+    /gatewayRouting/
+  )
+})

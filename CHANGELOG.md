@@ -10,6 +10,23 @@
 MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
 （代码内），不使用截短写法。
 
+## [Unreleased]
+
+### Added
+
+- **阶段 2 的开关走进配置文件：`gatewayRouting`。** 之前 `TOKENBOARD_ROUTING=on` 只认环境变量，而计划任务（launchd / systemd / Windows 计划任务）与 hook 事件都不继承 shell export，等于没有能覆盖全部启动路径的开关面。现在 `config.json` 可记 `gatewayRouting: "on"|"off"`——`setup.mjs --gateway-routing on|off` 写入（或 `TOKENBOARD_ROUTING=… setup.mjs` 间接写入），`sync.mjs` 每轮翻译成 `TOKENBOARD_ROUTING` 交给客户端（继承的 env 仍优先，同 `codexSymlinkRoots` 规则）；值严格校验，拼错在 setup 与 sync 即报错，不像 env 那样静默按 off。计划任务文件不需要重装（翻译发生在每轮 env 构造里）。`status.mjs` 的报告新增 `gatewayRouting` 字段（只报 on/off，未配置省略）。
+- **`TOKENBOARD_ROUTING_LEDGER_BUDGET_MS`**：单轮 magpie/CC Switch 账本读取的墙钟预算覆盖（毫秒，正数，上限 60000；字段值优先，其次环境变量，非法值回落默认 2s）。为超大账本机器与带载测量而设，默认值未变。
+
+### Fixed
+
+- **阶段 2 的撞号判据按 usageDate 收窄**：`resolveRound` 曾把「本轮同一 `messageID` 出现在多个 dedupe 类」写进机器全局的 `sharedIds`，而 dedupe 类按 `(usageDate, model)` 分——跨日窗口的长会话天然把同一个 id 判成多类，一次宽窗轮就把该机器绝大多数 id 永久标成共享（隔离实测单日 `shared-id 41`、跨日 `8,067`）。现在只在同一 usageDate 内判撞号：同一调用在另一天复现时两个类都改名到账本同一答案；持久 `sharedIds` 仍是扁平 id 列表，状态格式不变、无需迁移。
+- **阶段 2 的账本窗口左端抬到 `max(since, frozenThrough + 1 天)`**：`frozenThrough` 以内（含）的日期不产生新改名，但账本的文件 mtime 下限与续读证人（`positionsCoverWindow`）仍取调用方窗口的 `since`——`since ≤ 下界` 时（激活后头几天、`--since all`、宽回填）下界之后最早的已定位日期永远够不到左端，每轮退回全量头读并撞 2s 预算（隔离演练的「宽窗两轮 `ledger-budget 1 / decisions 0`」）。现在 magpie 侧窗口左端随下界抬起：被索引的行集逐行不变（与 `neededDate` 同一个半轴），mtime 下限随之上移、该区间内的续读证人得以生效；CC Switch 侧窗口保持调用方口径（其行按自身 `created_at` 入窗，跨下界日期的 join 仍合法）。阶段 1 只读诊断（`routing-status`）不受影响，仍读整窗。
+
+### Known boundaries
+
+- 跨日复用同一 `messageID` 的**真**撞号（不同调用恰好同 id、落在两天）现在会被当作复现副本放过；需要时另开淘汰/重判通道。
+- 稳态（`since > frozenThrough`）下窗口左端日恰好没有账本行的安静日，仍会触发一次无证人拒绝（头读一轮，窗口滑过该日后自愈）；`ledger-budget` 可见。
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

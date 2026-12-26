@@ -1311,3 +1311,21 @@ test('status whitelists routing diagnostics and drops paths from free text', () 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('status reports the recorded gateway routing switch and omits an unconfigured one', () => {
+  const on = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-absent-config.json'),
+    config: { timezone: 'UTC', source: 'all', clientType: 'binary', gatewayRouting: 'on' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(on.gatewayRouting, 'on')
+
+  const absent = buildStatus({
+    configPath: join(tmpdir(), 'tokenboard-status-absent-config.json'),
+    config: { timezone: 'UTC', source: 'all', clientType: 'binary' },
+    hooks: {},
+    deviceLink: {}
+  })
+  assert.equal(absent.gatewayRouting, undefined)
+})

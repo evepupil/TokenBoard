@@ -97,6 +97,12 @@ export function buildStatus({
     timezone: config.timezone,
     source: config.source,
     clientType,
+    // The stage-2 gateway routing switch recorded by setup, reported as written so an
+    // operator can see whether this machine renames routed calls without reading the
+    // config file. Absent config means the switch is not configured (off).
+    ...(config.gatewayRouting === 'on' || config.gatewayRouting === 'off'
+      ? { gatewayRouting: config.gatewayRouting }
+      : {}),
     // A git-mode install no longer collects at all, and nothing else in
     // status would say why: report the retirement with the migration.
     ...(tsDeprecation ? { tsCollectorDeprecated: tsDeprecation } : {}),

@@ -995,3 +995,35 @@ test('resolveClientForSource refuses an all-source run that would split clients'
     'binary'
   )
 })
+
+test('withServerProfile keeps a recorded gatewayRouting in the profile and at the root', () => {
+  const config = withServerProfile(
+    {
+      activeServer: 'https://private.example.com',
+      servers: {
+        'https://private.example.com': {
+          endpoint: 'https://private.example.com/api/v1/ingest',
+          uploadToken: 'old-token'
+        }
+      }
+    },
+    'https://private.example.com',
+    {
+      endpoint: 'https://private.example.com/api/v1/ingest',
+      uploadToken: 'new-token',
+      gatewayRouting: 'on'
+    }
+  )
+
+  assert.equal(config.servers['https://private.example.com'].gatewayRouting, 'on')
+  assert.equal(config.gatewayRouting, 'on')
+
+  // A later patch that omits the switch must not drop it: the mirror at the root
+  // is rebuilt from the profile on every write.
+  const rebuilt = withServerProfile(config, 'https://private.example.com', {
+    endpoint: 'https://private.example.com/api/v1/ingest',
+    uploadToken: 'newer-token'
+  })
+  assert.equal(rebuilt.gatewayRouting, 'on')
+  assert.equal(rebuilt.servers['https://private.example.com'].gatewayRouting, 'on')
+})

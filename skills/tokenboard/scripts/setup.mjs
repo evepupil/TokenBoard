@@ -37,7 +37,7 @@ import {
 import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
 
 const usage =
-  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--client binary] [--repo-url URL] [--repo-ref REF] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL]'
+  'Usage: setup.mjs [--pairing-code CODE] [--base-url URL] [--timezone TZ] [--device-name NAME] [--use-device-link] [--skip-collector] [--skip-schedule] [--skip-initial-sync] [--skip-hook] [--schedule-times HH:MM,...] [--client binary] [--repo-url URL] [--repo-ref REF] [--release-repo OWNER/REPO] [--release-tag TAG] [--release-base-url URL] [--gateway-routing on|off]'
 
 if (printHelpIfRequested(process.argv.slice(2), usage)) {
   process.exit(0)
@@ -145,6 +145,11 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
         ? {}
         : {
             codexSymlinkRoots: installOptions.codexSymlinkRoots
+          }),
+      ...(installOptions.gatewayRouting === undefined
+        ? {}
+        : {
+            gatewayRouting: installOptions.gatewayRouting
           })
     })
     writeConfig(nextConfig)
@@ -238,6 +243,11 @@ if (!pairingCode && !useDeviceLink && savedProfile) {
         ? {}
         : {
             codexSymlinkRoots: installOptions.codexSymlinkRoots
+          }),
+      ...(installOptions.gatewayRouting === undefined
+        ? {}
+        : {
+            gatewayRouting: installOptions.gatewayRouting
           }),
       createdAt: new Date().toISOString()
     })

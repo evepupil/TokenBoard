@@ -74,15 +74,17 @@ func TestPreviewGoldensMatchFixtures(t *testing.T) {
 		"TOKENBOARD_SQLITE_BIN", "TOKENBOARD_CONFIG_DIR", "TOKENBOARD_STATE_DIR",
 		"TOKENBOARD_COLLECTOR_DIAGNOSTICS",
 		"TOKENBOARD_ANTIGRAVITY_LANGUAGE_SERVER", "TOKENBOARD_ANTIGRAVITY_READY_TIMEOUT_MS",
-		// The four routing knobs, because they are part of the configuration surface
+		// The five routing knobs, because they are part of the configuration surface
 		// the claude provider reads (spec L231): the switch turns renaming on, the
 		// diagnostics switch mounts the stage-1 scan, the decisions cap decides when
-		// renaming stops, and the lock token decides whether claude-code runs at all.
+		// renaming stops, the ledger budget raises the pass deadline on a machine whose
+		// ledger outgrew the default, and the lock token decides whether claude-code runs.
 		// Listing them keeps the inventory honest - and the leak they cannot seal is
 		// the home directory, which no env key controls, so that one gets an injected
 		// Options.HomeDir below.
 		"TOKENBOARD_ROUTING", "TOKENBOARD_ROUTING_DIAGNOSTICS",
-		"TOKENBOARD_ROUTING_DECISIONS_MAX", "TOKENBOARD_COLLECTOR_LOCK_TOKEN",
+		"TOKENBOARD_ROUTING_DECISIONS_MAX", "TOKENBOARD_ROUTING_LEDGER_BUDGET_MS",
+		"TOKENBOARD_COLLECTOR_LOCK_TOKEN",
 	} {
 		sealed[key] = ""
 	}

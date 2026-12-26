@@ -6,6 +6,14 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 )
 
+// collisionSlot is one message id as seen on one usage date: the unit a collision is
+// judged in. A class is keyed by (usageDate, model), so the same id re-emitted under a
+// later timestamp occupies two slots and is not a collision.
+type collisionSlot struct {
+	date string
+	mid  string
+}
+
 // Class is one dedupe survivor headed for the stage-2 resolver: the alias the
 // transcript recorded (RawModel), the alias display key it is filed under
 // (DisplayName), the exact identities of the members dedupe merged into it, and
@@ -156,7 +164,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		return set
 	}
 
-	classByMsg := map[string]map[int]struct{}{}
+	classByMsg := map[collisionSlot]map[int]struct{}{}
 	messageOf := make([]string, len(classes))
 	for i, class := range classes {
 		ids := usableIdentities(class)
@@ -166,10 +174,11 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 			if mid == "" {
 				continue
 			}
-			owners := classByMsg[mid]
+			slot := collisionSlot{date: class.UsageDate, mid: mid}
+			owners := classByMsg[slot]
 			if owners == nil {
 				owners = map[int]struct{}{}
-				classByMsg[mid] = owners
+				classByMsg[slot] = owners
 			}
 			owners[i] = struct{}{}
 			if _, ok := seen[mid]; ok {
@@ -181,15 +190,22 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 			}
 		}
 	}
-	collided := map[string]bool{}
-	for mid, owners := range classByMsg {
+	// A collision is judged inside one usage date. Decisions are bucketed per date and
+	// the ledger answers one name per id, so two dates holding the same id are the same
+	// call re-emitted under a later timestamp (dedupe keys classes by date) and each copy
+	// renames to that one answer. Keying on the bare id instead let a single wide window
+	// mark a machine's whole id set shared, permanently, with no way to explain it later.
+	collided := map[collisionSlot]bool{}
+	collidedIDs := map[string]struct{}{}
+	for slot, owners := range classByMsg {
 		if len(owners) > 1 {
-			collided[mid] = true
+			collided[slot] = true
+			collidedIDs[slot.mid] = struct{}{}
 		}
 	}
-	if cfg.State != nil && len(collided) > 0 {
-		mids := make([]string, 0, len(collided))
-		for mid := range collided {
+	if cfg.State != nil && len(collidedIDs) > 0 {
+		mids := make([]string, 0, len(collidedIDs))
+		for mid := range collidedIDs {
 			mids = append(mids, mid)
 		}
 		sort.Strings(mids)
@@ -240,7 +256,7 @@ func ResolveRound(classes []Class, displayOf func(raw string, fast bool) string,
 		}
 
 		msgID := messageOf[i]
-		shared := msgID != "" && (collided[msgID] ||
+		shared := msgID != "" && (collided[collisionSlot{date: class.UsageDate, mid: msgID}] ||
 			(cfg.State != nil && cfg.State.HasSharedID(msgID)))
 		if shared {
 			if !countedShared[msgID] {

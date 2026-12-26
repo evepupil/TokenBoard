@@ -2411,3 +2411,100 @@ test('buildSyncInvocation names the legacy checkout and perSource shapes', () =>
     /perSource entries still on ts\/git \(codex\)/
   )
 })
+
+test('sync invocation forwards the configured gateway routing switch', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})
+
+test('sync invocation forwards an explicit gatewayRouting off', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'off'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'off')
+})
+
+test('sync invocation does not override an explicitly supplied TOKENBOARD_ROUTING environment', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING: 'off' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: 'on'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'off')
+})
+
+test('sync invocation passes an inherited TOKENBOARD_ROUTING through without a config switch', () => {
+  const invocation = buildSyncInvocation({
+    env: { TOKENBOARD_ROUTING: 'on' },
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo'
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})
+
+test('sync invocation refuses a misspelled config gatewayRouting instead of running it off', () => {
+  assert.throws(
+    () =>
+      buildSyncInvocation({
+        env: {},
+        config: {
+          endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+          uploadToken: 'test-upload-token',
+          timezone: 'Asia/Shanghai',
+          collectorDir: '/repo',
+          gatewayRouting: 'yes'
+        },
+        fileExists: () => false
+      }),
+    /gatewayRouting/
+  )
+})
+
+test('sync invocation normalizes the config gatewayRouting spelling to the canonical value', () => {
+  const invocation = buildSyncInvocation({
+    env: {},
+    config: {
+      endpoint: 'https://tokenboard.example.com/api/v1/ingest',
+      uploadToken: 'test-upload-token',
+      timezone: 'Asia/Shanghai',
+      collectorDir: '/repo',
+      gatewayRouting: ' ON '
+    },
+    fileExists: () => false
+  })
+
+  assert.equal(invocation.env.TOKENBOARD_ROUTING, 'on')
+})

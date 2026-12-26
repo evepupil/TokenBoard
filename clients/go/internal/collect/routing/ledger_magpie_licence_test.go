@@ -2,6 +2,7 @@ package routing
 
 import (
 	"testing"
+	"time"
 )
 
 // These internal tests pin the shape of the skipping licence itself (N6 from the fix-3
@@ -112,6 +113,103 @@ func TestSkippingLicenceSentinels(t *testing.T) {
 			if read.resumeAt != 0 || read.hash != "" {
 				t.Errorf("unlicensed stream %d was entered behind its head: %+v", index, read)
 			}
+		}
+	})
+}
+
+// TestMagpieWindowBoundsRaisesTheLeftEdgeToTheBound pins the rule that a bounded round never
+// asks the ledger for dates that cannot rename. neededDate is inWindowDate && date >
+// skipThrough, so a window that starts at or behind the bound indexes the same rows as
+// one that starts the day after it - which is what makes raising `since` provably
+// candidate-neutral. What the rise buys is the rest of the pass: the volume mtime floor
+// moves off dates the index drops anyway (a wide window no longer opens the archive up to
+// its own first day), and a needed date's own start can reach the left end, which is the
+// only witness that licenses resume instead of head reads (positionsCoverWindow).
+func TestMagpieWindowBoundsRaisesTheLeftEdgeToTheBound(t *testing.T) {
+	loc := time.UTC
+	location := func(day string) time.Time {
+		t.Helper()
+		parsed, err := time.ParseInLocation(dateLayout, day, loc)
+		if err != nil {
+			t.Fatalf("fixture day %q: %v", day, err)
+		}
+		return parsed
+	}
+	cases := []struct {
+		name      string
+		since     string
+		bound     string
+		wantSince string
+	}{
+		{name: "no bound keeps the caller's window", since: "2026-12-20", wantSince: "2026-12-20"},
+		{name: "a bound newer than the window raises the left edge", since: "2026-12-20", bound: "2026-12-22", wantSince: "2026-12-23"},
+		{name: "a bound older than the window leaves it alone", since: "2026-12-20", bound: "2026-12-18", wantSince: "2026-12-20"},
+		{name: "a bound on an open left end gives the window one", bound: "2026-12-22", wantSince: "2026-12-23"},
+		{name: "the day after the bound crosses a month end", since: "2026-12-01", bound: "2026-12-31", wantSince: "2027-01-01"},
+		{name: "an unparseable bound leaves the window as it was", since: "2026-12-20", bound: "not-a-day", wantSince: "2026-12-20"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			options := LoadOptions{Now: time.Date(2026, 12, 26, 9, 0, 0, 0, loc), SkipThrough: tc.bound}
+			if tc.since != "" {
+				options.Since = location(tc.since)
+			}
+			since, until := options.magpieWindowBounds()
+			if since != tc.wantSince {
+				t.Errorf("since = %q, want %q", since, tc.wantSince)
+			}
+			if until != "2026-12-26" {
+				t.Errorf("until = %q, want the round's own day 2026-12-26", until)
+			}
+		})
+	}
+}
+
+// TestLedgerBudgetEnvOverridesTheDefault pins the operator knob on budget(): a positive
+// millisecond value raises the safety valve for a machine whose ledger outgrew the
+// two-second default (measured here: 1.6M rows, one ledger-budget stop on a wide
+// window). The field still wins over the environment, and a typo must not disable the
+// valve - garbage falls back to the default, an oversized ask is capped.
+func TestLedgerBudgetEnvOverridesTheDefault(t *testing.T) {
+	envReturning := func(value string) func(string) string {
+		return func(key string) string {
+			if key == LedgerBudgetEnvKey {
+				return value
+			}
+			return ""
+		}
+	}
+	cases := []struct {
+		name  string
+		value string
+		want  time.Duration
+	}{
+		{name: "a positive millisecond value is honoured", value: "5000", want: 5 * time.Second},
+		{name: "surrounding space is trimmed", value: " 1500 ", want: 1500 * time.Millisecond},
+		{name: "garbage falls back to the default", value: "soon", want: defaultLedgerBudget},
+		{name: "zero falls back to the default", value: "0", want: defaultLedgerBudget},
+		{name: "a negative value falls back to the default", value: "-5", want: defaultLedgerBudget},
+		{name: "an oversized ask is capped", value: "999999999", want: maxLedgerBudget},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (LoadOptions{Env: envReturning(tc.value)}).budget()
+			if got != tc.want {
+				t.Errorf("budget() with %q = %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("the explicit field wins over the environment", func(t *testing.T) {
+		options := LoadOptions{Env: envReturning("5000"), LedgerBudget: -time.Second}
+		if got := options.budget(); got != -time.Second {
+			t.Errorf("an already-expired field must survive the env override, got %v", got)
+		}
+	})
+
+	t.Run("a nil env reads as empty", func(t *testing.T) {
+		if got := (LoadOptions{}).budget(); got != defaultLedgerBudget {
+			t.Errorf("budget() without env = %v, want %v", got, defaultLedgerBudget)
 		}
 	})
 }
