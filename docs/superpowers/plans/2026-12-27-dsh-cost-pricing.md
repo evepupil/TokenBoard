@@ -6,7 +6,7 @@
 
 **Architecture:** 单一计费面留在采集端：DSH provider 在 `sessionusage` 折叠之前逐事件调用 `internal/nativepricing`，缺价的行打 `unpriced: true` 而绝不猜价；服务端只撤销对该来源的 fail-closed 与「不可用」标注，成本仍然只由客户端上报。`costUnavailableSources` 是唯一定义点，Web 的标签、SQL 与卡片全部由它派生。
 
-**Tech Stack:** TypeScript（Zod + HonoX + Cloudflare Workers/D1 + Vitest 风格 `node:test`）、Go 1.27（`clients/go`）、pnpm workspace、Goreleaser、wrangler。
+**Tech Stack:** TypeScript（Zod + HonoX + Cloudflare Workers/D1；`packages/usage-core` 与 `apps/web` 的测试脚本都是 `vitest run --passWithNoTests`，`skills/tokenboard/scripts/*.test.mjs` 用 `node --test`）、Go 1.27（`clients/go`）、pnpm workspace、Goreleaser、wrangler。
 
 **Spec:** `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md`（§1 服务端宽化、§3 客户端计价、§4 三版文案、§5 发布顺序、§6 测试与门禁清单）。设计稿经第 1–9 轮评审，第 8 轮两席判「无 P0/P1/P2，同意进入开发」。
 
@@ -185,15 +185,30 @@ test('renders an unmarked deepseek-harness row as a plain figure', () => {
 ```
 
 `formatModelCostWithAvailability` / `unpricedCostNotice` 若未在该文件顶部 import，从 `./source-format` 补上。
+（Review Focus 第 1 条的另一半 —— 「服务端照收老客户端上报的 DSH 零成本行」—— 由 Task 1 的
+`schema.test.ts` 零成本通过断言与 Task 2 的 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker` 共同钉住。）
 
-- [ ] **Step 2: 跑 web 定向测试确认失败**
+- [ ] **Step 2: 先确认红是 Task 1 带进来的（本任务不是「先写红再改绿」）**
 
-Run: `pnpm --filter @tokenboard/web test -- source-format`
-Expected: FAIL，三处断言差集含 `DeepSeek Harness`
+Run: `pnpm --filter @tokenboard/web test -- source-format usage-cost queries service leaderboard-panel`
+Expected: FAIL —— 而且**这些红在你动手之前就已经存在**：`packages/usage-core/package.json` 的 `exports` 直指
+`./src/index.ts`，`source-format.ts:1` 直接 import `costUnavailableSources`，标签与 SQL
+（`costUnavailableSourcesSql` / `billableCostSql`）全部实时从常量派生，所以 Task 1（`72ae02c7`）一落地，
+这四个文件的旧期望立刻变红。把这一步的完整红点清单抄进报告（含用例名），改完再跑一遍对上新增/删除的条数。
+**不要**因为「Expected 是 FAIL 但 source-format 的三条已经绿了」去怀疑 Task 1 没生效 —— `:79/:83/:108-110`
+改完期望就绿，这正是派生链生效的证据；真正一直没被 Step 2 的过滤抓到的是另外四个文件，别漏。
 
 - [ ] **Step 3: 删标签表条目，并同步其余四个写死列表的测试文件**
 
-`source-format.ts:9` 删除 `'deepseek-harness'` 行（`costUnavailableLabels` 的兜底 `:161` 仍在，但它只对真正在集合里的来源生效）。其余文件里点名 DSH 的期望按新集合改：`usage-cost.test.ts:7`、`queries.test.ts:123,127`、`public-card/service.test.ts:120,125,128,131`、`leaderboard-panel.test.tsx:168`。这些断言是 SQL 分支与面板标注的回归面，改期望值而不是删用例。
+`source-format.ts:9` 删除 `'deepseek-harness'` 行。**这条删除没有红绿可验**：`formatSourceCostNote`
+（`:116-118`）与 `costUnavailableLabel`（`:160-162`）都先经过 `costUnavailableSourceSet` 过滤才会取到这张表，
+Task 1 之后 DSH 已经进不了集合，所以它当场就是死条目 —— 属清理，报告里照实写，不要为它编一条断言。
+其余文件里点名 DSH 的期望按新集合改：`usage-cost.test.ts:7`、`queries.test.ts:123,127`、
+`public-card/service.test.ts:120,125,128,131`、`leaderboard-panel.test.tsx:168`（SQL 字面量里删 `, 'deepseek-harness'`；
+面板那条是拼出来的中文，删 `、DeepSeek Harness`，别改生产代码迁就旧串）。这些断言是 SQL 分支与面板标注的回归面，
+**改期望值而不是删用例**。改完顺手把两个名实不符的用例名改掉（第 10 轮计划评审 P3-6）：
+`source-format.test.ts:77` 的 `treats Grok Build and DeepSeek Harness cost as unavailable` → 只提 Grok Build；
+`usage-cost.test.ts:5` 的 `uses zero cost for every Antigravity source` → 描述它实际断言的集合。
 
 - [ ] **Step 4: 跑受影响包的全部测试**
 
@@ -251,7 +266,7 @@ Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」�
 
 - [ ] **Step 3: bump `serverVersion` 并跟着改 README 徽章**
 
-`version.ts:25` 改 `serverVersion = '0.6.0'`（`clientVersion` 保持 `0.9.0` —— 客户端版本在 Task 9 的发版提交才动）。README 的 Server 徽章同步。
+`version.ts:25` 改 `serverVersion = '0.6.0'`（`clientVersion` 保持 `0.9.0` —— 客户端版本在 Task 8 的发版提交才动）。README 的 Server 徽章同步。
 
 - [ ] **Step 4: 跑版本面门禁**
 
@@ -294,6 +309,14 @@ sanity，不覆盖本改动。私人 CF（`tokenboard.431695.xyz`）是另一套
 - Consumes: `contract.Snapshot.Unpriced`（`contract.go:147-153`，wire 字段 `unpriced`、`omitempty`）
 - Produces: `sessionusage.Event.Unpriced bool`；`NewAggregate(source, timezone, collectedAt, costAvailable)` 的 `costAvailable = true` 时 `Snapshots()` 才可能带出 `Unpriced`；`Add` 对标记取 OR。Task 6 靠这两条写 DSH 的缺价行。
 
+- [ ] **Step 0: 等 PR-1 合入 master，再从最新 master 切 PR-2 的分支**
+
+PR-1（Task 1–4）合并后按 `AGENTS.md` 的基线口径取号：`git fetch origin refs/heads/master:refs/remotes/origin/master`
+（显式 refspec，失败就停下）→ `TARGET=$(git rev-parse refs/remotes/origin/master)` → 从 `$TARGET` 切
+**`feat/dsh-client-pricing`**（做忽略文件同名核对、确认工作区干净，别从本地落后的 master 切）。
+**不要把 Task 5/6 的提交继续落在 `feat/dsh-server-widening` 上** —— 那会让 PR-2 混进 PR-1 的历史，
+或让 PR-2 从一个没带 PR-1 宽化的基线长出来。记下 `$TARGET`，Task 7 的门禁与 PR 都以它为准。
+
 - [ ] **Step 1: 写三条共享层用例，先红**
 
 `sessionusage_test.go` 补：
@@ -331,7 +354,8 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
 ### Task 6: DSH 逐事件目录计价
 
 **Files:**
-- Modify: `clients/go/internal/collect/providers/deepseekharness/deepseekharness.go:1-9`（包注释）、`:79-95`（`Options`）、`:152-200`（`Collect`）、`:289-298`（`collectSessionGroup` 形参）、`:380-402`（两处 `aggregate.Add`）
+- Modify: `clients/go/internal/collect/providers/deepseekharness/deepseekharness.go:1-9`（包注释）、`:79-95`（`Options`）、`:152-269`（`Collect`；**向下传计价上下文的调用点在 `:264`**，按 `:152-200` 改会漏掉它）、`:289-298`（`collectSessionGroup` 形参）、`:380-402`（两处 `aggregate.Add`）
+- Modify: `clients/go/internal/fixtures/fixtures.go:216`（`writeDeepSeekHarness`，加 cutoff 之后的峰谷事件）
 - Modify: `clients/go/internal/collect/providers/deepseekharness/register.go:16-24`
 - Test: `clients/go/internal/collect/providers/deepseekharness/deepseekharness_test.go`（含替换 `:398` 的 `TestNeverReportsCostForDeepSeekHarness`）
 
@@ -359,7 +383,7 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
 | `TestExactOnlyKeyIsNotReplaced` | exact-only 键不被别的键顶替 |
 | `TestBoundedOrUnknownModelMarksUnpriced` | 空名与被截断的超长名都落 `unpriced: true`，不静默记 0 |
 | `TestCacheWriteBilledAsFiveMinuteTier` | `cacheWriteTokens` 全进 `CacheCreate5m`，`CacheCreate1h` 为 0 |
-| `TestPricingPrepareFailureFailsSource` | `Prepare` / `LoadEmbeddedCorpus` / `WithCatalogueOverrides` 任一返回 error → `Collect` 返回 error，不回退 0 |
+| `TestPricingPrepareFailureFailsSource` | `Prepare` 与 `WithCatalogueOverrides` 两条**可注入**的失败：Prepare 用一份坏的 `TOKENBOARD_CCUSAGE_CONFIG`，overrides 用一个被 `overrides.go:56` 拒的条目；断言 `Collect` 返回 error 且不回退 0。**`LoadEmbeddedCorpus` 一支不做用例** —— 它读 `go:embed` 的静态数据（`corpus.go:189`），没有注入缝，为它加包内 var 属于计划外重构；实现仍要把它的 error 向上抛（代码走查覆盖），并把这条差异写进报告的「未覆盖」，同步给设计稿 §6 收窄措辞 |
 | `TestEventsAcrossPeakBoundaryUseOwnTimestamps` | 同模型跨峰谷窗口的两个事件各自按自己的 `OccurredAt` 计价 |
 
 Run: `cd clients/go && go test ./internal/collect/providers/deepseekharness -count=1`
@@ -394,7 +418,7 @@ nativepricing.Usage{
 
 - [ ] **Step 5: 更新包注释与每日提示**
 
-`:6-8` 的包注释改成现行口径（按内置目录逐事件计价，目录 miss 落 `unpriced` 下界），别留「DSH 曾被视为无成本」的变更史。沿用 claude `reportUnpriced` 的每日未定价行 stderr 提示（仅在 endpoint 配置存在时播报）。
+`:6-8` 的包注释改成现行口径（按内置目录逐事件计价，目录 miss 落 `unpriced` 下界），别留「DSH 曾被视为无成本」的变更史。**在 DSH 包内自写等价的未定价行播报**（按 `contract.Snapshot.Unpriced` 逐行计数，仅在 endpoint 配置存在时播报）—— claude 那个 `reportUnpriced` 是 claudecode 包内未导出函数（`claudecode.go:90`）且签名要 `covered map[string]bool`，不要跨包复用、也不要为它导出。
 
 - [ ] **Step 6: 跑包测试与全量 Go 门禁**
 
@@ -408,12 +432,13 @@ cd clients/go && UPDATE_PREVIEW_GOLDENS=1 go test ./internal/cli -run TestPrevie
 git diff -- clients/go/internal/cli/testdata/preview-goldens/deepseek-harness.json
 ```
 
-Expected: `deepseek-harness.json` 出现非零成本与 `unpriced` 标记；diff 里 DSH 之外的文件不应有改动。夹具语料目前全部早于 `deepSeekV4PricingCutoffMillis = 1786896000000`（2026-08-16T16:00Z），要补一条 cutoff 之后、跨峰谷窗口的 `deepseek-v4-pro` 事件，否则金样本永远覆盖不到峰谷分支（设计稿 §6）。补完再重铸一次并审查。
+Expected: `deepseek-harness.json` 出现非零成本与 `unpriced` 标记；diff 里 DSH 之外的文件不应有改动。夹具语料目前全部早于 `deepSeekV4PricingCutoffMillis = 1786896000000`（2026-08-16T16:00Z），要补一条 cutoff 之后、跨峰谷窗口的 `deepseek-v4-pro` 事件，否则金样本永远覆盖不到峰谷分支（设计稿 §6）。落点是 `clients/go/internal/fixtures/fixtures.go:216` 的 `writeDeepSeekHarness` —— 现有两条事件的毫秒戳是 `1785528000000` / `1785528060000`，模型已经是 `deepseek-v4-pro`，照同样的形状加一条 `> 1786896000000` 且落在峰谷另一侧的即可。补完再重铸一次并审查。
 
 - [ ] **Step 8: 提交**
 
 ```bash
-git add clients/go/internal/collect/providers/deepseekharness clients/go/internal/cli/testdata/preview-goldens
+git add clients/go/internal/collect/providers/deepseekharness clients/go/internal/fixtures \
+  clients/go/internal/cli/testdata/preview-goldens
 git commit -m "feat(collect): price deepseek-harness usage per event from the built-in catalogue"
 ```
 
@@ -440,13 +465,13 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 
 - [ ] **Step 3: 开 PR-2、按项目要求两路评审后合并**
 
-分支 `feat/dsh-client-pricing`，PR 描述附 Step 1 的命令与结果、Step 7 的金样本 diff 摘要。按 `AGENTS.md`「任务后评审」跑两路独立只读评审 + P0–P2 清零 + 复评，再合并 master。
+分支 `feat/dsh-client-pricing`（Task 5 Step 0 切的），PR 描述附 Step 1 的命令与结果、**Task 6 Step 7** 的金样本 diff 摘要。按 `AGENTS.md`「任务后评审」跑两路独立只读评审 + P0–P2 清零 + 复评，再合并 master。
 
 ### Task 8: v0.10.0 发版提交与上线验证
 
 **Files:**
 - Modify: `apps/web/app/lib/version.ts:26`、`README.md`（Client 徽章 + `:46`/`:128` 第 2 版口径）、`skills/tokenboard/SKILL.md`（latest release 行 + `:128`）、`CHANGELOG.md`（`[0.10.0]`）、`AGENTS.md:183`、`apps/web/app/routes/index.tsx:252-253`
-- Modify: `docs/specs/go-client-spec.md`（DSH 段）、`docs/model-pricing.md`（DSH 是第 7 处非测试的嵌入式目录计价调用点）
+- Modify: `docs/specs/go-client-spec.md`（DSH 段）、`docs/model-pricing.md`（DSH 是第 7 处非测试的嵌入式目录计价调用点）、`docs/specs/README.md`（把本设计那一行从 `draft` 改成 `implemented`；`AGENTS.md` 发版顺序要求「本版改变 spec 状态就同步状态行」，该行不受 `version.test.ts` 钉住，漏了无人报警）
 
 **Interfaces:**
 - Consumes: Task 6/7 已合并的客户端行为
@@ -469,18 +494,22 @@ Expected: PASS（`version.test.ts` 同时钉 README 徽章与 SKILL.md 行）
 
 ```bash
 git add apps/web/app/lib/version.ts README.md skills/tokenboard/SKILL.md CHANGELOG.md \
-  AGENTS.md apps/web/app/routes/index.tsx docs/specs/go-client-spec.md docs/model-pricing.md
+  AGENTS.md apps/web/app/routes/index.tsx docs/specs/go-client-spec.md docs/model-pricing.md \
+  docs/specs/README.md
 git diff --cached --name-only      # 确认没有范围外文件、没有密钥与大文件
 git commit -m "chore(release): v0.10.0"
 git push origin <发版分支>
 ```
 
-PR 合并进 master 后，在**已快进到远端**的本地 master 上打 annotated tag 并推 tag：
+PR 合并进 master 后，在**已快进到远端**的本地 master 上打 annotated tag 并推 tag。按 `AGENTS.md` 的基线口径做：
+先 `git fetch origin refs/heads/master:refs/remotes/origin/master`（显式 refspec，失败就停下）并记
+`TARGET=$(git rev-parse refs/remotes/origin/master)`；切到 master 前做忽略文件同名核对并用
+`git status --porcelain` 确认工作区干净（`git switch` 不要求干净，未提交改动会被带过去），
+在切出的 master 工作树里 `git merge --ff-only "$TARGET"`，再核对
+`test "$(git rev-parse refs/heads/master)" = "$TARGET"`（用全名，裸名会被同名 tag 遮蔽），
+**不等就停下问人**，别从落后或被动过的 master 打 tag。核对通过后：
 
 ```bash
-git fetch origin refs/heads/master:refs/remotes/origin/master
-TARGET=$(git rev-parse refs/remotes/origin/master)
-git merge --ff-only "$TARGET"
 git tag -a v0.10.0 -m "v0.10.0"
 git push origin v0.10.0
 ```
@@ -492,10 +521,10 @@ Expected: Goreleaser 矩阵（3 OS × 2 arch）产出 release；release 工作�
 
 ```bash
 gh release view v0.10.0 --json body > /tmp/v0100-body.json
-tokenboard self-update --tag v0.10.0 && tokenboard --version
+tokenboard self-update --tag v0.10.0 && tokenboard version
 ```
 
-把 CHANGELOG 的 `[0.10.0]` 段与 gh 取回的原 body 拼接后 `gh release edit v0.10.0 --notes-file`（`--notes` 是整段替换，必须先留原 body 作附录）。Expected: `tokenboard --version` 报 `0.10.0`。
+把 CHANGELOG 的 `[0.10.0]` 段与 gh 取回的原 body 拼接后 `gh release edit v0.10.0 --notes-file`（`--notes` 是整段替换，必须先留原 body 作附录）。Expected: `tokenboard version` 报 `0.10.0`（CLI 只认 `version` 子命令，`cli.go:123`；没有 `--version` 旗标）。
 
 - [ ] **Step 5: 真机验收一轮 sync**
 
