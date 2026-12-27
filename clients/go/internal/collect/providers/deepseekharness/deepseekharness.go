@@ -412,11 +412,12 @@ func reportUnpriced(snapshots []contract.Snapshot, stderr func(line string)) {
 
 // priceEvent bills one event's tokens at its own timestamp from the run's
 // catalogue, and is called per event before the event joins the aggregate: the
-// aggregate folds a whole day's events for one (date, model) row and that row
-// carries a single timestamp, while the DeepSeek V4 schedule differs by up to
-// 2x between peak and off-peak. DSH carries no reported cost, so the catalogue
-// is the only source; a model it cannot price marks the event unpriced and
-// contributes nothing rather than a fabricated zero.
+// aggregate folds a whole day's events into one (date, model) row keyed by
+// date only, so pricing a row would have to apply one instant to a whole day's
+// tokens, while the DeepSeek V4 schedule differs by up to 2x between peak and
+// off-peak. DSH carries no reported cost, so the catalogue is the only source;
+// a model it cannot price marks the event unpriced and contributes nothing
+// rather than a fabricated zero.
 func priceEvent(pricingContext dshPricing, event *sessionusage.Event) {
 	usage := nativepricing.Usage{
 		Input:         event.InputTokens,

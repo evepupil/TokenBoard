@@ -550,7 +550,7 @@ nativepricing.Usage{
 
 - [ ] **Step 5: 更新包注释与每日提示**
 
-`:6-8` 的包注释改成现行口径（按内置目录逐事件计价，目录 miss 落 `unpriced` 下界），别留「DSH 曾被视为无成本」的变更史。**在 DSH 包内自写等价的未定价行播报**（按 `contract.Snapshot.Unpriced` 逐行计数，仅在 endpoint 配置存在时播报）—— claude 那个 `reportUnpriced` 是 claudecode 包内未导出函数（`claudecode.go:90`）且签名要 `covered map[string]bool`，不要跨包复用、也不要为它导出。
+`:6-8` 的包注释改成现行口径（按内置目录逐事件计价，目录 miss 落 `unpriced` 下界），别留「DSH 曾被视为无成本」的变更史。**在 DSH 包内自写等价的未定价行播报**（按 `contract.Snapshot.Unpriced` 判行、按模型去重——claude 那种 `seen` map 形状，每个未定价模型每轮至多一行，取它最早一条未定价行的日期；sink 只折叠 `; preserving` 那族，DSH 的行是原样透传，不去重就会按 `(date, model)` 成倍刷屏。仅在 endpoint 配置存在时播报）—— claude 那个 `reportUnpriced` 是 claudecode 包内未导出函数（`claudecode.go:90`）且签名要 `covered map[string]bool`，不要跨包复用、也不要为它导出。
 
 - [ ] **Step 6: 跑包测试与全量 Go 门禁**
 
