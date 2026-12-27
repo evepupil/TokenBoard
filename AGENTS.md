@@ -180,7 +180,7 @@ OpenCode / Pi / Grok Build / DeepSeek Harness 约束：
 - 只投影 token、model、timestamp 和会话标识；禁止读取或保存 prompt、completion、回复正文、`replayState`、本地路径。
 - OpenCode 的 `message.data` 同时含 prompt、回复和本地 `path`，必须在 SQL 内用 `json_extract` 投影 token 字段，禁止把整个 blob 读进 collector；查询必须以只读方式打开。
 - SQLite 读取由 Go 客户端自带驱动完成（无需外部安装）；显式设置 `TOKENBOARD_SQLITE_BIN` 表示强制走外部 `sqlite3` 二进制（空值按注入环境的通用约定视为未设）。两条路径必须产出一致结果并有测试覆盖。
-- 费用可用性：OpenCode 和 Pi 自报费用，可以直接使用；Grok Build 不提供费用，`costUsd` 只能置 `0`，禁止用定价表推算；DSH 不提供费用，但按内置定价目录逐事件计价（每个事件用自己的 `OccurredAt`），目录缺价的事件置 `unpriced: true`、成本贡献为 0（已定价部分照常累计），不得回退成无标记的 `costUsd: 0`（口径见 `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md`）。
+- 费用可用性：OpenCode 和 Pi 自报费用，可以直接使用；Grok Build 不提供费用，`costUsd` 只能置 `0`，禁止用定价表推算；DSH 不提供费用，但按内置定价目录逐事件计价（每个事件用自己的 `OccurredAt`），目录缺价的事件置 `unpriced: true`、成本贡献为 0（已定价部分照常累计），不得回退成无标记的 `costUsd: 0`。计价客户端（v0.10.0）发布之前产生的历史 0 成本行仍显示为精确 `$0.00`（除被新客户端重传覆盖的那批——`snapshotHash` 含 `costUsd`，重扫到的行会按 upsert 改写），未定价标记的回填由独立 PR 随后落地（口径见 `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md`）。
 - 费用不可用来源统一由 `usage-core` 的 `costUnavailableSources` 声明；Web、SVG、日报、排行榜等**消费方**（标签、展示、费用列）必须由该常量派生，禁止硬编码来源列表。各 provider 在采集侧直接置 `costUsd: 0` / `costAvailable: false` 即可，`usageSnapshotSchema` 的校验会对这些来源的 `costUsd > 0` fail-closed 报错。
 - Grok Build 的 `turn_completed` 是逐轮独立总量而非累计快照，必须按面值入账；禁止对相邻事件做差分。其 `inputTokens` 含 `cachedReadTokens`，必须减出 fresh input；`reasoningTokens` 已包含在 `outputTokens` 内，不得重复累加。
 - Pi 的 session 文件是 `id`/`parentId` 树，fork 会复制共享历史，必须按 entry id 去重；usage 载体包含 assistant message、toolResult、compaction、branch_summary 四类。
