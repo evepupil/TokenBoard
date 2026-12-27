@@ -185,9 +185,7 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 		return nil, errors.New("Invalid timezone for session JSONL formatDate: " + timezone)
 	}
 
-	env := providerEnv(options)
-	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
-	pricingContext, err := resolvePricing(options, env, endpoint)
+	pricingContext, endpoint, err := resolvePricing(options)
 	if err != nil {
 		return nil, err
 	}
@@ -330,8 +328,12 @@ func homeDir(options Options) string {
 // other in-process providers use: Prepare (bundled, dynamic catalogue and the
 // user's explicit ccusage config) -> the `dsh daily` scope -> the embedded
 // corpus with that scope's overrides. Every failure is returned: a source
-// that cannot price must fail rather than report zero-cost rows.
-func resolvePricing(options Options, env func(string) string, endpoint string) (dshPricing, error) {
+// that cannot price must fail rather than report zero-cost rows. The resolved
+// endpoint comes back with it, since the caller gates its own diagnostics on
+// the same configuration.
+func resolvePricing(options Options) (dshPricing, string, error) {
+	env := providerEnv(options)
+	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
 	stateDir := strings.TrimSpace(options.StateDir)
 	if stateDir == "" {
 		stateDir = state.ResolveDir(env, homeDir(options))
@@ -354,40 +356,54 @@ func resolvePricing(options Options, env func(string) string, endpoint string) (
 		// The parse error alone ("unexpected EOF") names no file; the operator
 		// has to know which config broke collection.
 		if explicit := strings.TrimSpace(env("TOKENBOARD_CCUSAGE_CONFIG")); explicit != "" {
-			return dshPricing{}, fmt.Errorf("deepseekharness: model pricing config %s: %w", explicit, err)
+			return dshPricing{}, "", fmt.Errorf("deepseekharness: model pricing config %s: %w", explicit, err)
 		}
-		return dshPricing{}, err
+		return dshPricing{}, "", err
 	}
 	scope := prepared.ResolveScope(pricing.Scope{Agent: "dsh", Report: "daily"})
 	corpus, err := nativepricing.LoadEmbeddedCorpus()
 	if err != nil {
-		return dshPricing{}, err
+		return dshPricing{}, "", err
 	}
 	// WithCatalogueOverrides deep-copies the whole catalogue, so it only runs
 	// when the scope actually names an override.
 	if len(scope.Overrides) > 0 {
 		corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
 		if err != nil {
-			return dshPricing{}, err
+			return dshPricing{}, "", err
 		}
 	}
 	// DSH never reports a cost, so every row is computed from the catalogue:
 	// ModeDisplay would return the reported cost (always zero) and pin the
 	// row to a bare $0.00 with no marker.
-	return dshPricing{corpus: corpus, mode: nativepricing.ModeCalculate}, nil
+	return dshPricing{corpus: corpus, mode: nativepricing.ModeCalculate}, endpoint, nil
 }
 
-// reportUnpriced prints one line per snapshot row the pricing catalogue could
-// not cover, so the operator knows the row's cost is a lower bound. Callers
-// only run it when an endpoint is configured, like the Claude Code provider.
+// reportUnpriced prints one line per model the pricing catalogue could not
+// cover, so the operator knows those rows' cost is a lower bound.
+//
+// It is deduplicated by model rather than by row, the way the Claude Code
+// provider does: a first sync folds a whole history, so one unpriced model
+// would otherwise print one line per (date, model) row every run. The CLI's
+// diagnostics sink folds only the "; preserving" family these providers emit
+// (cli/pricing_diagnostics.go), so a pass-through line has to be quieted here.
+// The date shown is the earliest unpriced row's for that model, since snapshots
+// come back sorted by (date, model). Callers only run it when an endpoint is
+// configured.
 func reportUnpriced(snapshots []contract.Snapshot, stderr func(line string)) {
 	if stderr == nil {
 		return
 	}
+	seen := map[string]bool{}
+	order := []contract.Snapshot{}
 	for _, snapshot := range snapshots {
-		if snapshot.Source != source || !snapshot.Unpriced {
+		if snapshot.Source != source || !snapshot.Unpriced || seen[snapshot.Model] {
 			continue
 		}
+		seen[snapshot.Model] = true
+		order = append(order, snapshot)
+	}
+	for _, snapshot := range order {
 		stderr(fmt.Sprintf(
 			"TokenBoard model pricing unavailable for %s model %s on %s; reporting a lower-bound cost",
 			label, snapshot.Model, snapshot.UsageDate))
@@ -395,9 +411,12 @@ func reportUnpriced(snapshots []contract.Snapshot, stderr func(line string)) {
 }
 
 // priceEvent bills one event's tokens at its own timestamp from the run's
-// catalogue. DSH carries no reported cost, so the catalogue is the only
-// source; a model it cannot price marks the event unpriced and contributes
-// nothing rather than a fabricated zero.
+// catalogue, and is called per event before the event joins the aggregate: the
+// aggregate folds a whole day's events for one (date, model) row and that row
+// carries a single timestamp, while the DeepSeek V4 schedule differs by up to
+// 2x between peak and off-peak. DSH carries no reported cost, so the catalogue
+// is the only source; a model it cannot price marks the event unpriced and
+// contributes nothing rather than a fabricated zero.
 func priceEvent(pricingContext dshPricing, event *sessionusage.Event) {
 	usage := nativepricing.Usage{
 		Input:         event.InputTokens,
@@ -550,9 +569,8 @@ func collectSessionGroup(
 		return nil
 	}
 
-	// Both branches price the event before it joins the aggregate: a folded
-	// row carries one timestamp for a whole day's tokens, and the DeepSeek V4
-	// schedule differs by up to 2x between peak and off-peak.
+	// Both branches price every event with priceEvent before Add; see that
+	// function for why pricing cannot wait for the aggregate.
 	for _, contribution := range foldUsage(events, cut, sessionID) {
 		event := contribution.event
 		if sinceDate != "" && sessionusage.FormatDate(event.OccurredAt, timezone) < sinceDate {

@@ -547,6 +547,82 @@ func TestMissingCataloguePriceMarksUnpriced(t *testing.T) {
 	}
 }
 
+// emptyCatalogueFetcher answers the dynamic-catalogue request with no models,
+// so an endpoint-configured test completes without a failure narration.
+func emptyCatalogueFetcher(t *testing.T) func(*http.Request) (*http.Response, error) {
+	t.Helper()
+	return func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"models":[],"nextCursor":null}`)),
+		}, nil
+	}
+}
+
+// unpricedReports keeps only the provider's unpriced-report lines out of a
+// captured stderr; the pricing narration shares the same sink.
+func unpricedReports(lines []string) []string {
+	var reports []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "TokenBoard model pricing unavailable") {
+			reports = append(reports, line)
+		}
+	}
+	return reports
+}
+
+// The unpriced report folds to one line per model per run, like the Claude
+// Code provider's: the CLI diagnostics sink folds only the "; preserving"
+// family, so a per-row pass-through line would grow with the history.
+func TestUnpricedReportDedupesPerModel(t *testing.T) {
+	usage := map[string]any{"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 0, "cacheWriteTokens": 0}
+	first := time.Date(2026, 8, 10, 2, 0, 0, 0, time.UTC).UnixMilli()
+	second := time.Date(2026, 8, 12, 2, 0, 0, 0, time.UTC).UnixMilli()
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{
+			newMessage().withModel("dsh-unpriced-model").withUsage(usage).at(first, 1).render(t),
+			newMessage().withModel("dsh-unpriced-model").withUsage(usage).at(second, 2).render(t),
+			newMessage().withModel("dsh-another-unpriced").withUsage(usage).at(first, 3).render(t),
+			newMessage().withModel("deepseek-v4.1-flash").withUsage(usage).at(first, 4).render(t),
+		}},
+	})
+
+	collect := func(endpoint string) []string {
+		t.Helper()
+		var lines []string
+		envValues := map[string]string{}
+		if endpoint != "" {
+			envValues["TOKENBOARD_ENDPOINT"] = endpoint
+		}
+		snapshots := mustCollect(t, home, func(options *Options) {
+			options.Env = testEnv(envValues)
+			options.Stderr = func(line string) { lines = append(lines, line) }
+			options.PricingFetcher = emptyCatalogueFetcher(t)
+		})
+		if len(snapshots) != 4 {
+			t.Fatalf("snapshots = %+v, want 4 rows (two dates of the first model)", snapshots)
+		}
+		return unpricedReports(lines)
+	}
+
+	// Two unpriced dates of one model are one line (the earliest row's); a
+	// second unpriced model adds its own line; the priced model adds none.
+	reports := collect("https://tokenboard.example")
+	if len(reports) != 2 ||
+		!strings.Contains(reports[0], "dsh-another-unpriced") ||
+		!strings.Contains(reports[1], "dsh-unpriced-model on 2026-08-10") {
+		t.Fatalf("unpriced reports = %q, want one line per unpriced model", reports)
+	}
+	if strings.Contains(strings.Join(reports, "\n"), "deepseek-v4.1-flash") {
+		t.Fatalf("unpriced reports mention the priced model: %q", reports)
+	}
+	// No endpoint, no narration.
+	if silent := collect(""); len(silent) != 0 {
+		t.Fatalf("unpriced reports without an endpoint = %q, want none", silent)
+	}
+}
+
 func TestDisplayModeConfigStillPricesFromCatalogue(t *testing.T) {
 	home := dshHome(t, map[string]dshFile{
 		"project/session-a/session.jsonl": {lines: []string{
@@ -622,18 +698,11 @@ func TestExactOnlyKeyIsNotReplaced(t *testing.T) {
 	if other := snapshotByModel(t, snapshots, "group/dshauto-dfmodel"); !other.Unpriced || other.CostUSD != 0 {
 		t.Fatalf("group/dshauto-dfmodel snapshot = %+v, want unpriced (the exact-only key must not answer a longer name)", other)
 	}
-	// With an endpoint configured the unpriced rows are reported, one line per
-	// row, and only the unpriced row is reported.
-	reported := 0
-	for _, line := range lines {
-		if strings.Contains(line, "group/dshauto-dfmodel") {
-			reported++
-		} else if strings.Contains(line, "dshauto") && strings.Contains(line, "pricing unavailable") {
-			t.Fatalf("unexpected unpriced report for the priced row: %q", line)
-		}
-	}
-	if reported != 1 {
-		t.Fatalf("unpriced reports = %d, want 1 (stderr = %q)", reported, lines)
+	// With an endpoint configured the unpriced row is reported, and the priced
+	// row is not.
+	reports := unpricedReports(lines)
+	if len(reports) != 1 || !strings.Contains(reports[0], "group/dshauto-dfmodel") {
+		t.Fatalf("unpriced reports = %q, want exactly one line naming group/dshauto-dfmodel (stderr = %q)", reports, lines)
 	}
 }
 
