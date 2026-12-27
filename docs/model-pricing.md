@@ -181,8 +181,10 @@ In-process pricers resolve a source's report through the same config layers ccus
 (`ResolveScope`): root `defaults`, `commands["<agent> <report>"]`, `commands["<report>"]`,
 `commands["<agent>:<report>"]`, `<agent>.defaults` and `<agent>.commands["<report>"]`, later layers
 winning. That is how a user pins a price for one source. DeepSeek Harness (agent `dsh`, report
-`daily` — a TokenBoard-only scope, ccusage has no DSH command) is priced per event from the
-catalogue and ships no pinned rate, so a user who wants their own DeepSeek price puts it in
+`daily` — a TokenBoard-only scope, ccusage has no DSH command) is priced per event from the shipped
+tables, which already carry the DeepSeek rates (`internal/nativepricing/pricing_at.go` pins the
+`deepseek-v4-pro` / `deepseek-v4-flash` peak/off-peak schedule at each event's timestamp); what it
+ships is no DSH-specific fixed price, so a user who wants their own number puts it in
 `commands["dsh daily"].pricingOverrides` (the root `defaults` layer also reaches it) of
 `TOKENBOARD_CCUSAGE_CONFIG`.
 
