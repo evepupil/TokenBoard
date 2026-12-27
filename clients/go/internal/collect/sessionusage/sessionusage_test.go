@@ -192,6 +192,124 @@ func TestReadEventTimestampRejectsValuesOutsideTheJSRange(t *testing.T) {
 	}
 }
 
+// Two rows fold into one (date, model): the priced row carries a cost, the
+// missing-price row carries none and says so. The folded row must keep the
+// priced cost — the unpriced row contributes nothing, it does not zero the
+// row out — and must carry the marker, because a cost that covers only part
+// of the tokens is a lower bound, not a price. DeepSeek Harness writes its
+// rows through this path, so the OR has to hold in either order: a miss that
+// arrives first must survive the priced row that follows.
+func TestAddOrsUnpricedAcrossRows(t *testing.T) {
+	for _, missFirst := range []bool{true, false} {
+		aggregate, err := NewAggregate(contract.Source("deepseek-harness"), "UTC", "2026-12-27T00:00:00Z", true)
+		if err != nil {
+			t.Fatalf("NewAggregate: %v", err)
+		}
+		occurred := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+		priced := Event{OccurredAt: occurred, Model: "deepseek-v4-pro", InputTokens: 100, OutputTokens: 10, CostUSD: 0.25, SessionID: "s1"}
+		missing := Event{OccurredAt: occurred, Model: "deepseek-v4-pro", InputTokens: 50, OutputTokens: 5, Unpriced: true, SessionID: "s2"}
+		miss, paid := missing, priced
+		if !missFirst {
+			miss, paid = priced, missing
+		}
+		aggregate.Add(miss)
+		aggregate.Add(paid)
+		snapshots, err := aggregate.Snapshots()
+		if err != nil {
+			t.Fatalf("Snapshots (missFirst=%v): %v", missFirst, err)
+		}
+		if len(snapshots) != 1 {
+			t.Fatalf("len(snapshots) = %d, want 1 (missFirst=%v): %+v", len(snapshots), missFirst, snapshots)
+		}
+		got := snapshots[0]
+		if !got.Unpriced {
+			t.Errorf("Unpriced = false, want true (missFirst=%v)", missFirst)
+		}
+		if got.CostUSD != 0.25 {
+			t.Errorf("CostUSD = %v, want 0.25 — only the priced row's cost (missFirst=%v)", got.CostUSD, missFirst)
+		}
+		if got.InputTokens != 150 || got.OutputTokens != 15 || got.TotalTokens != 165 {
+			t.Errorf("tokens = %d/%d/%d, want 150/15/165 (missFirst=%v)", got.InputTokens, got.OutputTokens, got.TotalTokens, missFirst)
+		}
+		if got.SessionCount != 2 {
+			t.Errorf("SessionCount = %d, want 2 (missFirst=%v)", got.SessionCount, missFirst)
+		}
+	}
+}
+
+// A source that cannot report a cost is the one combination the contract
+// refuses for this marker: `unpriced` on a cost-unavailable source fails
+// `contract.Validate` (its rule is the source's own, and marking would be
+// redundant). Grok Build folds through the same aggregate with
+// costAvailable=false, so an event that carries the marker must have it
+// dropped — otherwise every Grok Build snapshot would be rejected at the
+// gate here and take the whole source down.
+func TestUnpricedNeverEmittedWhenCostUnavailable(t *testing.T) {
+	aggregate, err := NewAggregate(contract.Source("grok-build"), "UTC", "2026-12-27T00:00:00Z", false)
+	if err != nil {
+		t.Fatalf("NewAggregate: %v", err)
+	}
+	occurred := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	aggregate.Add(Event{OccurredAt: occurred, Model: "grok-4", InputTokens: 100, CostUSD: 9.99, Unpriced: true, SessionID: "s1"})
+	aggregate.Add(Event{OccurredAt: occurred, Model: "grok-4", InputTokens: 20, Unpriced: true, SessionID: "s2"})
+	snapshots, err := aggregate.Snapshots()
+	if err != nil {
+		t.Fatalf("Snapshots: %v", err)
+	}
+	if len(snapshots) != 1 {
+		t.Fatalf("len(snapshots) = %d, want 1: %+v", len(snapshots), snapshots)
+	}
+	if snapshots[0].Unpriced {
+		t.Error("Unpriced = true on a cost-unavailable source; the contract rejects that combination")
+	}
+	if snapshots[0].CostUSD != 0 {
+		t.Errorf("CostUSD = %v, want 0", snapshots[0].CostUSD)
+	}
+}
+
+// Pi reports its own cost and Grok Build pins it to zero; neither uses the
+// marker, and adding it must not disturb either. A Pi row that carries no
+// miss stays unmarked with its cost summed, and a Grok Build row keeps the
+// pinned zero it has always had.
+func TestExistingSourcesKeepCostAvailabilitySemantics(t *testing.T) {
+	pi, err := NewAggregate(contract.Source("pi"), "UTC", "2026-12-27T00:00:00Z", true)
+	if err != nil {
+		t.Fatalf("NewAggregate: %v", err)
+	}
+	occurred := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	pi.Add(Event{OccurredAt: occurred, Model: "claude-sonnet-4-5", InputTokens: 100, OutputTokens: 10, CostUSD: 0.4, SessionID: "s1"})
+	pi.Add(Event{OccurredAt: occurred, Model: "claude-sonnet-4-5", InputTokens: 50, OutputTokens: 5, CostUSD: 0.1, SessionID: "s2"})
+	piSnapshots, err := pi.Snapshots()
+	if err != nil {
+		t.Fatalf("pi Snapshots: %v", err)
+	}
+	if len(piSnapshots) != 1 {
+		t.Fatalf("len(piSnapshots) = %d, want 1", len(piSnapshots))
+	}
+	if piSnapshots[0].Unpriced {
+		t.Error("pi Unpriced = true without a missing-price row")
+	}
+	if piSnapshots[0].CostUSD != 0.5 {
+		t.Errorf("pi CostUSD = %v, want 0.5", piSnapshots[0].CostUSD)
+	}
+
+	grok, err := NewAggregate(contract.Source("grok-build"), "UTC", "2026-12-27T00:00:00Z", false)
+	if err != nil {
+		t.Fatalf("NewAggregate: %v", err)
+	}
+	grok.Add(Event{OccurredAt: occurred, Model: "grok-4", InputTokens: 100, CostUSD: 3.5, SessionID: "s1"})
+	grokSnapshots, err := grok.Snapshots()
+	if err != nil {
+		t.Fatalf("grok Snapshots: %v", err)
+	}
+	if len(grokSnapshots) != 1 {
+		t.Fatalf("len(grokSnapshots) = %d, want 1", len(grokSnapshots))
+	}
+	if grokSnapshots[0].CostUSD != 0 || grokSnapshots[0].Unpriced {
+		t.Errorf("grok snapshot = cost %v, unpriced %v; want 0 and false", grokSnapshots[0].CostUSD, grokSnapshots[0].Unpriced)
+	}
+}
+
 // A NaN reaches the readers as a JSON number from a corrupted store. The readers'
 // rejections above keep it out of the counts, but the cost reader on a costed
 // source (`ReadFiniteNumber` directly) is the last path a NaN could ride to a

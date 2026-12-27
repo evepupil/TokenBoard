@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -509,10 +510,14 @@ func TestPreviewDeepSeekHarnessSource(t *testing.T) {
 	if len(snapshots) != 1 {
 		t.Fatalf("snapshots = %v, want 1", snapshots)
 	}
-	if snapshots[0]["source"] != "deepseek-harness" ||
-		snapshots[0]["model"] != "deepseek-v4-pro" ||
-		snapshots[0]["costUsd"] != float64(0) {
+	// The fixture event (2026-08-14) predates the deepseek-v4 schedule cutoff
+	// (2026-08-16 16:00Z), so it bills at the old rates:
+	// 1000*0.435e-6 + 10*0.87e-6 = 0.0004437.
+	if snapshots[0]["source"] != "deepseek-harness" || snapshots[0]["model"] != "deepseek-v4-pro" {
 		t.Errorf("snapshot = %v", snapshots[0])
+	}
+	if costUsd, ok := snapshots[0]["costUsd"].(float64); !ok || math.Abs(costUsd-0.0004437) > 1e-12 {
+		t.Errorf("costUsd = %v, want 0.0004437", snapshots[0]["costUsd"])
 	}
 
 	code, _, stderr = run(t, map[string]string{
