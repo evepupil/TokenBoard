@@ -177,6 +177,15 @@ remains the highest priority layer. The generated config is passed through
 shape and the maintainer-side golden generators mint their fixtures with it as `--config`
 block.
 
+In-process pricers resolve a source's report through the same config layers ccusage applies
+(`ResolveScope`): root `defaults`, `commands["<agent> <report>"]`, `commands["<report>"]`,
+`commands["<agent>:<report>"]`, `<agent>.defaults` and `<agent>.commands["<report>"]`, later layers
+winning. That is how a user pins a price for one source. DeepSeek Harness (agent `dsh`, report
+`daily` — a TokenBoard-only scope, ccusage has no DSH command) is priced per event from the
+catalogue and ships no pinned rate, so a user who wants their own DeepSeek price puts it in
+`commands["dsh daily"].pricingOverrides` (the root `defaults` layer also reaches it) of
+`TOKENBOARD_CCUSAGE_CONFIG`.
+
 Cost scope note (2026-11-10): the frozen tables match `ccusage --offline` bit for bit, while an
 online ccusage run may price from LiteLLM's live table instead. Over a one-week window on the
 maintainer's machine that difference was -7.7% on total cost, concentrated in the deepseek family;

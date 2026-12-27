@@ -441,7 +441,7 @@ sanity，不覆盖本改动。私人 CF（`tokenboard.431695.xyz`）是另一套
 - Consumes: `contract.Snapshot.Unpriced`（`contract.go:148-154`，wire 字段 `unpriced`、`omitempty`）
 - Produces: `sessionusage.Event.Unpriced bool`；`NewAggregate(source, timezone, collectedAt, costAvailable)` 的 `costAvailable = true` 时 `Snapshots()` 才可能带出 `Unpriced`；`Add` 对标记取 OR。Task 6 靠这两条写 DSH 的缺价行。
 
-- [ ] **Step 0: 等 PR-1 合入 master，再从最新 master 切 PR-2 的分支**
+- [x] **Step 0: 等 PR-1 合入 master，再从最新 master 切 PR-2 的分支**
 
 PR-1（Task 1–4）合并后按 `AGENTS.md` 的基线口径取号：`git fetch origin refs/heads/master:refs/remotes/origin/master`
 （显式 refspec，失败就停下）→ `TARGET=$(git rev-parse refs/remotes/origin/master)` → 从 `$TARGET` 切
@@ -449,7 +449,7 @@ PR-1（Task 1–4）合并后按 `AGENTS.md` 的基线口径取号：`git fetch 
 **不要把 Task 5/6 的提交继续落在 `feat/dsh-server-widening` 上** —— 那会让 PR-2 混进 PR-1 的历史，
 或让 PR-2 从一个没带 PR-1 宽化的基线长出来。记下 `$TARGET`，Task 7 的门禁与 PR 都以它为准。
 
-- [ ] **Step 1: 写三条共享层用例，先红**
+- [x] **Step 1: 写三条共享层用例，先红**
 
 `sessionusage_test.go` 补：
 
@@ -462,21 +462,21 @@ func TestUnpricedNeverEmittedWhenCostUnavailable(t *testing.T)
 func TestExistingSourcesKeepCostAvailabilitySemantics(t *testing.T)
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd clients/go && go test ./internal/collect/sessionusage -count=1`
 Expected: FAIL，编译报 `unknown field Unpriced in struct literal`
 
-- [ ] **Step 3: 加字段并接通**
+- [x] **Step 3: 加字段并接通**
 
 `Event` 与 `aggregateRow` 各加 `Unpriced bool` / `unpriced bool`；`Add` 的新建行与累加分支都取 OR（`current.unpriced = current.unpriced || event.Unpriced`）；`Snapshots()` 仅在 `a.costAvailable` 为真时把 `row.unpriced` 写进 `contract.Snapshot.Unpriced`。注释按设计稿 §3.2 写清「为什么不向 `costAvailable=false` 的来源发标记」（`contract.go:541-545` 对该组合 fail-closed）。
 
-- [ ] **Step 4: 跑包测试确认通过**
+- [x] **Step 4: 跑包测试确认通过**
 
 Run: `cd clients/go && go test ./internal/collect/sessionusage -race -count=1`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add clients/go/internal/collect/sessionusage
@@ -502,7 +502,7 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
   计价端点由 `Options.Env("TOKENBOARD_ENDPOINT")` 解析；`Collect` 在计价链失败时返回 error；
   `register.go` 把 `collect.Options` 的 `StateDir` / `HomeDir` / `EnvValue` 传下来。
 
-- [ ] **Step 1: 用 wiring 与计价用例把行为先钉红**
+- [x] **Step 1: 用 wiring 与计价用例把行为先钉红**
 
 `deepseekharness_test.go` 删除 `TestNeverReportsCostForDeepSeekHarness`（`:398-408`，它钉的是本次要撤销的口径），换成下列用例（夹具沿用文件里现有的 session 构造 helper）：
 
@@ -521,15 +521,15 @@ git commit -m "feat(collect): carry the unpriced marker through sessionusage fol
 Run: `cd clients/go && go test ./internal/collect/providers/deepseekharness -count=1`
 Expected: FAIL（编译期即红：`Options` 无 `StateDir` / `PricingFetcher`）
 
-- [ ] **Step 2: 补齐 wiring**
+- [x] **Step 2: 补齐 wiring**
 
 `Options`（`deepseekharness.go:79-95`，已有 `Stderr` 与 `Env`）新增 `StateDir string`、`HomeDir string`、`PricingFetcher func(request *http.Request) (*http.Response, error)` 三个字段 —— **不加 `Endpoint` 字段**：计价端点照 claude 的口径在 provider 内用 `strings.TrimSpace(o.Env("TOKENBOARD_ENDPOINT"))` 读（`claudecode/native.go:188`；claude 那份写的是函数内局部闭包 `env(...)`，由 `:154-157` 从 `input.env` 兜底 `os.Getenv`、`:59` 由 `options.EnvValue` 喂进来 —— DSH 侧没有这层闭包，直接 `o.Env`，语义相同），`collect.Options.EndpointOrigin`（`clients/go/internal/collect/collect.go:48-51`）是路由状态的桶键、与计价端点无关，DSH 不参与路由，接它就是把两个概念焊在一起（第 1 轮评审 P2-2/N1）。`StateDir` 为空时走与 claudecode 相同的回退 `state.ResolveDir(env, homeDir(o))`（`claudecode/native.go:184-186`），否则 preview 指向空目录、拿不到 catalogue 缓存；`homeDir(options Options) string` 各 provider 各自持有一份私有实现 —— 全仓就四处：`claudecode/claudecode.go:158-166`、`codex/provider.go:192`、`antigravitygui/provider.go:632`、`antigravitycli/provider.go:302`（第 2 轮复核 三-3：我上一版写的 `pi`、`grokbuild` **没有**这个函数，它们只在 `pi.go:290` / `grokbuild.go:239` 裸调 `os.UserHomeDir()`）。DSH 也要自己加一份，没有共享 helper 可用。**别复用本包已有的 `defaultHome()`**（`deepseekharness.go:1195-1201`，`return filepath.Join(home, ".dsh")` 在 `:1200`）—— 它返回 `filepath.Join(home, ".dsh")` 而不是家目录，喂给 `state.ResolveDir` 会算出 `~/.dsh/.tokenboard`（`internal/state/state.go:34` 只做 `Join(homeDir, ".tokenboard")`；同名文件另有 `collect/routing/state.go` 与 `providers/antigravitycli/state.go`），catalogue 缓存静默取不到。`deepseekharness/register.go:18-23` 把 `collect.Options` 的 `StateDir`（`clients/go/internal/collect/collect.go:32`）、`HomeDir`（同文件 `:35`）与 `EnvValue`（同文件 `:122-124` 的方法）接进去 —— 裸名 `collect.go` 在本仓有两个，另一份 `collect/adapters/claude/collect.go:32` 是 import 里的 `"strings"`。`pricingStderr` 沿用「仅在 endpoint 配置存在时播报」的 claude 口径（`claudecode/native.go:190-195`）。
 
-- [ ] **Step 3: 在 `Collect` 里建一次计价上下文并向下传**
+- [x] **Step 3: 在 `Collect` 里建一次计价上下文并向下传**
 
 `Prepare` → `ResolveScope(pricing.Scope{Agent: "dsh", Report: "daily"})` → `LoadEmbeddedCorpus()` → `WithCatalogueOverrides`（照 `codex/native.go:225` 与 `ccusagetool/native.go:337` 加 `len(scope.Overrides) > 0` 守卫：它是 Corpus 方法，每次调用深拷贝 9909 条目录）。三处 error 全部向上抛，不吞、不回退。把 corpus 与一个 `mode = nativepricing.ModeCalculate` 的小结构（照 `ccusagetool/native.go:321-346` 的 `nativeToolPricing` 形状）作为形参传给 `collectSessionGroup`（`:289-298`），不要在这一步给 `cli.go:1381`、`claudecode/routing.go:292`、`adapters/claude/cost.go:56` 三处既有无守卫调用点补守卫 —— 那会把 DSH 计价扩成跨 provider 重构，设计稿 §3.3 已记为边界。
 
-- [ ] **Step 4: 两处 `aggregate.Add` 之前逐事件计价**
+- [x] **Step 4: 两处 `aggregate.Add` 之前逐事件计价**
 
 v0/v1 分支（`:391`，`event.usageEvent(sessionID)`）与 v2+ 分支（`:401`，`foldUsage` 返回的 `contribution.event`）都要接。按折叠后的行计价会拿单一时刻套全天量，峰谷模型误差可达 2 倍 —— 这就是落点必须在折叠之前的原因，写在注释里一句即可。
 
@@ -548,16 +548,16 @@ nativepricing.Usage{
 
 模型名必须与入库名一致：传 `sessionusage.BoundedModel(e.Model)` 的结果（`Add` 内部用的就是它，`sessionusage.go:92`）。`Cost` 返回 `missingPricing == true` 时置 `event.Unpriced = true` 并保持该行成本贡献为 0；`missingPricing == false` 时把 `cost` 累加进 `event.CostUSD`。计价上下文的结构体照 `ccusagetool/native.go:85-88` 的 `nativeToolPricing{corpus nativepricing.Corpus, mode nativepricing.CostMode}` 取值语义（`Corpus` 是值类型，别传指针）。`NewAggregate` 的第 4 参从 `false` 改 `true`（`:165`）。
 
-- [ ] **Step 5: 更新包注释与每日提示**
+- [x] **Step 5: 更新包注释与每日提示**
 
 `:6-8` 的包注释改成现行口径（按内置目录逐事件计价，目录 miss 落 `unpriced` 下界），别留「DSH 曾被视为无成本」的变更史。**在 DSH 包内自写等价的未定价行播报**（按 `contract.Snapshot.Unpriced` 判行、按模型去重——claude 那种 `seen` map 形状，每个未定价模型每轮至多一行，取它最早一条未定价行的日期；sink 只折叠 `; preserving` 那族，DSH 的行是原样透传，不去重就会按 `(date, model)` 成倍刷屏。仅在 endpoint 配置存在时播报）—— claude 那个 `reportUnpriced` 是 claudecode 包内未导出函数（`claudecode.go:90`）且签名要 `covered map[string]bool`，不要跨包复用、也不要为它导出。
 
-- [ ] **Step 6: 跑包测试与全量 Go 门禁**
+- [x] **Step 6: 跑包测试与全量 Go 门禁**
 
 Run: `cd clients/go && go test ./internal/collect/providers/deepseekharness -race -count=1 && go test ./... -race -count=1 && go vet ./... && GOOS=windows go build ./...`
 Expected: PASS
 
-- [ ] **Step 7: 重铸 preview 金样本并逐行审查 diff**
+- [x] **Step 7: 重铸 preview 金样本并逐行审查 diff**
 
 ```bash
 cd clients/go && UPDATE_PREVIEW_GOLDENS=1 go test ./internal/cli -run TestPreviewGoldensMatchFixtures -count=1
@@ -566,7 +566,7 @@ git diff -- clients/go/internal/cli/testdata/preview-goldens/deepseek-harness.js
 
 Expected: `deepseek-harness.json` 出现非零成本与 `unpriced` 标记；diff 里 DSH 之外的文件不应有改动。夹具语料目前全部早于 `deepSeekV4PricingCutoffMillis = 1786896000000`（2026-08-16T16:00Z），要补一条 cutoff 之后、跨峰谷窗口的 `deepseek-v4-pro` 事件，否则金样本永远覆盖不到峰谷分支（设计稿 §6）。落点是 `clients/go/internal/fixtures/fixtures.go:216` 的 `writeDeepSeekHarness`（函数体到 `:347`）—— **它不是「两条事件」**：现有 6 个 session 目录、约 14 条 `assistant/message` + 1 条 `assistant/attempt`，毫秒戳从 `1785528000000` 一直排到 `1785787201000`（session-2 多帧 zstd、session-3 双编码重叠、session-4 迁移代、session-5 seeded fork、session-6 重试各自一组），全部早于 cutoff；模型统一是 `deepseek-v4-pro`（`:229` 的 `message` 闭包）。照 session-1（`:238` 起，独立目录、形状最简）另起一个**新 session 目录**加一条 `> 1786896000000` 且落在峰谷另一侧的事件，别往既有目录里塞（那会同时改动去重/代际/ fork 三条既有断言的形状，金样本 diff 就看不出是「加了一条 cutoff 后事件」）。补完再重铸一次并审查。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 git add clients/go/internal/collect/providers/deepseekharness clients/go/internal/fixtures \
