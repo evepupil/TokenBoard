@@ -370,6 +370,9 @@ func resolvePricing(options Options) (dshPricing, string, error) {
 	if len(scope.Overrides) > 0 {
 		corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
 		if err != nil {
+			if explicit := strings.TrimSpace(env("TOKENBOARD_CCUSAGE_CONFIG")); explicit != "" {
+				return dshPricing{}, "", fmt.Errorf("deepseekharness: model pricing config %s: %w", explicit, err)
+			}
 			return dshPricing{}, "", err
 		}
 	}

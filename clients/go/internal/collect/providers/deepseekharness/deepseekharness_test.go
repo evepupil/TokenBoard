@@ -508,7 +508,7 @@ func TestPricedModelReportsCatalogueCost(t *testing.T) {
 
 	snapshot := mustCollect(t, home, nil)[0]
 	// 1000*0.31e-6 + 200*1.23e-6 + 100*0.3875e-6 + 4000*0.01e-6 = 0.00063475
-	if snapshot.CostUSD <= 0 || !closeTo(snapshot.CostUSD, 0.00063475) {
+	if !closeTo(snapshot.CostUSD, 0.00063475) {
 		t.Fatalf("costUsd = %v, want 0.00063475 (the catalogue rates for deepseek-v4.1-flash)", snapshot.CostUSD)
 	}
 	if snapshot.Unpriced {
@@ -639,7 +639,7 @@ func TestDisplayModeConfigStillPricesFromCatalogue(t *testing.T) {
 	// DSH reports no cost of its own, so display mode must still bill from the
 	// catalogue rather than pin the row to $0.00:
 	// 1000*0.31e-6 + 200*1.23e-6 + 4000*0.01e-6 = 0.000596
-	if want := 0.000596; snapshot.CostUSD <= 0 || !closeTo(snapshot.CostUSD, want) {
+	if want := 0.000596; !closeTo(snapshot.CostUSD, want) {
 		t.Fatalf("costUsd = %v, want %v under defaults.mode=display", snapshot.CostUSD, want)
 	}
 }
@@ -829,8 +829,8 @@ func TestPricingPrepareFailureFailsSource(t *testing.T) {
 		_, err := runCollect(t, home, func(options *Options) {
 			options.Env = testEnv(map[string]string{"TOKENBOARD_CCUSAGE_CONFIG": bad})
 		})
-		if err == nil || !strings.Contains(err.Error(), "maxInputTokens") {
-			t.Fatalf("err = %v, want the override rejection", err)
+		if err == nil || !strings.Contains(err.Error(), "maxInputTokens") || !strings.Contains(err.Error(), "pricing.json") {
+			t.Fatalf("err = %v, want the override rejection naming the explicit config", err)
 		}
 	})
 }
