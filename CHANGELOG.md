@@ -12,6 +12,11 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+### Changed
+
+- **服务端不再把 DeepSeek Harness 列为费用不可用来源（`serverVersion` 0.6.0；Web/API 面，随 Worker 部署生效、不随 release 发布）。** `packages/usage-core` 的 `costUnavailableSources` 去掉 `deepseek-harness`，Go 契约层同步同口径：服务端的 ingest 从此接受 DSH 上报的 `costUsd > 0`，也接受它带 `unpriced` 标记，客户端侧的行校验同样不再拒这两者（宽化前两侧都会 fail-closed）。Web 侧的来源标签、费用标注、日报、排行榜与公开卡片都由该常量派生，落地页的那份来源清单也改成由常量渲染，DSH 不再出现在「费用不可用」名单里。服务端只宽化、不改写存量行、不做回填。
+- **历史 DeepSeek Harness 行从此显示为无标注的 `$0.00`，不再标「费用不可用」——这是本次宽化造成的用户可见口径退步，有意接受。** 金额本身不变（这批行的 `cost_usd` 一直是 0，`billableCostSql` 强制归零与不再强制在合计上是同一个数），变的是**披露**：撤出 `costUnavailableSources` 同时撤掉 `billableCostSql` 与 `formatSourceCostNote` 两道保护，行内不再挂「费用不可用」标注，费用合计与榜单也不再表示这些行不代表完整账单，于是占位零读起来像一笔精确的零账单，与落地页「也不把占位零当免费价」的承诺相反。原因是跨端协议要求「服务端先宽化、后收紧」，而逐事件计价的客户端还没发布：不接受成本，v0.10.0 的计价行就会在 ingest 被拒。收口路径两步——v0.10.0 客户端按内置目录逐事件计价，另由单独的历史标记回填 PR 给存量行补上 `unpriced`；两步都落地后，这批行转为「未定价下界」显示，本条退步随之消除。口径见 `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md` §4 第 1 版与 §已知边界第 1 段。
+
 ## [0.9.0] - 2026-12-26
 
 ### Added

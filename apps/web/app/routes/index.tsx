@@ -8,6 +8,7 @@ import {
 } from '../components/charts/folio-charts'
 import { getOptionalUser } from '../features/auth/middleware'
 import { renderUsageCardSvg } from '../features/public-card/svg'
+import { costUnavailableSourceNames } from '../features/usage/source-format'
 
 const specimenPreviewInput = {
   displayName: 'Research Lab',
@@ -249,8 +250,12 @@ export default createRoute(async (c) => {
                       <strong class="text-[var(--app-text)]">Prompt Cache 命中率</strong>，还原真实的上下文开销。
                     </p>
                     <p>
-                      对于 Antigravity、Grok Build、DeepSeek Harness 等不提供官方费用的来源，全站控制台、日报与 README
+                      对于 {costUnavailableSourceNames().join('、')} 等不提供官方费用的来源，全站控制台、日报与 README
                       卡片均显式标注「费用不可用」，绝不虚构估算成本；模型未命中定价表时显示「未定价」或「含未定价模型」，也不把占位零当免费价。
+                      DeepSeek Harness 自服务端 v0.6.0
+                      起不再属于这一集合：服务端已接受它上报的成本，而逐事件计价的客户端尚未发布，所以这段时间它的历史行显示为不带任何标注的
+                      0
+                      成本，上面那条「不把占位零当免费价」眼下对它让位；待计价客户端发布、历史行的未定价标记回填之后，这批行会转为费用下界显示。
                     </p>
                   </div>
                 </div>

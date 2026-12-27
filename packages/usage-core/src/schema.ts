@@ -67,24 +67,18 @@ export const ccusageToolCommandNames: Record<(typeof ccusageToolSources)[number]
 export const antigravityUsageSources = ['antigravity-cli', 'antigravity', 'antigravity-ide'] as const
 
 /**
- * Sources whose local usage records carry no cost figure. Deriving one from a
- * pricing table would be a guess, so the collector uploads `costUsd: 0` and
- * every reporting surface labels the cost as unavailable instead of `$0.00`.
+ * Sources whose local usage records carry no cost figure: the three Antigravity
+ * histories and Grok Build. Deriving one from a pricing table would be a guess,
+ * so the collector uploads `costUsd: 0` and every reporting surface labels the
+ * cost as unavailable instead of `$0.00`.
  */
-export const costUnavailableSources = [
-  'antigravity-cli',
-  'antigravity',
-  'antigravity-ide',
-  'grok-build',
-  'deepseek-harness'
-] as const
+export const costUnavailableSources = ['antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build'] as const
 
 const costUnavailableMessages: Record<(typeof costUnavailableSources)[number], string> = {
   'antigravity-cli': 'Antigravity source costs are unavailable; costUsd must be 0',
   antigravity: 'Antigravity source costs are unavailable; costUsd must be 0',
   'antigravity-ide': 'Antigravity source costs are unavailable; costUsd must be 0',
-  'grok-build': 'Grok Build source costs are unavailable; costUsd must be 0',
-  'deepseek-harness': 'DeepSeek Harness source costs are unavailable; costUsd must be 0'
+  'grok-build': 'Grok Build source costs are unavailable; costUsd must be 0'
 }
 
 export const usageSourceSchema = z.enum(usageSources)

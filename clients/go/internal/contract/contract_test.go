@@ -161,11 +161,6 @@ func TestValidateFailClosedCases(t *testing.T) {
 			wantErr: "Grok Build source costs are unavailable; costUsd must be 0",
 		},
 		{
-			name:    "dsh cost must be zero",
-			mutate:  func(s *Snapshot) { s.Source = SourceDeepSeekHarness; s.CostUSD = 0.5 },
-			wantErr: "DeepSeek Harness source costs are unavailable; costUsd must be 0",
-		},
-		{
 			name:    "antigravity cost must be zero",
 			mutate:  func(s *Snapshot) { s.Source = SourceAntigravity; s.CostUSD = 0.5 },
 			wantErr: "Antigravity source costs are unavailable; costUsd must be 0",
@@ -551,7 +546,6 @@ var usageCoreCostUnavailableSources = []string{
 	"antigravity",
 	"antigravity-ide",
 	"grok-build",
-	"deepseek-harness",
 }
 
 // The cost-unavailable set is a wire contract too: a source the Go client
@@ -573,11 +567,49 @@ func TestCostUnavailableSourcesMatchUsageCore(t *testing.T) {
 			if err == nil {
 				t.Errorf("%s must reject a non-zero cost", source)
 			}
+			// The collector side of the contract is costUsd=0 (see
+			// costUnavailableSources in contract.go), so a zero must stay
+			// acceptable — rejecting it would fail every real upload.
+			zero := goldenSnapshotByName(t, "base")
+			zero.Source = Source(source)
+			zero.CostUSD = 0
+			if zerr := zero.Validate(); zerr != nil {
+				t.Errorf("%s must accept a zero cost: %v", source, zerr)
+			}
 			continue
 		}
 		if err != nil {
 			t.Errorf("%s reports its own cost and must accept a non-zero one: %v", source, err)
 		}
+	}
+}
+
+// Task 6 will price DSH events from the built-in catalogue; Validate must
+// already accept a reported cost, the zero cost that clients up to v0.9.0
+// uploaded, and the unpriced marker, alone or together.
+func TestDeepSeekHarnessMayReportCostAndUnpricedMarker(t *testing.T) {
+	priced := goldenSnapshotByName(t, "base")
+	priced.Source = SourceDeepSeekHarness
+	priced.CostUSD = 2.25
+	if err := priced.Validate(); err != nil {
+		t.Fatalf("priced DSH snapshot rejected: %v", err)
+	}
+	// Rows written by an older client carry no cost. This is the collector-side mirror of the
+	// server's widened rule (the cost rule inside packages/usage-core/src/schema.ts:158, reached
+	// from apps/web/app/features/ingest/schema.ts:34). On this side a rejected snapshot aborts the
+	// enclosing collect or parse call rather than dropping one row, at every call site: see
+	// clients/go/internal/collect/sessionfile/parser.go:405 and
+	// clients/go/internal/ccusage/normalize.go:181.
+	zero := goldenSnapshotByName(t, "base")
+	zero.Source = SourceDeepSeekHarness
+	zero.CostUSD = 0
+	if err := zero.Validate(); err != nil {
+		t.Fatalf("zero-cost DSH snapshot rejected: %v", err)
+	}
+	marked := priced
+	marked.Unpriced = true
+	if err := marked.Validate(); err != nil {
+		t.Fatalf("DSH snapshot with unpriced marker rejected: %v", err)
 	}
 }
 

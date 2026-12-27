@@ -143,11 +143,18 @@ describe('usage snapshot schema', () => {
     expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source: 'grok-build', costUsd: 0.01 })).toThrow(
       'Grok Build source costs are unavailable'
     )
-    expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0.01 })).toThrow(
-      'DeepSeek Harness source costs are unavailable'
+    expect(usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0.01 }).costUsd).toBe(0.01)
+    // Clients up to v0.9.0 uploaded no cost for deepseek-harness, so the widened rule must accept a
+    // zero as readily as a positive figure: refusing it would fail-close whole ingest batches — the
+    // server rejects the batch, not the row — and pause that device's uploads for 24h.
+    expect(usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 0 }).source).toBe(
+      'deepseek-harness'
     )
 
-    for (const source of ['grok-build', 'deepseek-harness'] as const) {
+    for (const source of ['antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build'] as const) {
+      expect(() => usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0.01 })).toThrow(
+        'source costs are unavailable'
+      )
       expect(usageSnapshotSchema.parse({ ...baseSnapshot, source, costUsd: 0 }).source).toBe(source)
     }
   })
@@ -255,6 +262,14 @@ describe('usage snapshot schema', () => {
     expect(() =>
       usageSnapshotSchema.parse({ ...baseSnapshot, source: 'grok-build', costUsd: 0, unpriced: true })
     ).toThrow('unpriced is only valid for sources that report a cost')
+  })
+
+  // deepseek-harness is not a cost-unavailable source, so the schema lets the marker and
+  // a positive cost coexist on one row, exactly as in the merged-row case above.
+  test('accepts an unpriced marker alongside a deepseek-harness cost', () => {
+    expect(() =>
+      usageSnapshotSchema.parse({ ...baseSnapshot, source: 'deepseek-harness', costUsd: 1.5, unpriced: true })
+    ).not.toThrow()
   })
 
   test('rejects an explicit false unpriced marker', () => {

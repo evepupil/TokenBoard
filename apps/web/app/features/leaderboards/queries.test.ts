@@ -119,12 +119,10 @@ describe('listLeaderboard', () => {
     })
 
     expect(sqlStatements[0]).toContain('ORDER BY costUsd DESC, totalTokens DESC')
-    expect(sqlStatements[0]).toContain(
-      "source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build', 'deepseek-harness')"
-    )
+    expect(sqlStatements[0]).toContain("source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build')")
     expect(sqlStatements[0]).toContain('MIN(CASE')
     expect(sqlStatements[0]).toContain(
-      "SUM(CASE WHEN effective_daily_usage_summary.source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build', 'deepseek-harness') THEN 0 ELSE effective_daily_usage_summary.cost_usd END)"
+      "SUM(CASE WHEN effective_daily_usage_summary.source IN ('antigravity-cli', 'antigravity', 'antigravity-ide', 'grok-build') THEN 0 ELSE effective_daily_usage_summary.cost_usd END)"
     )
   })
 

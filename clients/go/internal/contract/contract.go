@@ -108,15 +108,16 @@ func CcusageToolSources() []Source {
 	return out
 }
 
-// costUnavailableSources cannot report a cost: the collector uploads
-// costUsd=0 and every consumer labels the cost as unavailable rather than
-// "$0.00". Deriving one from a pricing table would be a guess.
+// costUnavailableSources are the sources whose local usage records carry no
+// cost figure: the three Antigravity histories and Grok Build. Deriving one
+// from a pricing table would be a guess, so the collector uploads costUsd=0
+// and every reporting surface labels the cost as unavailable rather than
+// "$0.00".
 var costUnavailableSources = map[Source]string{
-	SourceAntigravityCLI:  "Antigravity source costs are unavailable; costUsd must be 0",
-	SourceAntigravity:     "Antigravity source costs are unavailable; costUsd must be 0",
-	SourceAntigravityIDE:  "Antigravity source costs are unavailable; costUsd must be 0",
-	SourceGrokBuild:       "Grok Build source costs are unavailable; costUsd must be 0",
-	SourceDeepSeekHarness: "DeepSeek Harness source costs are unavailable; costUsd must be 0",
+	SourceAntigravityCLI: "Antigravity source costs are unavailable; costUsd must be 0",
+	SourceAntigravity:    "Antigravity source costs are unavailable; costUsd must be 0",
+	SourceAntigravityIDE: "Antigravity source costs are unavailable; costUsd must be 0",
+	SourceGrokBuild:      "Grok Build source costs are unavailable; costUsd must be 0",
 }
 
 // Ceilings mirror usage-core. Both guard server-side int64 SUMs: one extreme
