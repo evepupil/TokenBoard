@@ -36,7 +36,12 @@ type Event struct {
 	CacheCreationTokens int64
 	CacheReadTokens     int64
 	CostUSD             float64
-	SessionID           string
+	// Unpriced says this event's cost covers only part of its tokens — the
+	// pricing catalogue had no key for the rest. A provider that cannot
+	// answer for a row must mark it rather than record a zero, which would
+	// read as a free price.
+	Unpriced  bool
+	SessionID string
 }
 
 type aggregateRow struct {
@@ -47,6 +52,7 @@ type aggregateRow struct {
 	cacheCreationTokens int64
 	cacheReadTokens     int64
 	costUSD             float64
+	unpriced            bool
 	sessions            map[string]bool
 }
 
@@ -83,6 +89,12 @@ func NewAggregate(source contract.Source, timezone string, collectedAt string, c
 
 // Add folds one event. An event with no billable tokens is dropped, matching
 // the TS aggregate's own billable test.
+//
+// The unpriced marker is ORed into the row on both branches: one missing
+// price anywhere in a (date, model) row makes the row's cost a lower bound.
+// It is carried on the row even when the source reports no cost, so the
+// decision to publish it stays in Snapshots, where cost availability is
+// already the gate.
 func (a *Aggregate) Add(event Event) {
 	billable := event.InputTokens + event.OutputTokens + event.CacheCreationTokens + event.CacheReadTokens
 	if billable == 0 {
@@ -100,6 +112,7 @@ func (a *Aggregate) Add(event Event) {
 			outputTokens:        event.OutputTokens,
 			cacheCreationTokens: event.CacheCreationTokens,
 			cacheReadTokens:     event.CacheReadTokens,
+			unpriced:            event.Unpriced,
 			sessions:            map[string]bool{},
 		}
 		if a.costAvailable {
@@ -115,6 +128,7 @@ func (a *Aggregate) Add(event Event) {
 	current.outputTokens += event.OutputTokens
 	current.cacheCreationTokens += event.CacheCreationTokens
 	current.cacheReadTokens += event.CacheReadTokens
+	current.unpriced = current.unpriced || event.Unpriced
 	if a.costAvailable {
 		current.costUSD += event.CostUSD
 	}
@@ -146,8 +160,17 @@ func (a *Aggregate) Snapshots() ([]contract.Snapshot, error) {
 	snapshots := make([]contract.Snapshot, 0, len(rows))
 	for _, row := range rows {
 		costUSD := 0.0
+		// The marker is only published for cost-reporting sources. On a
+		// costUnavailable source the contract rejects `unpriced: true` outright
+		// (the source's own rule governs its cost, and marking a row that can
+		// never carry a price is redundant), so a marker carried in from an
+		// event there would fail Validate and take the whole source down. Only
+		// a cost-reporting source can have a priced part and a missing-price
+		// part to distinguish.
+		unpriced := false
 		if a.costAvailable {
 			costUSD = row.costUSD
+			unpriced = row.unpriced
 		}
 		snapshot := contract.Snapshot{
 			Source:        a.source,
@@ -160,6 +183,7 @@ func (a *Aggregate) Snapshots() ([]contract.Snapshot, error) {
 			CacheRead:     row.cacheReadTokens,
 			TotalTokens:   row.inputTokens + row.outputTokens + row.cacheCreationTokens + row.cacheReadTokens,
 			CostUSD:       costUSD,
+			Unpriced:      unpriced,
 			SessionCount:  int64(len(row.sessions)),
 			CollectedAt:   a.collectedAt,
 		}
