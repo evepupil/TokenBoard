@@ -2,14 +2,21 @@ package deepseekharness
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
+	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -128,18 +135,97 @@ func compressLines(t *testing.T, lines []string) []byte {
 	return out
 }
 
+// runCollect builds a collection over a temp state directory, with the
+// process environment sealed off: a developer machine's TOKENBOARD_ENDPOINT or
+// TOKENBOARD_CCUSAGE_CONFIG would otherwise change which pricing layer the
+// tests exercise, and an unset StateDir would reach the real ~/.tokenboard.
 func runCollect(t *testing.T, home string, mutate func(*Options)) ([]contract.Snapshot, error) {
 	t.Helper()
 	options := Options{
-		DSHHome:     home,
-		Timezone:    fixtureTZ,
-		CollectedAt: fixtureAt,
-		Since:       "all",
+		DSHHome:        home,
+		Timezone:       fixtureTZ,
+		CollectedAt:    fixtureAt,
+		Since:          "all",
+		StateDir:       t.TempDir(),
+		Env:            testEnv(map[string]string{}),
+		PricingFetcher: failingFetcher(t),
 	}
 	if mutate != nil {
 		mutate(&options)
 	}
 	return Collect(options)
+}
+
+// testEnv is the injected environment lookup tests pass through Options.Env:
+// only the listed keys are set, everything else resolves to "".
+func testEnv(values map[string]string) func(string) string {
+	return func(key string) string { return values[key] }
+}
+
+// failingFetcher fails the test on any catalogue request.
+func failingFetcher(t *testing.T) func(*http.Request) (*http.Response, error) {
+	t.Helper()
+	return func(request *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected pricing catalogue request to %s; this path must not fetch", request.URL)
+		return nil, errors.New("network access is not expected in this test")
+	}
+}
+
+// stubCatalogueFetcher serves one dynamic-catalogue page carrying a single
+// row. "dshauto" has no version digit, so the catalogue builder stamps it
+// exact-only.
+func stubCatalogueFetcher(t *testing.T) func(*http.Request) (*http.Response, error) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"models": []any{map[string]any{
+			"provider":                 "morph",
+			"modelId":                  "dshauto",
+			"inputCostPerMillion":      0.85,
+			"outputCostPerMillion":     1.55,
+			"cacheReadCostPerMillion":  nil,
+			"cacheWriteCostPerMillion": nil,
+			"contextWindow":            200000,
+			"maxInputTokens":           200000,
+			"pricing":                  map[string]any{},
+		}},
+		"nextCursor": nil,
+	})
+	if err != nil {
+		t.Fatalf("marshal catalogue: %v", err)
+	}
+	return func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(body)),
+		}, nil
+	}
+}
+
+// writePricingConfig writes one explicit ccusage config file and returns its
+// path for TOKENBOARD_CCUSAGE_CONFIG.
+func writePricingConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pricing.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func closeTo(got, want float64) bool {
+	return math.Abs(got-want) <= 1e-12
+}
+
+func snapshotByModel(t *testing.T, snapshots []contract.Snapshot, model string) contract.Snapshot {
+	t.Helper()
+	for _, snapshot := range snapshots {
+		if snapshot.Model == model {
+			return snapshot
+		}
+	}
+	t.Fatalf("no snapshot for model %q in %+v", model, snapshots)
+	return contract.Snapshot{}
 }
 
 func mustCollect(t *testing.T, home string, mutate func(*Options)) []contract.Snapshot {
@@ -177,12 +263,22 @@ func TestNormalizesAssistantMessageIntoDailySnapshot(t *testing.T) {
 		CacheCreation: 0,
 		CacheRead:     52_480,
 		TotalTokens:   56_554,
-		CostUSD:       0,
 		SessionCount:  1,
 		CollectedAt:   fixtureAt,
 	}}
-	if len(snapshots) != 1 || snapshots[0] != want[0] {
-		t.Errorf("snapshots = %+v, want %+v", snapshots, want)
+	if len(snapshots) != 1 {
+		t.Fatalf("snapshots = %+v, want one row", snapshots)
+	}
+	// eventMs (2026-08-14) is before deepSeekV4PricingCutoffMillis (2026-08-16
+	// 16:00Z), so the old deepseek-v4-pro rates apply: 0.435/M input, 0.87/M
+	// output, 0.003625/M cache read.
+	// 3272*0.435e-6 + 802*0.87e-6 + 52480*0.003625e-6 = 0.0023113
+	if got := snapshots[0].CostUSD; !closeTo(got, 0.0023113) {
+		t.Errorf("costUsd = %v, want 0.0023113", got)
+	}
+	snapshots[0].CostUSD = 0
+	if snapshots[0] != want[0] {
+		t.Errorf("snapshots = %+v, want %+v", snapshots[0], want[0])
 	}
 }
 
@@ -395,15 +491,303 @@ func TestPreservesUTF8ModelIDSplitAcrossCompressedFrames(t *testing.T) {
 	}
 }
 
-func TestNeverReportsCostForDeepSeekHarness(t *testing.T) {
-	m := newMessage()
+// deepseek-v4.1-flash is what a real DSH log names. The embedded catalogue
+// prices it at $0.31/M input, $1.23/M output and $0.01/M cache read; it
+// publishes no cache_write, so the 5m cache-write tier falls back to
+// input*1.25 = $0.3875/M.
+func TestPricedModelReportsCatalogueCost(t *testing.T) {
+	m := newMessage().withModel("deepseek-v4.1-flash").withUsage(map[string]any{
+		"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 4000, "cacheWriteTokens": 100,
+	})
+	// DSH logs carry no cost field; a stray one is not trusted — the catalogue
+	// is the only source.
 	m.extraData = map[string]any{"costUsd": 1.23, "cost": map[string]any{"total": 4.56}}
 	home := dshHome(t, map[string]dshFile{
 		"project/session-a/session.jsonl": {lines: []string{m.render(t)}},
 	})
 
-	if got := mustCollect(t, home, nil)[0].CostUSD; got != 0 {
-		t.Errorf("costUsd = %v, want 0", got)
+	snapshot := mustCollect(t, home, nil)[0]
+	// 1000*0.31e-6 + 200*1.23e-6 + 100*0.3875e-6 + 4000*0.01e-6 = 0.00063475
+	if snapshot.CostUSD <= 0 || !closeTo(snapshot.CostUSD, 0.00063475) {
+		t.Fatalf("costUsd = %v, want 0.00063475 (the catalogue rates for deepseek-v4.1-flash)", snapshot.CostUSD)
+	}
+	if snapshot.Unpriced {
+		t.Fatalf("snapshot = %+v, want a priced row", snapshot)
+	}
+}
+
+func TestMissingCataloguePriceMarksUnpriced(t *testing.T) {
+	usage := map[string]any{"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 4000, "cacheWriteTokens": 0}
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{
+			newMessage().withModel("dsh-unpriced-model").withUsage(usage).at(eventMs, 1).render(t),
+			newMessage().withModel("deepseek-v4.1-flash").withUsage(usage).at(eventMs, 2).render(t),
+		}},
+	})
+
+	var lines []string
+	snapshots := mustCollect(t, home, func(options *Options) {
+		options.Stderr = func(line string) { lines = append(lines, line) }
+	})
+	// The miss must be marked, not recorded as a free row. A DSH (date, model)
+	// row always prices at one rate, so the mixed-row case (a priced event and
+	// a miss in the same row) is covered by sessionusage's own test; here the
+	// priced row must keep exactly its own catalogue cost.
+	unpriced := snapshotByModel(t, snapshots, "dsh-unpriced-model")
+	if !unpriced.Unpriced || unpriced.CostUSD != 0 {
+		t.Fatalf("unpriced snapshot = %+v, want unpriced with zero cost", unpriced)
+	}
+	priced := snapshotByModel(t, snapshots, "deepseek-v4.1-flash")
+	// 1000*0.31e-6 + 200*1.23e-6 + 4000*0.01e-6 = 0.000596
+	if priced.Unpriced || !closeTo(priced.CostUSD, 0.000596) {
+		t.Fatalf("priced snapshot = %+v, want 0.000596 and no marker", priced)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("stderr = %q, want quiet without a configured endpoint", lines)
+	}
+}
+
+func TestDisplayModeConfigStillPricesFromCatalogue(t *testing.T) {
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{
+			newMessage().withModel("deepseek-v4.1-flash").withUsage(map[string]any{
+				"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 4000, "cacheWriteTokens": 0,
+			}).render(t),
+		}},
+	})
+	config := writePricingConfig(t, `{"defaults": {"mode": "display"}}`)
+	snapshots := mustCollect(t, home, func(options *Options) {
+		options.Env = testEnv(map[string]string{"TOKENBOARD_CCUSAGE_CONFIG": config})
+	})
+	snapshot := snapshots[0]
+	// DSH reports no cost of its own, so display mode must still bill from the
+	// catalogue rather than pin the row to $0.00:
+	// 1000*0.31e-6 + 200*1.23e-6 + 4000*0.01e-6 = 0.000596
+	if want := 0.000596; snapshot.CostUSD <= 0 || !closeTo(snapshot.CostUSD, want) {
+		t.Fatalf("costUsd = %v, want %v under defaults.mode=display", snapshot.CostUSD, want)
+	}
+}
+
+func TestOverridesChangePrice(t *testing.T) {
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{
+			newMessage().withModel("deepseek-v4.1-flash").withUsage(map[string]any{
+				"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 4000, "cacheWriteTokens": 100,
+			}).render(t),
+		}},
+	})
+	config := writePricingConfig(t, `{
+		"commands": {"dsh daily": {"pricingOverrides": {"deepseek-v4.1-flash": {
+			"inputCostPerToken": 0.001,
+			"outputCostPerToken": 0.002,
+			"cacheReadInputTokenCost": 0.0005,
+			"cacheCreationInputTokenCost": 0.0003
+		}}}}
+	}`)
+	snapshot := mustCollect(t, home, func(options *Options) {
+		options.Env = testEnv(map[string]string{"TOKENBOARD_CCUSAGE_CONFIG": config})
+	})[0]
+	// The override replaces the whole entry: 1000*0.001 + 200*0.002 +
+	// 4000*0.0005 + 100*0.0003 = 3.43 (the catalogue rate would be 0.00063475).
+	if want := 3.43; !closeTo(snapshot.CostUSD, want) {
+		t.Fatalf("costUsd = %v, want %v from the commands[\"dsh daily\"] override", snapshot.CostUSD, want)
+	}
+}
+
+// The stub catalogue's "dshauto" has no version digit, so the catalogue
+// builder stamps it exact-only: its own name must still price at its rate,
+// while a name that merely contains it must not be billed from it.
+func TestExactOnlyKeyIsNotReplaced(t *testing.T) {
+	usage := map[string]any{"inputTokens": 1_000_000, "outputTokens": 1, "cacheReadTokens": 0, "cacheWriteTokens": 0}
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{
+			newMessage().withModel("dshauto").withUsage(usage).at(eventMs, 1).render(t),
+		}},
+		"project/session-b/session.jsonl": {lines: []string{
+			newMessage().withModel("group/dshauto-dfmodel").withUsage(usage).at(eventMs, 1).render(t),
+		}},
+	})
+
+	var lines []string
+	snapshots := mustCollect(t, home, func(options *Options) {
+		options.Env = testEnv(map[string]string{"TOKENBOARD_ENDPOINT": "https://tokenboard.example"})
+		options.PricingFetcher = stubCatalogueFetcher(t)
+		options.Stderr = func(line string) { lines = append(lines, line) }
+	})
+	// 1,000,000 input tokens at 0.85/M plus one output token at 1.55/M.
+	priced := snapshotByModel(t, snapshots, "dshauto")
+	if priced.Unpriced || !closeTo(priced.CostUSD, 0.85+1.55e-6) {
+		t.Fatalf("dshauto snapshot = %+v, want 0.85000155 from the catalogue override", priced)
+	}
+	if other := snapshotByModel(t, snapshots, "group/dshauto-dfmodel"); !other.Unpriced || other.CostUSD != 0 {
+		t.Fatalf("group/dshauto-dfmodel snapshot = %+v, want unpriced (the exact-only key must not answer a longer name)", other)
+	}
+	// With an endpoint configured the unpriced rows are reported, one line per
+	// row, and only the unpriced row is reported.
+	reported := 0
+	for _, line := range lines {
+		if strings.Contains(line, "group/dshauto-dfmodel") {
+			reported++
+		} else if strings.Contains(line, "dshauto") && strings.Contains(line, "pricing unavailable") {
+			t.Fatalf("unexpected unpriced report for the priced row: %q", line)
+		}
+	}
+	if reported != 1 {
+		t.Fatalf("unpriced reports = %d, want 1 (stderr = %q)", reported, lines)
+	}
+}
+
+func TestBoundedOrUnknownModelMarksUnpriced(t *testing.T) {
+	longModel := strings.Repeat("z", 200)
+	home := dshHome(t, map[string]dshFile{
+		// No provenance model at all: the name lands on the "unknown" placeholder.
+		"project/session-a/session.jsonl": {lines: []string{
+			marshalJSON(t, map[string]any{
+				"type": "assistant/message", "seq": 1, "time": eventMs,
+				"data": map[string]any{"turn": 1, "step": 0, "usage": map[string]any{"inputTokens": 10, "outputTokens": 2}},
+			}),
+		}},
+		// A name longer than the 160-unit snapshot bound is truncated before
+		// the catalogue lookup, so the lookup sees the truncated spelling.
+		"project/session-b/session.jsonl": {lines: []string{
+			newMessage().withModel(longModel).render(t),
+		}},
+	})
+
+	snapshots := mustCollect(t, home, nil)
+	unknown := snapshotByModel(t, snapshots, "unknown")
+	if !unknown.Unpriced || unknown.CostUSD != 0 {
+		t.Fatalf("unknown snapshot = %+v, want unpriced with zero cost", unknown)
+	}
+	bounded := snapshotByModel(t, snapshots, strings.Repeat("z", 160))
+	if !bounded.Unpriced || bounded.CostUSD != 0 {
+		t.Fatalf("truncated snapshot = %+v, want unpriced with zero cost", bounded)
+	}
+}
+
+func TestCacheWriteBilledAsFiveMinuteTier(t *testing.T) {
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{
+			newMessage().withModel("deepseek-v4.1-flash").withUsage(map[string]any{
+				"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 100,
+			}).render(t),
+		}},
+	})
+
+	snapshot := mustCollect(t, home, nil)[0]
+	if snapshot.CacheCreation != 100 {
+		t.Fatalf("cacheCreationTokens = %d, want 100", snapshot.CacheCreation)
+	}
+	// All 100 cache-write tokens bill at the 5m tier (input*1.25 = 0.3875/M);
+	// the 1h tier (input*2.0 = 0.62/M) would give 0.000062.
+	if want := 100 * 0.3875e-6; !closeTo(snapshot.CostUSD, want) {
+		t.Fatalf("costUsd = %v, want %v (cacheWriteTokens booked as the 5m tier)", snapshot.CostUSD, want)
+	}
+}
+
+// TestRegistryThreadsPricingWiring pins the register.go adapter: the pricing
+// chain reads its configuration through the environment and materializes the
+// ccusage config it prices from inside the state directory (resolved from
+// HomeDir when no state directory is given). A dropped field would silently
+// price from another directory or ignore the operator's explicit config.
+func TestRegistryThreadsPricingWiring(t *testing.T) {
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{newMessage().render(t)}},
+	})
+
+	t.Run("StateDir and Env", func(t *testing.T) {
+		stateDir := t.TempDir()
+		config := writePricingConfig(t, `{"defaults": {"mode": "calculate"}}`)
+		if _, err := (provider{}).Collect(context.Background(), collect.Options{
+			Timezone: fixtureTZ,
+			Since:    "all",
+			StateDir: stateDir,
+			Env: testEnv(map[string]string{
+				"TOKENBOARD_DSH_HOME":       home,
+				"TOKENBOARD_CCUSAGE_CONFIG": config,
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, pricing.DynamicConfigFileName)); err != nil {
+			t.Fatalf("the merged pricing config is not in the given state dir: %v", err)
+		}
+	})
+
+	t.Run("HomeDir", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		if _, err := (provider{}).Collect(context.Background(), collect.Options{
+			Timezone: fixtureTZ,
+			Since:    "all",
+			HomeDir:  fakeHome,
+			Env:      testEnv(map[string]string{"TOKENBOARD_DSH_HOME": home}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// With no state directory configured, Prepare falls back to
+		// <home>/.tokenboard and materializes the bundled config there.
+		bundled := filepath.Join(fakeHome, ".tokenboard", "ccusage.bundled.json")
+		if _, err := os.Stat(bundled); err != nil {
+			t.Fatalf("the bundled pricing config is not under the given home dir: %v", err)
+		}
+	})
+}
+
+func TestPricingPrepareFailureFailsSource(t *testing.T) {
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.jsonl": {lines: []string{newMessage().render(t)}},
+	})
+
+	t.Run("Prepare", func(t *testing.T) {
+		bad := filepath.Join(t.TempDir(), "broken-pricing.json")
+		if err := os.WriteFile(bad, []byte(`{"defaults": {"pricingOverrides": {`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runCollect(t, home, func(options *Options) {
+			options.Env = testEnv(map[string]string{"TOKENBOARD_CCUSAGE_CONFIG": bad})
+		})
+		if err == nil || !strings.Contains(err.Error(), "broken-pricing.json") {
+			t.Fatalf("err = %v, want the explicit config path named, not a zero-cost fallback", err)
+		}
+	})
+
+	t.Run("WithCatalogueOverrides", func(t *testing.T) {
+		// ResolveScope keeps the layer (1.5 is a number); the override parser
+		// refuses it because maxInputTokens must be a whole token count.
+		bad := writePricingConfig(t, `{"commands": {"dsh daily": {"pricingOverrides": {
+			"deepseek-v4.1-flash": {"maxInputTokens": 1.5}
+		}}}}`)
+		_, err := runCollect(t, home, func(options *Options) {
+			options.Env = testEnv(map[string]string{"TOKENBOARD_CCUSAGE_CONFIG": bad})
+		})
+		if err == nil || !strings.Contains(err.Error(), "maxInputTokens") {
+			t.Fatalf("err = %v, want the override rejection", err)
+		}
+	})
+}
+
+// A v2+ log (the fold path): the same model priced once inside a peak window
+// and once off-peak must bill each sample at its own timestamp.
+func TestEventsAcrossPeakBoundaryUseOwnTimestamps(t *testing.T) {
+	// Both are after deepSeekV4PricingCutoffMillis (2026-08-16 16:00Z) and on
+	// a UTC weekday: 02:00Z is inside the 01:00-04:00 peak window, 12:00Z is
+	// off-peak.
+	peak := time.Date(2026, 8, 17, 2, 0, 0, 0, time.UTC).UnixMilli()
+	offPeak := time.Date(2026, 8, 17, 12, 0, 0, 0, time.UTC).UnixMilli()
+	home := dshHome(t, map[string]dshFile{
+		"project/session-a/session.v4.jsonl": {lines: []string{
+			sessionHeaderLine(t, 4, nil),
+			usageMessageLine(t, 1, peak, 1, 0, "deepseek-v4-pro", 1000, 200, 4000, 100),
+			usageMessageLine(t, 2, offPeak, 2, 0, "deepseek-v4-pro", 1000, 200, 4000, 100),
+		}},
+	})
+
+	snapshot := mustCollect(t, home, nil)[0]
+	// Peak:    1000*1.32e-6 + 200*3.96e-6 + 100*1.32e-6 + 4000*0.044e-6 = 0.00242
+	// Off-peak:1000*0.66e-6 + 200*1.98e-6 + 100*0.66e-6 + 4000*0.022e-6 = 0.00121
+	// Total 0.00363. Pricing both at one instant would give 0.00484 or 0.00242.
+	if want := 0.00363; !closeTo(snapshot.CostUSD, want) {
+		t.Fatalf("costUsd = %v, want %v (peak + off-peak at each event's own timestamp)", snapshot.CostUSD, want)
 	}
 }
 
@@ -554,6 +938,8 @@ func TestReadsSessionRootConfiguredIndependentlyOfHome(t *testing.T) {
 		Timezone:    fixtureTZ,
 		CollectedAt: fixtureAt,
 		Since:       "all",
+		StateDir:    t.TempDir(),
+		Env:         testEnv(map[string]string{}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -624,12 +1010,22 @@ func TestMatchesTheShapeARealDSHSessionWrites(t *testing.T) {
 		CacheCreation: 0,
 		CacheRead:     9856,
 		TotalTokens:   19_961,
-		CostUSD:       0,
 		SessionCount:  1,
 		CollectedAt:   fixtureAt,
 	}
-	if len(snapshots) != 1 || snapshots[0] != want {
-		t.Errorf("snapshots = %+v, want %+v", snapshots, want)
+	if len(snapshots) != 1 {
+		t.Fatalf("snapshots = %+v, want one row", snapshots)
+	}
+	// The vision experiment is not one of the two scheduled deepseek-v4 ids,
+	// so its own row prices at the static catalogue rates: 0.15/M input,
+	// 0.6/M output, 0.003/M cache read.
+	// 9195*0.15e-6 + 910*0.6e-6 + 9856*0.003e-6 = 0.001954818
+	if got := snapshots[0].CostUSD; !closeTo(got, 0.001954818) {
+		t.Errorf("costUsd = %v, want 0.001954818", got)
+	}
+	snapshots[0].CostUSD = 0
+	if snapshots[0] != want {
+		t.Errorf("snapshots = %+v, want %+v", snapshots[0], want)
 	}
 }
 

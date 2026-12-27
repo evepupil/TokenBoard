@@ -3,9 +3,11 @@
 // generation-filename selection, the seeded-inherited cut, and the official
 // tokenUsage fold for v2+ logs are Go-only semantics with no TS counterpart.
 //
-// DSH reports token counts but no cost, so costUsd stays 0 and every
-// reporting surface labels the cost as unavailable rather than showing a
-// derived figure as real.
+// DSH reports token counts but never a cost, so every event is priced here
+// from the built-in model catalogue at its own timestamp. A model the
+// catalogue has no key for keeps its row's cost at the priced part (possibly
+// nothing) and is marked unpriced, which every reporting surface then shows
+// as a lower bound rather than as a free price.
 package deepseekharness
 
 import (
@@ -15,6 +17,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,6 +30,9 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/zstdframes"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
+	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
+	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
+	"github.com/MisonL/TokenBoard/clients/go/internal/state"
 )
 
 const (
@@ -83,14 +89,22 @@ type Options struct {
 	DSHHome     string
 	SessionRoot string
 	Stderr      func(line string)
+	// StateDir is where the pricing catalogue cache lives. Empty resolves
+	// TOKENBOARD_STATE_DIR, then TOKENBOARD_CONFIG_DIR, then ~/.tokenboard.
+	StateDir string
+	// HomeDir is the user's home directory, for StateDir's default. Empty
+	// resolves the process home.
+	HomeDir string
+	// PricingFetcher replaces the pricing catalogue HTTP client; tests use it.
+	PricingFetcher func(request *http.Request) (*http.Response, error)
 	// MaxCompressedBytes bounds one session log as stored on disk. Zero
 	// selects defaultMaxCompressedBytes.
 	MaxCompressedBytes int64
 	// MaxDecompressedBytes bounds one log's decoded bytes. Zero selects
 	// defaultMaxDecompressedBytes.
 	MaxDecompressedBytes int64
-	// Env resolves TOKENBOARD_DSH_HOME/DSH_HOME/DSH_SESSION_ROOT; nil means
-	// the process environment.
+	// Env resolves TOKENBOARD_DSH_HOME/DSH_HOME/DSH_SESSION_ROOT as well as
+	// the pricing configuration; nil means the process environment.
 	Env func(string) string
 }
 
@@ -162,13 +176,20 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	aggregate, err := sessionusage.NewAggregate(source, timezone, collectedAt, false)
+	aggregate, err := sessionusage.NewAggregate(source, timezone, collectedAt, true)
 	if err != nil {
 		return nil, errors.New("Invalid timezone for session JSONL formatDate: " + timezone)
 	}
 	location, err := contract.LoadLocation(timezone)
 	if err != nil {
 		return nil, errors.New("Invalid timezone for session JSONL formatDate: " + timezone)
+	}
+
+	env := providerEnv(options)
+	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	pricingContext, err := resolvePricing(options, env, endpoint)
+	if err != nil {
+		return nil, err
 	}
 
 	maxCompressed := options.MaxCompressedBytes
@@ -261,11 +282,144 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 			}
 			return group.files[i].path < group.files[j].path
 		})
-		if err := collectSessionGroup(sessionDir, group, sinceDate, timezone, aggregate, maxCompressed, maxDecompressed, options.Stderr); err != nil {
+		if err := collectSessionGroup(sessionDir, group, sinceDate, timezone, aggregate, pricingContext, maxCompressed, maxDecompressed, options.Stderr); err != nil {
 			return nil, err
 		}
 	}
-	return aggregate.Snapshots()
+	snapshots, err := aggregate.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	if endpoint != "" {
+		reportUnpriced(snapshots, options.Stderr)
+	}
+	return snapshots, nil
+}
+
+// dshPricing is the pricing context one collection bills every event from.
+// Corpus is a value type and is passed by value, never by pointer.
+type dshPricing struct {
+	corpus nativepricing.Corpus
+	mode   nativepricing.CostMode
+}
+
+// providerEnv resolves the provider's configuration lookup: the injected
+// form when a caller supplied one, the process environment otherwise.
+func providerEnv(options Options) func(string) string {
+	if options.Env != nil {
+		return options.Env
+	}
+	return os.Getenv
+}
+
+// homeDir is the user's home directory for the state-directory default: the
+// configured one when given, else the process home. The provider's own
+// defaultHome is the ~/.dsh tool directory and must not feed state.ResolveDir.
+func homeDir(options Options) string {
+	if options.HomeDir != "" {
+		return options.HomeDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "."
+	}
+	return home
+}
+
+// resolvePricing builds the run's pricing context from the same chain the
+// other in-process providers use: Prepare (bundled, dynamic catalogue and the
+// user's explicit ccusage config) -> the `dsh daily` scope -> the embedded
+// corpus with that scope's overrides. Every failure is returned: a source
+// that cannot price must fail rather than report zero-cost rows.
+func resolvePricing(options Options, env func(string) string, endpoint string) (dshPricing, error) {
+	stateDir := strings.TrimSpace(options.StateDir)
+	if stateDir == "" {
+		stateDir = state.ResolveDir(env, homeDir(options))
+	}
+	// Same diagnostics rule as the Claude Code provider: the pricing
+	// narration only belongs in the log when a server is configured.
+	var pricingStderr func(string)
+	if endpoint != "" {
+		pricingStderr = options.Stderr
+	}
+	prepared, err := pricing.Prepare(pricing.PrepareInput{
+		Endpoint:       endpoint,
+		StateDir:       stateDir,
+		HookMode:       env("TOKENBOARD_HOOK_MODE") == "1",
+		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
+		Fetcher:        options.PricingFetcher,
+		Stderr:         pricingStderr,
+	})
+	if err != nil {
+		// The parse error alone ("unexpected EOF") names no file; the operator
+		// has to know which config broke collection.
+		if explicit := strings.TrimSpace(env("TOKENBOARD_CCUSAGE_CONFIG")); explicit != "" {
+			return dshPricing{}, fmt.Errorf("deepseekharness: model pricing config %s: %w", explicit, err)
+		}
+		return dshPricing{}, err
+	}
+	scope := prepared.ResolveScope(pricing.Scope{Agent: "dsh", Report: "daily"})
+	corpus, err := nativepricing.LoadEmbeddedCorpus()
+	if err != nil {
+		return dshPricing{}, err
+	}
+	// WithCatalogueOverrides deep-copies the whole catalogue, so it only runs
+	// when the scope actually names an override.
+	if len(scope.Overrides) > 0 {
+		corpus, err = corpus.WithCatalogueOverrides(scope.Overrides, prepared.CatalogueExactOnlyModelIDs)
+		if err != nil {
+			return dshPricing{}, err
+		}
+	}
+	// DSH never reports a cost, so every row is computed from the catalogue:
+	// ModeDisplay would return the reported cost (always zero) and pin the
+	// row to a bare $0.00 with no marker.
+	return dshPricing{corpus: corpus, mode: nativepricing.ModeCalculate}, nil
+}
+
+// reportUnpriced prints one line per snapshot row the pricing catalogue could
+// not cover, so the operator knows the row's cost is a lower bound. Callers
+// only run it when an endpoint is configured, like the Claude Code provider.
+func reportUnpriced(snapshots []contract.Snapshot, stderr func(line string)) {
+	if stderr == nil {
+		return
+	}
+	for _, snapshot := range snapshots {
+		if snapshot.Source != source || !snapshot.Unpriced {
+			continue
+		}
+		stderr(fmt.Sprintf(
+			"TokenBoard model pricing unavailable for %s model %s on %s; reporting a lower-bound cost",
+			label, snapshot.Model, snapshot.UsageDate))
+	}
+}
+
+// priceEvent bills one event's tokens at its own timestamp from the run's
+// catalogue. DSH carries no reported cost, so the catalogue is the only
+// source; a model it cannot price marks the event unpriced and contributes
+// nothing rather than a fabricated zero.
+func priceEvent(pricingContext dshPricing, event *sessionusage.Event) {
+	usage := nativepricing.Usage{
+		Input:         event.InputTokens,
+		Output:        event.OutputTokens,
+		CacheCreate5m: event.CacheCreationTokens, // DSH has no 5m/1h split; all cache writes bill at the 5m tier
+		CacheRead:     event.CacheReadTokens,
+		ReportedCost:  nil, // DSH never reports a cost
+	}
+	cost, missingPricing := nativepricing.Cost(
+		pricingContext.corpus,
+		sessionusage.BoundedModel(event.Model),
+		usage,
+		event.OccurredAt,
+		pricingContext.mode,
+		false,
+		false,
+	)
+	if missingPricing {
+		event.Unpriced = true
+		return
+	}
+	event.CostUSD += cost
 }
 
 // groupIsOlderThanSince is a conservative scan-level prefilter: DSH write
@@ -292,6 +446,7 @@ func collectSessionGroup(
 	sinceDate string,
 	timezone string,
 	aggregate *sessionusage.Aggregate,
+	pricingContext dshPricing,
 	maxCompressed int64,
 	maxDecompressed int64,
 	stderr func(line string),
@@ -388,16 +543,22 @@ func collectSessionGroup(
 			if sinceDate != "" && sessionusage.FormatDate(event.occurredAt, timezone) < sinceDate {
 				continue
 			}
-			aggregate.Add(event.usageEvent(sessionID))
+			usageEvent := event.usageEvent(sessionID)
+			priceEvent(pricingContext, &usageEvent)
+			aggregate.Add(usageEvent)
 		}
 		return nil
 	}
 
+	// Both branches price the event before it joins the aggregate: a folded
+	// row carries one timestamp for a whole day's tokens, and the DeepSeek V4
+	// schedule differs by up to 2x between peak and off-peak.
 	for _, contribution := range foldUsage(events, cut, sessionID) {
 		event := contribution.event
 		if sinceDate != "" && sessionusage.FormatDate(event.OccurredAt, timezone) < sinceDate {
 			continue
 		}
+		priceEvent(pricingContext, &event)
 		aggregate.Add(event)
 	}
 	return nil

@@ -509,9 +509,12 @@ func TestPreviewDeepSeekHarnessSource(t *testing.T) {
 	if len(snapshots) != 1 {
 		t.Fatalf("snapshots = %v, want 1", snapshots)
 	}
+	// The fixture event (2026-08-14) predates the deepseek-v4 schedule cutoff
+	// (2026-08-16 16:00Z), so it bills at the old rates:
+	// 1000*0.435e-6 + 10*0.87e-6 = 0.0004437.
 	if snapshots[0]["source"] != "deepseek-harness" ||
 		snapshots[0]["model"] != "deepseek-v4-pro" ||
-		snapshots[0]["costUsd"] != float64(0) {
+		snapshots[0]["costUsd"] != float64(0.0004437) {
 		t.Errorf("snapshot = %v", snapshots[0])
 	}
 

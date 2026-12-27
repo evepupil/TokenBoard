@@ -343,6 +343,18 @@ func writeDeepSeekHarness(home string) (string, error) {
 	}); err != nil {
 		return "", err
 	}
+
+	// Peak-window event after the DeepSeek V4 schedule cutoff
+	// (deepSeekV4PricingCutoffMillis = 1786896000000, 2026-08-16 16:00Z):
+	// Monday 2026-08-17 02:00Z falls inside the 01:00-04:00 UTC weekday peak
+	// window, so the golden prices this row with the peak rates instead of
+	// the pre-cutoff old rates every other fixture event gets. Its own
+	// directory keeps the other sessions' dedup, generation and fork shapes
+	// untouched.
+	if err := writeJSONL(filepath.Join(sessions, "session-7", "session.jsonl"),
+		[]any{message(1, 1786932000000, 1000, 10)}); err != nil {
+		return "", err
+	}
 	return home, nil
 }
 
