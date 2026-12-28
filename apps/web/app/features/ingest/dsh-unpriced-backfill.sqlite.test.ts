@@ -326,6 +326,7 @@ describe('dsh unpriced backfill usage phase', () => {
       .bind('dsh-user', 10, 10, 0, 1, '2026-12-21T00:00:00.000Z')
       .run()
     const summaryCostBefore = await summaryCostText(db, 'deepseek-v4')
+    expect(summaryCostBefore).toBe('0.0')
 
     await runDshUnpricedBackfill({ db, now })
 
@@ -693,6 +694,9 @@ async function usageCostSnapshot(db: D1Database) {
   return rows.results ?? []
 }
 
+// Selects by model only and takes the first row, so the caller must keep the fixture to a single
+// summary row per model (or select by the full logical key); otherwise an arbitrary row's cost is
+// the one compared.
 async function summaryCostText(db: D1Database, model: string) {
   return scalarValue(db, `SELECT CAST(cost_usd AS TEXT) FROM daily_usage_summary WHERE model = ?`, model)
 }
