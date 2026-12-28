@@ -3,6 +3,7 @@ import { createApp } from 'honox/server'
 import {
   backfillUsageSummaryCache,
   runDailyUsageSelfHeal,
+  runDshUnpricedBackfill,
   usageSummaryBackfillLimit
 } from './features/ingest/repository'
 import { runDueWebhookNotifications } from './features/notifications/service'
@@ -271,6 +272,7 @@ async function runScheduledTasks(env: Bindings, now: Date) {
     // only its first page forever, and the totals and orphan phases (reached on a later
     // call) never executed in production at all.
     runDailyUsageSelfHeal({ db: env.DB, now }),
+    runScheduledDshUnpricedBackfill(env, now),
     runScheduledModelPricing(env)
   ])
   const reasons = results
@@ -341,6 +343,18 @@ async function runScheduledNotifications(env: Bindings, now: Date) {
     await runDueWebhookNotifications({ env, now })
   } catch (error) {
     console.error(`TokenBoard scheduled notifications failed: ${errorMessage(error)}`)
+    throw error
+  }
+}
+
+// One bounded page of the DeepSeek Harness unpriced backfill per tick. Like the summary backfill
+// and the daily self-heal, this is a paged state machine that runs on every tick, not only the
+// daily maintenance window; the sweep completes itself and later ticks short-circuit with no work.
+async function runScheduledDshUnpricedBackfill(env: Bindings, now: Date) {
+  try {
+    return await runDshUnpricedBackfill({ db: env.DB, now })
+  } catch (error) {
+    console.error(`TokenBoard dsh unpriced backfill failed: ${errorMessage(error)}`)
     throw error
   }
 }

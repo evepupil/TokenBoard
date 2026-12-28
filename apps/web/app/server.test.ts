@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { getModelPricing, runModelPricingSync } from './features/model-pricing/service'
+import {
+  dshUnpricedBackfillPageLimit,
+  dshUnpricedBackfillStateId,
+  dshUsageCandidateSqlFragment
+} from './features/ingest/repository/dsh-unpriced-backfill'
 import worker from './server'
 
 vi.mock('./features/model-pricing/service', async (importOriginal) => {
@@ -1073,6 +1078,41 @@ describe('worker server', () => {
     expect(statements).not.toContain('DELETE FROM pairing_codes')
   })
 
+  test('keeps the DSH backfill lane running outside the daily maintenance window', async () => {
+    // 41 keys so the page (k01..k40) fills and k41 is the lookahead that only proves hasMore: it
+    // must advance neither the row updates nor the stored cursor. Each key uses the same `kNN`
+    // string for all four columns so the (userId, usageDate, source, model) order is strict.
+    const dshUsageKeys = Array.from({ length: 41 }, (_, index) => {
+      const label = `k${String(index + 1).padStart(2, '0')}`
+      return { userId: label, usageDate: label, source: label, model: label }
+    })
+    const dshStateRow = {
+      phase: 'dsh-usage',
+      cursorUserId: null,
+      cursorUsageDate: null,
+      cursorSource: null,
+      cursorModel: null,
+      completedAt: null
+    }
+    const lastPageKey = dshUsageKeys[dshUnpricedBackfillPageLimit - 1]
+    const lookaheadKey = dshUsageKeys[dshUnpricedBackfillPageLimit]
+
+    // A fresh env per tick: boundValues accumulates on a shared env, so reuse would let the
+    // 00:00 assertion pass even if that tick's lane never ran.
+    const outsideWindow = await runScheduledTick('2026-04-29T10:00:00.000Z')
+    expectDshCursorPage(outsideWindow, lastPageKey, lookaheadKey)
+    const insideWindow = await runScheduledTick('2026-04-29T00:00:00.000Z')
+    expectDshCursorPage(insideWindow, lastPageKey, lookaheadKey)
+
+    async function runScheduledTick(scheduledTime: string) {
+      const env = createEnv({ dueSubscription: false, dshStateRow, dshUsageKeys })
+      const ctx = createExecutionContext()
+      worker.scheduled?.({ scheduledTime: Date.parse(scheduledTime), cron: '*/15 * * * *', noRetry() {} }, env, ctx)
+      await Promise.all(ctx.waitUntilPromises)
+      return env
+    }
+  })
+
   test('scheduled handler refreshes the model pricing catalogue when enabled', async () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(modelPricingFixture()), { status: 200 }))
@@ -1337,6 +1377,36 @@ describe('worker server', () => {
   })
 })
 
+function expectDshCursorPage(
+  env: ReturnType<typeof createEnv>,
+  lastPageKey: { userId: string; usageDate: string; source: string; model: string },
+  lookaheadKey: { userId: string; usageDate: string; source: string; model: string }
+) {
+  const read = env.boundValues.find((values) => values.length === 1 && values[0] === dshUnpricedBackfillStateId)
+  expect(read).toBeDefined()
+  // hasMore (41 keys > page 40) advances the cursor to keys.at(-1) = the 40th key, completedAt
+  // stays null; the write is [stateId, phase, 4 cursor columns, completedAt, nowIso].
+  const stateWrite = env.boundValues.find(
+    (values) =>
+      values[0] === dshUnpricedBackfillStateId &&
+      values[1] === 'dsh-usage' &&
+      values.length === 8 &&
+      typeof values[7] === 'string'
+  )
+  expect(stateWrite).toBeDefined()
+  expect(stateWrite?.slice(0, 7)).toEqual([
+    dshUnpricedBackfillStateId,
+    'dsh-usage',
+    lastPageKey.userId,
+    lastPageKey.usageDate,
+    lastPageKey.source,
+    lastPageKey.model,
+    null
+  ])
+  // The lookahead key sets hasMore but is neither written nor used as the cursor.
+  expect(stateWrite).not.toContain(lookaheadKey.userId)
+}
+
 function createEnv(
   options: {
     publicProfile?: boolean
@@ -1352,6 +1422,15 @@ function createEnv(
     modelPricingSyncEnabled?: string
     modelPricingSyncIntervalHours?: string
     rateLimitCount?: number
+    dshUsageKeys?: Array<{ userId: string; usageDate: string; source: string; model: string }>
+    dshStateRow?: {
+      phase: string
+      cursorUserId?: string | null
+      cursorUsageDate?: string | null
+      cursorSource?: string | null
+      cursorModel?: string | null
+      completedAt?: string | null
+    } | null
   } = {}
 ) {
   const boundValues: unknown[][] = []
@@ -1378,7 +1457,7 @@ function createEnv(
     dueSubscription: options.dueSubscription
   }
   return Object.assign(env, {
-    DB: createDb(env, boundValues, sqlStatements, options.rateLimitCount)
+    DB: createDb(env, boundValues, sqlStatements, options.rateLimitCount, options.dshUsageKeys, options.dshStateRow)
   })
 }
 
@@ -1395,7 +1474,16 @@ function createDb(
   } = {},
   boundValues: unknown[][] = [],
   sqlStatements: string[] = [],
-  rateLimitCount?: number
+  rateLimitCount?: number,
+  dshUsageKeys: Array<{ userId: string; usageDate: string; source: string; model: string }> = [],
+  dshStateRow: {
+    phase: string
+    cursorUserId?: string | null
+    cursorUsageDate?: string | null
+    cursorSource?: string | null
+    cursorModel?: string | null
+    completedAt?: string | null
+  } | null = null
 ) {
   return {
     prepare: vi.fn((sql: string) => ({
@@ -1427,6 +1515,13 @@ function createDb(
               }
             }
 
+            // The DSH unpriced backfill reads its own state row by bound id; other
+            // `usage_summary_backfill_state` reads (summary backfill, daily self-heal) bind a
+            // different id and fall through to the default answer untouched.
+            if (sql.includes('FROM usage_summary_backfill_state') && values[0] === dshUnpricedBackfillStateId) {
+              return dshStateRow
+            }
+
             return {
               totalTokens: 1200,
               totalTokensWithoutCacheRead: 900,
@@ -1440,6 +1535,12 @@ function createDb(
             }
           }),
           all: vi.fn(async () => {
+            // DSH candidate read, routed on the exported fragment so it stays in lockstep with
+            // the runner. It must come BEFORE the generic `FROM daily_usage` branch below, or the
+            // candidate SELECT would pick up the codex key and the batch/keys counts would move.
+            if (sql.includes(dshUsageCandidateSqlFragment)) {
+              return { results: dshUsageKeys }
+            }
             if (sql.includes('FROM daily_usage') && !sql.includes('daily_usage_summary')) {
               return {
                 results: [
