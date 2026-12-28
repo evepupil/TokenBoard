@@ -758,13 +758,14 @@ describe('dsh unpriced backfill report phase', () => {
     const wrapped = wrapDb(db, {
       onStatement: (sql, bindings, method) => captured.push({ sql, bindings, method }),
       // wrapDb.batch does not call onStatement, so a daily_report_history write hidden inside the
-      // usage page's batch would escape a capture that only watches first/all/run.
+      // usage page's batch would escape a capture that only watches first/all/run. Batch entries
+      // get their own 'batch' tag so they are not mistaken for a direct .run().
       onBatch: (statements) =>
         captured.push(
           ...statements.map((statement) => ({
             sql: statementSql(statement),
             bindings: [],
-            method: 'run' as const
+            method: 'batch' as const
           }))
         )
     })
@@ -772,7 +773,9 @@ describe('dsh unpriced backfill report phase', () => {
     try {
       const first = await runDshUnpricedBackfill({ db: wrapped, now })
       expect(first).toEqual({ dshUsageMarked: 1, dshReportsMarked: 0 })
-      expect(captured.length).toBeGreaterThan(0)
+      // Prove the batch channel itself contributed, not just onStatement: the row-level
+      // `UPDATE daily_usage` reaches D1 only through db.batch, so it can only be captured here.
+      expect(captured.some((entry) => entry.sql.includes('UPDATE daily_usage'))).toBe(true)
       expect(captured.some((entry) => entry.sql.includes('daily_report_history'))).toBe(false)
       expect(infoMessages(consoleInfo).some((message) => message.includes('phase=dsh-report'))).toBe(false)
     } finally {
@@ -1260,7 +1263,7 @@ async function markerSnapshot(db: D1Database) {
   return { usage: usage.results ?? [], summary: summary.results ?? [] }
 }
 
-type CapturedStatement = { sql: string; bindings: unknown[]; method: 'first' | 'all' | 'run' }
+type CapturedStatement = { sql: string; bindings: unknown[]; method: 'first' | 'all' | 'run' | 'batch' }
 
 function candidateSelects(captured: CapturedStatement[]) {
   return captured.filter((entry) => entry.method === 'all' && entry.sql.includes(dshUsageCandidateSqlFragment))
