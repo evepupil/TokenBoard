@@ -1264,9 +1264,10 @@ func assertNoSentinels(t *testing.T, index routing.MagpieIndex, sentinels ...str
 // UTC of the current day. With a time.Now() reference the -1h offset crossed midnight
 // between 00:00 and 01:00 UTC: in the rotation fixtures it landed on the same calendar
 // day as the -24h offset and two fixture dates collapsed into one date key; in the
-// bound fixtures the newest day fell on the day after the bound, which magpieWindowBounds
+// bound fixture the newest day fell on the day after the bound, which magpieWindowBounds
 // raised the window's since date to, so the round took the needed-date licence branch
-// instead of the bound-day-witness one. Noon keeps every offset on its own day.
+// instead of the bound-day-witness one. Noon keeps every day-scale offset on its own
+// day; the sub-day offsets (-30m, -1h, -3h, -6h) stay on the reference day by design.
 func noonReference() time.Time {
 	now := time.Now().UTC()
 	return time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, time.UTC)
