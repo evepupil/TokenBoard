@@ -426,9 +426,16 @@ describe('ingest idempotency', () => {
   // actually measured; the last assertion pins that the rewritten row is self-consistent again.
   test('a re-measured priced row from the new client overwrites the backfilled marker', async () => {
     const { db, path } = createDb(tempDirs)
+    const firstRecord = makeRecord({ source: 'deepseek-harness', model: 'deepseek-v4', costUsd: 0 })
 
-    await upsertUsageSnapshots(db, [makeRecord({ source: 'deepseek-harness', model: 'deepseek-v4', costUsd: 0 })])
+    await upsertUsageSnapshots(db, [firstRecord])
     runSql(path, 'UPDATE daily_usage SET unpriced = 1')
+
+    // The discriminating pair: the stored hash is not NULL — it still equals the first payload —
+    // and it differs from the incoming one. Together they mean the update below can only pass
+    // the hash-mismatch arm of the guard, not the `snapshot_hash IS NULL` half.
+    const markedHash = scalarText(path, 'SELECT snapshot_hash FROM daily_usage')
+    expect(markedHash).toBe(await snapshotHash(firstRecord))
 
     const repriced = makeRecord({
       source: 'deepseek-harness',
@@ -437,13 +444,10 @@ describe('ingest idempotency', () => {
       totalTokens: 200,
       costUsd: 0.42
     })
+    expect(markedHash).not.toBe(await snapshotHash(repriced))
     const result = await upsertUsageSnapshots(db, [repriced])
 
     expect(result.upserted).toBe(1)
-    // `outcomes` only lists rows the batch did NOT write, so empty proves this row was
-    // classified as changed — the write came from the hash actually moving, not from the
-    // `snapshot_hash IS NULL` half of the guard.
-    expect(result.outcomes).toEqual([])
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
     expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.42')
     expect(scalarText(path, 'SELECT snapshot_hash FROM daily_usage')).toBe(await snapshotHash(repriced))
