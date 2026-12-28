@@ -97,6 +97,29 @@ describe('dsh unpriced backfill usage phase', () => {
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE model = 'zero'`)).toBe(0)
   })
 
+  // The opposite arm of the case above: usage-core does not require total_tokens to equal the sum of
+  // the four buckets (packages/usage-core/src/schema.ts only checks it is a non-negative integer), so
+  // a key whose only signal is total_tokens is still a key that recorded tokens. Deleting the
+  // `OR total_tokens > 0` term from the candidate predicate keeps every other case green.
+  test('marks a row whose only token signal is total_tokens', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await insertDailyUsage(db, {
+      usageDate: '2026-12-27',
+      model: 'total-only',
+      deviceId: 'dev_total_only',
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 42
+    })
+
+    const result = await runDshUnpricedBackfill({ db, now })
+
+    expect(result.dshUsageMarked).toBe(1)
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_total_only'`)).toBe(1)
+  })
+
   test('selects a logical key once and marks every device row under it', async () => {
     const db = await createBackfillDb(tempDirs)
     await insertDailyUsage(db, { usageDate: '2026-12-27', model: 'deepseek-v4', deviceId: 'dev_a' })
