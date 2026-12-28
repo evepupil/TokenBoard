@@ -5,6 +5,7 @@ import {
   dshUnpricedBackfillStateId,
   dshUsageCandidateSqlFragment
 } from './features/ingest/repository/dsh-unpriced-backfill'
+import { backfillLookahead } from './features/ingest/repository/types'
 import worker from './server'
 
 vi.mock('./features/model-pricing/service', async (importOriginal) => {
@@ -1079,10 +1080,13 @@ describe('worker server', () => {
   })
 
   test('keeps the DSH backfill lane running outside the daily maintenance window', async () => {
-    // 41 keys so the page (k01..k40) fills and k41 is the lookahead that only proves hasMore: it
-    // must advance neither the row updates nor the stored cursor. Each key uses the same `kNN`
-    // string for all four columns so the (userId, usageDate, source, model) order is strict.
-    const dshUsageKeys = Array.from({ length: 41 }, (_, index) => {
+    // One full page plus the lookahead key: the page (k01..k40) fills and k41 is the lookahead
+    // that only proves hasMore — it must advance neither the row updates nor the stored cursor.
+    // Size is derived from the exported constants, not hardcoded 41, so a later page-limit bump
+    // still yields lookahead + 1 keys and never reads `lookaheadKey` off a short array. Each key
+    // uses the same `kNN` string for all four columns so (userId, usageDate, source, model) is
+    // strictly ascending.
+    const dshUsageKeys = Array.from({ length: dshUnpricedBackfillPageLimit + backfillLookahead }, (_, index) => {
       const label = `k${String(index + 1).padStart(2, '0')}`
       return { userId: label, usageDate: label, source: label, model: label }
     })
@@ -1094,15 +1098,16 @@ describe('worker server', () => {
       cursorModel: null,
       completedAt: null
     }
+    const firstPageKey = dshUsageKeys[0]
     const lastPageKey = dshUsageKeys[dshUnpricedBackfillPageLimit - 1]
     const lookaheadKey = dshUsageKeys[dshUnpricedBackfillPageLimit]
 
     // A fresh env per tick: boundValues accumulates on a shared env, so reuse would let the
     // 00:00 assertion pass even if that tick's lane never ran.
     const outsideWindow = await runScheduledTick('2026-04-29T10:00:00.000Z')
-    expectDshCursorPage(outsideWindow, lastPageKey, lookaheadKey)
+    expectDshCursorPage(outsideWindow, firstPageKey, lastPageKey, lookaheadKey, '2026-04-29T10:00:00.000Z')
     const insideWindow = await runScheduledTick('2026-04-29T00:00:00.000Z')
-    expectDshCursorPage(insideWindow, lastPageKey, lookaheadKey)
+    expectDshCursorPage(insideWindow, firstPageKey, lastPageKey, lookaheadKey, '2026-04-29T00:00:00.000Z')
 
     async function runScheduledTick(scheduledTime: string) {
       const env = createEnv({ dueSubscription: false, dshStateRow, dshUsageKeys })
@@ -1379,22 +1384,30 @@ describe('worker server', () => {
 
 function expectDshCursorPage(
   env: ReturnType<typeof createEnv>,
+  firstPageKey: { userId: string; usageDate: string; source: string; model: string },
   lastPageKey: { userId: string; usageDate: string; source: string; model: string },
-  lookaheadKey: { userId: string; usageDate: string; source: string; model: string }
+  lookaheadKey: { userId: string; usageDate: string; source: string; model: string },
+  tickIso: string
 ) {
   const read = env.boundValues.find((values) => values.length === 1 && values[0] === dshUnpricedBackfillStateId)
   expect(read).toBeDefined()
-  // hasMore (41 keys > page 40) advances the cursor to keys.at(-1) = the 40th key, completedAt
-  // stays null; the write is [stateId, phase, 4 cursor columns, completedAt, nowIso].
-  const stateWrite = env.boundValues.find(
-    (values) =>
-      values[0] === dshUnpricedBackfillStateId &&
-      values[1] === 'dsh-usage' &&
-      values.length === 8 &&
-      typeof values[7] === 'string'
+  // The page really ran: the first daily_usage row UPDATE binds its four key columns starting at
+  // the first page key. The candidate read binds two columns, the summary read a 4xN flatMap, and
+  // the state write eight, so a length-4 tuple headed by the first key is only that UPDATE.
+  const updateIndex = env.boundValues.findIndex((values) => values.length === 4 && values[0] === firstPageKey.userId)
+  expect(updateIndex).toBeGreaterThanOrEqual(0)
+  // hasMore (pageLimit + lookahead keys > pageLimit) advances the cursor to keys.at(-1) = the last
+  // page key, completedAt stays null; the write is [stateId, phase, 4 cursor columns, completedAt,
+  // nowIso]. The 8-element state write is unique (the state read is a single-column bind).
+  const stateWriteIndex = env.boundValues.findIndex(
+    (values) => values[0] === dshUnpricedBackfillStateId && values[1] === 'dsh-usage' && values.length === 8
   )
-  expect(stateWrite).toBeDefined()
-  expect(stateWrite?.slice(0, 7)).toEqual([
+  expect(stateWriteIndex).toBeGreaterThanOrEqual(0)
+  // Ordering is load-bearing: a runner that stamped the cursor before writing the page would let a
+  // crash drop those keys silently, so the first UPDATE must precede the state write.
+  expect(updateIndex).toBeLessThan(stateWriteIndex)
+  const stateWrite = env.boundValues[stateWriteIndex]
+  expect(stateWrite.slice(0, 7)).toEqual([
     dshUnpricedBackfillStateId,
     'dsh-usage',
     lastPageKey.userId,
@@ -1403,6 +1416,8 @@ function expectDshCursorPage(
     lastPageKey.model,
     null
   ])
+  // The trailing column is the tick's own ISO timestamp, not an arbitrary string.
+  expect(stateWrite[7]).toBe(tickIso)
   // The lookahead key sets hasMore but is neither written nor used as the cursor.
   expect(stateWrite).not.toContain(lookaheadKey.userId)
 }
