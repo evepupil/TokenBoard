@@ -1687,7 +1687,7 @@ func TestStateReadIsPathFree(t *testing.T) {
 func TestRotatedLedgerPositionReplacesTheActiveOneOnDisk(t *testing.T) {
 	dir := t.TempDir()
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	dayOne := reference.Add(-72 * time.Hour)
 	dayTwo := reference.Add(-48 * time.Hour)
 

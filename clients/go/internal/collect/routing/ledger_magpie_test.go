@@ -582,7 +582,6 @@ func TestLoadMagpieBudget(t *testing.T) {
 	f.write(t)
 
 	options := loadOptions(f)
-	options.Now = time.Now()
 	options.LedgerBudget = expiredBudget()
 	index, err := routing.LoadMagpie(options)
 	if err != nil {
@@ -1262,9 +1261,12 @@ func assertNoSentinels(t *testing.T, index routing.MagpieIndex, sentinels ...str
 // round witnessed only by the bound day's entry re-reads its era streams from the head.
 
 // noonReference is the reference instant the fixture timelines are built around: noon
-// UTC of the current day. Building the fixture days from time.Now() directly made the
-// -1h and -24h offsets land on the same calendar day between 00:00 and 01:00 UTC, so
-// two fixture dates collapsed into one date key. Noon keeps every offset on its own day.
+// UTC of the current day. With a time.Now() reference the -1h offset crossed midnight
+// between 00:00 and 01:00 UTC: in the rotation fixtures it landed on the same calendar
+// day as the -24h offset and two fixture dates collapsed into one date key; in the
+// bound fixtures the newest day fell on the day after the bound, which magpieWindowBounds
+// raised the window's since date to, so the round took the needed-date licence branch
+// instead of the bound-day-witness one. Noon keeps every offset on its own day.
 func noonReference() time.Time {
 	now := time.Now().UTC()
 	return time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, time.UTC)
