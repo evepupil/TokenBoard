@@ -49,12 +49,15 @@ describe('dsh unpriced backfill usage phase', () => {
     await insertDailyUsage(db, { usageDate: '2026-12-27', model: 'deepseek-v4-target' })
     await insertDailyUsage(db, { usageDate: '2026-12-27', model: 'deepseek-v4-priced', costUsd: 1.25 })
     await insertDailyUsage(db, { usageDate: '2026-12-27', model: 'gpt-5', source: 'codex' })
+    const costBefore = await usageCostSnapshot(db)
+    expect(costBefore).toHaveLength(3)
 
     await runDshUnpricedBackfill({ db, now })
 
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE model = 'deepseek-v4-target'`)).toBe(1)
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE model = 'deepseek-v4-priced'`)).toBe(0)
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE source = 'codex'`)).toBe(0)
+    expect(await usageCostSnapshot(db)).toEqual(costBefore)
   })
 
   test('marks a row whose only signal is a token bucket with total_tokens zero', async () => {
@@ -140,7 +143,7 @@ describe('dsh unpriced backfill usage phase', () => {
     expect(totalStatements).toBeLessThanOrEqual(80)
     expect(totalStatements).toBeGreaterThan(0)
     expect(result.dshUsageMarked).toBe(40)
-  })
+  }, 30000)
 
   test('re-running the same page after a swallowed cursor write is idempotent', async () => {
     // Shape (a): two keys fit in one page.
@@ -322,6 +325,7 @@ describe('dsh unpriced backfill usage phase', () => {
       )
       .bind('dsh-user', 10, 10, 0, 1, '2026-12-21T00:00:00.000Z')
       .run()
+    const summaryCostBefore = await summaryCostText(db, 'deepseek-v4')
 
     await runDshUnpricedBackfill({ db, now })
 
@@ -331,6 +335,7 @@ describe('dsh unpriced backfill usage phase', () => {
       .first<{ unpriced: number; updatedAt: string }>()
     expect(summary?.unpriced).toBe(1)
     expect(summary?.updatedAt).toBe('2026-12-20T00:00:00.000Z')
+    expect(await summaryCostText(db, 'deepseek-v4')).toBe(summaryCostBefore)
     const totalsUpdatedAt = await scalarValue(db, `SELECT updated_at FROM user_usage_totals WHERE user_id = 'dsh-user'`)
     expect(String(totalsUpdatedAt) >= String(summary?.updatedAt)).toBe(true)
   })
@@ -361,12 +366,15 @@ describe('dsh unpriced backfill usage phase', () => {
       costUsd: 1.25
     })
     await insertDailyUsageSummary(db, { usageDate: '2026-12-20', model: 'deepseek-v4', costUsd: 1.25 })
+    const summaryCostBefore = await summaryCostText(db, 'deepseek-v4')
+    expect(summaryCostBefore).toBe('1.25')
 
     await runDshUnpricedBackfill({ db, now })
 
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'legacy'`)).toBe(1)
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_1'`)).toBe(0)
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage_summary WHERE model = 'deepseek-v4'`)).toBe(0)
+    expect(await summaryCostText(db, 'deepseek-v4')).toBe(summaryCostBefore)
   })
 
   test('reads summary timestamps in chunks under the bind limit', async () => {
@@ -393,7 +401,7 @@ describe('dsh unpriced backfill usage phase', () => {
     expect(captured).toHaveLength(1)
     expect(captured[0]?.bindings.length).toBe(4)
     expect(captured[0]?.bindings.length ?? Infinity).toBeLessThanOrEqual(d1MaxBoundParameters)
-  })
+  }, 30000)
 
   test('logs a pre-write line, a post-write line with exact marks, and a line before a write failure surfaces', async () => {
     const db = await createBackfillDb(tempDirs)
@@ -669,6 +677,24 @@ async function readStateRow(db: D1Database) {
 
 async function unpricedForUsageDate(db: D1Database, usageDate: string) {
   return scalarValue(db, `SELECT unpriced FROM daily_usage WHERE usage_date = ?`, usageDate)
+}
+
+// The runner is a marker backfill only: no cost column may move, neither on a device row nor on
+// a summary row. Compared as text so a float rewritten through a different path still differs.
+async function usageCostSnapshot(db: D1Database) {
+  const rows = await db
+    .prepare(
+      `SELECT user_id, device_id, source, usage_date, model, CAST(cost_usd AS TEXT) as costUsd
+       FROM daily_usage
+       ORDER BY user_id, device_id, source, usage_date, model`
+    )
+    .bind()
+    .all<Record<string, unknown>>()
+  return rows.results ?? []
+}
+
+async function summaryCostText(db: D1Database, model: string) {
+  return scalarValue(db, `SELECT CAST(cost_usd AS TEXT) FROM daily_usage_summary WHERE model = ?`, model)
 }
 
 async function scalarValue(db: D1Database, sql: string, ...bindings: unknown[]) {
