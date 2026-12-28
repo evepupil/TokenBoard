@@ -186,7 +186,14 @@ tables, which already carry the DeepSeek rates (`internal/nativepricing/pricing_
 `deepseek-v4-pro` / `deepseek-v4-flash` peak/off-peak schedule at each event's timestamp); what it
 ships is no DSH-specific fixed price, so a user who wants their own number puts it in
 `commands["dsh daily"].pricingOverrides` (the root `defaults` layer also reaches it) of
-`TOKENBOARD_CCUSAGE_CONFIG`.
+`TOKENBOARD_CCUSAGE_CONFIG`. DSH is the seventh non-test `LoadEmbeddedCorpus()` call site
+(`internal/collect/providers/codex/native.go`,
+`internal/collect/providers/ccusagetool/native.go`, `internal/cli/cli.go`,
+`internal/collect/providers/claudecode/routing.go`, `internal/collect/adapters/claude/cost.go`,
+`internal/collect/adapters/codex/aggregate.go`, and now
+`internal/collect/providers/deepseekharness/deepseekharness.go`), so the catalogue row-selection rule
+and the exact-only stamping below apply to DSH lookups the same way they apply to every
+other in-process pricer.
 
 Cost scope note (2026-11-10): the frozen tables match `ccusage --offline` bit for bit, while an
 online ccusage run may price from LiteLLM's live table instead. Over a one-week window on the

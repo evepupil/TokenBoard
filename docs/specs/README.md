@@ -19,7 +19,7 @@
 | `2026-11-26-batch-a-correctness-design.md` | 已评审并实现（PR #34 等） | 批次 A：可诊断的 400、skill 换装自愈、已投递水位（A1–A3）。 |
 | `2026-11-27-batch-b-d1-optimization-design.md` | 已实现并上线生产（PR #32/#40，2026-12-04 部署 chaosyn；C1 strict 读模式随 2026-12-05 的合并部署切换） | 批次 B/C/D：D1 读写优化（增量 totals、行值核对、自愈、边缘限流、outcomes/counts、deferral 等）。 |
 | `2026-12-22-gateway-routing-attribution-design.md` | 已实现（PR #98 随 v0.8.0 发布，第 38 轮循环评审 P0–P3 清零，另经三轮 Windows CI 修复；阶段 2 的两条 go/no-go 实现前提（账本预算证人条件、sharedIds 撞号判据）由 PR #100 随 v0.9.0 收口、三轮循环评审 P0–P3 清零；CC Switch 装载路径由 fixture 库契约测试钉住，但真机 join 命中率与 `data_source` 分布仍是默认开启的前置条件（§「兼容与风险」未解除项）；阶段 1 只读检测已生效，阶段 2 改名需显式开——配置文件 `gatewayRouting: "on"` 或 `TOKENBOARD_ROUTING=on`，缺省关闭） | 网关路由归因：读 magpie / CC Switch 账本按 `response_id` 精确 join，把别名改名成真正应答的模型并重算价（L1–L287 判据、补记 1–16 条含登记不修项）。 |
-| `2026-12-26-dsh-cost-pricing-design.md` | approved（PR-1 已落地：服务端宽化 + `serverVersion 0.6.0` + 中间态文案，合 master 即由 Workers Builds 部署 chaosyn；PR-2 客户端逐事件目录计价与 PR-1b 存量标记回填未完成，此间 DSH 行显示为伪精确的 `$0.00`，两者落地后才改 implemented） | DSH 费用计价改造：服务端宽化 + 客户端逐事件目录计价 + 存量标记回填（PR-1b）。 |
+| `2026-12-26-dsh-cost-pricing-design.md` | 部分实现（PR-1 #102 服务端宽化随 `serverVersion` 0.6.0 部署 chaosyn；PR-2 #103 客户端逐事件目录计价随 v0.10.0 发布，whole-branch 三席评审 + fix wave + 复评 P0–P3 清零；**PR-1b 存量标记回填未落地**——v0.10.0 之前上报、未被新客户端重扫覆盖的历史 DSH 行仍显示为精确 `$0.00`。按 §5 的拆分口径 PR-1b 单独评审、单独上线，它落地后本行才改「已实现」） | DSH 费用计价改造：服务端宽化 + 客户端逐事件目录计价 + 存量标记回填（PR-1b）。 |
 
 ## 相关索引
 

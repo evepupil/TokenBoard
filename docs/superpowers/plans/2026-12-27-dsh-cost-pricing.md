@@ -609,13 +609,13 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 - Consumes: Task 6/7 已合并的客户端行为
 - Produces: `clientVersion = '0.10.0'`、tag `v0.10.0`、带 `tokenboard_skills.tar.gz` 的 release。
 
-- [ ] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
+- [x]] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
 
 `AGENTS.md` 只改 `:183` 一句（`:184` 是通用派生不变量、`:174` 讲 Antigravity，都不动）：「DSH 按内置目录逐事件计价，目录 miss 落 `unpriced` 下界；计价客户端发布之前产生的历史 0 成本行仍显示为精确 0，标记回填随后落地」。`clientVersion = '0.10.0'`、README Client 徽章、SKILL.md latest release 行、CHANGELOG 把 `[Unreleased]` 服务端/客户端相关条目落成 `[0.10.0]` + 日期。`docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md` 同步（exact-only 与目录行选择规则对 DSH 同样适用）。
 设计稿 §4 第 2 版还把 `packages/usage-core/src/schema.ts:69-74` 与 `clients/go/internal/contract/contract.go:111-115` 两处注释列了进来（裸名 `schema.ts` 本仓有 8 份） —— 那两处已在 Task 1 Step 3 与
 Task 2 Step 3 按最终口径写好，本步只回读核对、不再改一遍；若读出问题，改动记回对应任务的分支，不要塞进发版提交。
 
-- [ ] **Step 2: 跑钉住版本面的门禁**
+- [x]] **Step 2: 跑钉住版本面的门禁**
 
 Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts && node --test skills/tokenboard/scripts/*.test.mjs`
 Expected: PASS（`version.test.ts` 同时钉 README 徽章与 SKILL.md 行）

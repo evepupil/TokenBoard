@@ -1,8 +1,8 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：**approved**（已按第 1–17 轮评审修订，第 10、12、13、14、15、16 轮为确认轮，
-第 17 轮为两席各自的 delta 自查。
-取 approved 而非 draft 的理由与 `docs/specs/README.md` 设计记录行同源：设计稿已签字开工、PR-1 改动面已落分支，
+日期：2026-12-26 · 状态：**部分实现**（PR-1 宽化与 PR-2 客户端计价已随 v0.10.0 上线，PR-1b 存量标记回填
+未落地；设计仍按第 1–17 轮评审修订，第 10、12、13、14、15、16 轮为确认轮，第 17 轮为两席各自的 delta 自查）。
+「部分实现」的口径与 `docs/specs/README.md` 设计记录行同源：设计稿已签字开工，PR-1 与 PR-2 的改动面都已合 master 并各自上线（PR-1 随 `serverVersion` 0.6.0 部署、PR-2 随 v0.10.0 发布），
 剩余未收口项与未落地范围一律现跑，本头不写数量 —— 取法是三条命令：`git log --oneline master..HEAD`
 取未合入的改动，§6 的「文案全文反查」门禁取文案落点，附录「轮次台账」取每轮判定。
 （第 17 轮 B-M1：上一版这里写「也不指向文中某个位置」，可同一句就点名了 §6 与附录 —— 又是一条穷举句打脸
@@ -731,8 +731,11 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   要求写在 §3 第 3 条「计价接线与 `ccusagetool/native.go:324-346` 同形，但错误一律向上抛」；先例实测是 `ccusagetool/native.go:333-336`（`LoadEmbeddedCorpus` 的 error
   直接 return）与 `:337-342`（`WithCatalogueOverrides` 同形），`nativepricing/corpus.go:186-190` 的注释写明
   「every failure is returned as an error」，`pricing/config.go:102` 的 `Prepare` 在 `:115-116` 抛错。
-  真实目录已 embed 进二进制、加载失败是构建问题，给它加测试注入点就是往生产路径塞 var 接缝 —— 这条裁定写在
-  计划 Task 6 Step 1 的用例表里，所以用例只落另两支真能注入的入口：坏 `TOKENBOARD_CCUSAGE_CONFIG` 触发
+  真实目录已 embed 进二进制，加载失败只可能是构建期的嵌入资源损坏或读盘/解析出错（两种都走同一个 error 返回）；
+  `nativepricing` 里有一个未导出的测试缝
+  `loadCorpus(fsys fs.FS)`（`corpus.go:194`，`LoadEmbeddedCorpus` 直接调它，靠替换 `fsys` 测坏语料），
+  但 provider 侧的 `LoadEmbeddedCorpus()` 调用本身没有注入点，为这一支再往生产路径塞可覆盖的 var
+  接缝不划算 —— 这条裁定写在计划 Task 6 Step 1 的用例表里，所以用例只落另两支真能注入的入口：坏 `TOKENBOARD_CCUSAGE_CONFIG` 触发
   `Prepare`、被 `nativepricing/overrides.go:56` 转 `:60-72` 逐条拒的条目触发 `WithCatalogueOverrides`（`:70` 取字段、`:71-72` 才是 `return Corpus{}, fmt.Errorf(...)` 的拒点），
   `LoadEmbeddedCorpus` 一支记为**未覆盖 + 代码走查**
   （第 13 轮 A1-P2-1：我上一版把依据写成 `provider.go:91-94,99-101,105-112` 与「§3.3 明确不做」——
