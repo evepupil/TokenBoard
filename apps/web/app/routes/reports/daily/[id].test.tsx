@@ -165,6 +165,25 @@ describe('daily report share route', () => {
     expect(html).toContain('$0.00 (费用可用性未知)')
   })
 
+  test('notes in the shared report that model detail amounts are a report-time snapshot', async () => {
+    const renderReport = async (unpriced: boolean) => {
+      mockedGetDailyReportHistoryById.mockResolvedValue(reportItem({ unpriced, costUsd: 0 }) as never)
+      const response = (await GET[0](
+        pageContext('drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa') as never,
+        async () => undefined
+      )) as Response
+      return response.text()
+    }
+
+    const unpricedHtml = await renderReport(true)
+    expect(unpricedHtml).toContain('模型明细金额为快照当时口径')
+    expect(unpricedHtml).toContain('含未定价模型，其费用未计入。')
+
+    const pricedHtml = await renderReport(false)
+    expect(pricedHtml).not.toContain('模型明细金额为快照当时口径')
+    expect(pricedHtml).not.toContain('含未定价模型，其费用未计入。')
+  })
+
   test('does not display a cached amount when shared report details are invalid', async () => {
     mockedGetDailyReportHistoryById.mockResolvedValue(
       reportItem({

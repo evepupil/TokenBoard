@@ -1,6 +1,7 @@
 import { renderToString } from 'hono/jsx/dom/server'
 import { describe, expect, test } from 'vitest'
 import { DailyReportHistoryCard } from './report-history-card'
+import type { DailyReportHistoryItem } from './report-history-item'
 
 describe('DailyReportHistoryCard', () => {
   test('keeps Antigravity cost-unavailable labels in top model details', async () => {
@@ -123,5 +124,54 @@ describe('DailyReportHistoryCard', () => {
 
     expect(html).toContain('费用不可用（历史明细异常）')
     expect(html).not.toContain('$1.23')
+  })
+
+  test('adds the snapshot-basis footnote to the model detail when the history item is unpriced', async () => {
+    const item = (unpriced: boolean): DailyReportHistoryItem => ({
+      id: 'drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      displayName: 'Example',
+      reportDate: '2026-04-29',
+      scheduleSlot: '2026-04-29T18:00',
+      timezone: 'Asia/Shanghai',
+      dashboardUrl: 'https://tokenboard.example.com/dashboard',
+      totalTokens: 300,
+      totalTokensWithoutCacheRead: 260,
+      cacheReadRate: 0.13,
+      costUsd: 0,
+      unpriced,
+      sessionCount: 1,
+      reportUrl: '/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      shareRevokedAt: null,
+      sourceSplit: [
+        {
+          source: 'codex',
+          totalTokens: 300,
+          totalTokensWithoutCacheRead: 260,
+          cacheReadRate: 0.13
+        }
+      ],
+      topModels: [
+        {
+          model: 'gpt-5',
+          totalTokens: 300,
+          totalTokensWithoutCacheRead: 260,
+          cacheReadRate: 0.13,
+          costUsd: 0,
+          unpriced: true
+        }
+      ],
+      generatedAt: '2026-04-29T10:00:00.000Z',
+      updatedAt: '2026-04-29T10:00:00.000Z'
+    })
+
+    const unpricedHtml = await renderToString(
+      <DailyReportHistoryCard dailyReportShareEnabled retentionDays={30} reportHistory={[item(true)]} />
+    )
+    expect(unpricedHtml).toContain('模型明细金额为快照当时口径')
+
+    const pricedHtml = await renderToString(
+      <DailyReportHistoryCard dailyReportShareEnabled retentionDays={30} reportHistory={[item(false)]} />
+    )
+    expect(pricedHtml).not.toContain('模型明细金额为快照当时口径')
   })
 })

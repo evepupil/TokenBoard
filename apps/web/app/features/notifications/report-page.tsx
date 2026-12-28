@@ -141,7 +141,7 @@ function formatReportModelCost(model: DailyReportHistoryItem['topModels'][number
 
 function reportModelDescription(report: DailyReportHistoryItem) {
   if (report.detailsParseError) return '历史明细格式异常，费用不可用，请重新生成日报。'
-  const unpricedNote = report.unpriced ? '含未定价模型，其费用未计入。' : ''
+  const unpricedNote = report.unpriced ? '含未定价模型，其费用未计入。模型明细金额为快照当时口径。' : ''
   return `按不含缓存读 token 排序，费用为当前日报快照的估算值。${hasUnavailableCostSource(report.sourceSplit) ? `${formatCostUnavailableNotice(report.sourceSplit)}。` : ''}${unpricedNote}`
 }
 
