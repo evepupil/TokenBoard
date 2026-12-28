@@ -19,6 +19,8 @@ const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..
 //   2. the `CASE WHEN ... ELSE excluded.x END` arms replace rather than add, which is what a
 //      *changed* measurement for the same day needs — the collector re-derives a day's totals
 //      each scan, so a later upload is the newer value and summing would grow without bound.
+// It also pins how a backfilled `unpriced` marker interacts with both: guard 1 keeps it through an
+// identical re-upload, while a genuinely re-measured row takes guard 2's path and clears it.
 describe('ingest idempotency', () => {
   const tempDirs: string[] = []
   afterEach(() => {
