@@ -752,7 +752,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   先红后绿；整个文件随 PR-1b 走，不在 PR-1）：cutover **当日**及其之前且 `cost_usd = 0` 的 DSH 设备行
   被标（钉 `<=`，把 UTC+ 时区的漏标窗口缩小、不是消除，见 §2 与 §已知边界第 3 段）；
   cutover 之后、或 `cost_usd > 0` 的行一律不动；
-  四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；同键多设备行在一页里只出现一次
+  四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；反向同理，四桶全 0 而
+  `total_tokens > 0` 的键也要标（钉住 `OR total_tokens > 0` 这一臂——usage-core 不要求 total 等于四桶之和，
+  删掉该臂时其余用例仍全绿，所以两向都得钉）；同键多设备行在一页里只出现一次
   （钉 `DISTINCT`）；**混合值键**（同键下 A 设备行 `cost_usd = 0`、B 设备行 `cost_usd > 0`）只标 A ——
   钉的是 §2 新加的 UPDATE 行级谓词，光靠选页时判一次挡不住（B 路 P2-1，缺这条用例就是漏防）；
   分页推进与游标续跑（含 `report` 阶段 `(user_id, report_date, schedule_slot)` 到四列游标的映射）；
@@ -1145,3 +1147,8 @@ A1 的 P2 与「谁数 20 tick」落本轮修订；§已知边界的 chaosyn 条
   订正为「只有 `README.md:46` 写了」。原因：SKILL.md 那份是英文段落，落地文案里既没有 (a)「不再享受把
   不可用来源从费用合计与排名里剔出」也没有 (b)「金额本身不变」两层，原句把 README 的独有披露记成两处共有；
   PR-1b 的第 3 版文案据此只把 (a)(b) 逐字留在 `README.md:46`，其余四个面不新增这类话术。
+- 2026-12-28 · §6「PR-1b 的回填用例」：清单原来只签了「四桶有量但 `total_tokens = 0` 的行也要标」这一向，
+  补上反向一条（四桶全 0 而 `total_tokens > 0` 的键也要标）。原因：落地时 `dsh-unpriced-backfill.sqlite.test.ts`
+  只有前者，删掉候选谓词里的 `OR total_tokens > 0`（`repository/dsh-unpriced-backfill.ts:80`）全套用例仍绿，
+  而这正是文案改口后宣称的覆盖面（选页是五个 OR）——没有能变红的用例，文案就是在替代码许一个没人守的诺。
+  新增用例 `marks a row whose only token signal is total_tokens` 已按先红后绿落文，变异证据记在提交正文。
