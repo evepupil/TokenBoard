@@ -173,5 +173,18 @@ describe('DailyReportHistoryCard', () => {
       <DailyReportHistoryCard dailyReportShareEnabled retentionDays={30} reportHistory={[item(false)]} />
     )
     expect(pricedHtml).not.toContain('模型明细金额为快照当时口径')
+
+    // The footnote's referent is the per-model amounts: with an empty detail list the card
+    // shows 「暂无数据」 and no amount reads as exact, so the footnote is not owed. sourceSplit
+    // stays non-empty, so 「暂无数据」 can only come from the model list.
+    const emptyHtml = await renderToString(
+      <DailyReportHistoryCard
+        dailyReportShareEnabled
+        retentionDays={30}
+        reportHistory={[{ ...item(true), topModels: [] }]}
+      />
+    )
+    expect(emptyHtml).toContain('暂无数据')
+    expect(emptyHtml).not.toContain('模型明细金额为快照当时口径')
   })
 })

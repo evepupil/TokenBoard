@@ -217,11 +217,11 @@ WHERE user_id = ? AND report_date = ? AND schedule_slot = ? AND unpriced = 0
 
 **Files:**
 - Modify: `apps/web/app/features/notifications/report-page.tsx`（`reportModelDescription` `:142-146`，接在 `unpricedNote` 之后；该函数是模块私有的，**不要为测试导出它**，走整页渲染断言）
-- Modify: `apps/web/app/features/notifications/report-history-card.tsx`（`主要模型` 的 `HistoryList` items `:152-158`：`props.item.unpriced` 为真时在末项后追加一条脚注；`formatHistoryCost` `:164-168` 是报告级费用格的既有下界注记，本任务不动它）
+- Modify: `apps/web/app/features/notifications/report-history-card.tsx`（`主要模型` 的 `HistoryList` items `:152-158`：`props.item.unpriced` 为真且 `topModels` 非空时在末项后追加一条脚注——明细为空时卡片显示「暂无数据」、无金额以精确值示人，脚注无所指，且与分享页 `reportModelDescription` 的行为一致；`formatHistoryCost` `:164-168` 是报告级费用格的既有下界注记，本任务不动它）
 - Test: `apps/web/app/features/notifications/report-history-card.test.tsx`（既有文件，`renderToString(<DailyReportHistoryCard ... reportHistory={[...]}/>)` 的形状见 `:1-52`）
 - Test: `apps/web/app/routes/reports/daily/[id].test.tsx`（**report-page 的文案落点在这个既有文件里**，别新建 `report-page.test.tsx`、也别去改排行榜测试：`SharedDailyReportPage` 只被这条路由渲染（`apps/web/app/routes/reports/daily/[id].tsx:45`），notifications 目录下没有任何测试导入它；同文件 `:135-166` 的 `keeps Antigravity cost-unavailable labels in shared report model rows` 就是「`reportItem({...})` → `GET[0]` → 断言 HTML」的现成形状，夹具在 `:303-344`）
 
-**行为：** 只有 `unpriced` 为真的报告/历史项才追加脚注「模型明细金额为快照当时口径」；既有「含未定价模型，其费用未计入。」句与下界注记原样保留，脚注接在它们后面（同一句/同一段）。不引入任何按来源名硬编码的判断。
+**行为：** 只有 `unpriced` 为真且 `topModels` 非空的报告/历史项才追加脚注「模型明细金额为快照当时口径」（历史卡片按该条件在明细列表末项后追加，明细为空时卡片显示「暂无数据」、无金额以精确值示人，脚注无所指，且与分享页 `reportModelDescription` 的行为一致）；既有「含未定价模型，其费用未计入。」句与下界注记原样保留，脚注接在它们后面（同一句/同一段）。不引入任何按来源名硬编码的判断。
 
 - [ ] **Step 1: 写失败的测试**
   - `report-history-card.test.tsx`：`adds the snapshot-basis footnote to the model detail when the history item is unpriced` —— 两条断言：`unpriced: true` 的项渲染出的 HTML 含「模型明细金额为快照当时口径」；`unpriced: false`（其余字段相同）的对照项**不含**该句。夹具沿用该文件既有的 `reportHistory={[...]}` 写法。
