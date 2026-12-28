@@ -125,7 +125,7 @@ flowchart LR
 | `opencode` | `~/.local/share/opencode/opencode.db`（支持 `XDG_DATA_HOME`；SQL 内 `json_extract` 只读投影） | 自报费用 | 无 |
 | `pi` | `~/.pi/agent/sessions/**/*.jsonl`（`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`） | 自报费用 | 无 |
 | `grok-build` | `~/.grok/{sessions,archived_sessions}/**/updates.jsonl`（`GROK_HOME`） | 费用不可用（固定 `0` 并显式标注） | 无 |
-| `deepseek-harness` | `~/.dsh/sessions/**/session[.v<N>].jsonl[.zstd]`（N≥1；`DSH_HOME`、`DSH_SESSION_ROOT`；同一会话目录取最高代数） | 按内置定价目录逐事件计价（客户端 0.10.0 起），未命中落未定价下界；更早客户端上报的 0 成本存量行（所属键有 token 记录、`usage_date <= 2026-12-28`）已由定时标记回填改为下界显示；更晚日期由旧客户端写下的行不在范围内，待换代次重扫 | 无 |
+| `deepseek-harness` | `~/.dsh/sessions/**/session[.v<N>].jsonl[.zstd]`（N≥1；`DSH_HOME`、`DSH_SESSION_ROOT`；同一会话目录取最高代数） | 按内置定价目录逐事件计价（客户端 0.10.0 起），未命中落未定价下界；更早客户端上报的 0 成本存量行（所属键有 token 记录、`usage_date <= 2026-12-28`）已由定时标记回填（逐页推进）改为下界显示；更晚日期由旧客户端写下的行不在范围内，待换代次重扫 | 无 |
 
 ### 工具族来源（12 项）
 
