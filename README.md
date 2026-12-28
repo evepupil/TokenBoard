@@ -11,7 +11,7 @@
 [![Live Demo](https://img.shields.io/badge/Live-tokenboard.chaosyn.com-6C50F6?style=flat-square&labelColor=121116)](https://tokenboard.chaosyn.com/)
 [![Sources](https://img.shields.io/badge/AI%20Tools-21%20Sources-E2492C?style=flat-square&labelColor=121116)](#21-个工具源适配矩阵)
 [![Stack](https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-C04BD9?style=flat-square&labelColor=121116)](#架构与原理)
-[![Server](https://img.shields.io/badge/Server-v0.6.1-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
+[![Server](https://img.shields.io/badge/Server-v0.6.2-121116?style=flat-square&labelColor=E8E6EF)](#版本与结构)
 [![Client](https://img.shields.io/badge/Client-v0.10.0-6C50F6?style=flat-square&labelColor=121116)](#本机采集机制与隐私护栏)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Prompt%20Upload-121116?style=flat-square&labelColor=E8E6EF)](#隐私与安全护栏)
 
@@ -43,7 +43,7 @@
 
 - **全口径算力审计与透明计费原则**
   - 全站看板、明细、排行榜、公开 JSON、日报与 SVG 卡片统一呈现 **总 Tokens、不含缓存读、Prompt Cache 命中率与复用倍率**。
-  - 动态模型定价目录从 `https://models.dev/api.json` 定时同步至 D1 并通过 `/api/public/model-pricing` 分发；对于不提供官方费用的来源（Antigravity 三端、Grok Build），全站显式标注「**费用不可用**」，绝不以 `$0.00` 混淆完整账单或用 credits 虚构推算。**DeepSeek Harness 自 `serverVersion 0.6.0` 起不再属于该集合，自客户端 v0.10.0 起按内置定价目录逐事件计价**（每个事件按自己的发生时刻查表，目录缺价的模型落 `unpriced` 下界显示）；更早客户端上报的历史 0 成本行，只有在重扫窗口内被新客户端重新上报的那些会变成计价值，窗口外的仍显示为精确 `$0.00`（金额本身不变——存量行的 `cost_usd` 一直是 0——变的是它们不再带「费用不可用」标注、也不再享受把不可用来源从费用合计与排名里剔出的计价口径），这批行的未定价标记回填随后落地。
+  - 动态模型定价目录从 `https://models.dev/api.json` 定时同步至 D1 并通过 `/api/public/model-pricing` 分发；对于不提供官方费用的来源（Antigravity 三端、Grok Build），全站显式标注「**费用不可用**」，绝不以 `$0.00` 混淆完整账单或用 credits 虚构推算。**DeepSeek Harness 自 `serverVersion 0.6.0` 起不再属于该集合，自客户端 v0.10.0 起按内置定价目录逐事件计价**（每个事件按自己的发生时刻查表，目录缺价的模型落 `unpriced` 下界显示）；更早客户端上报的历史 0 成本行，只有在重扫窗口内被新客户端重新上报的那些会变成计价值，窗口外的、`usage_date` 不晚于回填界（`2026-12-28`）、所属键有 token 记录的 0 成本行，已由定时标记回填补上 `unpriced`、按下界显示（金额本身不变——存量行的 `cost_usd` 一直是 0——变的是它们不再带「费用不可用」标注、也不再享受把不可用来源从费用合计与排名里剔出的计价口径）；界之后由未升级客户端写下的行不在回填范围内，仍显示为精确 `$0.00`，靠换代次重扫补标。
 
 - **研究型数据可视化与公开展示**
   - **私有控制台与排行榜**：400 格交互单位矩阵图（支持按模型、工具源、Token 类型动态重组）、多维度明细钻取、CSV 导出、每日/每月公开排行榜。
@@ -125,7 +125,7 @@ flowchart LR
 | `opencode` | `~/.local/share/opencode/opencode.db`（支持 `XDG_DATA_HOME`；SQL 内 `json_extract` 只读投影） | 自报费用 | 无 |
 | `pi` | `~/.pi/agent/sessions/**/*.jsonl`（`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`） | 自报费用 | 无 |
 | `grok-build` | `~/.grok/{sessions,archived_sessions}/**/updates.jsonl`（`GROK_HOME`） | 费用不可用（固定 `0` 并显式标注） | 无 |
-| `deepseek-harness` | `~/.dsh/sessions/**/session[.v<N>].jsonl[.zstd]`（N≥1；`DSH_HOME`、`DSH_SESSION_ROOT`；同一会话目录取最高代数） | 按内置定价目录逐事件计价（客户端 0.10.0 起），未命中落未定价下界；更早客户端上报、未被重扫覆盖的存量行仍显示为精确 `$0.00`，待标记回填 | 无 |
+| `deepseek-harness` | `~/.dsh/sessions/**/session[.v<N>].jsonl[.zstd]`（N≥1；`DSH_HOME`、`DSH_SESSION_ROOT`；同一会话目录取最高代数） | 按内置定价目录逐事件计价（客户端 0.10.0 起），未命中落未定价下界；更早客户端上报的 0 成本存量行（所属键有 token 记录、`usage_date <= 2026-12-28`）已由定时标记回填改为下界显示；更晚日期由旧客户端写下的行不在范围内，待换代次重扫 | 无 |
 
 ### 工具族来源（12 项）
 
