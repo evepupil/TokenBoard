@@ -499,6 +499,396 @@ describe('dsh unpriced backfill usage phase', () => {
   })
 })
 
+describe('dsh unpriced backfill report phase', () => {
+  const tempDirs: string[] = []
+  const now = new Date('2026-12-28T02:00:00.000Z')
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('marks historical reports whose top-level source_split names DeepSeek Harness, even with a positive total cost', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    await insertDailyReportHistory(db, {
+      reportDate: dshPricingCutoverDate,
+      scheduleSlot: 'slot-01',
+      costUsd: 5.5
+    })
+
+    const result = await runDshUnpricedBackfill({ db, now })
+
+    expect(result).toEqual({ dshUsageMarked: 0, dshReportsMarked: 1 })
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history`)).toBe(1)
+  })
+
+  test('ignores a report whose DeepSeek Harness only appears under top_models.sourceSplit', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    await insertDailyReportHistory(db, {
+      scheduleSlot: 'slot-01',
+      sourceSplit: reportSourceSplitWithoutDsh,
+      topModels: reportTopModelsWithNestedDsh
+    })
+
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const result = await runDshUnpricedBackfill({ db, now })
+      expect(result).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      expect(infoMessages(consoleInfo)).toEqual(['dsh-unpriced-backfill no-work phase=dsh-report'])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history`)).toBe(0)
+    expect((await readStateRow(db))?.phase).toBe('done')
+  })
+
+  test('leaves reports after the cutover date and already-marked rows alone', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    await insertDailyReportHistory(db, { reportDate: '2026-12-27', scheduleSlot: 'slot-01' })
+    await insertDailyReportHistory(db, { reportDate: '2026-12-29', scheduleSlot: 'slot-02' })
+    await insertDailyReportHistory(db, { reportDate: '2026-12-26', scheduleSlot: 'slot-03', unpriced: 1 })
+    const updateSqls: string[] = []
+    const wrapped = wrapDb(db, {
+      onBatch: (statements) =>
+        updateSqls.push(...statements.map(statementSql).filter((sql) => sql.includes('daily_report_history')))
+    })
+
+    const result = await runDshUnpricedBackfill({ db: wrapped, now })
+
+    expect(result).toEqual({ dshUsageMarked: 0, dshReportsMarked: 1 })
+    expect(updateSqls).toHaveLength(1)
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history WHERE schedule_slot = 'slot-01'`)).toBe(1)
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history WHERE schedule_slot = 'slot-02'`)).toBe(0)
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history WHERE schedule_slot = 'slot-03'`)).toBe(1)
+  })
+
+  test('changes only the unpriced column of a report snapshot', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    await insertDailyReportHistory(db, {
+      scheduleSlot: 'slot-01',
+      costUsd: 7.25,
+      generatedAt: '2026-12-27T09:00:00.000Z',
+      updatedAt: '2026-12-27T09:00:00.000Z',
+      topModels: reportTopModelsWithNestedDsh
+    })
+    const snapshotBefore = await reportSnapshot(db)
+    const batchSqls: string[] = []
+    const wrapped = wrapDb(db, { onBatch: (statements) => batchSqls.push(...statements.map(statementSql)) })
+
+    const result = await runDshUnpricedBackfill({ db: wrapped, now })
+
+    expect(result.dshReportsMarked).toBe(1)
+    expect(batchSqls).toHaveLength(1)
+    const updateSql = batchSqls[0] ?? ''
+    expect(updateSql).toContain('UPDATE daily_report_history SET unpriced = 1')
+    expect(updateSql).toContain('AND unpriced = 0')
+    expect(updateSql).not.toContain('cost_usd')
+    expect(await reportSnapshot(db)).toEqual(snapshotBefore)
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history`)).toBe(1)
+  })
+
+  test('pages reports by (user_id, report_date, schedule_slot) and maps the cursor into the state columns', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    for (let index = 0; index < 41; index += 1) {
+      await insertDailyReportHistory(db, { reportDate: '2026-12-27', scheduleSlot: dshBulkSlot(index) })
+    }
+    const captured: CapturedStatement[] = []
+    const wrapped = wrapDb(db, {
+      onStatement: (sql, bindings, method) => captured.push({ sql, bindings, method })
+    })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const first = await runDshUnpricedBackfill({ db: wrapped, now })
+      expect(dshUnpricedBackfillPageLimit).toBe(40)
+      expect(first).toEqual({ dshUsageMarked: 0, dshReportsMarked: 40 })
+      const stateAfterFirst = await readStateRow(db)
+      expect(stateAfterFirst?.phase).toBe('dsh-report')
+      expect(stateAfterFirst?.cursorUserId).toBe('dsh-user')
+      expect(stateAfterFirst?.cursorUsageDate).toBe('2026-12-27')
+      expect(stateAfterFirst?.cursorSource).toBe(dshBulkSlot(39))
+      expect(stateAfterFirst?.cursorModel).toBeNull()
+      expect(stateAfterFirst?.completedAt).toBeNull()
+
+      const firstSelects = reportSelects(captured)
+      expect(firstSelects).toHaveLength(1)
+      expect(firstSelects[0]?.bindings).toEqual([dshPricingCutoverDate, dshUnpricedBackfillPageLimit + 1])
+      expect(firstSelects[0]?.sql).toContain("instr(source_split, 'deepseek-harness') > 0")
+      expect(firstSelects[0]?.sql).not.toMatch(/\bLIKE\b/i)
+      expect(firstSelects[0]?.sql).not.toContain('DISTINCT')
+      const firstMessages = infoMessages(consoleInfo)
+      expect(firstMessages).toContainEqual(
+        expect.stringMatching(/page-read phase=dsh-report keys=40 cursorUsageDate=none/)
+      )
+      expect(firstMessages.join('\n')).not.toContain('dsh-user')
+
+      captured.length = 0
+      consoleInfo.mockClear()
+      const second = await runDshUnpricedBackfill({ db: wrapped, now })
+      expect(second).toEqual({ dshUsageMarked: 0, dshReportsMarked: 1 })
+      const secondSelects = reportSelects(captured)
+      expect(secondSelects).toHaveLength(1)
+      expect(secondSelects[0]?.bindings).toEqual([
+        dshPricingCutoverDate,
+        'dsh-user',
+        '2026-12-27',
+        dshBulkSlot(39),
+        dshUnpricedBackfillPageLimit + 1
+      ])
+      const stateAfterSecond = await readStateRow(db)
+      expect(stateAfterSecond?.phase).toBe('done')
+      expect(stateAfterSecond?.completedAt).toBe(now.toISOString())
+      expect(stateAfterSecond?.cursorUserId).toBeNull()
+      expect(stateAfterSecond?.cursorUsageDate).toBeNull()
+      expect(stateAfterSecond?.cursorSource).toBeNull()
+      expect(stateAfterSecond?.cursorModel).toBeNull()
+      expect(infoMessages(consoleInfo)).toContainEqual(
+        expect.stringMatching(/page-read phase=dsh-report keys=1 cursorUsageDate=2026-12-27/)
+      )
+    } finally {
+      consoleInfo.mockRestore()
+    }
+    expect(await scalarValue(db, `SELECT COUNT(*) FROM daily_report_history WHERE unpriced = 1`)).toBe(41)
+  }, 30000)
+
+  test('processes a report owner that sorts before the exhausted usage cursor', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, {
+      phase: 'dsh-usage',
+      cursorUserId: 'z_user',
+      cursorUsageDate: '2026-12-27',
+      cursorSource: 'deepseek-harness',
+      cursorModel: 'z_model'
+    })
+    await insertDailyReportHistory(db, { userId: 'a_user', reportDate: '2026-12-27', scheduleSlot: 'slot-01' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const first = await runDshUnpricedBackfill({ db, now })
+      expect(first).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      const handover = await readStateRow(db)
+      expect(handover?.phase).toBe('dsh-report')
+      expect(handover?.cursorUserId).toBeNull()
+      expect(handover?.cursorUsageDate).toBeNull()
+      expect(handover?.cursorSource).toBeNull()
+      expect(handover?.cursorModel).toBeNull()
+
+      const second = await runDshUnpricedBackfill({ db, now })
+      expect(second).toEqual({ dshUsageMarked: 0, dshReportsMarked: 1 })
+    } finally {
+      consoleInfo.mockRestore()
+    }
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history WHERE user_id = 'a_user'`)).toBe(1)
+  })
+
+  test('writes phase=done with completed_at after the last report page and is idle afterwards', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    await insertDailyReportHistory(db, { scheduleSlot: 'slot-01' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const first = await runDshUnpricedBackfill({ db, now })
+      expect(first).toEqual({ dshUsageMarked: 0, dshReportsMarked: 1 })
+      const state = await readStateRow(db)
+      expect(state?.phase).toBe('done')
+      expect(state?.completedAt).toBe(now.toISOString())
+
+      const runs: string[] = []
+      const batches: number[] = []
+      const wrapped = wrapDb(db, {
+        onStatement: (sql, _bindings, method) => {
+          if (method === 'run') runs.push(sql)
+        },
+        onBatch: (statements) => batches.push(statements.length)
+      })
+      consoleInfo.mockClear()
+      const second = await runDshUnpricedBackfill({ db: wrapped, now })
+      expect(second).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      expect(runs).toEqual([])
+      expect(batches).toEqual([])
+      expect(infoMessages(consoleInfo)).toEqual(['dsh-unpriced-backfill sweep-complete phase=done'])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+  })
+
+  test('writes done from an empty report phase and logs no-work', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const result = await runDshUnpricedBackfill({ db, now })
+      expect(result).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      expect(infoMessages(consoleInfo)).toEqual(['dsh-unpriced-backfill no-work phase=dsh-report'])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+    const state = await readStateRow(db)
+    expect(state?.phase).toBe('done')
+    expect(state?.completedAt).toBe(now.toISOString())
+    expect(state?.cursorUserId).toBeNull()
+    expect(state?.cursorUsageDate).toBeNull()
+    expect(state?.cursorSource).toBeNull()
+    expect(state?.cursorModel).toBeNull()
+  })
+
+  test('advances only one phase per tick', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await insertDailyUsage(db, { usageDate: '2026-12-20', model: 'deepseek-v4' })
+    await insertDailyReportHistory(db, { reportDate: '2026-12-20', scheduleSlot: 'slot-01' })
+    const captured: CapturedStatement[] = []
+    const wrapped = wrapDb(db, {
+      onStatement: (sql, bindings, method) => captured.push({ sql, bindings, method })
+    })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const first = await runDshUnpricedBackfill({ db: wrapped, now })
+      expect(first).toEqual({ dshUsageMarked: 1, dshReportsMarked: 0 })
+      expect(captured.some((entry) => entry.sql.includes('daily_report_history'))).toBe(false)
+      expect(infoMessages(consoleInfo).some((message) => message.includes('phase=dsh-report'))).toBe(false)
+    } finally {
+      consoleInfo.mockRestore()
+    }
+    const handover = await readStateRow(db)
+    expect(handover?.phase).toBe('dsh-report')
+    expect(handover?.cursorUserId).toBeNull()
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history`)).toBe(0)
+
+    const second = await runDshUnpricedBackfill({ db, now })
+    expect(second).toEqual({ dshUsageMarked: 0, dshReportsMarked: 1 })
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_report_history`)).toBe(1)
+  })
+
+  test('does not fall back on an unknown phase', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'summaries' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      await expect(runDshUnpricedBackfill({ db, now })).rejects.toThrow(
+        'dsh unpriced backfill: unknown phase summaries'
+      )
+      expect(infoMessages(consoleInfo)).toEqual([])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+    const state = await readStateRow(db)
+    expect(state?.phase).toBe('summaries')
+    expect(state?.updatedAt).toBe('2026-12-21T00:00:00.000Z')
+  })
+
+  test('reports the complete line when the sweep finishes', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, { phase: 'dsh-report' })
+    await insertDailyReportHistory(db, { scheduleSlot: 'slot-01' })
+    await insertDailyReportHistory(db, { scheduleSlot: 'slot-02' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const result = await runDshUnpricedBackfill({ db, now })
+      expect(result.dshReportsMarked).toBe(2)
+      expect(infoMessages(consoleInfo)).toContainEqual(
+        expect.stringMatching(/^dsh-unpriced-backfill complete pageMarks=2 tickElapsedMs=\d+$/)
+      )
+    } finally {
+      consoleInfo.mockRestore()
+    }
+  })
+
+  test('starts a fresh sweep under a new generation label', async () => {
+    const db = await createBackfillDb(tempDirs)
+    const previousGenerationId = 'dsh-unpriced-backfill@2027-01-15'
+    await writeStateRow(db, { phase: 'done', completedAt: '2027-01-15T00:00:00.000Z' }, previousGenerationId)
+    const previousBefore = await readStateRow(db, previousGenerationId)
+    await insertDailyUsage(db, { userId: 'a_user', usageDate: '2026-12-20', model: 'deepseek-v4' })
+    const captured: CapturedStatement[] = []
+    const wrapped = wrapDb(db, {
+      onStatement: (sql, bindings, method) => captured.push({ sql, bindings, method })
+    })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const result = await runDshUnpricedBackfill({ db: wrapped, now })
+      expect(result).toEqual({ dshUsageMarked: 1, dshReportsMarked: 0 })
+      const stateReads = captured.filter(
+        (entry) => entry.method === 'first' && entry.sql.includes('FROM usage_summary_backfill_state')
+      )
+      expect(stateReads.length).toBeGreaterThan(0)
+      for (const read of stateReads) {
+        expect(read.bindings).toEqual([dshUnpricedBackfillStateId])
+      }
+      expect(captured.flatMap((entry) => entry.bindings)).not.toContain(previousGenerationId)
+    } finally {
+      consoleInfo.mockRestore()
+    }
+    expect(await readStateRow(db, previousGenerationId)).toEqual(previousBefore)
+    expect((await readStateRow(db))?.phase).toBe('dsh-report')
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_usage`)).toBe(1)
+
+    const completedDb = await createBackfillDb(tempDirs)
+    await writeStateRow(completedDb, { phase: 'done', completedAt: now.toISOString() })
+    await insertDailyUsage(completedDb, { userId: 'a_user', usageDate: '2026-12-20', model: 'deepseek-v4' })
+    const completedBefore = await readStateRow(completedDb)
+    const runs: string[] = []
+    const batches: number[] = []
+    const completedWrapped = wrapDb(completedDb, {
+      onStatement: (sql, _bindings, method) => {
+        if (method === 'run') runs.push(sql)
+      },
+      onBatch: (statements) => batches.push(statements.length)
+    })
+    const laterConsole = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const later = new Date(now.getTime() + 31 * 86_400_000)
+      const idle = await runDshUnpricedBackfill({ db: completedWrapped, now: later })
+      expect(idle).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      expect(runs).toEqual([])
+      expect(batches).toEqual([])
+      expect(infoMessages(laterConsole)).toEqual(['dsh-unpriced-backfill sweep-complete phase=done'])
+    } finally {
+      laterConsole.mockRestore()
+    }
+    expect(await readStateRow(completedDb)).toEqual(completedBefore)
+    expect(await scalarValue(completedDb, `SELECT unpriced FROM daily_usage`)).toBe(0)
+  }, 30000)
+
+  test('throws on a half-filled report cursor or one that still carries cursor_model', async () => {
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const modelBearing = await createBackfillDb(tempDirs)
+      await writeStateRow(modelBearing, {
+        phase: 'dsh-report',
+        cursorUserId: 'dsh-user',
+        cursorUsageDate: '2026-12-27',
+        cursorSource: 'slot-01',
+        cursorModel: 'leftover-model'
+      })
+      await insertDailyReportHistory(modelBearing, { scheduleSlot: 'slot-02' })
+      await expect(runDshUnpricedBackfill({ db: modelBearing, now })).rejects.toThrow(
+        'dsh unpriced backfill cursor is incomplete'
+      )
+      expect(await scalarValue(modelBearing, `SELECT unpriced FROM daily_report_history`)).toBe(0)
+
+      const halfFilled = await createBackfillDb(tempDirs)
+      await writeStateRow(halfFilled, {
+        phase: 'dsh-report',
+        cursorUserId: 'dsh-user',
+        cursorSource: 'slot-01'
+      })
+      await insertDailyReportHistory(halfFilled, { scheduleSlot: 'slot-02' })
+      await expect(runDshUnpricedBackfill({ db: halfFilled, now })).rejects.toThrow(
+        'dsh unpriced backfill cursor is incomplete'
+      )
+      expect(await scalarValue(halfFilled, `SELECT unpriced FROM daily_report_history`)).toBe(0)
+    } finally {
+      consoleInfo.mockRestore()
+    }
+  })
+})
+
 async function createBackfillDb(tempDirs: string[]) {
   const tempDir = mkdtempSync(join(tmpdir(), 'tokenboard-dsh-unpriced-'))
   tempDirs.push(tempDir)
@@ -626,6 +1016,122 @@ function dshBulkModel(index: number) {
   return `model-${String(index).padStart(3, '0')}`
 }
 
+function dshBulkSlot(index: number) {
+  return `slot-${String(index).padStart(2, '0')}`
+}
+
+// A report snapshot's top-level source_split is the only column the report phase may match on, so
+// the fixtures keep the DeepSeek Harness marker in text form: present here, absent there.
+const reportSourceSplitWithDsh = JSON.stringify([
+  { source: 'claude-code', totalTokens: 100, totalTokensWithoutCacheRead: 80, inputTokens: 80, cacheReadTokens: 20 },
+  {
+    source: 'deepseek-harness',
+    totalTokens: 50,
+    totalTokensWithoutCacheRead: 50,
+    inputTokens: 50,
+    cacheReadTokens: 0
+  }
+])
+
+const reportSourceSplitWithoutDsh = JSON.stringify([
+  { source: 'claude-code', totalTokens: 100, totalTokensWithoutCacheRead: 80, inputTokens: 80, cacheReadTokens: 20 }
+])
+
+// Same tool name, but only nested inside top_models[].sourceSplit — the column the report phase
+// must NOT match (report-queries.ts keeps the per-model split nested, so matching it marks nothing).
+const reportTopModelsWithNestedDsh = JSON.stringify([
+  {
+    model: 'claude-sonnet',
+    totalTokens: 100,
+    totalTokensWithoutCacheRead: 80,
+    inputTokens: 80,
+    cacheReadTokens: 20,
+    costUsd: 1,
+    unpriced: false,
+    sourceSplit: [{ source: 'claude-code' }]
+  },
+  {
+    model: 'deepseek-v4',
+    totalTokens: 50,
+    totalTokensWithoutCacheRead: 50,
+    inputTokens: 50,
+    cacheReadTokens: 0,
+    costUsd: 0,
+    unpriced: false,
+    sourceSplit: [{ source: 'deepseek-harness' }]
+  }
+])
+
+type ReportSeed = {
+  id?: string
+  userId?: string
+  reportDate?: string
+  scheduleSlot: string
+  costUsd?: number
+  sourceSplit?: string
+  topModels?: string
+  generatedAt?: string
+  updatedAt?: string
+  unpriced?: number
+}
+
+async function insertDailyReportHistory(db: D1Database, seed: ReportSeed) {
+  const userId = seed.userId ?? 'dsh-user'
+  const reportDate = seed.reportDate ?? '2026-12-27'
+  await db
+    .prepare(
+      `INSERT INTO daily_report_history (
+         id, user_id, report_date, schedule_slot, display_name, timezone, dashboard_url,
+         total_tokens, total_tokens_without_cache_read, cache_read_rate, cost_usd, session_count,
+         source_split, top_models, generated_at, updated_at, unpriced
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      seed.id ?? `report-${userId}-${reportDate}-${seed.scheduleSlot}`,
+      userId,
+      reportDate,
+      seed.scheduleSlot,
+      'Dsh User',
+      'UTC',
+      'https://tokenboard.example.com/dashboard',
+      150,
+      130,
+      0,
+      seed.costUsd ?? 0,
+      1,
+      seed.sourceSplit ?? reportSourceSplitWithDsh,
+      seed.topModels ?? '[]',
+      seed.generatedAt ?? '2026-12-28T00:00:00.000Z',
+      seed.updatedAt ?? '2026-12-28T00:00:00.000Z',
+      seed.unpriced ?? 0
+    )
+    .run()
+}
+
+// Everything except the `unpriced` marker, each column cast to text so a rewritten snapshot value
+// differs even when the stored numeric rendering changes shape.
+async function reportSnapshot(db: D1Database) {
+  const rows = await db
+    .prepare(
+      `SELECT id, user_id as userId, report_date as reportDate, schedule_slot as scheduleSlot,
+              display_name as displayName, timezone, dashboard_url as dashboardUrl,
+              CAST(total_tokens AS TEXT) as totalTokens,
+              CAST(total_tokens_without_cache_read AS TEXT) as totalTokensWithoutCacheRead,
+              CAST(cache_read_rate AS TEXT) as cacheReadRate,
+              CAST(cost_usd AS TEXT) as costUsd,
+              CAST(session_count AS TEXT) as sessionCount,
+              CAST(source_split AS TEXT) as sourceSplit,
+              CAST(top_models AS TEXT) as topModels,
+              CAST(generated_at AS TEXT) as generatedAt,
+              CAST(updated_at AS TEXT) as updatedAt
+       FROM daily_report_history
+       ORDER BY user_id, report_date, schedule_slot`
+    )
+    .bind()
+    .all<Record<string, unknown>>()
+  return rows.results ?? []
+}
+
 async function writeStateRow(
   db: D1Database,
   state: {
@@ -635,7 +1141,8 @@ async function writeStateRow(
     cursorSource?: string | null
     cursorModel?: string | null
     completedAt?: string | null
-  }
+  },
+  id = dshUnpricedBackfillStateId
 ) {
   await db
     .prepare(
@@ -644,7 +1151,7 @@ async function writeStateRow(
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
-      dshUnpricedBackfillStateId,
+      id,
       state.phase,
       state.cursorUserId ?? null,
       state.cursorUsageDate ?? null,
@@ -656,16 +1163,16 @@ async function writeStateRow(
     .run()
 }
 
-async function readStateRow(db: D1Database) {
+async function readStateRow(db: D1Database, id = dshUnpricedBackfillStateId) {
   return db
     .prepare(
       `SELECT phase, cursor_user_id as cursorUserId, cursor_usage_date as cursorUsageDate,
               cursor_source as cursorSource, cursor_model as cursorModel,
-              completed_at as completedAt
+              completed_at as completedAt, updated_at as updatedAt
        FROM usage_summary_backfill_state
        WHERE id = ?`
     )
-    .bind(dshUnpricedBackfillStateId)
+    .bind(id)
     .first<{
       phase: string
       cursorUserId: string | null
@@ -673,6 +1180,7 @@ async function readStateRow(db: D1Database) {
       cursorSource: string | null
       cursorModel: string | null
       completedAt: string | null
+      updatedAt: string
     }>()
 }
 
@@ -733,6 +1241,10 @@ type CapturedStatement = { sql: string; bindings: unknown[]; method: 'first' | '
 
 function candidateSelects(captured: CapturedStatement[]) {
   return captured.filter((entry) => entry.method === 'all' && entry.sql.includes(dshUsageCandidateSqlFragment))
+}
+
+function reportSelects(captured: CapturedStatement[]) {
+  return captured.filter((entry) => entry.method === 'all' && entry.sql.includes('FROM daily_report_history'))
 }
 
 type DbHookOptions = {
