@@ -579,6 +579,7 @@ describe('dsh unpriced backfill report phase', () => {
       topModels: reportTopModelsWithNestedDsh
     })
     const snapshotBefore = await reportSnapshot(db)
+    expect(snapshotBefore).toHaveLength(1)
     const batchSqls: string[] = []
     const wrapped = wrapDb(db, { onBatch: (statements) => batchSqls.push(...statements.map(statementSql)) })
 
@@ -627,6 +628,11 @@ describe('dsh unpriced backfill report phase', () => {
       expect(firstMessages).toContainEqual(
         expect.stringMatching(/page-read phase=dsh-report keys=40 cursorUsageDate=none/)
       )
+      expect(firstMessages).toContainEqual(
+        expect.stringMatching(
+          /^dsh-unpriced-backfill page-written phase=dsh-report marks=40 cursorAdvanced=true elapsedMs=\d+$/
+        )
+      )
       expect(firstMessages.join('\n')).not.toContain('dsh-user')
 
       captured.length = 0
@@ -649,8 +655,14 @@ describe('dsh unpriced backfill report phase', () => {
       expect(stateAfterSecond?.cursorUsageDate).toBeNull()
       expect(stateAfterSecond?.cursorSource).toBeNull()
       expect(stateAfterSecond?.cursorModel).toBeNull()
-      expect(infoMessages(consoleInfo)).toContainEqual(
+      const secondMessages = infoMessages(consoleInfo)
+      expect(secondMessages).toContainEqual(
         expect.stringMatching(/page-read phase=dsh-report keys=1 cursorUsageDate=2026-12-27/)
+      )
+      expect(secondMessages).toContainEqual(
+        expect.stringMatching(
+          /^dsh-unpriced-backfill page-written phase=dsh-report marks=1 cursorAdvanced=true elapsedMs=\d+$/
+        )
       )
     } finally {
       consoleInfo.mockRestore()
@@ -744,12 +756,23 @@ describe('dsh unpriced backfill report phase', () => {
     await insertDailyReportHistory(db, { reportDate: '2026-12-20', scheduleSlot: 'slot-01' })
     const captured: CapturedStatement[] = []
     const wrapped = wrapDb(db, {
-      onStatement: (sql, bindings, method) => captured.push({ sql, bindings, method })
+      onStatement: (sql, bindings, method) => captured.push({ sql, bindings, method }),
+      // wrapDb.batch does not call onStatement, so a daily_report_history write hidden inside the
+      // usage page's batch would escape a capture that only watches first/all/run.
+      onBatch: (statements) =>
+        captured.push(
+          ...statements.map((statement) => ({
+            sql: statementSql(statement),
+            bindings: [],
+            method: 'run' as const
+          }))
+        )
     })
     const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
     try {
       const first = await runDshUnpricedBackfill({ db: wrapped, now })
       expect(first).toEqual({ dshUsageMarked: 1, dshReportsMarked: 0 })
+      expect(captured.length).toBeGreaterThan(0)
       expect(captured.some((entry) => entry.sql.includes('daily_report_history'))).toBe(false)
       expect(infoMessages(consoleInfo).some((message) => message.includes('phase=dsh-report'))).toBe(false)
     } finally {
