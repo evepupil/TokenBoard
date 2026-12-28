@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 给 v0.10.0 计价客户端发布之前上报的 DeepSeek Harness 历史行（`cost_usd = 0` 且无任何标注）与引用它们的 `daily_report_history` 快照补上 `unpriced = 1` 标记，让展示从「伪精确 `$0.00`」变成费用下界。
+**Goal:** 给 v0.10.0 计价客户端发布之前上报的 DeepSeek Harness 历史行（`cost_usd = 0`、`unpriced = 0`、四桶有量、`usage_date <= 2026-12-28`）与引用它们的 `daily_report_history` 快照（`report_date <= 2026-12-28`、顶层 `source_split` 含 `deepseek-harness`、`unpriced = 0`）补上 `unpriced = 1` 标记，让展示从「伪精确 `$0.00`」变成费用下界。
 
 **Architecture:** 新建 `repository/dsh-unpriced-backfill.ts` 一路定时 runner，挂进 `runScheduledTasks` 的 `Promise.allSettled`（每 tick 都跑、不受 `isDailyMaintenanceWindow` 门控）。状态行复用 `usage_summary_backfill_state` 表、`id = 'dsh-unpriced-backfill@' + dshPricingCutoverDate`（零迁移）。两阶段状态机：`dsh-usage`（按逻辑键分页 + 每键一条行级 UPDATE 覆盖该键全部 `device_id`，已有摘要行的键同页调 `prepareSummaryRefresh` 并传摘要行**原有的** `updated_at`）→ `dsh-report`（按 `(user_id, report_date, schedule_slot)` 分页，一条 UPDATE 只写 `unpriced`）；`done` + `completed_at` 之后每 tick 零写短路。
 
@@ -25,7 +25,7 @@
 - 脱敏：日志只记计数、phase 与日期边界（`cursorUsageDate` 可以是 `report_date`），**不记 `user_id`、不记模型名**。
 - 版本面：本 PR 改落地页文案与线上展示口径 → `serverVersion` 0.6.1 → **0.6.2**（patch）+ README Server 徽章同步；`version.test.ts` 钉住。
 - 分支 `feat/dsh-unpriced-backfill`，一个 PR 只做这件事；提交风格 `feat(...)` / `test(...)` / `docs:`；不用 emoji。
-- 验证命令：贴边验证 `pnpm --filter @tokenboard/web exec vitest run app/features/ingest/dsh-unpriced-backfill.sqlite.test.ts`、`... run app/server.test.ts`、`... run app/lib/version.test.ts`、`... run app/routes/index.test.tsx`；PR 前按 §6 的 TS 门禁跑全量 `pnpm --filter @tokenboard/web exec vitest run app/db/worker-schema.sqlite.test.ts app/features/ingest/daily-self-heal.sqlite.test.ts app/features/ingest/aggregate-write-guards.sqlite.test.ts app/deploy-config.test.ts`（证明「未改」的三阶段与守卫没有回归）、`pnpm test`、`pnpm typecheck`、`pnpm format:check`、`node --test skills/tokenboard/scripts/*.test.mjs`。
+- 验证命令：贴边验证 `pnpm --filter @tokenboard/web exec vitest run app/features/ingest/dsh-unpriced-backfill.sqlite.test.ts`、`... run app/server.test.ts`、`... run app/lib/version.test.ts`、`... run app/routes/index.test.tsx`；PR 前按 §6 的 TS 门禁跑全量 `pnpm --filter @tokenboard/web exec vitest run app/db/worker-schema.sqlite.test.ts app/features/ingest/daily-self-heal.sqlite.test.ts app/features/ingest/aggregate-write-guards.sqlite.test.ts deploy-config.test.ts`（证明「未改」的三阶段与守卫没有回归）、`pnpm test`、`pnpm typecheck`、`pnpm format:check`、`node --test skills/tokenboard/scripts/*.test.mjs`。
 - 密钥、upload token、`~/.tokenboard/config.json` 内容不进代码、提交、日志。
 
 ## Review Focus
@@ -102,8 +102,9 @@ WHERE (user_id = ? AND usage_date = ? AND source = ? AND model = ?) OR ...
   3. `marks a row whose only signal is a token bucket with total_tokens zero`：四桶之一 > 0 而 `total_tokens = 0` 的行也要被标；**另起一个键**（不同 model）的四桶全 0 行不被选也不被标；同键下四桶全 0 的零成本兄弟行随键被标（行为 0 的语义）。
   4. `selects a logical key once and marks every device row under it`：同键两设备行（都 cost 0）→ 选页只出一次（断言 `keys.length === 1` 或等价：单键一条 UPDATE），一条 UPDATE 后两行都 `unpriced = 1`；**再混入同键第三条 `cost_usd > 0` 的已计价行** → 它保持 `unpriced = 0`（混合值键，行级谓词）。
   5. `keeps one page of writes under the D1 batch statement limit`：种子 40 个键各带摘要行 → 一 tick 至多 80 条写语句（断言 `db.batch` 收到的条数 ≤ 80 且 > 0）；再断言 `dshUnpricedBackfillPageLimit === 40`。
-  6. `re-running the same page after a swallowed cursor write is idempotent`：包一层 db 吞掉状态写（同 test 14），跑一 tick（页的 UPDATE + refresh 已落、游标没落）→ 再正常跑一 tick：最终 `daily_usage.unpriced`、摘要 `unpriced` 与 `updated_at` 逐字节等于「只跑一次」的基线副本；第二 tick 的 `page-written` 报 `marks=0`（行已标）且状态此刻推进（此时选页为空或续页，按实现语义断言）。
+  6. `re-running the same page after a swallowed cursor write is idempotent`：包一层 db 吞掉状态写（同 test 14），跑一 tick（页的 UPDATE + refresh 已落、游标没落），断言该 tick 的 `page-written ... cursorAdvanced=false`。第二 tick 的形状**按种子分两种，各写各的断言，不许写「第二 tick 的 `page-written` 报 `marks=0`」**——选页谓词含 `unpriced = 0`，第一 tick 标过的键根本不会再进页，那条断言在任何实现下都取不到：(a) 种子只够一页（2 键）→ 第二 tick 选页为空，只发一行含 `no-work` 的 `console.info`（**不出现** `page-read` / `page-written`），状态写 `phase = 'dsh-report'` 且四列游标 null；(b) 种子两页（81 键）→ 第二 tick 是续页，`page-written` 的 `marks` 等于新一页命中的行数（≥ 1）。两种形状都断言最终 `daily_usage.unpriced`、`daily_usage_summary.unpriced` 与 `daily_usage_summary.updated_at` 逐字节等于「同样的键、不吞状态写、跑到同一位置的 tick 数」的基线库。
   6b. `logs only the no-work line when the usage page is empty and hands the phase over`：状态游标已指向末页之后（或全部行已被标）→ 该 tick 只发 **一行** `console.info`（含 `no-work`），**不出现** `page-read` / `page-written`；状态写为 `phase = 'dsh-report'` 且四列游标 null。
+  6c. `re-executing the row-level UPDATE twice changes rows only the first time`：不经选页，直接把 Task 1 的那条形如 `UPDATE daily_usage SET unpriced = 1 WHERE ... AND unpriced = 0 AND cost_usd = 0` 的语句对同一个 sqlite 库连执两次，第二次的 `meta.changes` 必须为 0 —— §2「页写与游标写不原子 → 同一页连跑两次结果相同」的幂等前提由这条语句级用例真正钉住（上面 test 6 钉的是「重跑无害」，钉不到 `changes=0`）。
   7. `walks a keyspace larger than one page and clears the cursors on exhaustion`：41 个键 → tick 1 标 40 键、状态游标指向第 40 键；tick 2 从该游标以 row-value 谓词续选（断言该 tick 的选页绑定是 `[cutover, user, date, source, model, limit+1]`）、标 1 键并写 `phase = 'dsh-report'` 且四列游标全 null；该末页 tick 的 `console.info` 里 `page-read` 与 `page-written` **两行都在**（§6 (ix) 的另一半）。
   8. `passes the summary row's existing updated_at to the refresh`：键的摘要行 `updated_at = '2026-12-20T00:00:00.000Z'`、`user_usage_totals.updated_at = '2026-12-21T00:00:00.000Z'` → tick 后摘要 `unpriced = 1` 且 `updated_at` 仍是 `'2026-12-20T00:00:00.000Z'`（逐字节）；`totals.updated_at >= summary.updated_at` 仍成立（rollup 闸门仍假）。
   9. `does not create or refresh a summary row that does not exist`：只有设备行、无摘要行的键 → 设备行被标，`daily_usage_summary` 对应该键仍 0 行，且该键没有 refresh 语句（断言该页语句数 = 键数）。
@@ -115,7 +116,7 @@ WHERE (user_id = ? AND usage_date = ? AND source = ? AND model = ?) OR ...
   15. `reports marks=0 when the row-level UPDATE matches nothing`：包一层 db，**只对以 `UPDATE daily_usage SET unpriced = 1` 开头的语句**把 `cost_usd = 0` 改写成 `cost_usd < 0`（永不成立；选页 SQL 里也有 `cost_usd = 0`，不能无差别替换）；断言 `page-read ... keys=N` 而 `page-written ... marks=0`。
 - [ ] **Step 2: 跑红** —— `pnpm --filter @tokenboard/web exec vitest run app/features/ingest/dsh-unpriced-backfill.sqlite.test.ts`，Expected: FAIL（模块不存在）。
 - [ ] **Step 3: 实现 `dsh-unpriced-backfill.ts`**（导出与行为如上）。SQL 放同一文件的常量或 `dsh-unpriced-backfill-sql.ts`（若拆分，文件名与导出同 `backfill-sql.ts` 风格）；日志前缀固定 `dsh-unpriced-backfill `。
-- [ ] **Step 4: 跑绿** —— 同一命令 exit 0，全 15 条 pass。
+- [ ] **Step 4: 跑绿** —— 同一命令 exit 0，Step 1 清单的 17 条（1–15 加 6b、6c）全 pass。
 - [ ] **Step 5: Commit** —— `feat(ingest): mark historical DeepSeek Harness rows with unpriced in a cursor-paged runner`。
 
 ### Task 2: `dsh-report` 阶段、阶段切换与 `done`
@@ -179,7 +180,7 @@ WHERE user_id = ? AND report_date = ? AND schedule_slot = ? AND unpriced = 0
 - Test: `apps/web/app/features/ingest/idempotency.sqlite.test.ts`（既有 `unpriced` 用例在 `:280`、`:300`、`:323`、`:369`，沿用其 `makeRecord` / `scalarText` 夹具）
 
 - [ ] **Step 1: 写钉桩测试（不预期先红）**
-  1. `a backfilled unpriced marker survives an identical re-upload from an old client`：先写入一行（`source: 'deepseek-harness'`、`costUsd: 0`、**省略 `unpriced` 键** —— 旧客户端线上形态，`snapshotHashPayload` 的 `JSON.stringify` 只对显式 true 才序列化该键），再把它手工标成 `unpriced = 1`（模拟回填），然后用**完全相同**的 payload 再 upsert 一次 → 行仍 `unpriced = 1`、`cost_usd` 仍 0、`snapshot_hash` 不变（守卫让 UPDATE 整条跳过）。
+  1. `a backfilled unpriced marker survives an identical re-upload from an old client`：先写入一行（`source: 'deepseek-harness'`、`costUsd: 0`、**省略 `unpriced` 键** —— 这才是旧客户端的线上形态：schema 只有 `unpriced: z.literal(true).optional()`（`packages/usage-core/src/schema.ts:145`），显式 `false` 会被拒（`packages/usage-core/src/schema.test.ts:275-276`），Go 侧字段是 `omitempty`；`snapshotHashPayload` 把 `unpriced` 放进对象字面量（`packages/usage-core/src/schema.ts:195-211`），值为 `undefined` 时 `JSON.stringify` 整个省略该键，所以省略键与「无此字段的旧 payload」逐字节相同），再把它手工标成 `unpriced = 1`（模拟回填），然后用**完全相同**的 payload 再 upsert 一次 → 行仍 `unpriced = 1`、`cost_usd` 仍 0、`snapshot_hash` 不变（守卫让 UPDATE 整条跳过）。
   2. `a re-measured priced row from the new client overwrites the backfilled marker`：同上先标 `unpriced = 1`，再上传一份 `source: 'deepseek-harness'`、`costUsd > 0`、不写 `unpriced` 且 token 值有变化的 payload → hash 变化 → 行被改写为 `unpriced = 0`、成本为新值（回填不得挡住真实重测）。
 - [ ] **Step 2: 跑红/跑绿判定** —— `pnpm --filter @tokenboard/web exec vitest run app/features/ingest/idempotency.sqlite.test.ts`。Expected: 两条**在当前实现下即绿**（这是钉桩，不是缺陷）；若某条红，说明 upsert 守卫与 §6 的判断不符，停下把差异写进 PR 与设计稿「已知边界」再决定是否继续，不许改测试迁就。
 - [ ] **Step 3: Commit** —— `test(ingest): pin that backfilled unpriced markers survive identical re-uploads`。
@@ -202,7 +203,7 @@ WHERE user_id = ? AND report_date = ? AND schedule_slot = ? AND unpriced = 0
   - `all()`：在 `FROM daily_usage` 通用分支**之前**加 `if (sql.includes(dshUsageCandidateSqlFragment)) return { results: options.dshUsageKeys }` —— 否则新的 `SELECT DISTINCT … FROM daily_usage` 会吃到 codex 键，把 `:1003` 的 batch=1 抬成 2。判据引用导出的常量，别手抄字符串。
   - `first()`：在默认返回之前加 `if (sql.includes('FROM usage_summary_backfill_state') && values[0] === dshUnpricedBackfillStateId) return options.dshStateRow`（`bind` 闭包能读到 `values`）。默认 `null` → 新 lane 走「fresh → 空页 → 写转移态」的 `.run()`，不进 `batch`。
   - 核 `:1003` 仍为 1、`:1099` 仍为 4；若变了先查明是哪条语句触发的，别直接改数字（Global Constraints）。
-- 新用例：`keeps the DSH backfill lane running outside the daily maintenance window`：用 `createEnv({ dshStateRow: { phase: 'dsh-usage', ...null cursors }, dshUsageKeys: <dshUnpricedBackfillPageLimit + 1 行，第 41 行是 lookahead> })` 在 10:00 tick 下调用：断言 `env.boundValues` 含 `[dshUnpricedBackfillStateId]`（读）与一条以 `[dshUnpricedBackfillStateId, 'dsh-usage', k40.userId, k40.usageDate, k40.source, k40.model, null, <ISO 戳>]` 开头的状态写（`hasMore` 为真才有游标推进）；另调一次 00:00 tick 断言同样出现（不被门控）。对 `env.boundValues` 断言，`runValues` 在这个文件里不存在。
+- 新用例：`keeps the DSH backfill lane running outside the daily maintenance window`：用 `createEnv({ dshStateRow: { phase: 'dsh-usage', ...null cursors }, dshUsageKeys: 41 行 })` 在 10:00 tick 下调用。**41 行按 `(userId, usageDate, source, model)` 升序命名为 `k01`…`k41`（`kNN` 四列都取 `NN` 以保证严格升序）**：页内 40 键 = `k01`…`k40`，`k41` 是 lookahead。断言 `env.boundValues` 含 `[dshUnpricedBackfillStateId]`（读）与一条以 `[dshUnpricedBackfillStateId, 'dsh-usage', k40.userId, k40.usageDate, k40.source, k40.model, null, <ISO 戳>]` 开头的状态写 —— 游标绑的是 `keys.at(-1)`，即**第 40 个键 `k40`**（0 基下标 39），不是 `k41`；同时断言状态写里**不出现** `k41` 的任何一列（lookahead 不进键集也不进游标）。`hasMore` 为真才有这条游标推进。另调一次 00:00 tick 断言同样出现（不被门控）。对 `env.boundValues` 断言，`runValues` 在这个文件里不存在。
 
 - [ ] **Step 1: 写失败的测试（先红）**：新用例红；先跑既有 `server.test.ts` 看 lane 接入前它绿。
 - [ ] **Step 2: 实现 server.ts 接线 + 假 D1 调整**。
@@ -214,16 +215,19 @@ WHERE user_id = ? AND report_date = ? AND schedule_slot = ? AND unpriced = 0
 §2 的边界（设计稿 `:441-447`）：PR-1b 只修聚合口径、不重写 `daily_report_history.top_models` 的嵌套 JSON；历史日报的 DSH 模型明细仍以精确值列出。缓解走展示侧：在报告页与历史报告卡片的模型明细旁追一句脚注「模型明细金额为快照当时口径」，**不重引来源硬编码列表**（避免 B 路 P2-3 的冲突展示：报告级费用是下界、明细却像精确值）。
 
 **Files:**
-- Modify: `apps/web/app/features/notifications/report-page.tsx`（`reportModelDescription` `:142-146`，`unpricedNote` 所在处）
-- Modify: `apps/web/app/features/notifications/report-history-card.tsx`（模型明细描述 `:156` 与 `:164-168` 的 unpriced 分支）
-- Test: `apps/web/app/features/notifications/report-history-card.test.tsx`；另查在哪个既有测试里断言 `report-page.tsx` 的 `reportModelDescription` 文案（`rg -n '含未定价模型，其费用未计入' apps/web/app/features/notifications/*.test.*`），在那一处补断言
+- Modify: `apps/web/app/features/notifications/report-page.tsx`（`reportModelDescription` `:142-146`，接在 `unpricedNote` 之后；该函数是模块私有的，**不要为测试导出它**，走整页渲染断言）
+- Modify: `apps/web/app/features/notifications/report-history-card.tsx`（`主要模型` 的 `HistoryList` items `:152-158`：`props.item.unpriced` 为真时在末项后追加一条脚注；`formatHistoryCost` `:164-168` 是报告级费用格的既有下界注记，本任务不动它）
+- Test: `apps/web/app/features/notifications/report-history-card.test.tsx`（既有文件，`renderToString(<DailyReportHistoryCard ... reportHistory={[...]}/>)` 的形状见 `:1-52`）
+- Test: `apps/web/app/routes/reports/daily/[id].test.tsx`（**report-page 的文案落点在这个既有文件里**，别新建 `report-page.test.tsx`、也别去改排行榜测试：`SharedDailyReportPage` 只被这条路由渲染（`apps/web/app/routes/reports/daily/[id].tsx:45`），notifications 目录下没有任何测试导入它；同文件 `:135-166` 的 `keeps Antigravity cost-unavailable labels in shared report model rows` 就是「`reportItem({...})` → `GET[0]` → 断言 HTML」的现成形状，夹具在 `:303-341`）
 
-**行为：** 只有 `unpriced` 为真的报告/历史项才追加脚注；既有「含未定价模型，其费用未计入。」句与下界注记原样保留，脚注接在它们后面（同一句/同一段）。不引入任何按来源名硬编码的判断。
+**行为：** 只有 `unpriced` 为真的报告/历史项才追加脚注「模型明细金额为快照当时口径」；既有「含未定价模型，其费用未计入。」句与下界注记原样保留，脚注接在它们后面（同一句/同一段）。不引入任何按来源名硬编码的判断。
 
-- [ ] **Step 1: 写失败的测试**：`report-history-card.test.tsx` 加一条 `adds the snapshot-口径 footnote to the model detail when the report is unpriced`（unpriced 项出现「模型明细金额为快照当时口径」，非 unpriced 项不出现）；report-page 的文案断言同理。
-- [ ] **Step 2: 跑红** —— `pnpm --filter @tokenboard/web exec vitest run app/features/notifications/report-history-card.test.tsx`。
+- [ ] **Step 1: 写失败的测试**
+  - `report-history-card.test.tsx`：`adds the snapshot-basis footnote to the model detail when the history item is unpriced` —— 两条断言：`unpriced: true` 的项渲染出的 HTML 含「模型明细金额为快照当时口径」；`unpriced: false`（其余字段相同）的对照项**不含**该句。夹具沿用该文件既有的 `reportHistory={[...]}` 写法。
+  - `apps/web/app/routes/reports/daily/[id].test.tsx`：`notes in the shared report that model detail amounts are a report-time snapshot` —— `reportItem({ unpriced: true, costUsd: 0, ... })` 走 `GET[0]` 渲染后 HTML 含该句；`reportItem({ unpriced: false, ... })` 不含；两条都另断言既有「含未定价模型，其费用未计入。」只在 unpriced 那条出现（钉住「原样保留、脚注接在后面」）。
+- [ ] **Step 2: 跑红** —— `pnpm --filter @tokenboard/web exec vitest run app/features/notifications/report-history-card.test.tsx "app/routes/reports/daily/[id].test.tsx"`，Expected: 两条新用例 FAIL（脚注不存在），既有用例仍 pass。
 - [ ] **Step 3: 实现脚注**（两处 `unpriced` 分支各加一句）。
-- [ ] **Step 4: 跑绿** —— 同一命令 + report-page 的测试文件 exit 0。
+- [ ] **Step 4: 跑绿** —— 同一命令 exit 0（含该两文件的全部既有用例）。
 - [ ] **Step 5: Commit** —— `feat(notifications): note that model detail amounts are a report-time snapshot`。
 
 ### Task 6: 文案第 3 版、CHANGELOG 与版本面（`serverVersion` 0.6.2）
@@ -235,20 +239,20 @@ WHERE user_id = ? AND report_date = ? AND schedule_slot = ? AND unpriced = 0
 - Modify: `AGENTS.md:183`（DSH 那一句的尾部）
 - Modify: `apps/web/app/routes/index.tsx:252-259`（落地页成本段，保留字面锚 `DeepSeek Harness 自服务端 v0.6.0`）
 - Modify: `apps/web/app/routes/index.test.tsx`（若它断言了要改的句子）
-- Modify: `CHANGELOG.md`（新的 `## [Unreleased]` 段）
+- Modify: `CHANGELOG.md`（**既有**的 `## [Unreleased]`（`:13`）下加条目，不新建第二个标题）
 - Modify: `docs/specs/README.md:22`（状态行 → `已实现`）、设计稿头部状态行 → `已实现`
 - Modify: `docs/specs/go-client-spec.md`（DSH 块里「要等 PR-1b」的表述改成已落地）
 - Test: `apps/web/app/lib/version.test.ts`（只跑不改，除非它钉的句子需要同步）
 
-**文案（第 3 版，按 §4 第 3 版口径；以 v0.10.0 已落地的第 2 版句子为基准增删。四处替换都必须保留 §4 第 1 版要求的多写两层：(a)「也不再享受把不可用来源从费用合计与排名里剔出的计价口径」、(b)「金额本身不变」—— 不许在改第 3 版时把这两句删掉；并且**承诺范围必须限定在回填谓词覆盖的日期**，`usage_date > 2026-12-28` 仍由旧客户端写下的行不在回填范围内、仍是无标注的精确零（§已知边界第 3 段），写成「所有 pre-v0.10.0 行都已成为下界」就是漏标方向的撒谎）：**
+**文案（第 3 版，按 §4 第 3 版口径；以 v0.10.0 已落地的第 2 版句子为基准增删。§4 第 1 版要求多写的两层披露 (a)「也不再享受把不可用来源从费用合计与排名里剔出的计价口径」与 (b)「金额本身不变」只长在 `README.md:46` 的括注里（`SKILL.md:128`、`AGENTS.md:183`、`index.tsx` 的现行句都没有这两层，别凭空补到别处）—— 改 `README.md:46` 时必须把这两层**逐字**留在新句里，不许删掉。并且**承诺范围必须同时限定在回填谓词覆盖的三件事**：日期在界内（usage 侧 `usage_date <= 2026-12-28`、report 侧 `report_date <= 2026-12-28`）、有 token 记录（四桶有量才进选页，四桶全 0 的零成本行不在回填范围）、`cost_usd = 0`（已计价行不动）。写成「所有 pre-v0.10.0 行都已成为下界」就是漏标方向的撒谎）：**
 
-- `README.md:46`：保留两句既有披露，只把结尾「窗口外的仍显示为精确 `$0.00`……这批行的未定价标记回填随后落地」换成「v0.10.0 之前客户端上报、`usage_date` 不晚于回填界（`2026-12-28`）的 0 成本行已由定时标记回填补上 `unpriced`，按下界显示（金额仍是 `$0.00`，但不再被当成完整账单）；界之后由未升级客户端写下的行不在回填范围内，仍显示为精确 `$0.00`，靠换代次重扫补标」。
-- `README.md:128` 矩阵格：「更早客户端上报、未被重扫覆盖的存量行仍显示为精确 `$0.00`，待标记回填」→「更早客户端上报的存量行（`usage_date <= 2026-12-28`）已由定时标记回填改为下界显示；更晚日期由旧客户端写下的行不在范围内，待换代次重扫」。
-- `skills/tokenboard/SKILL.md:128`（英文段）：把「Rows that older clients uploaded stay at `costUsd: 0` with no marker until a later sync re-collects … the separate backfill marks those historical rows `unpriced`」改成「Rows that older clients uploaded on or before the backfill's cutover day (2026-12-28) have since been marked `unpriced` by the scheduled server-side backfill (rows your own sync re-collected are priced instead), so those pre-v0.10.0 rows read as a lower bound rather than an exact zero; rows dated after the cutover that a not-yet-upgraded client still wrote are outside its range and stay an unmarked zero until a generation bump re-opens the sweep」。
-- `AGENTS.md:183`：改成「计价客户端（v0.10.0）发布之前上报、`usage_date <= 2026-12-28` 的历史 0 成本行已由定时标记回填标成 `unpriced` 下界显示；界之后仍由旧客户端写下的行不在回填范围内，靠换代次重开补标（口径与日期窗见 `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md` §2）」。
-- `apps/web/app/routes/index.tsx:255-258`：把「上面那条「不把占位零当免费价」对这批行暂时让位；给它们补未定价标记的回填随后落地，届时转为费用下界显示。」改成「这批行（`usage_date` 不晚于回填界 `2026-12-28` 的）已由定时标记回填补上未定价标记，同样按下界显示（金额不变，但它不再被当成完整账单）；界之后仍未升级的客户端写下的行不在回填范围内。」；第一句的 `DeepSeek Harness 自服务端 v0.6.0` 字面锚不许动。
-- `CHANGELOG.md`：在**既有**的 `## [Unreleased]`（`:13`，当前为空）下加 `### Changed` 段（不要新建第二个 `[Unreleased]` 标题），写明：`serverVersion` 0.6.2；定时 runner 把 `usage_date <= 2026-12-28`、`cost_usd = 0`、`unpriced = 0`、四桶有量的 DSH **设备行**标成 `unpriced`（`cost_usd > 0` 的设备行不动），并把顶层 `source_split` 含 DSH 的**历史日报快照**标成 `unpriced` —— 后者**刻意不看顶层 `cost_usd`**，混合来源（claude 有价 + DSH 无价）的报告会一起被标，这是设计而非漏防；只写标记：不改金额、摘要只带原有 `updated_at` 刷新（不推时间戳）、日报不动 `updated_at` / `generated_at` / `source_split` / `top_models`；受影响的是 DSH 存量行的费用展示（转下界）与引用它们的历史日报，**摘要 `updated_at`、公开卡片新鲜度闸门与缓存键**这条链不变；日期窗外的旧客户端行不在范围内。段末写重开条款：「回填只做一代；发布后过了用户侧重扫窗口，若私人 CF 的只读计数显示 `usage_date > 2026-12-28` 的旧客户端命中仍 > 0，由一次代码提交把代次标签（`dshPricingCutoverDate`）改掉重开一轮，负责人 = 本设计作者，无自动重入」。
-- `docs/specs/README.md:22` 状态行改「已实现」并把 PR-1b 的收口写进去；设计稿头部状态改「已实现（PR-1 #102、PR-2 #103 + v0.10.0、PR-1b 本 PR）」，§已知边界第 3 段的漏标窗口表述同步为「回填覆盖 `usage_date <= 2026-12-28`」。
+- `README.md:46`：把结尾整段「窗口外的仍显示为精确 `$0.00`（金额本身不变——存量行的 `cost_usd` 一直是 0——变的是它们不再带「费用不可用」标注、也不再享受把不可用来源从费用合计与排名里剔出的计价口径），这批行的未定价标记回填随后落地。」（连括注一起）换成「窗口外的、`usage_date` 不晚于回填界（`2026-12-28`）且有 token 记录的 0 成本行，已由定时标记回填补上 `unpriced`、按下界显示（金额本身不变——存量行的 `cost_usd` 一直是 0——变的是它们不再带「费用不可用」标注、也不再享受把不可用来源从费用合计与排名里剔出的计价口径）；界之后由未升级客户端写下的行不在回填范围内，仍显示为精确 `$0.00`，靠换代次重扫补标。」—— (a)(b) 两层逐字保留。
+- `README.md:128` 矩阵格：「更早客户端上报、未被重扫覆盖的存量行仍显示为精确 `$0.00`，待标记回填」→「更早客户端上报、有 token 记录的存量行（`usage_date <= 2026-12-28`）已由定时标记回填改为下界显示；更晚日期由旧客户端写下的行不在范围内，待换代次重扫」。
+- `skills/tokenboard/SKILL.md:128`（英文段）：把「Rows that older clients uploaded stay at `costUsd: 0` with no marker until a later sync re-collects … the separate backfill marks those historical rows `unpriced`」改成「Rows that older clients uploaded with token records on or before the backfill's cutover day (2026-12-28) have since been marked `unpriced` by the scheduled server-side backfill (rows your own sync re-collected are priced instead), so those pre-v0.10.0 rows read as a lower bound rather than an exact zero; rows dated after the cutover that a not-yet-upgraded client still wrote are outside its range and stay an unmarked zero until a generation bump re-opens the sweep」。
+- `AGENTS.md:183`：改成「计价客户端（v0.10.0）发布之前上报、`usage_date <= 2026-12-28` 且有 token 记录的历史 0 成本行已由定时标记回填标成 `unpriced` 下界显示；界之后仍由旧客户端写下的行不在回填范围内，靠换代次重开补标（口径与日期窗见 `docs/superpowers/specs/2026-12-26-dsh-cost-pricing-design.md` §2）」。
+- `apps/web/app/routes/index.tsx:255-258`：把「上面那条「不把占位零当免费价」对这批行暂时让位；给它们补未定价标记的回填随后落地，届时转为费用下界显示。」改成「这批有 token 记录的行（`usage_date` 不晚于回填界 `2026-12-28` 的）已由定时标记回填补上未定价标记，同样按下界显示（金额不变，但它不再被当成完整账单）；界之后仍未升级的客户端写下的行不在回填范围内。」；第一句的 `DeepSeek Harness 自服务端 v0.6.0` 字面锚不许动。
+- `CHANGELOG.md`：在**既有**的 `## [Unreleased]`（`:13`，当前为空）下加 `### Changed` 段（不要新建第二个 `[Unreleased]` 标题），写明：`serverVersion` 0.6.2；定时 runner 把 `usage_date <= 2026-12-28`、`cost_usd = 0`、`unpriced = 0`、四桶有量的 DSH **设备行**标成 `unpriced`（`cost_usd > 0` 的设备行不动），并把顶层 `source_split` 含 DSH 的**历史日报快照**（`report_date <= 2026-12-28`、`unpriced = 0`）标成 `unpriced` —— 后者**刻意不看顶层 `cost_usd`**，混合来源（claude 有价 + DSH 无价）的报告会一起被标，这是设计而非漏防；只写标记：不改金额、摘要只带原有 `updated_at` 刷新（不推时间戳）、日报不动 `updated_at` / `generated_at` / `source_split` / `top_models`；受影响的是 DSH 存量行的费用展示（转下界）与引用它们的历史日报，**摘要 `updated_at`、公开卡片新鲜度闸门与缓存键**这条链不变；日期窗外的旧客户端行不在范围内。段末写重开条款：「回填只做一代；发布后过了用户侧重扫窗口，若私人 CF 的只读计数显示 `usage_date > 2026-12-28` 的旧客户端命中仍 > 0，由一次代码提交把代次标签（`dshPricingCutoverDate`）改掉重开一轮，负责人 = 本设计作者，无自动重入」。
+- `docs/specs/README.md:22` 状态行改「已实现」并把 PR-1b 的收口写进去；设计稿头部状态改「已实现（PR-1 #102、PR-2 #103 + v0.10.0、PR-1b 本 PR）」，§已知边界第 3 段的漏标窗口表述同步为「回填覆盖 `usage_date <= 2026-12-28`（有 token 记录、`cost_usd = 0`）与 `report_date <= 2026-12-28`（顶层 `source_split` 含 DSH）」；§2 可观测面「整轮结束再加一行总数与累计耗时」（`:461`）同步为实际字段：`complete` 行记**本页** `pageMarks` 与**本次 tick** 耗时 `tickElapsedMs`，整轮总数由读日志方累加（同段 `:533-535` 已写「计数由读日志的一方做」）。
 
 - [ ] **Step 1: 按上面改文本与版本号**（`version.ts` + README 徽章同提交）。
 - [ ] **Step 2: 门禁** —— `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts app/routes/index.test.tsx` exit 0；`node --test skills/tokenboard/scripts/*.test.mjs`（读 SKILL.md 的 node-floor-docs 等）exit 0；`pnpm format:check` exit 0（先 `node_modules/.bin/prettier --write` 改过的 tsx/md 若需要）。
@@ -260,7 +264,7 @@ WHERE user_id = ? AND report_date = ? AND schedule_slot = ? AND unpriced = 0
 **Files:** 无源码改动（验收脚本放 `/tmp`，只读 SQL 文件放 `/tmp`，不进仓库）。**不部署 chaosyn**；私人 CF 目标 `tokenboard.431695.xyz`…见 §2 的通道口径（`TOKENBOARD_WRANGLER_CONFIG` → 本地 gitignored `wrangler.production.jsonc`；`deploy.mjs:48` 的 `wrangler d1 execute <DB> --remote --file <sql> --yes --config <目标>`，`--yes` 与 `--config` 缺一不可）。
 
 - [ ] **Step 1: Miniflare 本地 D1 的 EXPLAIN 门禁**（与生产同引擎）：先对 `/tmp/<dir>` 这个本地库按序 apply `apps/web/db/migrations/*.sql`（`wrangler d1 execute <DB> --local --persist-to /tmp/<dir> --file <每个 migration>`，缺步会让计划形状失真），再用 `wrangler d1 execute <DB> --local --persist-to /tmp/<dir> --file <explain.sql>` 对 `dsh-usage` 与 `dsh-report` 两个阶段各跑三种页型（无游标首页 / 带游标中间页 / 接近末尾的页），按 §2 门禁判据逐条核：带游标页必须 `SEARCH ... USING INDEX ... ((...)>(?,?,?,?))`（不是 `SCAN` + 过滤）；首页允许有序索引扫描（`SCAN daily_usage USING INDEX daily_usage_logical_key_device_idx` 形态），绝不允许 `SCAN TABLE daily_usage`；`dsh-report` 游标页走唯一索引、无 `USE TEMP B-TREE FOR ORDER BY`；换几个游标深度复跑形状稳定。计划文本存 `/tmp` 并摘进 PR。
-- [ ] **Step 2: 量化判据与超限分支**：私人 CF 上（部署后）按 §2 采样（每种页型不少于 20 页取 P95 > 2s；样本不足退化为「任一页 > 2s」；或整轮按当前页速率推算 > 3 天）核当前行数下的每页耗时。**命中任一阈值即判「每页扫描量不可接受」**，此时不许只记录：改为按 `usage_date` 区间分片推进，或另建覆盖索引（新索引必须走 `workerSchemaSteps` 登记 + `verify-worker-schema.sql` 同步，见 `AGENTS.md` 的三处一致要求），并把选择与依据写进 PR。未超限时也要把采样数与实际计数写进 PR。
+- [ ] **Step 2: 量化判据与超限分支**：私人 CF 上（部署后）按 §2 采样（每种页型不少于 20 页取 P95 > 2s；样本不足退化为「任一页 > 2s」；或整轮按当前页速率推算 > 3 天）核当前行数下的每页耗时。**命中任一阈值即判「每页扫描量不可接受」→ no-go，不在本计划里悄悄扩范围**：本计划 Files 行声明「无源码改动」，所以改法只能是另开一份计划/issue 记录「按 `usage_date` 区间分片推进」或「新建覆盖索引」（后者要走 `workerSchemaSteps` 登记 + `verify-worker-schema.sql` 同步，见 `AGENTS.md` 的三处一致要求），把采样数与依据写进去，本 PR 停在「验证未过」。未超限时把采样数与实际计数写进 PR 再继续 Step 3。
 - [ ] **Step 3: 删掉旧测试数据前先确认**：只读计数用 `wrangler d1 execute` 的 SELECT（候选行数、状态行游标与 `updated_at`、收敛后谓词不再命中）。若私人 CF 需要新 Worker 才能跑 runner → 走 `pnpm run deploy`（私人目标）；部署证据用 `/api/public/version` 的 `serverVersion` 与页面 footer，不用「页面看着正常」。
 - [ ] **Step 4: 收敛证据写进 PR**：谓词命中数 → 0、分页推进、换代次重开（改 `dshPricingCutoverDate` 的 id 就重开一轮，本计划不实现自动重入）、状态行四列游标与 `updated_at` 的读数（`updated_at` 前进而四列游标不动的形状即停滞）。
 
