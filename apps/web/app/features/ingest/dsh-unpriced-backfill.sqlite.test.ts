@@ -575,6 +575,47 @@ describe('dsh unpriced backfill usage phase', () => {
     }
     expect(await scalarValue(db, `SELECT COUNT(*) FROM daily_usage WHERE unpriced = 1`)).toBe(0)
   })
+
+  // A missing changes value counts as one mark (spec §2: 缺值与非数值按 1 计; the function's own comment
+  // claims the same source as `statementChanged`). `Number(null)` is 0 and 0 is finite, so a `changes`
+  // of null used to add nothing, and a page whose results all came back that way was reported as marking
+  // zero rows while the UPDATEs really ran. `statementChanged` checks `=== undefined` *before* coercing,
+  // so the two are not the same source; this pins the countMarks side of that claim.
+  test('counts a missing changes value as one mark', async () => {
+    const missingDb = await createBackfillDb(tempDirs)
+    await seedDshKeys(missingDb, 2, { withSummary: true })
+    const nullDb = await createBackfillDb(tempDirs)
+    await seedDshKeys(nullDb, 2, { withSummary: true })
+
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const missingMeta = await runDshUnpricedBackfill({
+        db: wrapDb(missingDb, { markBatchResults: 'missing-meta' }),
+        now
+      })
+      expect(missingMeta.dshUsageMarked).toBe(2)
+      expect(infoMessages(consoleInfo)).toContainEqual(
+        expect.stringMatching(/page-written phase=dsh-usage marks=2 cursorAdvanced=true elapsedMs=\d+$/)
+      )
+
+      consoleInfo.mockClear()
+      const nullChanges = await runDshUnpricedBackfill({
+        db: wrapDb(nullDb, { markBatchResults: 'null-changes' }),
+        now
+      })
+      expect(nullChanges.dshUsageMarked).toBe(2)
+      expect(infoMessages(consoleInfo)).toContainEqual(
+        expect.stringMatching(/page-written phase=dsh-usage marks=2 cursorAdvanced=true elapsedMs=\d+$/)
+      )
+    } finally {
+      consoleInfo.mockRestore()
+    }
+
+    // The page mixes row-level UPDATEs with summary refreshes, so a positional read that counted the
+    // refresh instead of the marker would also show up here.
+    expect(await scalarValue(missingDb, `SELECT COUNT(*) FROM daily_usage WHERE unpriced = 1`)).toBe(2)
+    expect(await scalarValue(nullDb, `SELECT COUNT(*) FROM daily_usage WHERE unpriced = 1`)).toBe(2)
+  })
 })
 
 describe('dsh unpriced backfill report phase', () => {
@@ -1459,6 +1500,10 @@ type DbHookOptions = {
   rewriteSql?: (sql: string) => string
   swallowStateWrite?: 'always' | 'first'
   failBatch?: boolean
+  // Fabricate what D1 hands back for every statement of a batch, positions kept, so countMarks can be
+  // driven with a result that carries no `meta` at all or a `changes` of null — shapes the real sqlite
+  // driver never produces but the Worker does report in its types.
+  markBatchResults?: 'missing-meta' | 'null-changes'
   onBatch?: (statements: D1PreparedStatement[]) => void
   onStatement?: (sql: string, bindings: unknown[], method: 'first' | 'all' | 'run', rows?: unknown[]) => void
 }
@@ -1506,7 +1551,12 @@ function wrapDb(db: D1Database, options: DbHookOptions = {}): D1Database {
     async batch(statements: D1PreparedStatement[]) {
       options.onBatch?.(statements)
       if (options.failBatch) throw new Error('dsh unpriced backfill test batch failure')
-      return db.batch(statements)
+      const results = await db.batch(statements)
+      if (options.markBatchResults === 'missing-meta') return results.map(() => ({ success: true }))
+      if (options.markBatchResults === 'null-changes') {
+        return results.map(() => ({ success: true, meta: { changes: null } }))
+      }
+      return results
     }
   } as unknown as D1Database
 }

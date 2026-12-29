@@ -257,7 +257,11 @@ async function runDshReportPhase(
 function countMarks(results: D1Result<unknown>[], updateIndexes: number[]) {
   let marks = 0
   for (const index of updateIndexes) {
-    const raw = Number(results[index]?.meta?.changes)
+    const changes = results[index]?.meta?.changes
+    // Same order of checks as `statementChanged` (repository/types.ts): test for an absent value
+    // before coercing it. `Number(null)` is 0, which is finite, so coercing first would read a
+    // missing count as "zero rows written" instead of counting it as one mark.
+    const raw = changes === undefined || changes === null ? NaN : Number(changes)
     marks += Number.isFinite(raw) ? raw : 1
   }
   return marks
