@@ -788,63 +788,93 @@ test('scheduled upgrade diagnostics redact credentials embedded in URLs', () => 
 // Every switch that holds a client on its current version must still run the
 // local recovery: restoring a binary left missing by an interrupted swap is a
 // rename on this machine, not an upgrade and not a network request.
-test('a binary client honors the skip-upgrade switch but still recovers a missing binary', () => {
-  for (const options of [
-    { flags: { 'skip-upgrade': true }, env: {} },
-    { flags: {}, env: { TOKENBOARD_SKIP_UPGRADE: '1' } },
-    { flags: {}, env: { TOKENBOARD_AUTO_UPGRADE: '0' } }
-  ]) {
-    const selfUpdates = []
-    const recoveries = []
-    runPreCollectUpgrade({
-      ...options,
-      invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-      recover: (value) => recoveries.push(value.binaryPath),
-      selfUpdate: (value) => selfUpdates.push(value),
-      log: () => {},
-      warn: () => {}
-    })
+test('a binary client honors the skip-upgrade switch but still recovers a missing binary', async () => {
+  // Recovery takes self-update.lock in the invocation's resolved state dir, so
+  // without an isolated TOKENBOARD_STATE_DIR every run below locks (and can be
+  // blocked by) the developer's real ~/.tokenboard.
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
+  try {
+    for (const options of [
+      { flags: { 'skip-upgrade': true }, env: {} },
+      { flags: {}, env: { TOKENBOARD_SKIP_UPGRADE: '1' } },
+      { flags: {}, env: { TOKENBOARD_AUTO_UPGRADE: '0' } }
+    ]) {
+      const selfUpdates = []
+      const recoveries = []
+      runPreCollectUpgrade({
+        ...options,
+        invocation: {
+          clientType: 'binary',
+          command: '/home/user/.tokenboard/bin/tokenboard',
+          env: { TOKENBOARD_STATE_DIR: stateDir }
+        },
+        recover: (value) => recoveries.push(value.binaryPath),
+        selfUpdate: (value) => selfUpdates.push(value),
+        log: () => {},
+        warn: () => {}
+      })
 
-    assert.deepEqual(selfUpdates, [], JSON.stringify(options))
-    assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'], JSON.stringify(options))
+      assert.deepEqual(selfUpdates, [], JSON.stringify(options))
+      assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'], JSON.stringify(options))
+    }
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
   }
 })
 
 // A hook sync must not reach the network, but the recovery it runs is local:
 // a hook is often the only thing executing on a machine for hours, so it is
 // exactly where an interrupted swap should be repaired.
-test('a binary hook sync never upgrades but still recovers a missing binary', () => {
+test('a binary hook sync never upgrades but still recovers a missing binary', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
   const selfUpdates = []
   const recoveries = []
-  runPreCollectUpgrade({
-    flags: { hook: true },
-    invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-    recover: (value) => recoveries.push(value.binaryPath),
-    selfUpdate: (options) => selfUpdates.push(options),
-    log: () => {},
-    warn: () => {}
-  })
+  try {
+    runPreCollectUpgrade({
+      flags: { hook: true },
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        env: { TOKENBOARD_STATE_DIR: stateDir }
+      },
+      recover: (value) => recoveries.push(value.binaryPath),
+      selfUpdate: (options) => selfUpdates.push(options),
+      log: () => {},
+      warn: () => {}
+    })
 
-  assert.deepEqual(selfUpdates, [])
-  assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'])
+    assert.deepEqual(selfUpdates, [])
+    assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'])
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
 })
 
 // The scheduled retry path adds --skip-upgrade, so without recovery before the
 // gate a swap interrupted on that path is never repaired.
-test('a scheduled retry that skips the upgrade still recovers a missing binary', () => {
+test('a scheduled retry that skips the upgrade still recovers a missing binary', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
   const recoveries = []
-  runPreCollectUpgrade({
-    flags: { scheduled: true, 'skip-upgrade': true },
-    invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-    recover: (value) => recoveries.push(value.binaryPath),
-    selfUpdate: () => {
-      throw new Error('the retry path must not self-update')
-    },
-    log: () => {},
-    warn: () => {}
-  })
+  try {
+    runPreCollectUpgrade({
+      flags: { scheduled: true, 'skip-upgrade': true },
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        env: { TOKENBOARD_STATE_DIR: stateDir }
+      },
+      recover: (value) => recoveries.push(value.binaryPath),
+      selfUpdate: () => {
+        throw new Error('the retry path must not self-update')
+      },
+      log: () => {},
+      warn: () => {}
+    })
 
-  assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'])
+    assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'])
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
 })
 
 // A binary already in place is not the recovery case: the recovery must not
@@ -866,119 +896,172 @@ test('a present binary is not recovered', () => {
 
 // A recovery that cannot run (permissions, a corrupt directory) must stay a
 // warning: the collector may still work on the binary it has.
-test('a failed recovery warns instead of failing the sync', () => {
+test('a failed recovery warns instead of failing the sync', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
   const warnings = []
-  assert.doesNotThrow(() =>
-    runPreCollectUpgrade({
-      flags: { 'skip-upgrade': true },
-      invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-      recover: () => {
-        throw new Error('EACCES: permission denied')
-      },
-      selfUpdate: () => {},
-      log: () => {},
-      warn: (message) => warnings.push(message)
-    })
-  )
+  try {
+    assert.doesNotThrow(() =>
+      runPreCollectUpgrade({
+        flags: { 'skip-upgrade': true },
+        invocation: {
+          clientType: 'binary',
+          command: '/home/user/.tokenboard/bin/tokenboard',
+          env: { TOKENBOARD_STATE_DIR: stateDir }
+        },
+        recover: () => {
+          throw new Error('EACCES: permission denied')
+        },
+        selfUpdate: () => {},
+        log: () => {},
+        warn: (message) => warnings.push(message)
+      })
+    )
 
-  assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /recovery/i)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /recovery/i)
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
 })
 
 // The feed an install came from lives in the config, so an automatic update
 // keeps using it instead of falling back to the default repository.
-test('a binary client self-updates from the release source it was installed from', () => {
+test('a binary client self-updates from the release source it was installed from', async () => {
+  // The missing-binary branch takes self-update.lock in this same invocation
+  // env, so the feed keys and an isolated state dir travel together.
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
   const selfUpdates = []
   const upgrades = []
   const warnings = []
-  runPreCollectUpgrade({
-    flags: { scheduled: true },
-    invocation: {
-      clientType: 'binary',
-      command: '/home/user/.tokenboard/bin/tokenboard',
-      env: {
-        PATH: '/usr/bin',
-        TOKENBOARD_RELEASE_REPO: 'other/TokenBoard',
-        TOKENBOARD_RELEASE_BASE_URL: 'https://github.example'
-      }
-    },
-    selfUpdate: (options) => selfUpdates.push(options),
-    log: () => {},
-    warn: (message) => warnings.push(message)
-  })
-
-  assert.equal(selfUpdates.length, 1)
-  assert.equal(selfUpdates[0].env.TOKENBOARD_RELEASE_REPO, 'other/TokenBoard')
-  assert.equal(selfUpdates[0].env.TOKENBOARD_RELEASE_BASE_URL, 'https://github.example')
-  assert.deepEqual(warnings, [])
-})
-
-test('a binary client upgrades through its own self-update, not the checkout', () => {
-  const selfUpdates = []
-  const warnings = []
-  runPreCollectUpgrade({
-    flags: { scheduled: true },
-    invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-    selfUpdate: (options) => selfUpdates.push(options),
-    log: () => {},
-    warn: (message) => warnings.push(message)
-  })
-
-  // --scheduled is what keeps an offline machine from failing the run.
-  assert.equal(selfUpdates.length, 1)
-  assert.equal(selfUpdates[0].binaryPath, '/home/user/.tokenboard/bin/tokenboard')
-  assert.equal(selfUpdates[0].scheduled, true)
-  assert.deepEqual(warnings, [])
-})
-
-test('a binary hook sync never upgrades at all', () => {
-  const selfUpdates = []
-  runPreCollectUpgrade({
-    flags: { hook: true },
-    invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-    selfUpdate: (options) => selfUpdates.push(options),
-    log: () => {},
-    warn: () => {}
-  })
-
-  assert.deepEqual(selfUpdates, [])
-})
-
-test('a binary client whose binary is missing still reaches self-update so the swap can be recovered', () => {
-  const selfUpdates = []
-  const recoveries = []
-  runPreCollectUpgrade({
-    flags: {},
-    invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-    recover: (value) => recoveries.push(value.binaryPath),
-    selfUpdate: (options) => selfUpdates.push(options),
-    log: () => {},
-    warn: () => {}
-  })
-
-  assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'])
-  assert.equal(selfUpdates.length, 1)
-  assert.equal(selfUpdates[0].binaryPath, '/home/user/.tokenboard/bin/tokenboard')
-})
-
-test('a failed binary self-update warns instead of failing the sync', () => {
-  const warnings = []
-  assert.doesNotThrow(() =>
+  try {
     runPreCollectUpgrade({
-      flags: {},
-      invocation: { clientType: 'binary', command: '/home/user/.tokenboard/bin/tokenboard' },
-      selfUpdate: () => {
-        throw new Error('dial https://api-user:api-secret@example.invalid: timeout')
+      flags: { scheduled: true },
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        env: {
+          PATH: '/usr/bin',
+          TOKENBOARD_STATE_DIR: stateDir,
+          TOKENBOARD_RELEASE_REPO: 'other/TokenBoard',
+          TOKENBOARD_RELEASE_BASE_URL: 'https://github.example'
+        }
       },
+      selfUpdate: (options) => selfUpdates.push(options),
       log: () => {},
       warn: (message) => warnings.push(message)
     })
-  )
 
-  assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /self-update skipped/)
-  // The URL may carry userinfo; the warning sink is a long-lived log.
-  assert.doesNotMatch(warnings[0], /api-secret/)
+    assert.equal(selfUpdates.length, 1)
+    assert.equal(selfUpdates[0].env.TOKENBOARD_RELEASE_REPO, 'other/TokenBoard')
+    assert.equal(selfUpdates[0].env.TOKENBOARD_RELEASE_BASE_URL, 'https://github.example')
+    assert.deepEqual(warnings, [])
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('a binary client upgrades through its own self-update, not the checkout', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
+  const selfUpdates = []
+  const warnings = []
+  try {
+    runPreCollectUpgrade({
+      flags: { scheduled: true },
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        env: { TOKENBOARD_STATE_DIR: stateDir }
+      },
+      selfUpdate: (options) => selfUpdates.push(options),
+      log: () => {},
+      warn: (message) => warnings.push(message)
+    })
+
+    // --scheduled is what keeps an offline machine from failing the run.
+    assert.equal(selfUpdates.length, 1)
+    assert.equal(selfUpdates[0].binaryPath, '/home/user/.tokenboard/bin/tokenboard')
+    assert.equal(selfUpdates[0].scheduled, true)
+    assert.deepEqual(warnings, [])
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('a binary hook sync never upgrades at all', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
+  const selfUpdates = []
+  try {
+    runPreCollectUpgrade({
+      flags: { hook: true },
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        env: { TOKENBOARD_STATE_DIR: stateDir }
+      },
+      selfUpdate: (options) => selfUpdates.push(options),
+      log: () => {},
+      warn: () => {}
+    })
+
+    assert.deepEqual(selfUpdates, [])
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('a binary client whose binary is missing still reaches self-update so the swap can be recovered', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
+  const selfUpdates = []
+  const recoveries = []
+  try {
+    runPreCollectUpgrade({
+      flags: {},
+      invocation: {
+        clientType: 'binary',
+        command: '/home/user/.tokenboard/bin/tokenboard',
+        env: { TOKENBOARD_STATE_DIR: stateDir }
+      },
+      recover: (value) => recoveries.push(value.binaryPath),
+      selfUpdate: (options) => selfUpdates.push(options),
+      log: () => {},
+      warn: () => {}
+    })
+
+    assert.deepEqual(recoveries, ['/home/user/.tokenboard/bin/tokenboard'])
+    assert.equal(selfUpdates.length, 1)
+    assert.equal(selfUpdates[0].binaryPath, '/home/user/.tokenboard/bin/tokenboard')
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('a failed binary self-update warns instead of failing the sync', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'tokenboard-sync-state-'))
+  const warnings = []
+  try {
+    assert.doesNotThrow(() =>
+      runPreCollectUpgrade({
+        flags: {},
+        invocation: {
+          clientType: 'binary',
+          command: '/home/user/.tokenboard/bin/tokenboard',
+          env: { TOKENBOARD_STATE_DIR: stateDir }
+        },
+        selfUpdate: () => {
+          throw new Error('dial https://api-user:api-secret@example.invalid: timeout')
+        },
+        log: () => {},
+        warn: (message) => warnings.push(message)
+      })
+    )
+
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /self-update skipped/)
+    // The URL may carry userinfo; the warning sink is a long-lived log.
+    assert.doesNotMatch(warnings[0], /api-secret/)
+  } finally {
+    await rm(stateDir, { recursive: true, force: true })
+  }
 })
 
 test('scheduled sync records running and failed state without affecting manual sync', async () => {
