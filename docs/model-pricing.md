@@ -168,32 +168,48 @@ successful generation and records the failure for the next scheduled retry.
 Three ceilings bound what one sync may publish. Each exists for a different reason, so raising the
 wrong one "fixes" a failure while breaking something downstream.
 
-1. **Entry-count gate — 24,000** (`maxModelPricingEntries`, `source.ts`). Counted in the entries the
+1. **Entry-count gate — 20,000** (`maxModelPricingEntries`, `source.ts`). Counted in the entries the
    guard actually accepts: rows with numeric input *and* output prices, which is 10,431 of the 10,883
    entries upstream (522 of them at 0/0) as measured 2026-12-29. It is a collector-compatibility and
-   diagnosability gate, not a memory gate. Placement: 16 MiB holds about 25,653 entries at the median
-   measured per-entry size (654 B) and about 42,473 at the leanest (395 B), so 24,000 sits just below
-   both — the entry gate therefore answers first at every density the source has actually produced,
-   and it answers with numbers an operator can act on (returned count, baseline, its date, the
-   allowance) where the byte gate can only say `response exceeded 16 MiB`. The margin is thin: once
-   the average accepted entry passes roughly 699 B the byte gate wins again. The previous 80,000 was
-   unreachable at any real density, so it was a constant that could never have been the one to answer.
-   Two harder limits stay far above it, which is the sense in which this gate "always answers first":
-   the Go collector paginates the public endpoint 1,000 rows at a time and stops at 100 pages, so a
-   catalogue past **100,000** fails every user's upload path with "exceeded the pagination limit", and
-   the diff walk gives up past **200,000** active rows (`catalogueDiffMaxRows`, `repository.ts`).
+   diagnosability gate, not a memory gate.
+   The placement arithmetic has to use the byte gate's own denominator: the 16 MiB limit is charged
+   against the *whole payload* — provider metadata, JSON syntax, and the 452 entries the guard never
+   accepted — while this counter only sees accepted entries. The measured payload is 7,524,100 bytes
+   over 10,431 accepted entries, i.e. **721 bytes per accepted entry**, so 16 MiB carries about
+   **23,259** accepted entries today (23,258 if you take the 7,524,113-byte reading). A ceiling of
+   20,000 therefore answers before the byte gate for as long as the average stays at or below
+   `16 MiB / 20,000 = 839 bytes per accepted entry` — 16% above the measured 721. Answering first is
+   what makes the refusal actionable: this gate names the returned count, the baseline, its date and
+   the allowance, where the byte gate can only say `response exceeded 16 MiB`.
+   **The guarantee is conditional.** Once the average passes 839 bytes per accepted entry (larger
+   price objects, more metadata per model), the byte gate answers first again and the operator loses
+   the numbered explanation; the response is then the same as for raising the byte ceiling — re-derive
+   both gates together.
+   Two harder limits stay far above it, and that is the sense in which this gate answers first: the Go
+   collector paginates the public endpoint 1,000 rows at a time and stops at 100 pages, so a catalogue
+   past **100,000** fails every user's upload path with "exceeded the pagination limit", and the diff
+   walk gives up past **200,000** active rows (`catalogueDiffMaxRows`, `repository.ts`).
+   Recording the missteps, because they are easy to repeat: 80,000 was unreachable (no real density
+   fits it under 16 MiB). It was replaced by 24,000, which was *also* unreachable — that derivation
+   used the median size of a single model's own JSON (654 B) as if it were the payload cost per
+   accepted entry, ignoring everything else in the document, and 24,000 exceeded the 23,259 the byte
+   gate actually allows. 20,000 is the first value derived from bytes-per-accepted-entry.
 2. **Growth allowance** (`allowedModelPricingEntries`, `source.ts`). When the sync state carries an
-   accepted baseline, the limit is `min(24,000, baseline + max(5,000, 200 per day of outage))`. The
+   accepted baseline, the limit is `min(20,000, baseline + max(5,000, 200 per day of outage))`. The
    floor covers an ordinary day's churn many times over — measured ~55-64 new priced entries per day
    across 2026-12, but ~22 per day over the longer 2026-08-17 (6,198) to 2026-12-29 (10,431) series,
    so treat the rate as a window, not a constant. The per-day term is what stops the gate latching: a
    refusal leaves `model_count` where it was, so a fixed allowance would re-compare the same catalogue
-   against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp,
-   not a property of the formula:** once the baseline reaches `24,000 - 5,000 = 19,000` the day-aware
-   widening is flattened by the absolute ceiling and the gate is a flat wall again, which can refuse
-   forever. Today that is unreachable because the byte gate caps the catalogue near 25,000 entries —
-   so anyone who raises `maxModelPricingSourceBytes` must re-derive `maxModelPricingEntries`, the
-   floor and the per-day term in the same change, or the self-latching shape returns through that door.
+   against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp:**
+   once the baseline reaches `20,000 - 5,000 = 15,000`, the day-aware widening is flattened by the
+   absolute ceiling and the gate becomes a flat wall that can refuse forever.
+   Do not read the byte gate as a reason that is unreachable: 15,000 is below the ~23,259 accepted
+   entries 16 MiB carries, so the byte gate never blocks growth from reaching 15,000. What actually
+   happens is that growth past **this** ceiling transfers the refusal to the byte gate — the outage
+   does not disappear, it reappears as an opaque size error instead of a numbered one. The conclusion
+   is therefore procedural, not physical: anyone who raises `maxModelPricingSourceBytes` (or sees the
+   average density pass 839 bytes) must re-derive `maxModelPricingEntries`, the floor and the per-day
+   term in the same change, or the self-latching shape returns through that door.
 3. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
    string before `JSON.parse`, so this is the ceiling that actually bounds memory. It shares the
    fetch with a 20-second `AbortSignal.timeout` (`source.ts`) that covers the entire body stream, so
@@ -201,10 +217,27 @@ wrong one "fixes" a failure while breaking something downstream.
    touching the timeout means the first failure is an opaque timeout rather than a size refusal.
 
 History of the count gate: a flat 10,000 was in place from the feature's introduction until
-`serverVersion` 0.7.0. The last sync that succeeded was 2026-12-19T23:30Z, accepting 9,904 entries;
-sometime after that the upstream crossed 10,000 (10,431 measured on 2026-12-29), and every sync in
-between was refused. The exact crossing date is not recoverable from our side — only the last success
-and the current size are.
+`serverVersion` 0.7.0. The numbers below come from two different deployments and are not
+interchangeable:
+
+- Operator side, the private deployment's `model_pricing_sync_state` row (read 2026-12-29):
+  `status = 'failed'`, `last_success_at = 2026-12-19T23:30:54Z`, `model_count = 9,904`,
+  `last_error` ending in `refusing more than 10000`. Frozen 9.0 days as of 2026-12-29T00:00Z.
+- Public Worker `tokenboard.chaosyn.com`, counted by paging `/api/public/model-pricing`
+  (re-checked 2026-12-29): **9,909 served rows**, newest `fetchedAt = 2026-12-20T06:00:02Z`,
+  i.e. frozen 8.7 days as of 2026-12-29T00:00Z. The upstream account's D1 is not readable from the
+  operator account, so this is the only side that can be verified by anyone.
+
+The last successful sync was 2026-12-19/20 depending on which deployment you ask; sometime after that
+the upstream crossed 10,000 accepted entries (10,431 measured 2026-12-29), and every sync in between
+was refused. The exact crossing date is not recoverable from either side — only the last success and
+the current size are.
+
+To check whether a deployment has actually recovered, page its public catalogue and diff it against
+the upstream: count accepted-upstream keys absent from the served rows, and accepted-upstream model
+names that carry no price under any served provider. As of 2026-12-29 on the public Worker that is
+**647 missing keys** and **231 names with no price anywhere**; both should fall toward zero on the
+first successful sync after this change.
 
 Before raising 16 MiB:
 
@@ -256,8 +289,12 @@ The stored failure text is deliberately not exposed: the endpoint is anonymous a
 the upstream URL and a response excerpt. The consequence is that a refused catalogue and an upstream
 outage are indistinguishable here — both are `status: "failed"` over an old `lastSuccessAt`. To tell
 them apart, read `model_pricing_sync_state.last_error` or the Worker log. A refusal names the returned
-count, the accepted baseline and its date, and the allowance it exceeded, plus whether the request was
-already forced.
+count, the accepted baseline and its date, and the allowance it exceeded, and carries two
+machine-readable discriminators: `gate=relative|absolute` for which ceiling refused, and
+`forced=yes|no` for whether the run had already stepped over the allowance. The three refusal
+branches (relative, absolute-with-baseline, absolute-with-no-baseline) each have a payload-level test
+asserting its own pair of markers — prose alone is not assertable, since the earlier wording "this is
+not a forced sync" contains the word `forced` and so passed on both branches.
 
 A forced sync (`POST /api/v1/model-pricing/sync`) steps over the *relative* allowance but never over
 the absolute ceiling: forcing is the operator's lever against a heuristic that is simply wrong, and it
