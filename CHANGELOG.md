@@ -12,6 +12,10 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+### Fixed
+
+- **负载高的机器上，凭据写入不再被一次慢过超时的进程身份探针判成「锁被别人占着」（skill 面）。** skill 的凭据锁（配置目录下的 `device-link.json.lock`）在回收陈旧锁时要判断持锁进程是否还活着：崩溃进程的 pid 可能被复用，所以锁记录带了自己的启动身份，恢复时原本要**再探一次**身份。对自己那次重探纯属多余——身份在等待时钟开始之前就已经算好、写进了自己那条记录，并按 `pid:platform:nodeVersion` 缓存（`process-liveness.mjs`）。现在照 coordinator 锁已有的同 pid 短路补上（`coordinator-lock.mjs:407-411`），恢复路径对自己的 pid 不再 spawn 任何进程；同时把等待预算从 2 秒提到 6 秒：一次恢复尝试最坏要付「一次身份探针 + 一次存活探针」，而身份探针在 Windows 上就是 PowerShell 启动，慢机器上会真的用满它那 2 秒——旧预算下第一次探针就把整个等待吃光，循环一次重试都来不及做。修的是同一个形状：Windows CI runner 上 `credentials-lock.test.mjs` 的 pid 复用用例会随机报 `Timed out waiting for TokenBoard credentials lock`，真机上表现为设备配对、token 轮换与写配置失败。判活不确定时仍然保留锁、宁可这一轮超时，不抢（实测把 unknown 当成持有者已死会破坏互斥）。**代价**：确实有别的进程持锁时，等待上限从 2 秒变成 6 秒。状态文件格式与上传协议不变，无需迁移。
+
 ## [0.10.0] - 2026-12-27
 
 ### Changed
