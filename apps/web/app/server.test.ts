@@ -1404,10 +1404,12 @@ function createDb(
         boundValues.push(values)
         return {
           first: vi.fn(async () => {
-            // The sync reads the accepted baseline from this row before it fetches, so the stub
-            // has to answer with a well-formed row. It reports the state the claim itself just
-            // wrote on a never-synced deployment (`model_count = 0`, `last_success_at = NULL`),
-            // which sends the size guard down its no-baseline path.
+            // The sync reads the accepted baseline from this row before it fetches, so the stub has
+            // to answer with a well-formed row. Only `model_count` and `last_success_at` reach the
+            // entry guard, so `status` here is the settled shape a real row carries between runs —
+            // not the `'running'` the claim itself writes, which is why the value is free to be
+            // 'success' while the two columns the guard reads are the ones a fresh claim leaves:
+            // `model_count = 0` and `last_success_at = NULL`, i.e. no baseline, absolute ceiling.
             if (sql.includes('FROM model_pricing_sync_state') && sql.includes('model_count as modelCount')) {
               return {
                 status: 'success',

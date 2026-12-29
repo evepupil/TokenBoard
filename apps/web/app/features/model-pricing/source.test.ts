@@ -155,17 +155,86 @@ describe('model pricing source', () => {
     ).toHaveLength(6_500)
   })
 
+  // The day-aware term has to be the one doing the work: below the crossover the floor binds, so
+  // 25 and 26 days of outage differ by exactly one day's allowance (200 entries). This pins the
+  // per-day rate at the payload level, where a fractional-day or floor-instead-of-ceil change in
+  // `baselineStaleDays` would otherwise be invisible.
+  test('the per-day term takes over from the floor at 26 days of outage', () => {
+    const payload = pricedCatalogue(6_100)
+
+    expect(() =>
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-04T00:00:00.000Z' }
+      })
+    ).toThrow('refusing')
+
+    expect(
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-03T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(6_100)
+  })
+
+  // A baseline that is missing or lies in the future (clock skew) says nothing about the outage
+  // length, so it must earn the smallest allowance, not the widest.
+  test('an unparsable or future baseline date is treated as a one-day outage', () => {
+    const payload = pricedCatalogue(7_000)
+
+    expect(() =>
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: null }
+      })
+    ).toThrow('refusing')
+
+    expect(() =>
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2027-02-01T00:00:00.000Z' }
+      })
+    ).toThrow('refusing')
+  })
+
+  // `force` is the operator's escape hatch out of exactly the shape of failure this release fixes:
+  // a legitimate catalogue above the heuristic allowance, with nothing to do but ship a constant.
+  // It skips the relative gate only — never the absolute ceiling, which protects collector
+  // compatibility rather than encoding a guess about growth.
+  test('a forced sync skips the relative gate but not the absolute ceiling', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(7_000), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' },
+        force: true
+      }).models
+    ).toHaveLength(7_000)
+
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' },
+        force: true
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain(String(maxModelPricingEntries))
+    // The operator has to be able to tell which layer answered, and that forcing already happened.
+    expect(message).toContain('forced')
+  })
+
   test('a fresh baseline falls back to the absolute ceiling', () => {
     expect(allowedModelPricingEntries(0, 1)).toBe(maxModelPricingEntries)
     expect(allowedModelPricingEntries(0, 30)).toBe(maxModelPricingEntries)
   })
 
   test('allowedModelPricingEntries grows with the outage and clamps at the ceiling', () => {
-    expect(allowedModelPricingEntries(0, 1)).toBe(80_000)
+    expect(allowedModelPricingEntries(0, 1)).toBe(24_000)
     // 9,904 + max(5,000 floor, 200/day x 10 days) = 14,904.
     expect(allowedModelPricingEntries(9_904, 10)).toBe(14_904)
     expect(allowedModelPricingEntries(10_431, 1)).toBe(15_431)
-    expect(allowedModelPricingEntries(10_431, 730)).toBe(80_000)
+    expect(allowedModelPricingEntries(10_431, 730)).toBe(24_000)
     expect(allowedModelPricingEntries(10_431, 0)).toBe(15_431)
     expect(allowedModelPricingEntries(10_431, Number.NaN)).toBe(15_431)
     expect(allowedModelPricingEntries(10_431, -5)).toBe(15_431)

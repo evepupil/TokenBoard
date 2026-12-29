@@ -110,6 +110,69 @@ describe('model pricing service', () => {
     expect(fetcher).toHaveBeenCalledOnce()
   })
 
+  // Which timestamp the outage is aged from is load-bearing: `updated_at` moves on every failed
+  // claim, so ageing from it pins the allowance to the floor forever -- the self-latching shape
+  // this release exists to remove. `lastSuccessAt` here is 40 days back (allowance 9,000) while
+  // the attempt/update stamps are 1 day back (6,000), so only the correct anchor accepts 7,000.
+  test('ages the baseline from the last success, not the last attempt', async () => {
+    const db = createDb({
+      claimChanges: 1,
+      syncState: syncStateRow(1_000, { lastSuccessAt: '2026-11-19T00:00:00.000Z' })
+    })
+
+    const result = await runModelPricingSync({
+      env: { DB: db, TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: undefined },
+      now: new Date('2026-12-29T00:00:00.000Z'),
+      fetcher: async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 })
+    })
+
+    expect(result).toMatchObject({ status: 'success', modelCount: 7_000 })
+  })
+
+  // A malformed state row must not wedge the sync. `model_count` is only ever rewritten by a
+  // success, so failing the sync on an unreadable row would fail forever; the read falls back to
+  // the absolute ceiling, publishes, and the next success repairs the row.
+  test('a malformed sync-state row logs and falls back to the absolute ceiling', async () => {
+    const logged: string[] = []
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '))
+    })
+    try {
+      const db = createDb({ claimChanges: 1, syncState: syncStateRow(0, { modelCount: 'not-a-number' }) })
+
+      const result = await runModelPricingSync({
+        env: { DB: db, TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: undefined },
+        now: new Date('2026-12-29T00:00:00.000Z'),
+        fetcher: async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 })
+      })
+
+      // 7,000 exceeds the relative allowance the same row would give (6,000), so accepting it
+      // proves the absolute ceiling was used rather than a corrupt baseline.
+      expect(result).toMatchObject({ status: 'success', modelCount: 7_000 })
+      expect(logged.join('\n')).toContain('modelCount')
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  // The manual `POST /api/v1/model-pricing/sync` path is an operator's only lever when the
+  // heuristic allowance is simply wrong, so `force` has to reach the gate.
+  test('a forced sync passes the escape hatch through to the entry guard', async () => {
+    const db = createDb({ claimChanges: 1, syncState: syncStateRow(1_000) })
+
+    const result = await runModelPricingSync({
+      env: { DB: db, TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: undefined },
+      now: new Date('2026-12-29T00:00:00.000Z'),
+      force: true,
+      fetcher: async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 })
+    })
+
+    // Same row, same payload as the refusing case above; only `force` differs. The relative gate
+    // still reports the baseline it stepped over.
+    expect(result).toMatchObject({ status: 'success', modelCount: 7_000 })
+    expect(db.batch).toHaveBeenCalled()
+  })
+
   test('validates deployment settings instead of silently accepting invalid values', () => {
     expect(modelPricingSyncEnabled({ TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: undefined })).toBe(false)
     expect(modelPricingSyncEnabled({ TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true' })).toBe(true)
@@ -351,18 +414,21 @@ function createDb(options: { claimChanges: number; lockedUntil?: string; syncSta
 }
 
 // The state row as `readModelPricingSyncState` expects it: snake_case columns aliased to camelCase.
-function syncStateRow(modelCount: number) {
+// The three timestamps are deliberately different values: a fixture that writes the same instant
+// into all of them cannot tell which column the outage is aged from.
+function syncStateRow(modelCount: number, overrides: Record<string, unknown> = {}) {
   return {
     status: 'success',
     sourceUrl: 'https://models.dev/api.json',
-    lastStartedAt: '2026-12-28T00:00:00.000Z',
+    lastStartedAt: '2026-12-29T00:00:00.000Z',
     lastSuccessAt: '2026-12-28T00:00:00.000Z',
-    lastFailureAt: null,
+    lastFailureAt: '2026-12-28T12:00:00.000Z',
     lastSourceUpdatedAt: '2026-12-28',
     modelCount,
     activeGeneration: 'generation-one',
     lastError: null,
-    updatedAt: '2026-12-28T00:00:00.000Z'
+    updatedAt: '2026-12-29T00:00:00.000Z',
+    ...overrides
   }
 }
 

@@ -84,18 +84,31 @@ export async function runModelPricingSync(input: {
 
   let syncGeneration: string | null = null
   try {
-    // Read the accepted baseline after the claim: the claim is the statement that creates the
-    // row on a deployment that has never synced, so a read placed before it always sees nothing.
-    // One extra D1 read per sync, at most once a day, in exchange for a size gate that compares
-    // against what this deployment actually published rather than against a constant someone has
-    // to remember to raise. A failed read fails the sync instead of falling back to the absolute
-    // ceiling: the ceiling is the wider bound, so silently taking it would hide a broken baseline
-    // while looking like a healthy sync.
-    const syncState = await readModelPricingSyncState(input.env.DB)
+    // Read the accepted baseline after the claim: the claim is the statement that creates the row
+    // on a deployment that has never synced, so a read placed before it always sees nothing. One
+    // extra D1 read per sync, at most once a day, in exchange for a size gate that compares against
+    // what this deployment actually published rather than against a constant someone has to
+    // remember to raise.
+    //
+    // An unreadable row is logged and then treated as "no baseline", which selects the absolute
+    // ceiling and lets this sync publish. It must not fail the sync: `model_count` is only ever
+    // rewritten by a success, so refusing to run on a corrupt row would fail forever. This is not a
+    // silent fallback — the log names the offending field, and the next success repairs the row.
+    let syncState: ModelPricingSyncState | null
+    try {
+      syncState = await readModelPricingSyncState(input.env.DB)
+    } catch (error) {
+      console.error(
+        `Model pricing sync state is unusable and was skipped for this run, so the absolute entry ` +
+          `ceiling applies and a successful sync will rewrite it: ${errorMessage(error)}`
+      )
+      syncState = null
+    }
     const snapshot = await fetchModelPricingSource({
       sourceUrl,
       now,
       fetcher: input.fetcher,
+      force: input.force,
       previous: syncState ? { modelCount: syncState.modelCount, lastSuccessAt: syncState.lastSuccessAt } : undefined
     })
     syncGeneration = randomId('pricing-generation')
