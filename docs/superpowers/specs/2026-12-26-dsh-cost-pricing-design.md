@@ -328,7 +328,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      且通道要写对（第 6 轮 A1-P2-1：我原来写「在私人 CF 上跑 `sqlite3` 侧的 EXPLAIN」，
      `sqlite3` 根本连不到 D1，等于把唯一管实际代价的一条门禁写成不可执行）：
      量化命令要照本仓 `apps/web/scripts/deploy.mjs:48` 的实际形态写全：
-     `wrangler d1 execute <DB 绑定名> --remote --file <sql> --yes --config <私人 CF 目标>`。
+     `wrangler d1 execute <DB 绑定名> --remote --file <sql> --yes --config <私人 CF 目标>`，
+     但**一次调用只问一条语句**（`--command` 带单条 SQL，或一个文件只放一条语句）：一个 `--file` 里放
+     多条语句时，带 `--json` 返回的 `results` 只剩那一条批次汇总（`Total queries executed` /
+     `Rows read` / `Rows written`），**每条 SELECT 的结果行被整个丢掉，而退出码仍是 0**（本机
+     2026-12-29 实测：两条语句的 counts 文件拿不到任何计数，同一 SQL 拆成两次 `--command` 才拿到
+     `dsh_rows` 等六列）。这条与下面 `--yes` 那条同族 —— 命令跑通、载荷为空，两者都会让人写下
+     「已证明」而其实什么都没读到，所以拿到输出后要**确认期望的那一行真的在**，别把退出码当结果。
      两个旗标都不是装饰（第 7 轮 A1-P2-1）：`deploy.mjs:28-34` 明文记录了不带 `--yes` 时
      交互里答 "n" 会**退出码 0 且什么都没跑**（它管这叫 silent green），
      `apps/web/deploy-config.test.ts:604-610` 钉着这条；不带 `--config` 则不保证打到私人 CF ——
@@ -721,10 +727,48 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    （`EXPLAIN QUERY PLAN`、`<=` 边界、页预算、`db.batch` 计数回归），再用 `wrangler d1 execute` 的只读
    计数证明整轮收敛（谓词不再命中、分页推进、换代次重开，以及 §2 停滞判据要的那次状态行读 ——
    四列游标与 `updated_at`，chaosyn 侧本机账号做不到、只做本人账号抽样）—— 所有远端只读计数一律用
-   `wrangler d1 execute <DB> --remote --file <sql> --yes --config <私人 CF 目标>`，
+   `wrangler d1 execute <DB> --remote --yes --config <私人 CF 目标>` 配 **`--command` 一条语句**
+   （或一个文件只放一条语句的 `--file`），**一次调用只问一条**：多条语句共用一个 `--file` 时，
+   `--json` 的 `results` 只剩批次汇总（`Total queries executed` / `Rows read` / `Rows written`），
+   每条 SELECT 的结果行被静默丢掉而退出码仍是 0（本机 2026-12-29 实测，见 §2 门禁判据 4）—— 拿到输出后
+   要确认那一行真在，否则就是「什么都没读到」被读成「已证明收敛」。
    旗标口径同 §2 门禁判据 4（不带 `--yes` 会 silent green，不带 `--config` 可能打错库）。
    chaosyn 的 D1 与 Worker 日志本机账号
    都够不到，那边只做本人账号抽样；「整轮在 chaosyn 跑完」无法证明，写进边界而不是假装验收得下来。
+
+   取数 SQL（**拆成两次调用**，每次只发下面一条；谓词刻意不带 `LIKE`/`GLOB` —— D1 对模式串有 50 字节
+   上限，`instr()` 不受它管）：
+
+   ```sql
+   -- 第 1 条：收敛与重开计数。usage_pending / report_pending 归零 = 整轮扫尽；
+   -- usage_pending > 0 而游标不动 = §2 的停滞；usage_keys_pending 与第 2 条的 phase 合起来读，
+   -- 就是 §已知边界第 3 段**迟到类**的探测器（见本节末尾）。
+   SELECT
+     (SELECT count(*) FROM daily_usage WHERE source = 'deepseek-harness') AS dsh_rows,
+     (SELECT count(*) FROM daily_usage WHERE source = 'deepseek-harness' AND cost_usd = 0
+        AND unpriced = 0 AND usage_date <= '2026-12-28') AS usage_pending,
+     (SELECT count(*) FROM daily_usage WHERE source = 'deepseek-harness' AND unpriced = 1) AS usage_marked,
+     (SELECT count(DISTINCT user_id || '|' || usage_date || '|' || source || '|' || model)
+        FROM daily_usage
+       WHERE source = 'deepseek-harness' AND cost_usd = 0 AND unpriced = 0
+         AND usage_date <= '2026-12-28'
+         AND (input_tokens > 0 OR output_tokens > 0 OR cache_creation_tokens > 0
+              OR cache_read_tokens > 0 OR total_tokens > 0)) AS usage_keys_pending,
+     (SELECT count(*) FROM daily_report_history
+       WHERE instr(source_split, 'deepseek-harness') > 0 AND unpriced = 0
+         AND report_date <= '2026-12-28') AS report_pending,
+     (SELECT count(*) FROM daily_report_history WHERE unpriced = 1) AS report_marked;
+
+   -- 第 2 条：§2 停滞判据要的那次状态行读（四列游标 + updated_at；行不存在 = 这一代还没开跑）。
+   SELECT id, phase, cursor_user_id, cursor_usage_date, cursor_source, cursor_model,
+          completed_at, updated_at
+     FROM usage_summary_backfill_state
+    WHERE id = 'dsh-unpriced-backfill@2026-12-28';
+   ```
+
+   这一段同时是 §已知边界第 3 段**迟到类**的探测器与 `CHANGELOG.md` 重开判据 (ii) 的取数入口：
+   `usage_keys_pending > 0` 且第 2 条已显示 `phase = 'done'`，就是「界内还有行没被标、而这一代已经收口」，
+   按 §2「重开只靠换代次」走一次代码提交。
 6. 任何一步失败按发版规则回滚或修复重发，不留不可下载版本。
 
 ### 6. 测试与门禁清单
@@ -1183,3 +1227,14 @@ A1 的 P2 与「谁数 20 tick」落本轮修订；§已知边界的 chaosyn 条
   report 侧候选没有任何量级条件，所以 DSH 份额为 0 token 的报告也会被标。原因：原文只签了「没有金额
   判别位」那一条，读者会以为两阶段的保守误标范围一样大；`json_each(source_split)` 挡这批在评估后不做
   （每页多一次 JSON 展开、换掉的是一类方向无害的误标），理由随条目落文。
+- 2026-12-29 · §2 门禁判据 4 与 §5 第 5 条的远端取数配方：原句写「所有远端只读计数一律用
+  `wrangler d1 execute <DB> --remote --file <sql> --yes --config <私人 CF 目标>`」，而那个形态对**多条
+  语句**是错的 —— 一个 `--file` 放多条 SELECT 时，`--json` 返回的 `results` 只剩批次汇总
+  （`Total queries executed` / `Rows read` / `Rows written`），每条 SELECT 的结果行被整个丢掉，退出码
+  仍是 0（私人 CF 2026-12-29 实测：两条语句的 counts 文件读不出任何计数，同一 SQL 拆成两次 `--command`
+  才拿到 `dsh_rows` 等六列与那条状态行）。改成「一次调用只问一条 + 核返回里那一行在不在」，
+  `--yes`、`--config` 两条告诫原样保留。同一批把 §5 第 5 条的取数 SQL 落成代码块（六列计数 + 状态行读，
+  谓词只用 `instr()`、不碰 D1 的 50 字节 LIKE/GLOB 上限；两条语句在按全部 migration 建好的本地库上
+  分别跑通），并写明它同时是 §已知边界第 3 段**迟到类**的探测器与 `CHANGELOG.md` 重开判据 (ii) 的
+  取数入口。原因：这条通道决定「整轮收敛」被怎么证明，配方写错会让执行者拿着一份没有数字的输出写下
+  「已证明收敛」—— 与它自己警告过的 `--yes` silent green 同族，只是这次旗标配全了照样拿不到载荷。
