@@ -1082,6 +1082,43 @@ describe('dsh unpriced backfill report phase', () => {
     expect(await scalarValue(completedDb, `SELECT unpriced FROM daily_usage`)).toBe(0)
   }, 30000)
 
+  // This case pins a documented boundary, it is not a failing expectation: `phase = 'done'` is terminal
+  // and the cursor only ever advances, so a row whose `usage_date` is inside the window but that
+  // reaches the server after the sweep completed is never marked — it stays an unmarked exact `$0.00`
+  // until a generation bump re-opens the sweep. Every user-facing surface discloses this class
+  // (`README.md`, `skills/tokenboard/SKILL.md`, `AGENTS.md`, the landing page, `CHANGELOG.md`,
+  // design §已知边界 第 3 段). Changing the semantics later must be a deliberate edit here.
+  test('leaves an in-window row uploaded after the sweep finished unmarked', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await insertDailyUsage(db, { usageDate: '2026-12-20', model: 'first-generation' })
+
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      // Run the sweep out for real, so `done` is a state the runner reached rather than one hand-written
+      // into the fixture.
+      await runDshUnpricedBackfill({ db, now })
+      await runDshUnpricedBackfill({ db, now })
+      const stateAfterSweep = await readStateRow(db)
+      expect(stateAfterSweep?.phase).toBe('done')
+      expect(stateAfterSweep?.completedAt).toBe(now.toISOString())
+      expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE model = 'first-generation'`)).toBe(1)
+
+      // The late arrival: in window, zero cost, unmarked, under a key that recorded tokens — exactly
+      // the shape the candidate predicate would have selected had the sweep still been open.
+      await insertDailyUsage(db, { usageDate: '2026-12-20', model: 'late-arrival' })
+      consoleInfo.mockClear()
+      const later = new Date(now.getTime() + 86_400_000)
+      const result = await runDshUnpricedBackfill({ db, now: later })
+      expect(result).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      expect(infoMessages(consoleInfo)).toEqual(['dsh-unpriced-backfill sweep-complete phase=done'])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE model = 'late-arrival'`)).toBe(0)
+    expect((await readStateRow(db))?.completedAt).toBe(now.toISOString())
+  }, 30000)
+
   test('throws on a half-filled report cursor or one that still carries cursor_model', async () => {
     const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
     try {
