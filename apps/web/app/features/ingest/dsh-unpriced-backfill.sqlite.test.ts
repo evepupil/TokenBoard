@@ -120,6 +120,61 @@ describe('dsh unpriced backfill usage phase', () => {
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_total_only'`)).toBe(1)
   })
 
+  // The other arm of the candidate predicate, `AND cost_usd = 0`: it is what keeps a fully priced key
+  // off the page. Deleting it is invisible in the mark count, because the row-level UPDATE carries the
+  // same guard and refuses those rows anyway — every other case stays green. The arm still earns its
+  // place: it keeps the page budget off useless keys, and it is what stops §2's stall criterion
+  // (marks = 0 with keys > 0) from firing on every page of an already-priced generation. So this case
+  // asserts on the keys the candidate read handed back, not on how many rows got marked.
+  test('keeps a key whose rows are all priced out of the candidate read', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await insertDailyUsage(db, { usageDate: '2026-12-20', model: 'priced-only', deviceId: 'dev_priced', costUsd: 3.5 })
+    await insertDailyUsage(db, { usageDate: '2026-12-20', model: 'zero-cost', deviceId: 'dev_zero' })
+    const captured: CapturedStatement[] = []
+    const wrapped = wrapDb(db, {
+      onStatement: (sql, bindings, method, rows) => captured.push({ sql, bindings, method, rows })
+    })
+
+    await runDshUnpricedBackfill({ db: wrapped, now })
+
+    const selects = candidateSelects(captured)
+    expect(selects).toHaveLength(1)
+    const models = (selects[0]?.rows ?? []).map((row) => (row as { model: string }).model)
+    expect(models).toEqual(['zero-cost'])
+    expect(models).not.toContain('priced-only')
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_priced'`)).toBe(0)
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_zero'`)).toBe(1)
+  })
+
+  // Mirror of the report phase's half-filled-cursor case, for the guard the report twin does not
+  // cover. A `dsh-usage` row with three cursor columns set and cursor_model NULL parses as a complete
+  // cursor, so without the guard the keyset comparison becomes `(user_id, usage_date, source, model) >
+  // (?,?,?,NULL)`, which matches no row: the runner would take the no-work handover and silently skip
+  // every key after this one instead of failing.
+  test('throws on a usage cursor that is missing cursor_model and writes nothing', async () => {
+    const db = await createBackfillDb(tempDirs)
+    await writeStateRow(db, {
+      phase: 'dsh-usage',
+      cursorUserId: 'dsh-user',
+      cursorUsageDate: '2026-12-20',
+      cursorSource: 'deepseek-harness',
+      cursorModel: null
+    })
+    await insertDailyUsage(db, { usageDate: '2026-12-20', model: 'deepseek-v4' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      await expect(runDshUnpricedBackfill({ db, now })).rejects.toThrow('dsh unpriced backfill cursor is incomplete')
+      expect(infoMessages(consoleInfo)).toEqual([])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+
+    expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE model = 'deepseek-v4'`)).toBe(0)
+    const state = await readStateRow(db)
+    expect(state?.phase).toBe('dsh-usage')
+    expect(state?.updatedAt).toBe('2026-12-21T00:00:00.000Z')
+  })
+
   test('selects a logical key once and marks every device row under it', async () => {
     const db = await createBackfillDb(tempDirs)
     await insertDailyUsage(db, { usageDate: '2026-12-27', model: 'deepseek-v4', deviceId: 'dev_a' })
@@ -693,6 +748,88 @@ describe('dsh unpriced backfill report phase', () => {
     expect(await scalarValue(db, `SELECT COUNT(*) FROM daily_report_history WHERE unpriced = 1`)).toBe(41)
   }, 30000)
 
+  // §6's "the same page run twice lands where one run lands" held only for the usage phase. The report
+  // phase has its own cursor columns, its own handover to `done`, and a candidate read over a different
+  // table, so it needs the same proof: with the state write swallowed, the rerun must converge on the
+  // marker snapshot a run that persisted its cursor reaches.
+  test('re-running the same report page after a swallowed cursor write is idempotent', async () => {
+    // Shape (a): both reports fit in one page, so the rerun (cursor never landed, markers did) finds
+    // nothing left and hands over.
+    const swallowed = await createBackfillDb(tempDirs)
+    await writeStateRow(swallowed, { phase: 'dsh-report' })
+    await insertDailyReportHistory(swallowed, { scheduleSlot: 'slot-01' })
+    await insertDailyReportHistory(swallowed, { scheduleSlot: 'slot-02' })
+    const baseline = await createBackfillDb(tempDirs)
+    await writeStateRow(baseline, { phase: 'dsh-report' })
+    await insertDailyReportHistory(baseline, { scheduleSlot: 'slot-01' })
+    await insertDailyReportHistory(baseline, { scheduleSlot: 'slot-02' })
+
+    const swallowedDb = wrapDb(swallowed, { swallowStateWrite: 'first' })
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const first = await runDshUnpricedBackfill({ db: swallowedDb, now })
+      expect(first).toEqual({ dshUsageMarked: 0, dshReportsMarked: 2 })
+      expect(infoMessages(consoleInfo)).toContainEqual(
+        expect.stringMatching(/page-written phase=dsh-report marks=2 cursorAdvanced=false elapsedMs=\d+$/)
+      )
+
+      consoleInfo.mockClear()
+      const second = await runDshUnpricedBackfill({ db: swallowedDb, now })
+      expect(second).toEqual({ dshUsageMarked: 0, dshReportsMarked: 0 })
+      expect(infoMessages(consoleInfo)).toEqual(['dsh-unpriced-backfill no-work phase=dsh-report'])
+    } finally {
+      consoleInfo.mockRestore()
+    }
+
+    const stateAfter = await readStateRow(swallowed)
+    expect(stateAfter?.phase).toBe('done')
+    expect(stateAfter?.completedAt).toBe(now.toISOString())
+    expect(stateAfter?.cursorUserId).toBeNull()
+    expect(stateAfter?.cursorSource).toBeNull()
+
+    await runDshUnpricedBackfill({ db: baseline, now })
+    await runDshUnpricedBackfill({ db: baseline, now })
+    expect(await reportMarkerSnapshot(swallowed)).toEqual(await reportMarkerSnapshot(baseline))
+
+    // Shape (b): 41 reports span one page plus the lookahead row, so the rerun re-reads page one from
+    // the top — the 40 already-marked rows drop out of the candidate predicate and only the lookahead
+    // row is left. Same end state as the run that persisted its cursor.
+    const swallowedB = await createBackfillDb(tempDirs)
+    await writeStateRow(swallowedB, { phase: 'dsh-report' })
+    for (let index = 0; index < 41; index += 1) {
+      await insertDailyReportHistory(swallowedB, { reportDate: '2026-12-27', scheduleSlot: dshBulkSlot(index) })
+    }
+    const baselineB = await createBackfillDb(tempDirs)
+    await writeStateRow(baselineB, { phase: 'dsh-report' })
+    for (let index = 0; index < 41; index += 1) {
+      await insertDailyReportHistory(baselineB, { reportDate: '2026-12-27', scheduleSlot: dshBulkSlot(index) })
+    }
+
+    const swallowedDbB = wrapDb(swallowedB, { swallowStateWrite: 'first' })
+    const consoleInfoB = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const firstB = await runDshUnpricedBackfill({ db: swallowedDbB, now })
+      expect(firstB.dshReportsMarked).toBe(40)
+      expect(infoMessages(consoleInfoB)).toContainEqual(
+        expect.stringMatching(/page-written phase=dsh-report marks=40 cursorAdvanced=false elapsedMs=\d+$/)
+      )
+
+      consoleInfoB.mockClear()
+      const secondB = await runDshUnpricedBackfill({ db: swallowedDbB, now })
+      expect(secondB.dshReportsMarked).toBe(1)
+      expect(infoMessages(consoleInfoB)).toContainEqual(
+        expect.stringMatching(/page-written phase=dsh-report marks=1 cursorAdvanced=true elapsedMs=\d+$/)
+      )
+    } finally {
+      consoleInfoB.mockRestore()
+    }
+
+    await runDshUnpricedBackfill({ db: baselineB, now })
+    await runDshUnpricedBackfill({ db: baselineB, now })
+    expect(await reportMarkerSnapshot(swallowedB)).toEqual(await reportMarkerSnapshot(baselineB))
+    expect(await scalarValue(swallowedB, `SELECT COUNT(*) FROM daily_report_history WHERE unpriced = 1`)).toBe(41)
+  }, 30000)
+
   test('processes a report owner that sorts before the exhausted usage cursor', async () => {
     const db = await createBackfillDb(tempDirs)
     await writeStateRow(db, {
@@ -1181,6 +1318,21 @@ async function reportSnapshot(db: D1Database) {
   return rows.results ?? []
 }
 
+// The report counterpart of `markerSnapshot`: key columns plus the marker, which is exactly what an
+// idempotency comparison needs. `reportSnapshot` above deliberately excludes `unpriced` to prove the
+// runner touches nothing else; that query cannot tell a rerun that marked twice from one that skipped.
+async function reportMarkerSnapshot(db: D1Database) {
+  const rows = await db
+    .prepare(
+      `SELECT id, user_id, report_date, schedule_slot, unpriced
+       FROM daily_report_history
+       ORDER BY user_id, report_date, schedule_slot`
+    )
+    .bind()
+    .all<Record<string, unknown>>()
+  return rows.results ?? []
+}
+
 async function writeStateRow(
   db: D1Database,
   state: {
@@ -1286,7 +1438,14 @@ async function markerSnapshot(db: D1Database) {
   return { usage: usage.results ?? [], summary: summary.results ?? [] }
 }
 
-type CapturedStatement = { sql: string; bindings: unknown[]; method: 'first' | 'all' | 'run' | 'batch' }
+type CapturedStatement = {
+  sql: string
+  bindings: unknown[]
+  method: 'first' | 'all' | 'run' | 'batch'
+  // Rows an `all` call returned, so a case can assert on what a SELECT actually handed back instead
+  // of re-running it after the runner has already mutated the rows its predicate reads.
+  rows?: unknown[]
+}
 
 function candidateSelects(captured: CapturedStatement[]) {
   return captured.filter((entry) => entry.method === 'all' && entry.sql.includes(dshUsageCandidateSqlFragment))
@@ -1301,7 +1460,7 @@ type DbHookOptions = {
   swallowStateWrite?: 'always' | 'first'
   failBatch?: boolean
   onBatch?: (statements: D1PreparedStatement[]) => void
-  onStatement?: (sql: string, bindings: unknown[], method: 'first' | 'all' | 'run') => void
+  onStatement?: (sql: string, bindings: unknown[], method: 'first' | 'all' | 'run', rows?: unknown[]) => void
 }
 
 function wrapDb(db: D1Database, options: DbHookOptions = {}): D1Database {
@@ -1323,9 +1482,10 @@ function wrapDb(db: D1Database, options: DbHookOptions = {}): D1Database {
               options.onStatement?.(effectiveSql, bindings, 'first')
               return bound.first()
             },
-            all: () => {
-              options.onStatement?.(effectiveSql, bindings, 'all')
-              return bound.all()
+            all: async () => {
+              const out = await bound.all()
+              options.onStatement?.(effectiveSql, bindings, 'all', out.results ?? [])
+              return out
             },
             run: async () => {
               options.onStatement?.(effectiveSql, bindings, 'run')
