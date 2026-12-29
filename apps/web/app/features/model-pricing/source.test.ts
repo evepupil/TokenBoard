@@ -88,7 +88,7 @@ describe('model pricing source', () => {
 
   // The defect this guards: the measured upstream catalogue (10,431 priced entries on
   // 2026-12-29) against the last accepted baseline (9,904 on 2026-12-19) was refused by the
-  // flat 10,000-entry ceiling, so every sync failed for ten days.
+  // flat 10,000-entry ceiling, so every sync failed for roughly nine days.
   test('accepts the measured catalogue against the last accepted baseline', () => {
     const payload = pricedCatalogue(10_431)
 

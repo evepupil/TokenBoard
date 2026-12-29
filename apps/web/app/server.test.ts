@@ -1405,11 +1405,13 @@ function createDb(
         return {
           first: vi.fn(async () => {
             // The sync reads the accepted baseline from this row before it fetches, so the stub has
-            // to answer with a well-formed row. Only `model_count` and `last_success_at` reach the
-            // entry guard, so `status` here is the settled shape a real row carries between runs —
-            // not the `'running'` the claim itself writes, which is why the value is free to be
-            // 'success' while the two columns the guard reads are the ones a fresh claim leaves:
-            // `model_count = 0` and `last_success_at = NULL`, i.e. no baseline, absolute ceiling.
+            // to answer with a row the real reader accepts. What this case pins is the cron path
+            // end to end -- one fetch, four batches, a success written -- not the size gate, so the
+            // two columns the gate reads are set to the no-baseline pair a fresh deployment has
+            // (`model_count = 0`, `last_success_at = NULL`), which sends the guard to the absolute
+            // ceiling and lets the 3-model fixture through. `status` is 'success' only because the
+            // reader rejects anything outside running/success/failed; no assertion here depends on
+            // which of those three it is.
             if (sql.includes('FROM model_pricing_sync_state') && sql.includes('model_count as modelCount')) {
               return {
                 status: 'success',

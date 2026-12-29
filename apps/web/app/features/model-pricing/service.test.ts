@@ -78,11 +78,13 @@ describe('model pricing service', () => {
   // The entry guard is only as good as the baseline it is handed: without the stored
   // `model_count` the sync falls back to the absolute ceiling and the guard never binds.
   //
-  // PAIRED with `ages the baseline from the last success...` below -- keep both. Alone, this case
-  // cannot prove the threading: delete `previous` from the sync and the guard falls to the
-  // absolute ceiling, but this fixture's other timestamps land on the same allowance anyway.
-  // Only the pair distinguishes "baseline threaded from last_success_at" from "no baseline at
-  // all", because the sibling case is the one whose correct answer differs under that mutation.
+  // PAIRED with `ages the baseline from the last success...` below -- keep both. What THIS case
+  // pins on its own is whether the baseline reaches the guard at all: drop `previous` from the
+  // sync and this case is the one that goes red (verified by mutation). What it cannot tell is
+  // *which column* the outage is aged from -- under this fixture every non-success timestamp is
+  // recent, so anchoring on any of them still yields an allowance of 6,000 and the refusal looks
+  // the same. The sibling case is the one that pins the column. Each of the two therefore kills a
+  // different mutation; neither is redundant, and neither alone is sufficient.
   test('feeds the stored baseline into the entry guard', async () => {
     const db = createDb({ claimChanges: 1, syncState: syncStateRow(1_000) })
     const fetcher = vi.fn(async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 }))
@@ -121,10 +123,11 @@ describe('model pricing service', () => {
   // this release exists to remove. `lastSuccessAt` here is 40 days back (allowance 9,000) while
   // the attempt/update stamps are 1 day back (6,000), so only the correct anchor accepts 7,000.
   //
-  // PAIRED with `feeds the stored baseline into the entry guard` above -- keep both. This case on
-  // its own passes when the baseline is not threaded at all (no baseline means the absolute
-  // ceiling, which accepts 7,000 just as happily); the sibling case is what pins the threading,
-  // and this one is what pins which column the age comes from.
+  // PAIRED with `feeds the stored baseline into the entry guard` above -- keep both. This case
+  // passes even when no baseline is threaded at all (no baseline means the absolute ceiling, which
+  // accepts 7,000 just as happily), so it does not pin the threading -- the sibling case does. What
+  // this one pins, and nothing else does, is which column the age comes from: re-anchor the outage
+  // on `updated_at` or `last_started_at` and this case is the only one that goes red.
   test('ages the baseline from the last success, not the last attempt', async () => {
     const db = createDb({
       claimChanges: 1,
@@ -178,8 +181,11 @@ describe('model pricing service', () => {
       fetcher: async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 })
     })
 
-    // Same row, same payload as the refusing case above; only `force` differs. The relative gate
-    // still reports the baseline it stepped over.
+    // Same row, same payload as the refusing case above; only `force` differs. Without it the
+    // refusal carries `gate=relative; forced=no`, so reaching a success here proves the relative
+    // gate was skipped; a refusal under force would instead read
+    // `gate=absolute; forced=yes` and name the baseline it stepped over
+    // (`<n> entries accepted on <last_success_at>`).
     expect(result).toMatchObject({ status: 'success', modelCount: 7_000 })
     expect(db.batch).toHaveBeenCalled()
   })
@@ -425,8 +431,11 @@ function createDb(options: { claimChanges: number; lockedUntil?: string; syncSta
 }
 
 // The state row as `readModelPricingSyncState` expects it: snake_case columns aliased to camelCase.
-// The three timestamps are deliberately different values: a fixture that writes the same instant
-// into all of them cannot tell which column the outage is aged from.
+// `last_success_at` is deliberately the earliest of the three timestamps. `last_started_at` and
+// `updated_at` intentionally share one recent instant: the guard must not read either, and making
+// both recent means an anchor mutation lands on the same 6,000-entry allowance whichever of them it
+// picks, so a wrong column is caught rather than hidden behind a second degree of freedom. No case
+// here asserts on those two columns' values.
 function syncStateRow(modelCount: number, overrides: Record<string, unknown> = {}) {
   return {
     status: 'success',

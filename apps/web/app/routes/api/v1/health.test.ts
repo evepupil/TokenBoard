@@ -136,9 +136,10 @@ describe('health route', () => {
     await expect(response.json()).resolves.toMatchObject({ rateLimitEdge: true })
   })
 
-  // The catalogue sync died silently for ten days in December 2026: its only signal was a
-  // console.error on the cron path and a `status` column nothing read. This block is the surface
-  // a monitor can poll.
+  // The December 2026 outage left no signal a monitor could read: a console.error on the cron
+  // path and a `status` column nothing queried, for roughly nine days (private deployment
+  // 2026-12-19T23:30:54Z, public 2026-12-20T06:00:02Z, measured to 2026-12-29T00:00Z).
+  // This block is the surface a monitor can poll -- polling is still on the reader.
   test('reports model pricing sync age', async () => {
     const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
     const db = stateAwareDb({
