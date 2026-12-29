@@ -19,7 +19,15 @@ describe('health route', () => {
       version: serverVersion,
       rateLimitEdge: false,
       // No DB binding: the probe cannot answer, which is distinct from "a step is pending".
-      schema: { ready: null, pending: [] }
+      schema: { ready: null, pending: [] },
+      // Same for the pricing sync: no database means no answer, not a healthy one.
+      modelPricing: {
+        enabled: false,
+        status: 'unknown',
+        lastSuccessAt: null,
+        modelCount: null,
+        hoursSinceSuccess: null
+      }
     })
     expect(header).toHaveBeenCalledWith('Cache-Control', 'no-store')
   })
@@ -127,7 +135,182 @@ describe('health route', () => {
 
     await expect(response.json()).resolves.toMatchObject({ rateLimitEdge: true })
   })
+
+  // The catalogue sync died silently for ten days in December 2026: its only signal was a
+  // console.error on the cron path and a `status` column nothing read. This block is the surface
+  // a monitor can poll.
+  test('reports model pricing sync age', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const db = stateAwareDb({
+      status: 'success',
+      sourceUrl: 'https://models.dev/api.json',
+      lastStartedAt: '2026-12-27T00:00:00.000Z',
+      lastSuccessAt: '2026-12-27T00:00:00.000Z',
+      lastFailureAt: null,
+      lastSourceUpdatedAt: '2026-12-26',
+      modelCount: 10_431,
+      activeGeneration: 'generation-one',
+      lastError: null,
+      updatedAt: '2026-12-27T00:00:00.000Z'
+    })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'))
+      const response = (await GET[0](
+        healthContext({
+          header: vi.fn(),
+          json,
+          env: {
+            DB: db,
+            RATE_LIMIT_120: permissiveLimiter(),
+            RATE_LIMIT_300: permissiveLimiter(),
+            TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true'
+          }
+        }) as never,
+        async () => undefined
+      )) as Response
+
+      await expect(response.json()).resolves.toMatchObject({
+        modelPricing: {
+          enabled: true,
+          status: 'success',
+          lastSuccessAt: '2026-12-27T00:00:00.000Z',
+          modelCount: 10_431,
+          hoursSinceSuccess: 48
+        }
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // A deployment that switched the sync off on purpose must not read as a broken sync, and a
+  // failed one must not read as healthy: `status` and `enabled` are the two halves of that.
+  test('never reports model pricing sync failures as healthy', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const db = stateAwareDb({
+      status: 'failed',
+      sourceUrl: 'https://models.dev/api.json',
+      lastStartedAt: '2026-12-29T00:00:00.000Z',
+      lastSuccessAt: '2026-12-19T23:30:00.000Z',
+      lastFailureAt: '2026-12-29T00:00:00.000Z',
+      lastSourceUpdatedAt: '2026-12-19',
+      modelCount: 9_904,
+      activeGeneration: 'generation-one',
+      lastError: 'Model pricing source returned 10431 models; refusing the catalogue',
+      updatedAt: '2026-12-29T00:00:00.000Z'
+    })
+    const response = (await GET[0](
+      healthContext({
+        header: vi.fn(),
+        json,
+        env: {
+          DB: db,
+          RATE_LIMIT_120: permissiveLimiter(),
+          RATE_LIMIT_300: permissiveLimiter(),
+          TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true'
+        }
+      }) as never,
+      async () => undefined
+    )) as Response
+
+    const body = (await response.json()) as { modelPricing: Record<string, unknown> }
+    expect(response.status).toBe(200)
+    expect(body.modelPricing.status).toBe('failed')
+    expect(typeof body.modelPricing.hoursSinceSuccess).toBe('number')
+  })
+
+  // The endpoint is anonymous. The stored failure text carries the upstream URL and a response
+  // excerpt, so it is reported as a status only, never as a message.
+  test('model pricing diagnostics never leak the stored error text', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const db = stateAwareDb({
+      status: 'failed',
+      sourceUrl: 'https://models.dev/api.json',
+      lastStartedAt: '2026-12-29T00:00:00.000Z',
+      lastSuccessAt: '2026-12-19T23:30:00.000Z',
+      lastFailureAt: '2026-12-29T00:00:00.000Z',
+      lastSourceUpdatedAt: null,
+      modelCount: 9_904,
+      activeGeneration: null,
+      lastError: 'synthetic-marker-do-not-leak',
+      updatedAt: '2026-12-29T00:00:00.000Z'
+    })
+    const response = (await GET[0](
+      healthContext({
+        header: vi.fn(),
+        json,
+        env: { DB: db, RATE_LIMIT_120: permissiveLimiter(), RATE_LIMIT_300: permissiveLimiter() }
+      }) as never,
+      async () => undefined
+    )) as Response
+    const body = (await response.json()) as { modelPricing: Record<string, unknown> }
+
+    expect(body.modelPricing.status).toBe('failed')
+    expect(JSON.stringify(body)).not.toContain('synthetic-marker-do-not-leak')
+  })
+
+  // Every way the diagnostic can fail to answer — no row, no binding, a database that throws —
+  // has to come back as "unknown" with a 200, because the endpoint exists to report uncertainty
+  // rather than to become the outage it is asked about.
+  test('answers unknown model pricing diagnostics without a usable state row', async () => {
+    const cases: Array<{ label: string; env: Record<string, unknown> }> = [
+      { label: 'no state row', env: { DB: stateAwareDb(null) } },
+      { label: 'no DB binding', env: {} },
+      {
+        label: 'state read throws',
+        env: {
+          DB: {
+            prepare() {
+              throw new Error('D1_ERROR: cannot read model_pricing_sync_state')
+            }
+          } as unknown as D1Database
+        }
+      }
+    ]
+
+    for (const testCase of cases) {
+      const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+      const response = (await GET[0](
+        healthContext({
+          header: vi.fn(),
+          json,
+          env: { RATE_LIMIT_120: permissiveLimiter(), RATE_LIMIT_300: permissiveLimiter(), ...testCase.env }
+        }) as never,
+        async () => undefined
+      )) as Response
+      const body = (await response.json()) as { modelPricing: Record<string, unknown> }
+
+      expect(response.status, `HTTP status for ${testCase.label}`).toBe(200)
+      expect(body.modelPricing.status).toBe('unknown')
+      expect(body.modelPricing.hoursSinceSuccess).toBeNull()
+      expect(body.modelPricing.modelCount).toBeNull()
+      expect(body.modelPricing.lastSuccessAt).toBeNull()
+    }
+  })
 })
+
+// Serves the schema probe and the pricing state read from one fake database: the probe asks
+// `pragma_table_info`, the state read selects from `model_pricing_sync_state`.
+function stateAwareDb(stateRow: Record<string, unknown> | null) {
+  return {
+    prepare(sql: string) {
+      return {
+        bind() {
+          return {
+            async first() {
+              if (sql.includes('model_pricing_sync_state')) return stateRow
+              return { ok: 1 }
+            },
+            async run() {
+              return { success: true, meta: { changes: 0 } }
+            }
+          }
+        }
+      }
+    }
+  } as unknown as D1Database
+}
 
 // The edge binding answers the ceiling without touching the database, which is what a real
 // deployment does; the fake database only has to serve the probe.
