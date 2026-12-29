@@ -8,20 +8,20 @@ const lockRetryDelayMs = 20
 // run (see `lockOwnerLiveness` below). On in-contract runtimes the worst
 // iteration is two full start-identity probes plus a transient liveness
 // probe: with a cold cache and our own pid, `currentProcessStartIdentity`
-// probes once and — because it does not cache a non-`known` result
-// (`process-liveness.mjs:49-50`) — `startIdentityForPid` falls through to its
-// fallback probe, so 2 × `processIdentityTimeoutMs` (2s — a PowerShell or
+// (`process-liveness.mjs`) probes once and — because it does not cache a
+// non-`known` result — `startIdentityForPid` falls through to its fallback
+// probe, so 2 × `processIdentityTimeoutMs` (2s — a PowerShell or
 // osascript launch killed at its timeout really takes that long) + ~0 = 4s,
 // and the budget has to afford that with a second attempt still to start.
 // The duplicate self-pid probe is not merged away here: caching the negative
 // would change `currentProcessStartIdentity`'s established semantics, and the
 // acquire loop below is the retry mechanism — a probe that failed this
 // iteration may answer on the next.
-// On out-of-contract Windows (Node below the repo `engines` floor, which the
-// entry points only warn about) liveness falls back to a tasklist spawn, so
-// that same cold-cache self-pid iteration costs 2 + 2 + 2 = 6s — exactly the
-// budget, and that corner still gets no retry; known residual, recorded, not
-// hidden.
+// On Windows where `supportsReliableSignalZero` is false (Node < 22.16, or
+// any 23.x — all outside `engines`, which the entry points only warn about)
+// liveness falls back to a tasklist spawn, so that same cold-cache self-pid
+// iteration costs 2 + 2 + 2 = 6s — exactly the budget, and that corner still
+// gets no retry; known residual, recorded, not hidden.
 // The budget gates loop iterations, not a hard wall: the clock is checked only
 // at iteration start, an in-flight probe is never interrupted, and the
 // identity probe resolved before the clock starts is not charged — the

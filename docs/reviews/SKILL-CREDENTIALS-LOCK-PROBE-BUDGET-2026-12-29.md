@@ -50,9 +50,13 @@ stdout 始终 0 字节，中止时转录末尾为 `turn interrupted` / `tokens u
 ## 登记的后续项（本 PR 不做，按历史问题另开）
 
 以下四条均为**本 diff 未引入**的先存状况，逐条给依据与判据，交给维护者排期。
-行号一律按本分支终态（含第二轮改动）标注，不是被评第一轮提交号上的行号。
+指向 `credentials-lock.mjs` 的位置一律用符号锚点（函数名 + 语句原文）而不是数字行号——
+本分支三轮改动已证明数字行号会随注释增删漂移；其余文件的数字行号按本文件提交时点标注，
+那些文件本分支未改动。
 
-1. **`.pending-*` / `.stale-*` 崩溃残体无人回收。** `credentials-lock.mjs:84`、`:130` 生成这两类文件；
+1. **`.pending-*` / `.stale-*` 崩溃残体无人回收。** `credentials-lock.mjs` 里
+   `acquireCredentialsLock` 的 `const pendingPath = \`${lockPath}.pending-…\`` 与
+   `removeCredentialsLock` 的 `const quarantinePath = \`${lockPath}.stale-…\`` 生成这两类文件；
    全仓检索 `pending-` / `.stale` 在 `uninstall.mjs`、`status.mjs`、`sync.mjs`、`coordinator.mjs`
    零命中，也没有测试断言它们会被清掉。B4 实测确认残体**不阻塞**后续 acquire（锁位正常），
    属累积性状态目录卫生问题。建议：acquire 成功后 best-effort 清扫本 pid 名下的旧 `.pending-<selfpid>-*`。
@@ -60,15 +64,16 @@ stdout 始终 0 字节，中止时转录末尾为 `turn interrupted` / `tokens u
    `assertStateDirNotSymlink`，全仓只有 `client-binary.mjs:702`、`:704` 调用（即项目约定里
    「先于 sync 守卫写 `self-update.lock` 的入口」）；`config.mjs:53` 的 `cleanStateDirPath`
    **只做路径清洗、不拒链**，而 `resolveStateDir` 的默认分支直接返回 `join(homedir(), '.tokenboard')`
-   （`credentials-lock.mjs:50` 的 `mkdirSync(root, …)` 之前也没有链接检查）。
+   （`credentials-lock.mjs` 里 `withCredentialsLock` 开头那句 `mkdirSync(root, …)` 之前也没有链接检查）。
    所以这不是违反既有不变量——既有不变量的承诺范围本来就只写到那一个入口。是否把拒链扩到
    凭据锁（前提已是攻击者能写用户 0700 状态目录）由维护者定；Windows junction 在 mjs 侧无等价检查
    （Go 侧 `EnsurePrivateDir` 用 FileAttributes 拒），同一修复面。
 3. **锁路径被替换成目录时抛裸 `ERR_FS_EISDIR` 并永久残留隔离目录。**
-   `credentials-lock.mjs:141`、`:155` 的 `rmSync(quarantinePath, { force: true })` 只吞 ENOENT。
+   `credentials-lock.mjs` 里 `removeCredentialsLock` 与 `restoreCredentialsLock` 末尾各一处
+   `rmSync(quarantinePath, { force: true })` 只吞 ENOENT。
    coordinator 侧有显式 directory fence 可对照。
-4. **「6 秒」是循环判定预算，不是用户可感上限。** `credentials-lock.mjs:78` 的
-   `while (Date.now() < deadline)` 只在迭代开头检查，在途探针不会被打断，
+4. **「6 秒」是循环判定预算，不是用户可感上限。** `credentials-lock.mjs` 里
+   `acquireCredentialsLock` 的 `while (Date.now() < deadline)` 只在迭代开头检查，在途探针不会被打断，
    开时钟前那次身份探针本就不计预算；B4 实测等待 6617ms、理论上界约 10 秒。基线同形（2s + 4s），
    本次只是绝对值放大。第二轮的注释与 CHANGELOG 已按「约 6 秒、可超出」措辞处理。
 
