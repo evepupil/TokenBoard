@@ -163,6 +163,58 @@ count, and a redacted sync state (it never returns the lock token); the public c
 returns model rows and the pagination cursor. A failed fetch or activation keeps the last
 successful generation and records the failure for the next scheduled retry.
 
+### Sync size guards
+
+Three independent ceilings bound what one sync may publish, and they fire in a fixed order. Each
+exists for a different reason, so raising the wrong one "fixes" a failure while breaking something
+downstream.
+
+1. **Entry-count gate — 80,000** (`maxModelPricingEntries`, `source.ts`). Compared against the
+   catalogue, counted in *priced* entries (10,431 on 2026-12-29). It is a collector-compatibility
+   gate, not a resource gate: the Go collector paginates the public endpoint 1,000 rows at a time
+   and stops at 100 pages, so a catalogue past **100,000** fails every user's upload path with
+   "exceeded the pagination limit"; the diff walk gives up past **200,000** active rows
+   (`catalogueDiffMaxRows`, `repository.ts`). 80,000 sits below both, so the entry gate always
+   answers first and answers cheaply.
+2. **Growth allowance** (`allowedModelPricingEntries`, `source.ts`). When the sync state carries an
+   accepted baseline, the limit is `min(80,000, baseline + max(5,000, 200 per day of outage))`
+   instead of the flat ceiling. The floor covers an ordinary day's churn (measured ~55-64 new
+   priced entries per day through December 2026) many times over. The per-day term is what stops
+   the gate from latching: a refusal leaves `model_count` where it was, so a fixed allowance would
+   compare the same catalogue against the same stale baseline and refuse it forever. With the
+   allowance widening by 200 a day against ~55 a day of real growth, the gap closes on its own.
+   `serverVersion` 0.7.0 replaced the flat 10,000 that had been in place since the feature landed;
+   the upstream passed 10,431 entries on 2026-12-19 and every sync failed from then until this
+   change, which is why the ceiling now carries its derivation next to it.
+3. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
+   string before `JSON.parse`, so this is the ceiling that actually bounds memory.
+
+**The next gate to fire is the byte ceiling, not the entry gate.** At the measured 691 bytes per
+entry (7,524,113 bytes over 10,883 entries), 16 MiB holds roughly 24,000 entries — reachable at the
+observed growth in about eight months. Raising it requires measuring the peak memory of a real
+Worker isolate first: local `miniflare` runs the Node V8 allocator, not workerd's, so a local number
+says nothing about production and must not be used to justify the change.
+
+### Noticing that the sync stopped
+
+A failed sync used to leave only a `console.error` on the cron path and a `status` column nothing
+read, which is how ten days passed unnoticed. `GET /api/v1/health` now answers a `modelPricing`
+block — `{ enabled, status, lastSuccessAt, modelCount, hoursSinceSuccess }` — with the same
+fail-soft shape as the schema probe: a database it cannot read yields `status: "unknown"` and a
+200, never a 500. The stored failure text is deliberately not exposed (the endpoint is anonymous,
+and that text carries the upstream URL and a response excerpt).
+
+The alert criterion is `enabled && (hoursSinceSuccess === null || hoursSinceSuccess > 48)`. Each
+part has to be able to fire, or the rule is worse than having none:
+
+- `enabled` keeps a deployment that runs no sync on purpose from paging. It comes from
+  `TOKENBOARD_MODEL_PRICING_SYNC_ENABLED`; a malformed value throws rather than reading as off.
+- `hoursSinceSuccess === null` covers the never-ran and cannot-tell cases. Testing the threshold
+  alone would switch the alert off for exactly those rows, since `null > 48` is false.
+- 48 hours is twice the default 24-hour interval. A deployment that configures a longer interval
+  (`TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS`, up to 168) must raise the threshold above its own
+  interval, or it pages on a healthy catalogue.
+
 ## Collector integration
 
 The Go client since 2026-11-10 (S5) prices every source in its own process from a frozen copy of

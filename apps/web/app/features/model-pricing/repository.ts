@@ -568,11 +568,13 @@ export async function markModelPricingSyncSuccess(input: {
     // statement at 98 bound parameters, below the D1 limit of 100.
     ...deactivationStatements
   ]
-  // One `db.batch` is one transaction, so with up to 100 statements this publish is atomic.
-  // The split below only engages past that limit, which takes ~4,657 source removals in a
-  // single sync (48 keys per deactivation statement) — more than half the catalogue. A failure
-  // between split batches would leave earlier batches committed; the next due sync recomputes
-  // the diff against whatever landed and converges.
+  // One `db.batch` is one transaction, so with up to 100 statements this publish is atomic. The
+  // array holds two non-removal statements (the state update and the activation insert) plus one
+  // deactivation statement per 48 removed keys, so the split below only engages from 4,705 source
+  // removals in a single sync: ceil(4,705 / 48) = 99 deactivations, 101 statements total. Against
+  // the 10,431 priced entries measured on 2026-12-29 that is 45% of the catalogue, so an ordinary
+  // prune day stays inside one transaction. A failure between split batches would leave earlier
+  // batches committed; the next due sync recomputes the diff against whatever landed and converges.
   const results: D1Result<unknown>[] = []
   for (let index = 0; index < statements.length; index += maxBatchStatements) {
     results.push(
