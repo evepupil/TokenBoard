@@ -144,14 +144,108 @@ describe('health route', () => {
     const db = stateAwareDb({
       status: 'success',
       sourceUrl: 'https://models.dev/api.json',
-      lastStartedAt: '2026-12-27T00:00:00.000Z',
+      lastStartedAt: '2026-12-29T00:17:00.000Z',
       lastSuccessAt: '2026-12-27T00:00:00.000Z',
       lastFailureAt: null,
       lastSourceUpdatedAt: '2026-12-26',
       modelCount: 10_431,
       activeGeneration: 'generation-one',
       lastError: null,
-      updatedAt: '2026-12-27T00:00:00.000Z'
+      updatedAt: '2026-12-29T00:17:00.000Z'
+    })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      // 48h17m, not a round 48: an exact-hour fixture would pass with no rounding at all.
+      vi.setSystemTime(new Date('2026-12-29T00:17:00.000Z'))
+      const response = (await GET[0](
+        healthContext({
+          header: vi.fn(),
+          json,
+          env: {
+            DB: db,
+            RATE_LIMIT_120: permissiveLimiter(),
+            RATE_LIMIT_300: permissiveLimiter(),
+            TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true'
+          }
+        }) as never,
+        async () => undefined
+      )) as Response
+
+      // Whole-block equality, not a subset: this endpoint is anonymous, so every field added here
+      // later has to be a deliberate act rather than something a `toMatchObject` absorbed silently.
+      const body = (await response.json()) as { modelPricing: Record<string, unknown> }
+      expect(body.modelPricing).toEqual({
+        enabled: true,
+        status: 'success',
+        lastSuccessAt: '2026-12-27T00:00:00.000Z',
+        modelCount: 10_431,
+        hoursSinceSuccess: 48.28
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // A row whose success column is empty is the never-succeeded shape, and it is exactly the case
+  // the alert criterion's `hoursSinceSuccess === null` branch exists for. It has to be reported,
+  // not swallowed: the status still comes from the row, the age is unknown.
+  test('reports an unknown age for a row that has never succeeded', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const db = stateAwareDb({
+      status: 'running',
+      sourceUrl: 'https://models.dev/api.json',
+      lastStartedAt: '2026-12-29T00:00:00.000Z',
+      lastSuccessAt: null,
+      lastFailureAt: null,
+      lastSourceUpdatedAt: null,
+      modelCount: 0,
+      activeGeneration: null,
+      lastError: null,
+      updatedAt: '2026-12-29T00:00:00.000Z'
+    })
+
+    const response = (await GET[0](
+      healthContext({
+        header: vi.fn(),
+        json,
+        env: {
+          DB: db,
+          RATE_LIMIT_120: permissiveLimiter(),
+          RATE_LIMIT_300: permissiveLimiter(),
+          TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true'
+        }
+      }) as never,
+      async () => undefined
+    )) as Response
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { modelPricing: Record<string, unknown> }
+    expect(body.modelPricing).toEqual({
+      enabled: true,
+      status: 'running',
+      lastSuccessAt: null,
+      modelCount: 0,
+      hoursSinceSuccess: null
+    })
+  })
+
+  // A future-dated success timestamp (clock skew) yields a negative age, and `negative > 48` is
+  // false forever: the alert would go silent precisely when the clock is untrustworthy. Reporting
+  // "this age is not usable" routes it into the same branch as never-ran. Clamping to 0 instead
+  // would read a broken clock as "synced a moment ago".
+  test('reports an unusable age for a future-dated success timestamp', async () => {
+    const json = vi.fn((body: unknown, status = 200) => Response.json(body, { status }))
+    const db = stateAwareDb({
+      status: 'success',
+      sourceUrl: 'https://models.dev/api.json',
+      lastStartedAt: '2026-12-29T00:00:00.000Z',
+      lastSuccessAt: '2026-12-31T00:00:00.000Z',
+      lastFailureAt: null,
+      lastSourceUpdatedAt: null,
+      modelCount: 10_431,
+      activeGeneration: 'generation-one',
+      lastError: null,
+      updatedAt: '2026-12-29T00:00:00.000Z'
     })
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
@@ -170,15 +264,13 @@ describe('health route', () => {
         async () => undefined
       )) as Response
 
-      await expect(response.json()).resolves.toMatchObject({
-        modelPricing: {
-          enabled: true,
-          status: 'success',
-          lastSuccessAt: '2026-12-27T00:00:00.000Z',
-          modelCount: 10_431,
-          hoursSinceSuccess: 48
-        }
-      })
+      const body = (await response.json()) as { modelPricing: Record<string, unknown> }
+      expect(body.modelPricing.hoursSinceSuccess).toBeNull()
+      expect(body.modelPricing.status).toBe('success')
+      // The alert criterion fires on this row: null is a trigger, not a pass.
+      const enabled = body.modelPricing.enabled === true
+      const age = body.modelPricing.hoursSinceSuccess
+      expect(enabled && (age === null || Number(age) > 48)).toBe(true)
     } finally {
       vi.useRealTimers()
     }
@@ -200,24 +292,36 @@ describe('health route', () => {
       lastError: 'Model pricing source returned 10431 models; refusing the catalogue',
       updatedAt: '2026-12-29T00:00:00.000Z'
     })
-    const response = (await GET[0](
-      healthContext({
-        header: vi.fn(),
-        json,
-        env: {
-          DB: db,
-          RATE_LIMIT_120: permissiveLimiter(),
-          RATE_LIMIT_300: permissiveLimiter(),
-          TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true'
-        }
-      }) as never,
-      async () => undefined
-    )) as Response
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      // Pinned so the age is exact: 2026-12-19T23:30 -> 2026-12-29T00:00 is 216.5 hours.
+      vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'))
+      const response = (await GET[0](
+        healthContext({
+          header: vi.fn(),
+          json,
+          env: {
+            DB: db,
+            RATE_LIMIT_120: permissiveLimiter(),
+            RATE_LIMIT_300: permissiveLimiter(),
+            TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true'
+          }
+        }) as never,
+        async () => undefined
+      )) as Response
+      const body = (await response.json()) as { modelPricing: Record<string, unknown> }
 
-    const body = (await response.json()) as { modelPricing: Record<string, unknown> }
-    expect(response.status).toBe(200)
-    expect(body.modelPricing.status).toBe('failed')
-    expect(typeof body.modelPricing.hoursSinceSuccess).toBe('number')
+      expect(response.status).toBe(200)
+      expect(body.modelPricing).toEqual({
+        enabled: true,
+        status: 'failed',
+        lastSuccessAt: '2026-12-19T23:30:00.000Z',
+        modelCount: 9_904,
+        hoursSinceSuccess: 216.5
+      })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   // The endpoint is anonymous. The stored failure text carries the upstream URL and a response
