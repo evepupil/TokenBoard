@@ -4,7 +4,16 @@ import { join } from 'node:path'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
 
 const lockRetryDelayMs = 20
-const lockWaitTimeoutMs = 2_000
+// Budget arithmetic: one recovery attempt costs at most a full start-identity
+// probe (`processIdentityTimeoutMs`, 2s — a PowerShell or osascript launch that
+// gets killed at its timeout really takes that long) plus a liveness probe, and
+// the acquire loop below is the retry. At 2_000 one slow probe consumed the
+// entire wait and the loop never got its second attempt, so a credential write
+// failed with the timeout error on a loaded host even though the next probe
+// would have settled it. Keep this above two probes plus margin; the value is
+// exported and pinned by the budget contract in credentials-lock.test.mjs, so
+// it cannot drift back to a single-probe budget silently.
+export const lockWaitTimeoutMs = 6_000
 const malformedLockGraceMs = 500
 const sleepState = new Int32Array(new SharedArrayBuffer(4))
 let activeLease = null
@@ -13,10 +22,15 @@ export function credentialsLockPath(root) {
   return join(root, 'device-link.json.lock')
 }
 
-export function withCredentialsLock(root, callback) {
+// `runtime` is an optional test seam for the recovery path only, following the
+// repo's convention of resolving an injected callable at each use site: it may
+// carry `process`, `probeProcessStartIdentity` and `probeProcessLiveness`, and
+// every default is the real implementation, so the callers in config.mjs,
+// device-link.mjs, rotate-token.mjs and setup.mjs keep working untouched.
+export function withCredentialsLock(root, callback, runtime = {}) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const lockPath = credentialsLockPath(root)
-  const owner = acquireCredentialsLock(lockPath)
+  const owner = acquireCredentialsLock(lockPath, runtime)
   const previousLease = activeLease
   activeLease = { root, lockPath, owner }
   let callbackFailed = false
@@ -35,19 +49,20 @@ export function withCredentialsLock(root, callback) {
   }
 }
 
-function acquireCredentialsLock(lockPath) {
+function acquireCredentialsLock(lockPath, runtime) {
   // Probe the identity before starting the wait clock: on Windows it shells
   // out to PowerShell, and charging that latency to the lock budget made a
   // slow probe look like a timeout on a lock nobody held.
   const processStartIdentity = currentProcessStartIdentity()
+  const pid = runtimePid(runtime)
   const deadline = Date.now() + lockWaitTimeoutMs
   while (Date.now() < deadline) {
     const owner = {
-      pid: process.pid,
+      pid,
       token: randomBytes(16).toString('hex'),
       ...(processStartIdentity ? { processStartIdentity } : {})
     }
-    const pendingPath = `${lockPath}.pending-${process.pid}-${owner.token}`
+    const pendingPath = `${lockPath}.pending-${pid}-${owner.token}`
     try {
       writeFileSync(pendingPath, JSON.stringify(owner), { flag: 'wx', mode: 0o600 })
       linkSync(pendingPath, lockPath)
@@ -61,7 +76,7 @@ function acquireCredentialsLock(lockPath) {
     } catch (error) {
       rmSync(pendingPath, { force: true })
       if (!isFileExistsError(error)) throw error
-      recoverCredentialsLock(lockPath)
+      recoverCredentialsLock(lockPath, runtime)
       sleep(lockRetryDelayMs)
     }
   }
@@ -76,7 +91,7 @@ function releaseCredentialsLock(lockPath, owner) {
   removeCredentialsLock(lockPath, identity, owner)
 }
 
-function recoverCredentialsLock(lockPath) {
+function recoverCredentialsLock(lockPath, runtime) {
   const identity = readLockIdentity(lockPath)
   if (!identity) return
   const owner = readLockOwner(lockPath)
@@ -86,7 +101,7 @@ function recoverCredentialsLock(lockPath) {
     removeCredentialsLock(lockPath, identity)
     return
   }
-  if (lockOwnerLiveness(owner) !== 'dead') return
+  if (lockOwnerLiveness(owner, runtime) !== 'dead') return
   removeCredentialsLock(lockPath, identity, owner)
 }
 
@@ -147,15 +162,47 @@ function readLockOwner(lockPath) {
 // the reused pid would keep the stale lock in place until every acquire times
 // out. When the record carries the holder's start identity, a known different
 // identity is a reused pid (dead for our purposes) and a matching one is
-// alive; only records without an identity fall back to the plain liveness
-// probe. Mirrors the coordinator lock's identity handling.
-function lockOwnerLiveness(owner) {
+// alive; only an indeterminate probe, or a record without an identity, falls
+// back to the plain liveness probe.
+//
+// This mirrors the coordinator lock's same-pid shortcut
+// (`coordinator-lock.mjs:407-411`), and the shortcut is both safe and free: our
+// own start identity is already cached under `pid:platform:nodeVersion`
+// (`process-liveness.mjs`), and `acquireCredentialsLock` resolves it before
+// starting the wait clock because that is what it writes into its own record —
+// so re-probing our own pid here adds nothing but latency. That matters for
+// exactly the shape the pid-reuse case takes: the reused pid *is* our pid, so
+// one slow osascript/PowerShell launch used to decide the outcome of a recovery
+// we could have settled from the cache, and the wait budget expired before the
+// loop could try again.
+//
+// The mirror is not total: the coordinator threads its runtime into the probes
+// themselves (platform, runProcessIdentity, kill), while this module only
+// accepts injected probes on the recovery path, and the shortcut reads the real
+// cached identity rather than a runtime-supplied one.
+//
+// Do not add a retry in here. The while loop in `acquireCredentialsLock` *is*
+// the retry, and an inner retry would pay twice from the same wait budget for
+// the outcome the next loop iteration already gets for free.
+function lockOwnerLiveness(owner, runtime) {
   if (owner.processStartIdentity) {
-    const identity = probeProcessStartIdentity(owner.pid)
+    const identity = startIdentityForPid(owner.pid, runtime)
     if (identity.status === 'dead') return 'dead'
     if (identity.status === 'known') return identity.value === owner.processStartIdentity ? 'alive' : 'dead'
   }
-  return probeProcessLiveness(owner.pid)
+  return (runtime.probeProcessLiveness || probeProcessLiveness)(owner.pid)
+}
+
+function startIdentityForPid(pid, runtime) {
+  if (pid === runtimePid(runtime)) {
+    const processStartIdentity = currentProcessStartIdentity()
+    if (processStartIdentity) return { status: 'known', value: processStartIdentity }
+  }
+  return (runtime.probeProcessStartIdentity || probeProcessStartIdentity)(pid)
+}
+
+function runtimePid(runtime) {
+  return runtime.process?.pid ?? process.pid
 }
 
 function sameLockOwner(lockPath, expected) {
