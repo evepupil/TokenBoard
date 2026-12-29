@@ -1533,8 +1533,13 @@ type DbHookOptions = {
   swallowStateWrite?: 'always' | 'first'
   failBatch?: boolean
   // Fabricate what D1 hands back for every statement of a batch, positions kept, so countMarks can be
-  // driven with a result that carries no `meta` at all or a `changes` of null — shapes the real sqlite
-  // driver never produces but the Worker does report in its types.
+  // driven with a result that carries no `meta` at all or a `changes` of null. Both shapes are
+  // deliberately OFF-contract, not sanctioned ones: `@cloudflare/workers-types` declares
+  // `changes: number` required and non-nullable (`index.d.ts:14988`) and `D1Response.meta` required
+  // (`:15015-15016`), and neither the local sqlite driver nor a real Worker returns less. The count is
+  // still read off a value this runner does not control — `runStatementBatches` forwards whatever
+  // `db.batch` gave back — so the absent-value branch is defensive coverage whose cost is a wrong
+  // progress report, which is why it gets a case even though no shipping producer makes these shapes.
   markBatchResults?: 'missing-meta' | 'null-changes'
   onBatch?: (statements: D1PreparedStatement[]) => void
   onStatement?: (sql: string, bindings: unknown[], method: 'first' | 'all' | 'run', rows?: unknown[]) => void

@@ -1013,12 +1013,15 @@ describe('worker server', () => {
     expect(statements).not.toContain('aggregate_usage AS')
     expect(env.boundValues.some((values) => values.includes('2026-04-29T10:00:00.000Z'))).toBe(true)
     expect(env.boundValues.some((values) => values.at(-1) === 76)).toBe(true)
-    // One batch, and it belongs to the summary backfill's summaries page. The other lanes reach D1
-    // through single statements at this tick: the self-heal's state read answers without a `phase`, so
-    // it lands on its orphan page, whose `FROM daily_usage_summary` query the fake empties — no orphan,
-    // no batch, just a `.run()` state write; the DSH backfill gets no candidate keys and hands its phase
-    // over the same way. Rate-limit cleanup, device retention and the empty webhook queue do not call
-    // batch outside the daily window.
+    // One batch, and it belongs to the summary backfill's summaries page. The other lanes contribute
+    // no batch at this tick. The self-heal's state read answers without a `phase`, and
+    // `daily-self-heal.ts:146` normalizes anything outside `{totals, orphans, done}` to `'summaries'` —
+    // so it runs its **summaries** page. That page's candidate read is `FROM daily_usage`, which the
+    // fake answers with one codex key, but the staleness check (`summaryRefreshCheckSql`, which
+    // `LEFT JOIN daily_usage_summary`) is emptied by the fake's guard, so no key needs refreshing and
+    // the lane only writes its state row with `.run()`. The DSH backfill gets no candidate keys and
+    // hands its phase over the same way. Rate-limit cleanup, device retention and the empty webhook
+    // queue do not call batch outside the daily window.
     expect(env.DB.batch).toHaveBeenCalledTimes(1)
   })
 
