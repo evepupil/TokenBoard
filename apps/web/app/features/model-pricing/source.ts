@@ -8,11 +8,12 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 // `normalizeModel` rejects), while this counter only sees accepted entries. Measured 2026-12-29:
 // 7,524,100 bytes over 10,431 accepted entries = 721.3 bytes per accepted entry, so 16 MiB carries
 // about 23,259 accepted entries today. A ceiling of 20,000 therefore answers first for as long as
-// the average stays at or below 16 MiB / 20,000 = 839 bytes per accepted entry -- 16% above the
-// measured 721.3.
+// the average stays at or below 16 MiB / 20,000 -- about 839 bytes per accepted entry (exactly
+// 838.9; at a density of a flat 839 the byte gate would answer first, at roughly 19,997 entries),
+// which is 16% above the measured 721.3.
 //
 // That is a conditional guarantee, not an absolute one, and the condition is stated so the next
-// reader can check it: once the average density passes 839 bytes per accepted entry (bigger price
+// reader can check it: once the average density passes about 839 bytes per accepted entry (bigger price
 // objects, more metadata per model), the byte gate answers first again and the refusal degrades to
 // "response exceeded 16 MiB". At that point the action is the same as raising the byte gate --
 // re-derive both ceilings together, since either one moved without the other is what makes a

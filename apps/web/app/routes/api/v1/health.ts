@@ -42,21 +42,25 @@ export const GET = createRoute(async (c) => {
       ? await probeWorkerSchema(c.env.DB).catch(() => ({ ready: null as boolean | null, pending: [] }))
       : { ready: null as boolean | null, pending: [] }
     // `modelPricing` answers "is the price catalogue still being refreshed". The December 2026
-    // outage proved nobody could ask: the sync failed on every attempt for ten days and the only
-    // signals were a console.error on the cron path and a `status` column nothing read, so every
-    // model published in that window priced as an unpriced lower bound on the boards.
+    // outage proved nobody could ask: the sync failed on every attempt for roughly nine days and
+    // the only signals were a console.error on the cron path and a `status` column nothing read,
+    // so every model published in that window priced as an unpriced lower bound on the boards.
     // Alert on `enabled && (hoursSinceSuccess === null || hoursSinceSuccess > 48)`. Both branches
-    // have to be there: the threshold alone never fires for a deployment that has no readable row
-    // or has never succeeded, which is the worst case, and `enabled` keeps a deployment that runs
-    // no sync on purpose from paging. This is a pollable surface, not a page — nothing in this
-    // repository pushes on a failed sync (the catalogue-collapse and zero-flip notices are
-    // console.error only, and the webhook channel is the daily report), so it only helps once
-    // something asks. A refusal and an upstream outage look identical here — both are
-    // `status: "failed"` over an old `lastSuccessAt`; the difference is in
-    // `model_pricing_sync_state.last_error` or the Worker log, never in this response, because the
-    // endpoint is anonymous and that text carries the upstream URL and a response excerpt.
-    // The extra read costs one D1 row per request and stays inside the same ceiling as the schema
-    // probe above.
+    // have to be there, because `null` is not one condition but three, and each is a real outage
+    // shape the threshold alone would miss:
+    //   - no readable row at all (missing DB binding, or the state read threw);
+    //   - a row that has never succeeded, so `last_success_at` is NULL;
+    //   - a `last_success_at` in the future, i.e. a clock we cannot trust, which as a negative
+    //     age would compare false against every positive threshold forever.
+    // `enabled` separately keeps a deployment that runs no sync on purpose from paging. This is a
+    // pollable surface, not a page — nothing in this repository pushes on a failed sync (the
+    // catalogue-collapse and zero-flip notices are console.error only, and the webhook channel is
+    // the daily report), so it only helps once something asks. A refusal and an upstream outage
+    // look identical here — both are `status: "failed"` over an old `lastSuccessAt`; the difference
+    // is in `model_pricing_sync_state.last_error` or the Worker log, never in this response,
+    // because the endpoint is anonymous and that text carries the upstream URL and a response
+    // excerpt. The extra read costs one D1 row per request and stays inside the same ceiling as
+    // the schema probe above.
     const modelPricing = await readModelPricingDiagnostics(c.env)
     return c.json({
       ok: true,

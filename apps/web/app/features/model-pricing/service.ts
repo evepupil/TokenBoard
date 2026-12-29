@@ -93,7 +93,10 @@ export async function runModelPricingSync(input: {
     // An unreadable row is logged and then treated as "no baseline", which selects the absolute
     // ceiling and lets this sync publish. It must not fail the sync: `model_count` is only ever
     // rewritten by a success, so refusing to run on a corrupt row would fail forever. This is not a
-    // silent fallback — the log names the offending field, and the next success repairs the row.
+    // silent fallback: the log carries the underlying reader's message verbatim, which names the
+    // offending column for a bad stored value (`... has an invalid modelCount`) and degrades to a
+    // plain `... state is malformed` when the row fails its shape check before any column is read;
+    // either way the next success repairs the row.
     let syncState: ModelPricingSyncState | null
     try {
       syncState = await readModelPricingSyncState(input.env.DB)

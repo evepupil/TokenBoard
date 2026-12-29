@@ -158,7 +158,8 @@ ownership lock. A rate-limited response is HTTP 429 and includes `Retry-After` i
 
 A manual request forces a refresh, but still uses the same due-check override, lock and atomic
 publish path as the scheduled job (forced, so it republishes and bumps the generation even when
-the fetched catalogue is identical). The protected manual response reports sync status, model
+the fetched catalogue is identical). Forcing also steps over the relative growth allowance while
+leaving the absolute entry ceiling in place; see "Sync size guards" below for what each gate covers. The protected manual response reports sync status, model
 count, and a redacted sync state (it never returns the lock token); the public catalogue only
 returns model rows and the pagination cursor. A failed fetch or activation keeps the last
 successful generation and records the failure for the next scheduled retry.
@@ -178,10 +179,11 @@ wrong one "fixes" a failure while breaking something downstream.
    over 10,431 accepted entries, i.e. **721 bytes per accepted entry**, so 16 MiB carries about
    **23,259** accepted entries today (23,258 if you take the 7,524,113-byte reading). A ceiling of
    20,000 therefore answers before the byte gate for as long as the average stays at or below
-   `16 MiB / 20,000 = 839 bytes per accepted entry` — 16% above the measured 721. Answering first is
+   `16 MiB / 20,000` — about **839 bytes per accepted entry** (exactly 838.9, so at a flat 839 the
+   byte gate would answer first, around 19,997 entries) — 16% above the measured 721. Answering first is
    what makes the refusal actionable: this gate names the returned count, the baseline, its date and
    the allowance, where the byte gate can only say `response exceeded 16 MiB`.
-   **The guarantee is conditional.** Once the average passes 839 bytes per accepted entry (larger
+   **The guarantee is conditional.** Once the average passes about 839 bytes per accepted entry (larger
    price objects, more metadata per model), the byte gate answers first again and the operator loses
    the numbered explanation; the response is then the same as for raising the byte ceiling — re-derive
    both gates together.
@@ -217,27 +219,66 @@ wrong one "fixes" a failure while breaking something downstream.
    touching the timeout means the first failure is an opaque timeout rather than a size refusal.
 
 History of the count gate: a flat 10,000 was in place from the feature's introduction until
-`serverVersion` 0.7.0. The numbers below come from two different deployments and are not
-interchangeable:
+`serverVersion` 0.7.0. Two deployments are involved and their numbers are **not interchangeable** —
+they were last fed at different moments and disagree by a few hundred rows.
 
-- Operator side, the private deployment's `model_pricing_sync_state` row (read 2026-12-29):
-  `status = 'failed'`, `last_success_at = 2026-12-19T23:30:54Z`, `model_count = 9,904`,
-  `last_error` ending in `refusing more than 10000`. Frozen 9.0 days as of 2026-12-29T00:00Z.
-- Public Worker `tokenboard.chaosyn.com`, counted by paging `/api/public/model-pricing`
-  (re-checked 2026-12-29): **9,909 served rows**, newest `fetchedAt = 2026-12-20T06:00:02Z`,
-  i.e. frozen 8.7 days as of 2026-12-29T00:00Z. The upstream account's D1 is not readable from the
-  operator account, so this is the only side that can be verified by anyone.
+**Operator's private deployment.** Read from D1 `tokenboard-independent` — the `database_name` bound as
+`DB` in the operator's local target config `apps/web/wrangler.production.jsonc`, which is gitignored
+and so not in the repo (its role in `deploy.mjs`'s resolution order is in `AGENTS.md`), measured
+2026-12-29:
 
-The last successful sync was 2026-12-19/20 depending on which deployment you ask; sometime after that
-the upstream crossed 10,000 accepted entries (10,431 measured 2026-12-29), and every sync in between
-was refused. The exact crossing date is not recoverable from either side — only the last success and
-the current size are.
+- `model_pricing_sync_state`: `status = 'failed'`, `last_success_at = 2026-12-19T23:30:54.674Z`,
+  `model_count = 9,904`, `last_error` ending in `refusing more than 10000`.
+- `model_pricing` where `is_active = 1`: **9,904 rows**, newest `fetched_at = 2026-12-19T23:30:42.328Z`.
+- Frozen **9.0 days** as of 2026-12-29T00:00Z.
+- Against the upstream: **652** accepted keys absent from what it serves, **233** accepted model names
+  that carry no price under any served provider. The first successful sync after this change is
+  expected to write roughly 955 rows (the 652 missing keys plus the rows whose content moved).
 
-To check whether a deployment has actually recovered, page its public catalogue and diff it against
-the upstream: count accepted-upstream keys absent from the served rows, and accepted-upstream model
-names that carry no price under any served provider. As of 2026-12-29 on the public Worker that is
-**647 missing keys** and **231 names with no price anywhere**; both should fall toward zero on the
-first successful sync after this change.
+**Public Worker `tokenboard.chaosyn.com`.** Counted by paging its public endpoint, measured 2026-12-29:
+
+- **9,909 served rows**, newest `fetchedAt = 2026-12-20T06:00:02.010Z`.
+- Frozen **8.7 days** as of 2026-12-29T00:00Z.
+- Against the upstream: **647** missing keys, **231** names with no price anywhere; roughly 943 rows
+  expected on the next successful sync.
+- The upstream account's D1 is not readable from the operator account, so this side is the one anyone
+  can verify; the private side is verifiable only by whoever holds that Cloudflare account.
+
+Read the private state row with (note `--remote`: without it wrangler queries the local Miniflare
+snapshot, where this table does not exist, and the query fails with
+`no such table: model_pricing_sync_state` — which reads exactly like "this deployment never synced"):
+
+```bash
+cd apps/web && npx wrangler --config wrangler.production.jsonc \
+  d1 execute tokenboard-independent --remote \
+  --command "SELECT status, last_success_at, model_count, substr(last_error,1,72) FROM model_pricing_sync_state"
+```
+
+The crossing date itself is not recoverable from either side: only the last success and the current
+upstream size are. Both deployments last succeeded on 2026-12-19/20, and the upstream reached 10,431
+accepted entries by 2026-12-29, so every sync in between was refused.
+
+### Checking whether a sync has recovered
+
+Page the deployment's public catalogue until the response stops carrying `nextCursor`, then diff the
+served `(provider, modelId)` key set against the upstream's **accepted** key set — the entries of
+`https://models.dev/api.json` whose `model.cost.input` and `model.cost.output` are both non-negative
+numbers. Report two counts:
+
+- **missing keys**: accepted upstream keys that the deployment does not serve. This is a gross count,
+  not a subtraction of totals — the served side also carries keys the upstream no longer publishes,
+  so `accepted − served` (10,431 − 9,909 = 522 on the public Worker) is *not* the same number and
+  should not be quoted as one. Measured 2026-12-29: **647 keys** public, **652** private.
+- **names with no price anywhere**: accepted upstream model ids that appear under no served provider.
+  These are the models a collector cannot price at all. Measured 2026-12-29: **231** public, **233**
+  private.
+
+Both should fall toward zero on the first successful sync after this change.
+
+Use `curl` (or any client that sends a non-default User-Agent) rather than Python's `urllib` defaults:
+Cloudflare's managed bot rules answer the stock `Python-urllib/X.Y` UA with **403**, which looks like
+an outage from the client side while the endpoint is healthy — the same request with `curl` returns
+200. Verified on 2026-12-29 against both deployments.
 
 Before raising 16 MiB:
 
