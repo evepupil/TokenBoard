@@ -292,8 +292,8 @@ async function runScheduledTasks(env: Bindings, now: Date) {
  * first tick of the UTC day; a missed tick just delays them to the next UTC day, which is
  * fine for retention windows measured in days. This predicate assumes the cron interval is
  * at least 15 minutes — a tighter schedule would re-enter the window within hour 0. Only
- * genuinely once-a-day work belongs here: paged state machines (the summary backfill, the
- * daily self-heal) advance one bounded page per tick and run outside this gate.
+ * genuinely once-a-day work belongs here: paged state machines (the summary backfill, the daily
+ * self-heal, the DSH unpriced backfill) advance one bounded page per tick and run outside this gate.
  */
 function isDailyMaintenanceWindow(now: Date) {
   return now.getUTCHours() === 0 && now.getUTCMinutes() < 15
@@ -347,9 +347,7 @@ async function runScheduledNotifications(env: Bindings, now: Date) {
   }
 }
 
-// One bounded page of the DeepSeek Harness unpriced backfill per tick. Like the summary backfill
-// and the daily self-heal, this is a paged state machine that runs on every tick, not only the
-// daily maintenance window; the sweep completes itself and later ticks short-circuit with no work.
+// One bounded page per tick; ungated for the reason on `isDailyMaintenanceWindow`, idle once `done`.
 async function runScheduledDshUnpricedBackfill(env: Bindings, now: Date) {
   try {
     return await runDshUnpricedBackfill({ db: env.DB, now })
