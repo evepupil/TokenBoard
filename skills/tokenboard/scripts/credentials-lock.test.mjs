@@ -199,7 +199,8 @@ test("keeps a live foreign holder's lock when the identity probe is indeterminat
 // behaviour by waiting would need two full identity probes (over four seconds)
 // and would still only demonstrate it on the machine that ran it, while the
 // question is purely arithmetic — the budget has to afford more than one probe.
-// Shrink either constant and these assertions go red without timing anything.
+// Shrink the budget or raise either probe timeout and these assertions go red
+// without timing anything.
 //
 // Assertion 1 pins the in-contract worst iteration: with a cold identity cache
 // and our own pid, `startIdentityForPid` spends two start-identity probes back
@@ -208,13 +209,14 @@ test("keeps a live foreign holder's lock when the identity probe is indeterminat
 // `kill(0)` on every supported runtime. The budget must cover that 2 × 2s and
 // still leave room to start a second attempt.
 //
-// Assertion 2 pins the stranger-pid iteration on an out-of-contract Windows
-// runtime (Node below the repo `engines` floor, where liveness falls back to a
-// tasklist spawn): one identity probe plus one tasklist probe must still leave
-// retry headroom.
+// Assertion 2 pins the stranger-pid iteration on Windows where
+// `supportsReliableSignalZero` is false (Node < 22.16, or any 23.x — all
+// outside `engines`): liveness falls back to a tasklist spawn, so one identity
+// probe plus one tasklist probe must fit with 1s of headroom left for
+// `lockRetryDelayMs` and spawn overhead.
 //
-// Known residual deliberately not covered here: on that out-of-contract
-// Windows, with a cold cache and our own pid, one iteration costs
+// Known residual deliberately not covered here: on that same Windows corner,
+// with a cold cache and our own pid, one iteration costs
 // 2 + 2 + 2 = 6s — exactly the budget — so that corner can still see zero
 // retries. It is accepted because the runtime itself is out of contract (the
 // entry points only warn); closing it means removing the duplicate self-pid
@@ -230,9 +232,10 @@ test('the credentials wait budget can afford two identity probes', async () => {
     `lockWaitTimeoutMs ${lockWaitTimeoutMs} must stay above two identity probes (${processIdentityTimeoutMs} each) plus margin`
   )
   // Out-of-contract Windows worst case for a stranger pid: one identity probe
-  // plus one tasklist probe must still leave room to retry.
+  // plus one tasklist probe, with 1s of headroom left for `lockRetryDelayMs`
+  // and spawn overhead.
   assert.ok(
-    lockWaitTimeoutMs > processIdentityTimeoutMs + tasklistTimeoutMs,
-    `lockWaitTimeoutMs ${lockWaitTimeoutMs} must stay above one identity probe plus one tasklist probe (${processIdentityTimeoutMs} + ${tasklistTimeoutMs})`
+    lockWaitTimeoutMs >= processIdentityTimeoutMs + tasklistTimeoutMs + 1_000,
+    `lockWaitTimeoutMs ${lockWaitTimeoutMs} must stay at least 1s above one identity probe plus one tasklist probe (${processIdentityTimeoutMs} + ${tasklistTimeoutMs})`
   )
 })
