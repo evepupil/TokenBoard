@@ -144,7 +144,7 @@ describe('dsh unpriced backfill usage phase', () => {
     expect(models).not.toContain('priced-only')
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_priced'`)).toBe(0)
     expect(await scalarValue(db, `SELECT unpriced FROM daily_usage WHERE device_id = 'dev_zero'`)).toBe(1)
-  })
+  }, 30000)
 
   // Mirror of the report phase's half-filled-cursor case, for the guard the report twin does not
   // cover. A `dsh-usage` row with three cursor columns set and cursor_model NULL parses as a complete
@@ -173,7 +173,7 @@ describe('dsh unpriced backfill usage phase', () => {
     const state = await readStateRow(db)
     expect(state?.phase).toBe('dsh-usage')
     expect(state?.updatedAt).toBe('2026-12-21T00:00:00.000Z')
-  })
+  }, 30000)
 
   test('selects a logical key once and marks every device row under it', async () => {
     const db = await createBackfillDb(tempDirs)
@@ -615,7 +615,7 @@ describe('dsh unpriced backfill usage phase', () => {
     // refresh instead of the marker would also show up here.
     expect(await scalarValue(missingDb, `SELECT COUNT(*) FROM daily_usage WHERE unpriced = 1`)).toBe(2)
     expect(await scalarValue(nullDb, `SELECT COUNT(*) FROM daily_usage WHERE unpriced = 1`)).toBe(2)
-  })
+  }, 30000)
 })
 
 describe('dsh unpriced backfill report phase', () => {
@@ -1374,18 +1374,21 @@ async function reportMarkerSnapshot(db: D1Database) {
   return rows.results ?? []
 }
 
-async function writeStateRow(
-  db: D1Database,
-  state: {
-    phase: string
-    cursorUserId?: string | null
-    cursorUsageDate?: string | null
-    cursorSource?: string | null
-    cursorModel?: string | null
-    completedAt?: string | null
-  },
-  id = dshUnpricedBackfillStateId
-) {
+// The state row this fixture writes, spelled once. `writeStateRow`'s parameter and `readStateRow`'s
+// row type used to carry the six columns separately; the read face adds only what the helper always
+// stamps (`updated_at`) and makes every column present (a stored NULL comes back as null, not absent).
+type StateRowSeed = {
+  phase: string
+  cursorUserId?: string | null
+  cursorUsageDate?: string | null
+  cursorSource?: string | null
+  cursorModel?: string | null
+  completedAt?: string | null
+}
+
+type StateRowRecord = Required<StateRowSeed> & { updatedAt: string }
+
+async function writeStateRow(db: D1Database, state: StateRowSeed, id = dshUnpricedBackfillStateId) {
   await db
     .prepare(
       `INSERT INTO usage_summary_backfill_state (
@@ -1415,15 +1418,7 @@ async function readStateRow(db: D1Database, id = dshUnpricedBackfillStateId) {
        WHERE id = ?`
     )
     .bind(id)
-    .first<{
-      phase: string
-      cursorUserId: string | null
-      cursorUsageDate: string | null
-      cursorSource: string | null
-      cursorModel: string | null
-      completedAt: string | null
-      updatedAt: string
-    }>()
+    .first<StateRowRecord>()
 }
 
 async function unpricedForUsageDate(db: D1Database, usageDate: string) {

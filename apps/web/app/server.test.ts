@@ -5,7 +5,7 @@ import {
   dshUnpricedBackfillStateId,
   dshUsageCandidateSqlFragment
 } from './features/ingest/repository/dsh-unpriced-backfill'
-import { backfillLookahead } from './features/ingest/repository/types'
+import { backfillLookahead, usageSummaryBackfillStateId } from './features/ingest/repository/types'
 import worker from './server'
 
 vi.mock('./features/model-pricing/service', async (importOriginal) => {
@@ -992,7 +992,16 @@ describe('worker server', () => {
     await Promise.all(ctx.waitUntilPromises)
 
     const statements = env.sqlStatements.join('\n')
-    expect(statements).toContain('FROM usage_summary_backfill_state')
+    // Pinned to the lane, not the table: the DSH backfill reads `usage_summary_backfill_state` under
+    // its own id and the self-heal under a third, so a table-level `toContain` stays green even when
+    // this lane's state read is gone. The read is a single-column bind of the summary backfill's id.
+    const summaryStateRead = env.sqlStatements.some(
+      (sql, index) =>
+        sql.includes('FROM usage_summary_backfill_state') &&
+        env.boundValues[index]?.length === 1 &&
+        env.boundValues[index]?.[0] === usageSummaryBackfillStateId
+    )
+    expect(summaryStateRead).toBe(true)
     expect(statements).toContain('GROUP BY user_id, usage_date, source, model')
     expect(statements).toContain('INSERT INTO daily_usage_summary')
     expect(statements).toContain('FROM webhook_subscriptions')
@@ -1004,8 +1013,12 @@ describe('worker server', () => {
     expect(statements).not.toContain('aggregate_usage AS')
     expect(env.boundValues.some((values) => values.includes('2026-04-29T10:00:00.000Z'))).toBe(true)
     expect(env.boundValues.some((values) => values.at(-1) === 76)).toBe(true)
-    // One batch from the summary backfill; rate-limit cleanup, device retention and the empty
-    // webhook queue do not call D1 batch outside the daily window.
+    // One batch, and it belongs to the summary backfill's summaries page. The other lanes reach D1
+    // through single statements at this tick: the self-heal's state read answers without a `phase`, so
+    // it lands on its orphan page, whose `FROM daily_usage_summary` query the fake empties — no orphan,
+    // no batch, just a `.run()` state write; the DSH backfill gets no candidate keys and hands its phase
+    // over the same way. Rate-limit cleanup, device retention and the empty webhook queue do not call
+    // batch outside the daily window.
     expect(env.DB.batch).toHaveBeenCalledTimes(1)
   })
 
@@ -1422,6 +1435,18 @@ function expectDshCursorPage(
   expect(stateWrite).not.toContain(lookaheadKey.userId)
 }
 
+// The fake state row the DSH runner reads, written out once: `createEnv`'s option list and `createDb`'s
+// parameter used to spell the same six columns separately. Mirrors the runner's private
+// `DshUnpricedBackfillStateRow`, which stays private on purpose — this is test scaffolding, not API.
+type DshStateRowSeed = {
+  phase: string
+  cursorUserId?: string | null
+  cursorUsageDate?: string | null
+  cursorSource?: string | null
+  cursorModel?: string | null
+  completedAt?: string | null
+}
+
 function createEnv(
   options: {
     publicProfile?: boolean
@@ -1438,14 +1463,7 @@ function createEnv(
     modelPricingSyncIntervalHours?: string
     rateLimitCount?: number
     dshUsageKeys?: Array<{ userId: string; usageDate: string; source: string; model: string }>
-    dshStateRow?: {
-      phase: string
-      cursorUserId?: string | null
-      cursorUsageDate?: string | null
-      cursorSource?: string | null
-      cursorModel?: string | null
-      completedAt?: string | null
-    } | null
+    dshStateRow?: DshStateRowSeed | null
   } = {}
 ) {
   const boundValues: unknown[][] = []
@@ -1491,14 +1509,7 @@ function createDb(
   sqlStatements: string[] = [],
   rateLimitCount?: number,
   dshUsageKeys: Array<{ userId: string; usageDate: string; source: string; model: string }> = [],
-  dshStateRow: {
-    phase: string
-    cursorUserId?: string | null
-    cursorUsageDate?: string | null
-    cursorSource?: string | null
-    cursorModel?: string | null
-    completedAt?: string | null
-  } | null = null
+  dshStateRow: DshStateRowSeed | null = null
 ) {
   return {
     prepare: vi.fn((sql: string) => ({
