@@ -582,7 +582,6 @@ func TestLoadMagpieBudget(t *testing.T) {
 	f.write(t)
 
 	options := loadOptions(f)
-	options.Now = time.Now()
 	options.LedgerBudget = expiredBudget()
 	index, err := routing.LoadMagpie(options)
 	if err != nil {
@@ -1261,6 +1260,20 @@ func assertNoSentinels(t *testing.T, index routing.MagpieIndex, sentinels ...str
 // the skipping licence (design addendum 10): a needed date's own start skips them, a
 // round witnessed only by the bound day's entry re-reads its era streams from the head.
 
+// noonReference is the reference instant the fixture timelines are built around: noon
+// UTC of the current day. With a time.Now() reference the -1h offset crossed midnight
+// between 00:00 and 01:00 UTC: in the rotation fixtures it landed on the same calendar
+// day as the -24h offset and two fixture dates collapsed into one date key; in
+// TestLoadMagpieSkipsDatesAtOrBelowTheBound the live day (current, -1h) fell on the day
+// after the bound (frozen, -48h), which magpieWindowBounds raised the window's since date
+// to, so the round took the needed-date licence branch instead of the bound-day-witness
+// one. Noon keeps every day-scale offset on its own day; the sub-day offsets (-30m, -1h,
+// -3h, -6h) stay on the reference day by design.
+func noonReference() time.Time {
+	now := time.Now().UTC()
+	return time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, time.UTC)
+}
+
 // dateKey is the calendar day an instant is attributed to in the fixture's zone, which is
 // the key the loader stores positions under.
 func dateKey(at time.Time) string { return at.Format("2006-01-02") }
@@ -1380,7 +1393,7 @@ func indexedEquals(a, b routing.MagpieIndex) bool {
 // second round reads from the persisted row start and does not re-scan what precedes it.
 func TestLoadMagpieResumesFromRecordedPositions(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	older := reference.Add(-48 * time.Hour)
 	current := reference.Add(-time.Hour)
 
@@ -1467,7 +1480,7 @@ func TestLoadMagpieResumesFromRecordedPositions(t *testing.T) {
 func TestLoadMagpieRelocatesAVoidedPosition(t *testing.T) {
 	t.Run("rotation moves the active file", func(t *testing.T) {
 		f := newFixture(t)
-		reference := time.Now().UTC()
+		reference := noonReference()
 		archived := reference.Add(-72 * time.Hour)
 		middle := reference.Add(-24 * time.Hour)
 		current := reference.Add(-time.Hour)
@@ -1561,7 +1574,7 @@ func TestLoadMagpieRelocatesAVoidedPosition(t *testing.T) {
 
 	t.Run("gzip rewrite keeps a start valid", func(t *testing.T) {
 		f := newFixture(t)
-		reference := time.Now().UTC()
+		reference := noonReference()
 		older := reference.Add(-48 * time.Hour)
 		current := reference.Add(-time.Hour)
 		volumeLines := append(fillerRows(older, 8000), unparseablePrefix(older)...)
@@ -1633,7 +1646,7 @@ func TestLoadMagpieRelocatesAVoidedPosition(t *testing.T) {
 // its bytes are re-read is the licence's own question (design addendum 10, N5): a needed
 // date's own start skips them, a bound-day witness re-reads them from the stream head.
 func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
-	reference := time.Now().UTC()
+	reference := noonReference()
 	frozen := reference.Add(-48 * time.Hour)
 	current := reference.Add(-time.Hour)
 
@@ -1781,7 +1794,7 @@ func TestLoadMagpieSkipsDatesAtOrBelowTheBound(t *testing.T) {
 // archive is the volume's own mtime.
 func TestLoadMagpieColdStartSkipsVolumesOlderThanTheWindow(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	stale := reference.Add(-30 * 24 * time.Hour)
 	current := reference.Add(-time.Hour)
 	body := append(fillerRows(stale, 20000), unparseablePrefix(stale)...)
@@ -1875,7 +1888,7 @@ func TestLoadMagpieColdStartSkipsVolumesOlderThanTheWindow(t *testing.T) {
 // machine catching up after being offline - the earlier volumes stay in the read, because
 // an unrecorded date could have its first row inside them.
 func TestLoadMagpieDoesNotRescanVolumesBehindTheRecordedStart(t *testing.T) {
-	reference := time.Now().UTC()
+	reference := noonReference()
 	earliest := reference.Add(-72 * time.Hour)
 	needed := reference.Add(-24 * time.Hour)
 
@@ -2028,7 +2041,7 @@ func unusableRow(at time.Time, responseID string) ledgerRow {
 // is supposed to refuse.
 func TestLoadMagpieRotationKeepsEveryNeededRow(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	dayOne := reference.Add(-48 * time.Hour)
 	dayTwo := reference.Add(-time.Hour)
 	f.volumes["usage-000001.jsonl"] = lines(baseRow(reference.Add(-96*time.Hour), "msg_v1", "alias/v", "model-v", "served-v"))
@@ -2166,7 +2179,7 @@ func TestLoadMagpieResumeKeepsADaysTailBehindTheRotation(t *testing.T) {
 // day has no position, nothing ever put it back.
 func TestLoadMagpieWideWindowDoesNotResumePastUnpositionedDays(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	early := reference.Add(-72 * time.Hour)
 	late := reference.Add(-24 * time.Hour)
 	f.active = append(
@@ -2226,7 +2239,7 @@ func TestLoadMagpieWideWindowDoesNotResumePastUnpositionedDays(t *testing.T) {
 // opens the stream on bytes it never verified and freezes the wrong start in routing.json.
 func TestLoadMagpieRewrittenPrefixVoidedTheStart(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	older := reference.Add(-48 * time.Hour)
 	current := reference.Add(-time.Hour)
 	f.active = append(
@@ -2279,7 +2292,7 @@ func TestLoadMagpieRewrittenPrefixVoidedTheStart(t *testing.T) {
 // starts X < Y. Resuming at Y (the largest) jumps X's rows entirely.
 func TestLoadMagpieResumesAtTheEarliestNeededStart(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	first := reference.Add(-48 * time.Hour)
 	second := reference.Add(-24 * time.Hour)
 	// The failed attempt cannot be a date's start, so the first day is positioned behind
@@ -2330,7 +2343,7 @@ func TestLoadMagpieResumesAtTheEarliestNeededStart(t *testing.T) {
 // and what it must prevent is the skipping rule treating the rotated volume as unneeded.
 func TestLoadMagpieStaleActiveBaseIsVoidedEvenWhenThePrefixMatches(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	old := reference.Add(-96 * time.Hour)
 	dayOne := reference.Add(-48 * time.Hour)
 	dayTwo := reference.Add(-24 * time.Hour)
@@ -2404,7 +2417,7 @@ func TestLoadMagpieStaleActiveBaseIsVoidedEvenWhenThePrefixMatches(t *testing.T)
 // alone it reads as "no stream needs the older volumes" and drops them silently.
 func TestLoadMagpiePositionOnADeletedVolumeStopsTheSkipping(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	dayOne := reference.Add(-72 * time.Hour)
 	dayTwo := reference.Add(-24 * time.Hour)
 	f.volumes["usage-000001.jsonl"] = append(fillerRows(dayOne, 60),
@@ -2505,7 +2518,7 @@ func TestLoadMagpieWindowUpperBoundStopsAtTheRoundDay(t *testing.T) {
 // The second subtest keeps the bound's own effect honest: with no positions to disagree, the
 // same volume is not opened at all.
 func TestLoadMagpieAClaimedVolumeSurvivesTheMTimeBound(t *testing.T) {
-	reference := time.Now().UTC()
+	reference := noonReference()
 	current := reference.Add(-time.Hour)
 	stale := reference.Add(-30 * 24 * time.Hour)
 
@@ -2588,7 +2601,7 @@ func start(index routing.MagpieIndex, at time.Time) routing.LedgerPosition {
 // Those days then stay unpositioned and are dropped again on every later round.
 func TestLoadMagpieStaleOldPositionDoesNotLicenseSkipping(t *testing.T) {
 	f := newFixture(t)
-	reference := time.Now().UTC()
+	reference := noonReference()
 	stale := reference.Add(-7 * 24 * time.Hour)
 	dayA := reference.Add(-72 * time.Hour)
 	dayB := reference.Add(-48 * time.Hour)
@@ -2698,7 +2711,7 @@ func TestLoadMagpieStaleOldPositionDoesNotLicenseSkipping(t *testing.T) {
 // N5 - the skipped bytes turning ids a full scan retires into trusted candidates - is the ship
 // case TestLoadMagpieBoundDayLicenceNeverSkipsBytesInsideOneStream.
 func TestLoadMagpieBoundDayPositionOnlyFloorsTheDrop(t *testing.T) {
-	reference := time.Now().UTC()
+	reference := noonReference()
 	bound := reference.Add(-6 * 24 * time.Hour)
 	middle := reference.Add(-4 * 24 * time.Hour)
 	latest := reference.Add(-2 * 24 * time.Hour)
@@ -2904,7 +2917,7 @@ func TestLoadMagpieBoundDayPositionOnlyFloorsTheDrop(t *testing.T) {
 // scan retires as ambiguous (one id, two rows) stay USABLE candidates for the round - the
 // exact shape that freezes a wrong rename instead of only losing a row.
 func TestLoadMagpieBoundDayLicenceNeverSkipsBytesInsideOneStream(t *testing.T) {
-	reference := time.Now().UTC()
+	reference := noonReference()
 	boundDay := reference.Add(-6 * 24 * time.Hour)
 	dayOne := reference.Add(-5 * 24 * time.Hour)
 	dayTwo := reference.Add(-3 * 24 * time.Hour)
@@ -3220,7 +3233,7 @@ func TestLoadMagpieOversizedLine(t *testing.T) {
 // only surface if they are parsed: the seeded non-object line for a volume that stays shut,
 // and the line in front of a recorded start for a resume that is honoured.
 func TestLoadMagpieBoundRaisesTheWindowItCanRename(t *testing.T) {
-	reference := time.Now().UTC()
+	reference := noonReference()
 	bound := reference.Add(-5 * 24 * time.Hour)
 	edge := reference.Add(-4 * 24 * time.Hour)
 	epoch := reference.Add(-8 * 24 * time.Hour)
