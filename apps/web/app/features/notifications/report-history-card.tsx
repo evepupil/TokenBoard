@@ -151,10 +151,13 @@ function HistoryDetails(props: { item: DailyReportHistoryItem }) {
         />
         <HistoryList
           title="主要模型"
-          items={props.item.topModels.map(
-            (model) =>
-              `${model.model}: ${formatInteger(model.totalTokensWithoutCacheRead)} / ${formatInteger(model.totalTokens)} tokens, ${model.unpriced ? (model.costUsd > 0 ? formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit, true) : '未定价') : formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit)}`
-          )}
+          items={[
+            ...props.item.topModels.map(
+              (model) =>
+                `${model.model}: ${formatInteger(model.totalTokensWithoutCacheRead)} / ${formatInteger(model.totalTokens)} tokens, ${model.unpriced ? (model.costUsd > 0 ? formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit, true) : '未定价') : formatModelCostWithAvailability(model.costUsd, model.sourceSplit, props.item.sourceSplit)}`
+            ),
+            ...(props.item.unpriced && props.item.topModels.length > 0 ? ['模型明细金额为快照当时口径。'] : [])
+          ]}
         />
       </div>
     </details>

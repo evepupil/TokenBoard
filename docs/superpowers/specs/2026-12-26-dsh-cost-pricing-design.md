@@ -1,8 +1,9 @@
 # DeepSeek Harness 费用计价改造设计
 
-日期：2026-12-26 · 状态：**部分实现**（PR-1 宽化与 PR-2 客户端计价已随 v0.10.0 上线，PR-1b 存量标记回填
-未落地；设计仍按第 1–17 轮评审修订，第 10、12、13、14、15、16 轮为确认轮，第 17 轮为两席各自的 delta 自查）。
-「部分实现」的口径与 `docs/specs/README.md` 设计记录行同源：设计稿已签字开工，PR-1 与 PR-2 的改动面都已合 master 并各自上线（PR-1 随 `serverVersion` 0.6.0 部署、PR-2 随 v0.10.0 发布），
+日期：2026-12-26 · 状态：**已实现**（PR-1 #102、PR-2 #103 + v0.10.0、PR-1b（`serverVersion` 0.6.2）的存量
+标记回填已落地；设计仍按第 1–17 轮评审修订，第 10、12、13、14、15、16 轮为确认轮，第 17 轮为两席各自的 delta
+自查，落地之后对契约句的订正单独记在附录「修订记录」）。
+「已实现」的口径与 `docs/specs/README.md` 设计记录行同源：设计稿已签字开工，PR-1 与 PR-2 的改动面都已合 master 并各自上线（PR-1 随 `serverVersion` 0.6.0 部署、PR-2 随 v0.10.0 发布），
 剩余未收口项与未落地范围一律现跑，本头不写数量 —— 取法是三条命令：`git log --oneline master..HEAD`
 取未合入的改动，§6 的「文案全文反查」门禁取文案落点，附录「轮次台账」取每轮判定。
 （第 17 轮 B-M1：上一版这里写「也不指向文中某个位置」，可同一句就点名了 §6 与附录 —— 又是一条穷举句打脸
@@ -263,7 +264,10 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   「未知即回退」不能照抄到这一路 —— 它会把 `dsh-report` 读成 `summaries`，两边语义不同名却同表）。
 - **重开只靠换代次，不做定时重扫**。触发者与判据（两路 P3 同点）：由**发版之后的一次代码提交**
   把代次标签改掉，判据是「发布后已过用户侧重扫窗口（`--since` 默认窗口 + 余量），且私人 CF 上
-  只读计数显示 `usage_date > cutover` 的旧客户端命中数仍大于 0」；负责人是本设计作者（发版说明里
+  只读计数显示 (i) `usage_date > cutover` 的旧客户端命中数仍大于 0，**或** (ii) 回填已报整轮扫尽、
+  界内仍有 `unpriced = 0 AND cost_usd = 0` 且所属键有 token 量的行」——只数 (i) 会把
+  §已知边界第 3 段的**迟到类**永远漏在触发条件之外（`done` 是终态，这些行不会再被任何一轮碰到）。
+  负责人是本设计作者（发版说明里
   挂一条待办），不做自动重入。原设计的「`done` 之后每 30 天清游标重入」取消：谓词
   `unpriced = 0 AND cost_usd = 0` 在非覆盖索引上是一整代一次前向遍历（见下面「代价要说准」那条），
   为一个已经收敛的历史清理永久占一份 D1 读不划算。新 `id`（代次标签一变）自然重开一轮。
@@ -324,7 +328,13 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      且通道要写对（第 6 轮 A1-P2-1：我原来写「在私人 CF 上跑 `sqlite3` 侧的 EXPLAIN」，
      `sqlite3` 根本连不到 D1，等于把唯一管实际代价的一条门禁写成不可执行）：
      量化命令要照本仓 `apps/web/scripts/deploy.mjs:48` 的实际形态写全：
-     `wrangler d1 execute <DB 绑定名> --remote --file <sql> --yes --config <私人 CF 目标>`。
+     `wrangler d1 execute <DB 绑定名> --remote --file <sql> --yes --config <私人 CF 目标>`，
+     但**一次调用只问一条语句**（`--command` 带单条 SQL，或一个文件只放一条语句）：一个 `--file` 里放
+     多条语句时，带 `--json` 返回的 `results` 只剩那一条批次汇总（`Total queries executed` /
+     `Rows read` / `Rows written`），**每条 SELECT 的结果行被整个丢掉，而退出码仍是 0**（本机
+     2026-12-29 实测：两条语句的 counts 文件拿不到任何计数，同一 SQL 拆成两次 `--command` 才拿到
+     `dsh_rows` 等六列）。这条与下面 `--yes` 那条同族 —— 命令跑通、载荷为空，两者都会让人写下
+     「已证明」而其实什么都没读到，所以拿到输出后要**确认期望的那一行真的在**，别把退出码当结果。
      两个旗标都不是装饰（第 7 轮 A1-P2-1）：`deploy.mjs:28-34` 明文记录了不带 `--yes` 时
      交互里答 "n" 会**退出码 0 且什么都没跑**（它管这叫 silent green），
      `apps/web/deploy-config.test.ts:604-610` 钉着这条；不带 `--config` 则不保证打到私人 CF ——
@@ -458,14 +468,25 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   没有计数器列，我也不打算为日志加列）：**每页两行 `info`**。写前行记 `phase` / 本页命中键数 /
   `cursor_usage_date`（本次载入的游标值）—— 放在写之前，只为让「这页确实被读到、命中多少键」
   这条事实活过写阶段的崩溃。写后行记 **`marks`（本页实际标记行数；缺值与非数值按 1 计，所以走到兜底时它是「至少这么多」而非精确行数）** / **`cursorAdvanced`** / 本页耗时；
-  整轮结束再加一行总数与累计耗时。**`marks` 的定义**（第 11 轮 A1-P3-3）：对页内每条行级 UPDATE 结果取
-  `const raw = Number(result?.meta?.changes); marks += Number.isFinite(raw) ? raw : 1` 求和 ——
+  扫尽那一 tick（report 阶段取到键且没有下一页）另加一行 `complete`，字段是**本页**标记数 `pageMarks`
+  与**本次 tick** 的耗时 `tickElapsedMs`（落文为 `dsh-unpriced-backfill complete pageMarks=… tickElapsedMs=…`；
+  载入即为空的那一 tick 走 `no-work phase=dsh-report`，不发 `complete`）—— 整轮总数不在 runner 里累加，
+  由读日志的一方把各页 `marks` 相加，与本节末「计数由读日志的一方做」同源。**`marks` 的定义**（第 11 轮 A1-P3-3；公式按落地代码改写，见附录修订记录）：对页内每条行级 UPDATE 结果取
+  `const changes = results[index]?.meta?.changes`、
+  `const raw = changes === undefined || changes === null ? NaN : Number(changes)`、
+  `marks += Number.isFinite(raw) ? raw : 1` 这三行求和（与 `repository/dsh-unpriced-backfill.ts` 的
+  `countMarks` 逐字一致）——
   **不能写成 `?? 1`**（第 12 轮 A1-P3-3：`??` 只挡 `undefined`，非数值会经 `Number()` 变 `NaN` 并把整页的和污染成
   `NaN`，反而比它自称对齐的 `statementChanged` 更不保守 —— 后者对非数值显式返回 `true`）。
   也不能直接用 `statementChanged`（`repository/types.ts:48-53`），
   它是**布尔**判定（`:52` 才是决定性的 `changes > 0`），给不出行数；且一条 UPDATE 覆盖同键全部 `device_id`，
-  `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2），与 `statementChanged` 对这两种输入
-  返回 `true` 的保守方向一致：引擎没回报数不等于整页不命中，宁可漏报停滞也不误报。
+  `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2）。两者只共享**先判值在不存在、再做
+  转换**这个检查顺序，不是同一个保守方向：`undefined` 与非数值两输入下方向确实一致（`statementChanged`
+  返回 `true`、`countMarks` 记 1），但 `changes` 为 `null` 时方向相反 —— `statementChanged` 走
+  `Number(null) = 0` → 有限 → `changes > 0` → **false**（判「未变更」），`countMarks` 记 1。这个分歧是
+  有意的，别再写成「同源」：布尔那侧判「未变更」不丢数据，该行进
+  `classifyUnchangedRecords`（`repository/outcomes.ts:133`，`upsert.ts:95` 调用）用真实库存行复核；
+  计数这侧是纯观测面，引擎没回报数不等于整页不命中，宁可报「至少这么多」也不把真实写入误报成停滞。
   **求和只数行级 UPDATE，不能把整页写语句一起加**（第 12 轮 A1-P3-2），
   而**「哪几条是 UPDATE」不能靠奇偶下标判定**（第 14 轮 A1-P1-2：我上一版写的偶数下标规则是错的 ——
   回填只对**已有摘要行**的键调 refresh（见 §2「所以回填只对已有摘要行的键调 refresh」那句），
@@ -660,8 +681,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      `formatSourceCostNote` 两道保护，历史行是从「诚实的不可用」退到「伪精确的 `$0.00`」，
      不是延续现状 —— §已知边界第 1 段按这个措辞写。
      **本版的实际落地文案比上面这段口径多写了两层**（第 17 轮两席都把这条列为未覆盖，我本轮自己逐句对齐）：
-     (a) 明确「也不再享受把不可用来源从**费用合计与排名**里剔出的计价口径」（`README.md:46`、
-     `skills/tokenboard/SKILL.md:128` 都写了；§已知边界第 1 段本来就有这条，此前只有 §边界有、§4 没有）；
+     (a) 明确「也不再享受把不可用来源从**费用合计与排名**里剔出的计价口径」（**只有 `README.md:46` 写了**：
+     `skills/tokenboard/SKILL.md:128` 的英文段实际没有这一层，本行原写「两处都写了」与实文不符，PR-1b
+     落文时按实文订正（见附录「修订记录」）；§已知边界第 1 段本来就有这条，此前只有 §边界有、§4 没有）；
      (b) 明确「**金额本身不变**（存量行的 `cost_usd` 一直是 0），变的是『这不代表完整账单』那层披露」
      （`README.md:46` 括注、CHANGELOG 第二条同此）。另外 `SKILL.md` 那份是**英文**段落，
      改写时别按中文句对位。Task 8 与 PR-1b 改这四处时要按**已落地的这版**为基准增删，不要退回本节
@@ -713,10 +735,48 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
    （`EXPLAIN QUERY PLAN`、`<=` 边界、页预算、`db.batch` 计数回归），再用 `wrangler d1 execute` 的只读
    计数证明整轮收敛（谓词不再命中、分页推进、换代次重开，以及 §2 停滞判据要的那次状态行读 ——
    四列游标与 `updated_at`，chaosyn 侧本机账号做不到、只做本人账号抽样）—— 所有远端只读计数一律用
-   `wrangler d1 execute <DB> --remote --file <sql> --yes --config <私人 CF 目标>`，
+   `wrangler d1 execute <DB> --remote --yes --config <私人 CF 目标>` 配 **`--command` 一条语句**
+   （或一个文件只放一条语句的 `--file`），**一次调用只问一条**：多条语句共用一个 `--file` 时，
+   `--json` 的 `results` 只剩批次汇总（`Total queries executed` / `Rows read` / `Rows written`），
+   每条 SELECT 的结果行被静默丢掉而退出码仍是 0（本机 2026-12-29 实测，见 §2 门禁判据 4）—— 拿到输出后
+   要确认那一行真在，否则就是「什么都没读到」被读成「已证明收敛」。
    旗标口径同 §2 门禁判据 4（不带 `--yes` 会 silent green，不带 `--config` 可能打错库）。
    chaosyn 的 D1 与 Worker 日志本机账号
    都够不到，那边只做本人账号抽样；「整轮在 chaosyn 跑完」无法证明，写进边界而不是假装验收得下来。
+
+   取数 SQL（**拆成两次调用**，每次只发下面一条；谓词刻意不带 `LIKE`/`GLOB` —— D1 对模式串有 50 字节
+   上限，`instr()` 不受它管）：
+
+   ```sql
+   -- 第 1 条：收敛与重开计数。usage_pending / report_pending 归零 = 整轮扫尽；
+   -- usage_pending > 0 而游标不动 = §2 的停滞；usage_keys_pending 与第 2 条的 phase 合起来读，
+   -- 就是 §已知边界第 3 段**迟到类**的探测器（见本节末尾）。
+   SELECT
+     (SELECT count(*) FROM daily_usage WHERE source = 'deepseek-harness') AS dsh_rows,
+     (SELECT count(*) FROM daily_usage WHERE source = 'deepseek-harness' AND cost_usd = 0
+        AND unpriced = 0 AND usage_date <= '2026-12-28') AS usage_pending,
+     (SELECT count(*) FROM daily_usage WHERE source = 'deepseek-harness' AND unpriced = 1) AS usage_marked,
+     (SELECT count(DISTINCT user_id || '|' || usage_date || '|' || source || '|' || model)
+        FROM daily_usage
+       WHERE source = 'deepseek-harness' AND cost_usd = 0 AND unpriced = 0
+         AND usage_date <= '2026-12-28'
+         AND (input_tokens > 0 OR output_tokens > 0 OR cache_creation_tokens > 0
+              OR cache_read_tokens > 0 OR total_tokens > 0)) AS usage_keys_pending,
+     (SELECT count(*) FROM daily_report_history
+       WHERE instr(source_split, 'deepseek-harness') > 0 AND unpriced = 0
+         AND report_date <= '2026-12-28') AS report_pending,
+     (SELECT count(*) FROM daily_report_history WHERE unpriced = 1) AS report_marked;
+
+   -- 第 2 条：§2 停滞判据要的那次状态行读（四列游标 + updated_at；行不存在 = 这一代还没开跑）。
+   SELECT id, phase, cursor_user_id, cursor_usage_date, cursor_source, cursor_model,
+          completed_at, updated_at
+     FROM usage_summary_backfill_state
+    WHERE id = 'dsh-unpriced-backfill@2026-12-28';
+   ```
+
+   这一段同时是 §已知边界第 3 段**迟到类**的探测器与 `CHANGELOG.md` 重开判据 (ii) 的取数入口：
+   `usage_keys_pending > 0` 且第 2 条已显示 `phase = 'done'`，就是「界内还有行没被标、而这一代已经收口」，
+   按 §2「重开只靠换代次」走一次代码提交。
 6. 任何一步失败按发版规则回滚或修复重发，不留不可下载版本。
 
 ### 6. 测试与门禁清单
@@ -747,7 +807,9 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   先红后绿；整个文件随 PR-1b 走，不在 PR-1）：cutover **当日**及其之前且 `cost_usd = 0` 的 DSH 设备行
   被标（钉 `<=`，把 UTC+ 时区的漏标窗口缩小、不是消除，见 §2 与 §已知边界第 3 段）；
   cutover 之后、或 `cost_usd > 0` 的行一律不动；
-  四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；同键多设备行在一页里只出现一次
+  四桶有量但 `total_tokens = 0` 的行也要标（钉住谓词不只依赖 total）；反向同理，四桶全 0 而
+  `total_tokens > 0` 的键也要标（钉住 `OR total_tokens > 0` 这一臂——usage-core 不要求 total 等于四桶之和，
+  删掉该臂时其余用例仍全绿，所以两向都得钉）；同键多设备行在一页里只出现一次
   （钉 `DISTINCT`）；**混合值键**（同键下 A 设备行 `cost_usd = 0`、B 设备行 `cost_usd > 0`）只标 A ——
   钉的是 §2 新加的 UPDATE 行级谓词，光靠选页时判一次挡不住（B 路 P2-1，缺这条用例就是漏防）；
   分页推进与游标续跑（含 `report` 阶段 `(user_id, report_date, schedule_slot)` 到四列游标的映射）；
@@ -839,8 +901,23 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      回填此时还没上线（已拆到 PR-1b，排在发版之后）。这是为了守住「服务端先宽化」而主动接受的窗口，
      缩短它的办法是让 PR-2 与发版紧接 PR-1（见 §5 第 1、3、4 步），而不是回退宽化。
   2. v0.10.0 发布到 PR-1b 上线之间：新客户端的行正常，未升级用户的行仍是精确 `$0.00`。
-  3. PR-1b 之后仍剩下的：`usage_date > cutover` 且由未升级客户端写入的行，回填谓词按 cutover 收口，
-     不会补标。这一批只能靠客户端升级消除。
+  3. PR-1b 之后仍剩下的：回填覆盖 `usage_date <= 2026-12-28`（选页按四桶或 total_tokens 任一有量挑键、
+     `cost_usd = 0` 的行；同键零桶兄弟行随键一并被标）与 `report_date <= 2026-12-28`
+     （顶层 `source_split` 含 DSH）。两类界外行都不会被补标 —— `usage_date > cutover`
+     且由未升级客户端写入的行只能靠客户端升级消除，`report_date > cutover` 的报告同理。再加**第三类
+     界内残量：整轮扫尽之后才上传的界内行**。一条 `usage_date <= cutover` 的行如果落在回填跑完之后，
+     永远等不到标记 —— `phase = 'done'` 是终态、游标只前进不回退（见上面 §2「重开只靠换代次」），
+     所以它显示成没有标注的精确 `$0.00`，与界外行同一个漏标方向，同样只能靠换代次重开补标。这一类
+     此前不在任何文案里（五个用户面读起来都像「界内必被标」），而重开判据原本只数
+     `usage_date > cutover` 的命中，等于连「该重开了」的信号都看不见；判据已同时数「界内仍
+     `unpriced = 0 AND cost_usd = 0` 且所属键有 token 量」的行（§2 同条与 `CHANGELOG.md` 的
+     `[Unreleased]`）。为这一类加周期性重扫仍然否掉（成本，理由见 §2「代价要说准」那条），CAS 式重入
+     不属本次修复 —— 代价写在这里：状态行 UPSERT 没有 CAS，两个 isolate 在同一 tick 读到同一页时结果
+     仍然一致（行级 UPDATE 自带 `unpriced = 0` 守卫，标记不会重复计），但若一方已推进到 `done`、
+     另一方仍持旧页，后者的无条件写会把 `phase` 退回上一代。后果是**整代重跑一遍**：幂等、不会写坏
+     任何值、多打一行 `complete`、多吃一份 D1 读。这与仓内 `backfill.ts`、`daily-self-heal.ts` 的状态
+     写同形状（都是无条件 UPSERT），15 分钟 cron 上的跨 isolate 并发本就罕见，所以按裁定不做 CAS，
+     不做的前提是这条代价有人看得见。
   接受：不做服务端按来源特例（会硬编码来源列表），也不为此推迟宽化（会违反「先宽化后收紧」）。
 - **服务端改 `unpriced` 会让行值与该行 `snapshot_hash` 的 payload 不再一致**（`snapshotHashPayload`
   含 `unpriced`，`schema.ts:195-210`），而 `/check` 只比哈希（`ingest/service.ts:35-42`）。
@@ -875,6 +952,14 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   （说「金额可能偏低」而实际不偏低），代价是这类报告的费用注释失真一次。
   A1 建议用 `generated_at` 做判据，**不采纳**：日报是按日生成的，发布之后生成的报告仍可覆盖
   cutover 之前的用量，按 `generated_at` 过滤会把这批漏掉，而漏标比保守误标更坏。
+- **两个阶段的量级判别位不对称**（复审 opus 席提出，与上一条同族）：`dsh-usage` 的选页带
+  「所属键有 token 记录」这一条件（`input` / `output` / `cache_creation` / `cache_read` /
+  `total_tokens` 五个 OR），`dsh-report` 的候选**没有任何 token 量条件** —— 只看
+  `unpriced = 0 AND report_date <= ? AND instr(source_split, 'deepseek-harness') > 0`。于是一份
+  DSH 份额实际为 0 token 的报告也会被标成下界。方向同样是保守误标（把精确说成下界），不是漏标。
+  用 `json_each(source_split)` 在选页里比出该来源的 `totalTokens > 0` 来挡这批**评估后不做**：每页要多
+  一次 JSON 展开、把一条本来有界的索引扫描换成逐行展开，换来的只是消掉一类方向无害的误标，不划算；
+  记在这里，别让下一个人以为两阶段的保守误标范围一样大。
 - **历史日报只补标记、不重算金额**：0043 已确立日报是 point-in-time 快照、标记无法事后重算，
   所以这里只把「当时这份报告的费用是下界」补上，报告里的金额保持当时的口径。
 - **峰谷与 v4.1 静态价是待核项，不是结论**：`deepseek-v4.1-flash` 不在 schedule 表内 → 走静态目录价
@@ -1109,3 +1194,72 @@ A1 的 P2 与「谁数 20 tick」落本轮修订；§已知边界的 chaosyn 条
 「六路都有命名包装」的过度断言（`runDailyUsageSelfHeal` 在 `:273` 直连仓储）、
 以及「写库分支被吞仍正常返回」与 `assertBatchSucceeded`（`repository/types.ts:84-91`）冲突 ——
 今天写失败会抛，所以真正要挡的是「命中键却零标记」与将来的吞异常，不是 D1 丢写。
+
+### 修订记录
+
+本节签过的契约句在落地期间被改过时，逐处在这里登记「日期 + 改了哪句 + 为什么」，正文只留改后的句子。
+第 1–17 轮的判定见上面的「轮次台账」与「各轮结论与裁定」。
+
+- 2026-12-28 · 文档头状态行：「**部分实现**（… PR-1b 存量标记回填未落地）」改成「**已实现**（PR-1 #102、
+  PR-2 #103 + v0.10.0、PR-1b（`serverVersion` 0.6.2）的存量标记回填已落地）」。原因：PR-1b 的 runner 已进本分支
+  并随 `serverVersion` 0.6.2 部署，旧句的「未落地」成了假事实；「剩余未收口项一律现跑」那条取法不变，故只换状态值
+  与三段归属，同段的评审轮次叙述照旧。三段归属里 PR-1b 用 `serverVersion` 0.6.2 而不是「本 PR」指代——
+  后者在合并后就指不到东西了。
+- 2026-12-28 · §已知边界「三段窗口」第 3 段：原句只写「`usage_date > cutover` 且由未升级客户端写入的行
+  不会被补标」，没有给出回填真正覆盖的范围。改成先写覆盖（`usage_date <= 2026-12-28`，选页按四桶或 total_tokens
+  任一有量挑键、行级谓词 `unpriced = 0 AND cost_usd = 0`，同键零桶兄弟行随键一并被标；report 侧
+  `report_date <= 2026-12-28`、顶层 `source_split` 含 DSH），再写窗外残量。原因：契约只说「按 cutover 收口」，
+  读者会把它读成行级筛选或读成「界内全覆盖」，两个方向都和落文不符——前者漏掉同键零桶兄弟行，后者把窗外的
+  旧客户端行算进来，属本设计最怕的漏标方向撒谎。选页条件写「四桶或 total_tokens 任一有量」而不是「四桶有量」：
+  落文谓词是五个 OR（`input` / `output` / `cache_creation` / `cache_read` / `total_tokens`，
+  `repository/dsh-unpriced-backfill.ts:79-80`），而 `packages/usage-core/src/schema.ts` 并不要求
+  `total_tokens` 等于四桶之和，所以只有 `total_tokens` 有量的键同样入选——写「四桶」会把覆盖面说得比代码窄。
+- 2026-12-28 · §2 可观测面「整轮结束再加一行总数与累计耗时」：改成实际落文的字段——扫尽那一 tick 的
+  `complete` 行携带**本页** `pageMarks` 与**本次 tick** 的 `tickElapsedMs`，整轮总数由读日志的一方累加
+  （同节「计数由读日志的一方做」早已定这条，两处现已同源）。原因：原句字面要一个整轮总数行，
+  照它实现要么给状态表加计数器列（该节明确否掉过），要么让 runner 自己跨 tick 累加；
+  载入即为空的收尾 tick 走 `no-work` 不发 `complete`，也一并写清，免得读日志的一方把缺行当停滞。
+- 2026-12-28 · §4 第 1 版补记的 (a) 层「`README.md:46`、`skills/tokenboard/SKILL.md:128` 都写了」：
+  订正为「只有 `README.md:46` 写了」。原因：SKILL.md 那份是英文段落，落地文案里既没有 (a)「不再享受把
+  不可用来源从费用合计与排名里剔出」也没有 (b)「金额本身不变」两层，原句把 README 的独有披露记成两处共有；
+  PR-1b 的第 3 版文案据此只把 (a)(b) 逐字留在 `README.md:46`，其余四个面不新增这类话术。
+- 2026-12-28 · §6「PR-1b 的回填用例」：清单原来只签了「四桶有量但 `total_tokens = 0` 的行也要标」这一向，
+  补上反向一条（四桶全 0 而 `total_tokens > 0` 的键也要标）。原因：落地时 `dsh-unpriced-backfill.sqlite.test.ts`
+  只有前者，删掉候选谓词里的 `OR total_tokens > 0`（`repository/dsh-unpriced-backfill.ts:80`）全套用例仍绿，
+  而这正是文案改口后宣称的覆盖面（选页是五个 OR）——没有能变红的用例，文案就是在替代码许一个没人守的诺。
+  新增用例 `marks a row whose only token signal is total_tokens` 已按先红后绿落文，变异证据记在提交正文。
+- 2026-12-29 · §已知边界「三段窗口」第 3 段 + §2「重开只靠换代次」判据：第 3 段原来只列两类界外残量，
+  补上**第三类：整轮扫尽之后才上传的界内行**（`phase = 'done'` 是终态、游标只前进不回退，所以这类行
+  永远碰不到任何一轮，显示成无标注的精确 `$0.00`）；同时把 §2 的重开判据从只数 `usage_date > cutover`
+  扩到再数「界内仍 `unpriced = 0 AND cost_usd = 0` 且所属键有 token 量」。原因：whole-branch 复审
+  （opus 席 P2-2）指出五个用户面把「界内必被标」说满了，而迟到这一类此前在文档里根本没有落点；判据
+  不跟着扩的话，这类行连触发换代次的信号都没有 —— 与本设计最怕的漏标方向撒谎同源，属第 17 轮之后
+  再次出现的「落点没扫全」。runner 不改（周期性重扫按成本否掉、CAS 重入不属本次）。当下行为由新增用例
+  `leaves an in-window row uploaded after the sweep finished unmarked` 钉住，将来要改这些语义必须显式改它。
+- 2026-12-29 · §已知边界新增一条「两个阶段的量级判别位不对称」：usage 侧选页有五 OR 的 token 量条件、
+  report 侧候选没有任何量级条件，所以 DSH 份额为 0 token 的报告也会被标。原因：原文只签了「没有金额
+  判别位」那一条，读者会以为两阶段的保守误标范围一样大；`json_each(source_split)` 挡这批在评估后不做
+  （每页多一次 JSON 展开、换掉的是一类方向无害的误标），理由随条目落文。
+- 2026-12-29 · §2 门禁判据 4 与 §5 第 5 条的远端取数配方：原句写「所有远端只读计数一律用
+  `wrangler d1 execute <DB> --remote --file <sql> --yes --config <私人 CF 目标>`」，而那个形态对**多条
+  语句**是错的 —— 一个 `--file` 放多条 SELECT 时，`--json` 返回的 `results` 只剩批次汇总
+  （`Total queries executed` / `Rows read` / `Rows written`），每条 SELECT 的结果行被整个丢掉，退出码
+  仍是 0（私人 CF 2026-12-29 实测：两条语句的 counts 文件读不出任何计数，同一 SQL 拆成两次 `--command`
+  才拿到 `dsh_rows` 等六列与那条状态行）。改成「一次调用只问一条 + 核返回里那一行在不在」，
+  `--yes`、`--config` 两条告诫原样保留。同一批把 §5 第 5 条的取数 SQL 落成代码块（六列计数 + 状态行读，
+  谓词只用 `instr()`、不碰 D1 的 50 字节 LIKE/GLOB 上限；两条语句在按全部 migration 建好的本地库上
+  分别跑通），并写明它同时是 §已知边界第 3 段**迟到类**的探测器与 `CHANGELOG.md` 重开判据 (ii) 的
+  取数入口。原因：这条通道决定「整轮收敛」被怎么证明，配方写错会让执行者拿着一份没有数字的输出写下
+  「已证明收敛」—— 与它自己警告过的 `--yes` silent green 同族，只是这次旗标配全了照样拿不到载荷。
+- 2026-12-29 · §2「`marks` 的定义」与 §已知边界第 3 段的 CAS 那句：前者原写
+  `const raw = Number(result?.meta?.changes); marks += Number.isFinite(raw) ? raw : 1`，这串在仓库里已经
+  不存在，而且**正好重新编码了实现刚修掉的 `null` 缺陷**（`Number(null)` 是 0、有限，缺数会被算成 0 个
+  标记）；配套那句「与 `statementChanged` 对这两种输入返回 `true` 的保守方向一致」在修复后对 `null`
+  已经为假（`statementChanged` 判「未变更」）。改成与 `countMarks` 逐字一致的三行，并把方向关系写成
+  实情：只共享「先判值在不存在、再转换」的顺序，`undefined` / 非数值同向、`null` 反向，且反向是有意的
+  （布尔那侧靠 `classifyUnchangedRecords` 用真实库存行复核、不丢数据；计数那侧是观测面，宁可报下界）。
+  后者原来只有一句「CAS 式重入不属本次修复」而没有代价，补上被否之由的量化面：无 CAS 的无条件 UPSERT
+  在跨 isolate 时可能把 `phase` 退回上一代，后果是整代重跑（幂等、不写坏值、多一行 `complete`、多一份
+  D1 读），与 `backfill.ts`、`daily-self-heal.ts` 同形状。原因：整份 §2 是被实现照抄的契约，签过的公式
+  落后于代码就是让下一位实现者把 bug 抄回来 —— 落地那一版同步了计划文件里逐字引用的同一串，却没扫
+  spec 这个落点，属本文件自己数次记录过的「修订落点没扫全」错误类再一次出现，两席复审与实现方都漏了。

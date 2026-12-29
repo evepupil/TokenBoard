@@ -19,6 +19,8 @@ const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..
 //   2. the `CASE WHEN ... ELSE excluded.x END` arms replace rather than add, which is what a
 //      *changed* measurement for the same day needs — the collector re-derives a day's totals
 //      each scan, so a later upload is the newer value and summing would grow without bound.
+// It also pins how a backfilled `unpriced` marker interacts with both: guard 1 keeps it through an
+// identical re-upload, while a genuinely re-measured row takes guard 2's path and clears it.
 describe('ingest idempotency', () => {
   const tempDirs: string[] = []
   afterEach(() => {
@@ -385,6 +387,72 @@ describe('ingest idempotency', () => {
     ])
 
     expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
+  })
+
+  // PR-1b's convergence case (design 2026-12-26 §6): the DSH backfill runner writes
+  // `unpriced = 1` straight onto rows an old client produced, leaving `snapshot_hash` alone, and
+  // those clients keep re-uploading the same unmarked payload every sync. The marker only sticks
+  // because of the hash guard: `unpriced` is `z.literal(true).optional()` and `snapshotHashPayload`
+  // drops the undefined key, so an old-client payload (no `unpriced` key at all — that is its real
+  // wire shape; an explicit `false` is rejected by the schema) hashes byte-identically to the one
+  // that first created the row, and the `snapshot_hash <> excluded.snapshot_hash` WHERE skips the
+  // whole UPDATE. Without that guard, every old-client sync would wash the backfill back to 0.
+  test('a backfilled unpriced marker survives an identical re-upload from an old client', async () => {
+    const { db, path } = createDb(tempDirs)
+    const oldClientRecord = makeRecord({ source: 'deepseek-harness', model: 'deepseek-v4', costUsd: 0 })
+
+    await upsertUsageSnapshots(db, [oldClientRecord])
+    // Stand in for the runner: the marker is the only column it changes, so the stored hash
+    // still describes the stored measurement — the exact state a real backfilled row is in.
+    runSql(path, 'UPDATE daily_usage SET unpriced = 1')
+    const markedHash = scalarText(path, 'SELECT snapshot_hash FROM daily_usage')
+    // The later equality assertions compare against this value, so it has to be a real hash:
+    // an empty read would make them pass against any other empty read.
+    expect(markedHash.length).toBeGreaterThan(0)
+
+    const retry = await upsertUsageSnapshots(db, [oldClientRecord])
+
+    // The skip is what the classifier calls `same`, so the client still acks the row — and nothing
+    // on the row moved: not the marker, not the cost, not the hash.
+    expect(retry.upserted).toBe(0)
+    expect(retry.outcomes).toEqual([{ index: 0, status: 'same' }])
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('1')
+    expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0')
+    expect(scalarText(path, 'SELECT snapshot_hash FROM daily_usage')).toBe(markedHash)
+  })
+
+  // The other half of §6: the guard blocks *identical* re-uploads only. Once the pricing client
+  // genuinely re-measures the day — moved token buckets and a real cost — that is a different
+  // snapshot, the hash guard lets the update through, and the payload's own (absent) marker wins.
+  // A backfilled marker must never strand a row on "cost is a lower bound" after the spend was
+  // actually measured; the last assertion pins that the rewritten row is self-consistent again.
+  test('a re-measured priced row from the new client overwrites the backfilled marker', async () => {
+    const { db, path } = createDb(tempDirs)
+    const firstRecord = makeRecord({ source: 'deepseek-harness', model: 'deepseek-v4', costUsd: 0 })
+
+    await upsertUsageSnapshots(db, [firstRecord])
+    runSql(path, 'UPDATE daily_usage SET unpriced = 1')
+
+    // The discriminating pair: the stored hash is not NULL — it still equals the first payload —
+    // and it differs from the incoming one. Together they mean the update below can only pass
+    // the hash-mismatch arm of the guard, not the `snapshot_hash IS NULL` half.
+    const markedHash = scalarText(path, 'SELECT snapshot_hash FROM daily_usage')
+    expect(markedHash).toBe(await snapshotHash(firstRecord))
+
+    const repriced = makeRecord({
+      source: 'deepseek-harness',
+      model: 'deepseek-v4',
+      inputTokens: 135,
+      totalTokens: 200,
+      costUsd: 0.42
+    })
+    expect(markedHash).not.toBe(await snapshotHash(repriced))
+    const result = await upsertUsageSnapshots(db, [repriced])
+
+    expect(result.upserted).toBe(1)
+    expect(scalarText(path, 'SELECT unpriced FROM daily_usage')).toBe('0')
+    expect(scalarText(path, 'SELECT cost_usd FROM daily_usage')).toBe('0.42')
+    expect(scalarText(path, 'SELECT snapshot_hash FROM daily_usage')).toBe(await snapshotHash(repriced))
   })
 })
 

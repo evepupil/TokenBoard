@@ -3,6 +3,7 @@ import { createApp } from 'honox/server'
 import {
   backfillUsageSummaryCache,
   runDailyUsageSelfHeal,
+  runDshUnpricedBackfill,
   usageSummaryBackfillLimit
 } from './features/ingest/repository'
 import { runDueWebhookNotifications } from './features/notifications/service'
@@ -271,6 +272,7 @@ async function runScheduledTasks(env: Bindings, now: Date) {
     // only its first page forever, and the totals and orphan phases (reached on a later
     // call) never executed in production at all.
     runDailyUsageSelfHeal({ db: env.DB, now }),
+    runScheduledDshUnpricedBackfill(env, now),
     runScheduledModelPricing(env)
   ])
   const reasons = results
@@ -290,8 +292,8 @@ async function runScheduledTasks(env: Bindings, now: Date) {
  * first tick of the UTC day; a missed tick just delays them to the next UTC day, which is
  * fine for retention windows measured in days. This predicate assumes the cron interval is
  * at least 15 minutes — a tighter schedule would re-enter the window within hour 0. Only
- * genuinely once-a-day work belongs here: paged state machines (the summary backfill, the
- * daily self-heal) advance one bounded page per tick and run outside this gate.
+ * genuinely once-a-day work belongs here: paged state machines (the summary backfill, the daily
+ * self-heal, the DSH unpriced backfill) advance one bounded page per tick and run outside this gate.
  */
 function isDailyMaintenanceWindow(now: Date) {
   return now.getUTCHours() === 0 && now.getUTCMinutes() < 15
@@ -341,6 +343,16 @@ async function runScheduledNotifications(env: Bindings, now: Date) {
     await runDueWebhookNotifications({ env, now })
   } catch (error) {
     console.error(`TokenBoard scheduled notifications failed: ${errorMessage(error)}`)
+    throw error
+  }
+}
+
+// One bounded page per tick; ungated for the reason on `isDailyMaintenanceWindow`, idle once `done`.
+async function runScheduledDshUnpricedBackfill(env: Bindings, now: Date) {
+  try {
+    return await runDshUnpricedBackfill({ db: env.DB, now })
+  } catch (error) {
+    console.error(`TokenBoard dsh unpriced backfill failed: ${errorMessage(error)}`)
     throw error
   }
 }

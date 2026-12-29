@@ -123,7 +123,7 @@ git commit -m "feat(usage-core): let deepseek-harness report a cost"
 - Test: `packages/usage-core/src/schema.test.ts:142-160`（既有 `rejects costs from sources that cannot report one`；Task 1b 插入 6 行后区间尾部从 `:155` 移到 `:160`）
 - Test: `clients/go/internal/contract/contract_test.go:587-`（既有 `TestDeepSeekHarnessMayReportCostAndUnpricedMarker`）
 
-- [ ] **Step 1: 两侧各补一条零成本接受断言，先跑确认它们当下就绿**
+- [x] **Step 1: 两侧各补一条零成本接受断言，先跑确认它们当下就绿**
 
 ```ts
 // schema.test.ts，紧接 :146 那条 0.01 正向断言之后
@@ -145,7 +145,7 @@ if err := zero.Validate(); err != nil {
 Run: `pnpm --filter @tokenboard/usage-core test`；`cd clients/go && go test ./internal/contract -count=1`
 Expected: PASS —— 这两条是**回归护栏**，不是新功能，落地即绿是正确的。
 
-- [ ] **Step 2: 做坏一次，确认它真能变红**
+- [x] **Step 2: 做坏一次，确认它真能变红**
 
 **注入点必须是「DSH 专属拒零」形状。** 两种看着自然的写法都打不到新断言，各自都实测/推导过：
 
@@ -192,7 +192,7 @@ Web 侧的标注断言另要两个注入点，形状也必须专打各自那一�
 **在本仓工作树里改、还原后用 `git diff` 确认干净**（本任务取这条 —— 副本不在仓里时 `git diff` 看不到它），
 或仓外副本 + `cmp` 逐字节核对（[[mutation-test-restore-discipline]]）。
 
-- [ ] **Step 3: 提交（分支写死，别让执行席自己拍）**
+- [x] **Step 3: 提交（分支写死，别让执行席自己拍）**
 
 本步在 **`feat/dsh-server-widening`** 上提交，**必须在 Task 4 Step 6 开 PR-1 之前完成** —— 这两个文件正是
 PR-1 那批（Task 1/2 改的就是它们）；拖到 Task 5 Step 0 切出 `feat/dsh-client-pricing` 之后就变成
@@ -346,11 +346,11 @@ git commit -m "feat(web): stop labelling deepseek-harness cost as unavailable"
 - Consumes: Task 1–3 的落地口径
 - Produces: `serverVersion = '0.6.0'`；`version.test.ts` 与 `deploy-config.test.ts` 绿；PR 描述里有一份反查清单。
 
-- [ ] **Step 1: 按设计稿 §4 第 1 版口径改四处文案**
+- [x] **Step 1: 按设计稿 §4 第 1 版口径改四处文案**
 
 四处（`index.tsx:255-258`、`README.md:46`、`README.md:128`、`SKILL.md:128`）统一写成中间态：DSH 不再是费用不可用来源，`serverVersion 0.6.0` 起服务端接受它上报的成本；计价客户端尚未发布，此间 DSH 行显示为 0 成本且不再带「费用不可用」标注，待 v0.10.0 客户端与标记回填落地后转为下界显示。措辞必须把「变差」讲白（撤 `costUnavailableSources` 同时撤掉 `billableCostSql` 与 `formatSourceCostNote` 两道保护），不得写成「仍是不可用」。
 
-- [ ] **Step 2: 全文反查并归类（这条是本任务的验收，不是可选项）**
+- [x] **Step 2: 全文反查并归类（这条是本任务的验收，不是可选项）**
 
 ```bash
 comm -12 <(rg -l 'deepseek-harness|DeepSeek Harness' | sort) \
@@ -380,16 +380,16 @@ Expected: 命中集逐条要么「已改」，要么写成「不改 + 理由」�
 
 把这份清单贴进 PR 描述（`pnpm test` 绿不能替代它：这些文案不派生自常量）。
 
-- [ ] **Step 3: bump `serverVersion` 并跟着改 README 徽章**
+- [x] **Step 3: bump `serverVersion` 并跟着改 README 徽章**
 
 `version.ts:25` 改 `serverVersion = '0.6.0'`（`clientVersion` 保持 `0.9.0` —— 客户端版本在 Task 8 的发版提交才动）。README 的 Server 徽章同步。
 
-- [ ] **Step 4: 跑版本面门禁**
+- [x] **Step 4: 跑版本面门禁**
 
 Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts deploy-config.test.ts`（`deploy-config.test.ts` 在**包根** `apps/web/`，不在 `app/db/` 下 —— 写错会让这条定向只跑到一个文件，Step 4 的验收失真）
 Expected: PASS（`version.test.ts` 同时钉 README 徽章、SKILL.md latest release 行与 CHANGELOG 版本段）
 
-- [ ] **Step 5: 更新 CHANGELOG 与 spec 索引**
+- [x] **Step 5: 更新 CHANGELOG 与 spec 索引**
 
 `CHANGELOG.md` 的 `[Unreleased]` 加服务端段（`Changed`）：只写宽化本身，并写明中间态是显示精度的退步。`docs/specs/README.md` 加一行**到「设计记录（`docs/superpowers/specs/`）」那张表**（该文件 `:16` 起，不是上面
 `:10` 的实施规格表）：`2026-12-26-dsh-cost-pricing-design.md` —— **状态取 `approved`，不是本行原先写的 `draft`**
@@ -399,7 +399,7 @@ Expected: PASS（`version.test.ts` 同时钉 README 徽章、SKILL.md latest rel
  DSH 费用计价改造：服务端宽化 + 客户端逐事件目录计价 + 存量标记回填（PR-1b）。
  v0.10.0 与 PR-1b 全部落地后再改 implemented。
 
-- [ ] **Step 6: 全量门禁后提交并开 PR-1**
+- [x] **Step 6: 全量门禁后提交并开 PR-1**
 
 ```bash
 pnpm test && pnpm typecheck && cd clients/go && go test ./... -race -count=1 && go vet ./...
@@ -420,7 +420,7 @@ gh pr create --repo evepupil/TokenBoard --base master --title '…' --body-file 
 远端是 **evepupil/TokenBoard**、base 是 **master**；PR 描述附 Step 2 的反查清单与验证命令输出。
 **未获授权不得推送、不得建 PR**（全局 §「没得到明确同意，不发布」）。合并 master 即由 Workers Builds 自动部署 chaosyn。
 
-- [ ] **Step 7: 部署证据（合并后）**
+- [x] **Step 7: 部署证据（合并后）**
 
 ```bash
 curl -fsS --max-time 20 https://tokenboard.chaosyn.com/api/public/version
@@ -579,7 +579,7 @@ git commit -m "feat(collect): price deepseek-harness usage per event from the bu
 **Files:**
 - Test: 全仓门禁；`apps/web/app/db/worker-schema.sqlite.test.ts`（本改动不该再碰它，跑它是为了证明无回归）
 
-- [ ] **Step 1: 跑齐设计稿 §6 列的门禁**
+- [x] **Step 1: 跑齐设计稿 §6 列的门禁**
 
 ```bash
 pnpm --filter @tokenboard/usage-core test
@@ -591,11 +591,11 @@ node --test skills/tokenboard/scripts/*.test.mjs
 
 Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间补全量）。
 
-- [ ] **Step 2: 离线对照计价结果（不发网络、不碰生产）**
+- [x] **Step 2: 离线对照计价结果（不发网络、不碰生产）**
 
 在临时目录造 `TOKENBOARD_STATE_DIR`，跑 `preview --source deepseek-harness`，把 DSH 行的 `costUsd` 与目录单价手算值对数量级。Expected: 非零、且 `unpriced` 行不贡献成本。
 
-- [ ] **Step 3: 开 PR-2、按项目要求两路评审后合并**
+- [x] **Step 3: 开 PR-2、按项目要求两路评审后合并**
 
 分支 `feat/dsh-client-pricing`（Task 5 Step 0 切的），PR 描述附 Step 1 的命令与结果、**Task 6 Step 7** 的金样本 diff 摘要。按 `AGENTS.md`「任务后评审」跑两路独立只读评审 + P0–P2 清零 + 复评，再合并 master。
 
@@ -609,18 +609,18 @@ Expected: 全绿；逐条记命令与退出码（白天只跑定向包，晚间�
 - Consumes: Task 6/7 已合并的客户端行为
 - Produces: `clientVersion = '0.10.0'`、tag `v0.10.0`、带 `tokenboard_skills.tar.gz` 的 release。
 
-- [x]] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
+- [x] **Step 1: 按设计稿 §4 第 2 版改文案与版本面（同一个提交）**
 
 `AGENTS.md` 只改 `:183` 一句（`:184` 是通用派生不变量、`:174` 讲 Antigravity，都不动）：「DSH 按内置目录逐事件计价，目录 miss 落 `unpriced` 下界；计价客户端发布之前产生的历史 0 成本行仍显示为精确 0，标记回填随后落地」。`clientVersion = '0.10.0'`、README Client 徽章、SKILL.md latest release 行、CHANGELOG 把 `[Unreleased]` 服务端/客户端相关条目落成 `[0.10.0]` + 日期。`docs/specs/go-client-spec.md` 的 DSH 段与 `docs/model-pricing.md` 同步（exact-only 与目录行选择规则对 DSH 同样适用）。
 设计稿 §4 第 2 版还把 `packages/usage-core/src/schema.ts:69-74` 与 `clients/go/internal/contract/contract.go:111-115` 两处注释列了进来（裸名 `schema.ts` 本仓有 8 份） —— 那两处已在 Task 1 Step 3 与
 Task 2 Step 3 按最终口径写好，本步只回读核对、不再改一遍；若读出问题，改动记回对应任务的分支，不要塞进发版提交。
 
-- [x]] **Step 2: 跑钉住版本面的门禁**
+- [x] **Step 2: 跑钉住版本面的门禁**
 
 Run: `pnpm --filter @tokenboard/web exec vitest run app/lib/version.test.ts && node --test skills/tokenboard/scripts/*.test.mjs`
 Expected: PASS（`version.test.ts` 同时钉 README 徽章与 SKILL.md 行）
 
-- [ ] **Step 3: 发版提交、合并、打 tag、发布**
+- [x] **Step 3: 发版提交、合并、打 tag、发布**
 
 发版提交里版本号与 CHANGELOG 必须同提交落地（`AGENTS.md` 发版顺序）：
 
@@ -654,7 +654,7 @@ Goreleaser 不跑、`self-update` 也取不到新 release —— 第 1 轮复核
 Expected: Goreleaser 矩阵（3 OS × 2 arch）产出 release；release 工作流只接受裸 `vX.Y.Z`，带预发布后缀会被拒。
 已发布的 tag 不得移动或删除。
 
-- [ ] **Step 4: 从 release 装一遍并回写 Release Notes**
+- [x] **Step 4: 从 release 装一遍并回写 Release Notes**
 
 ```bash
 gh release view v0.10.0 --json body > /tmp/v0100-body.json
@@ -663,7 +663,7 @@ tokenboard self-update --tag v0.10.0 && tokenboard version
 
 把 CHANGELOG 的 `[0.10.0]` 段与 gh 取回的原 body 拼接后 `gh release edit v0.10.0 --notes-file`（`--notes` 是整段替换，必须先留原 body 作附录）。Expected: `tokenboard version` 报 `0.10.0`（CLI 只认 `version` 子命令，`cli.go:123`；没有 `--version` 旗标）。
 
-- [ ] **Step 5: 真机验收一轮 sync**
+- [x] **Step 5: 真机验收一轮 sync**
 
 ```bash
 tokenboard sync --source deepseek-harness > /tmp/dsh-sync.out 2> /tmp/dsh-sync.err
@@ -675,6 +675,6 @@ echo "exit=$?"
 提示只在 endpoint 存在时出现。再抽查 dashboard / 排行榜 / CSV / 公开卡片 / 历史日报的展示口径。失败按发版规则立即
 回滚 `clientVersion` 或修复重发，不留不可下载版本。
 
-- [ ] **Step 6: 登记 PR-1b**
+- [x] **Step 6: 登记 PR-1b**
 
 v0.10.0 发布日确定后，另起计划文件实现 §2 的存量标记回填（含它自己的 CHANGELOG 段与 §4 第 3 版文案），并单独评审、单独上线。本计划到此收口。

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { getModelPricing, runModelPricingSync } from './features/model-pricing/service'
+import {
+  dshUnpricedBackfillPageLimit,
+  dshUnpricedBackfillStateId,
+  dshUsageCandidateSqlFragment
+} from './features/ingest/repository/dsh-unpriced-backfill'
+import { backfillLookahead, usageSummaryBackfillStateId } from './features/ingest/repository/types'
 import worker from './server'
 
 vi.mock('./features/model-pricing/service', async (importOriginal) => {
@@ -986,7 +992,16 @@ describe('worker server', () => {
     await Promise.all(ctx.waitUntilPromises)
 
     const statements = env.sqlStatements.join('\n')
-    expect(statements).toContain('FROM usage_summary_backfill_state')
+    // Pinned to the lane, not the table: the DSH backfill reads `usage_summary_backfill_state` under
+    // its own id and the self-heal under a third, so a table-level `toContain` stays green even when
+    // this lane's state read is gone. The read is a single-column bind of the summary backfill's id.
+    const summaryStateRead = env.sqlStatements.some(
+      (sql, index) =>
+        sql.includes('FROM usage_summary_backfill_state') &&
+        env.boundValues[index]?.length === 1 &&
+        env.boundValues[index]?.[0] === usageSummaryBackfillStateId
+    )
+    expect(summaryStateRead).toBe(true)
     expect(statements).toContain('GROUP BY user_id, usage_date, source, model')
     expect(statements).toContain('INSERT INTO daily_usage_summary')
     expect(statements).toContain('FROM webhook_subscriptions')
@@ -998,8 +1013,15 @@ describe('worker server', () => {
     expect(statements).not.toContain('aggregate_usage AS')
     expect(env.boundValues.some((values) => values.includes('2026-04-29T10:00:00.000Z'))).toBe(true)
     expect(env.boundValues.some((values) => values.at(-1) === 76)).toBe(true)
-    // One batch from the summary backfill; rate-limit cleanup, device retention and the empty
-    // webhook queue do not call D1 batch outside the daily window.
+    // One batch, and it belongs to the summary backfill's summaries page. The other lanes contribute
+    // no batch at this tick. The self-heal's state read answers without a `phase`, and
+    // `daily-self-heal.ts:146` normalizes anything outside `{totals, orphans, done}` to `'summaries'` —
+    // so it runs its **summaries** page. That page's candidate read is `FROM daily_usage`, which the
+    // fake answers with one codex key, but the staleness check (`summaryRefreshCheckSql`, which
+    // `LEFT JOIN daily_usage_summary`) is emptied by the fake's guard, so no key needs refreshing and
+    // the lane only writes its state row with `.run()`. The DSH backfill gets no candidate keys and
+    // hands its phase over the same way. Rate-limit cleanup, device retention and the empty webhook
+    // queue do not call batch outside the daily window.
     expect(env.DB.batch).toHaveBeenCalledTimes(1)
   })
 
@@ -1071,6 +1093,45 @@ describe('worker server', () => {
     const statements = env.sqlStatements.join('\n')
     expect(statements).not.toContain('DELETE FROM api_rate_limits')
     expect(statements).not.toContain('DELETE FROM pairing_codes')
+  })
+
+  test('keeps the DSH backfill lane running outside the daily maintenance window', async () => {
+    // One full page plus the lookahead key: the page (k01..k40) fills and k41 is the lookahead
+    // that only proves hasMore — it must advance neither the row updates nor the stored cursor.
+    // Size is derived from the exported constants, not hardcoded 41, so a later page-limit bump
+    // still yields lookahead + 1 keys and never reads `lookaheadKey` off a short array. Each key
+    // uses the same `kNN` string for all four columns so (userId, usageDate, source, model) is
+    // strictly ascending.
+    const dshUsageKeys = Array.from({ length: dshUnpricedBackfillPageLimit + backfillLookahead }, (_, index) => {
+      const label = `k${String(index + 1).padStart(2, '0')}`
+      return { userId: label, usageDate: label, source: label, model: label }
+    })
+    const dshStateRow = {
+      phase: 'dsh-usage',
+      cursorUserId: null,
+      cursorUsageDate: null,
+      cursorSource: null,
+      cursorModel: null,
+      completedAt: null
+    }
+    const firstPageKey = dshUsageKeys[0]
+    const lastPageKey = dshUsageKeys[dshUnpricedBackfillPageLimit - 1]
+    const lookaheadKey = dshUsageKeys[dshUnpricedBackfillPageLimit]
+
+    // A fresh env per tick: boundValues accumulates on a shared env, so reuse would let the
+    // 00:00 assertion pass even if that tick's lane never ran.
+    const outsideWindow = await runScheduledTick('2026-04-29T10:00:00.000Z')
+    expectDshCursorPage(outsideWindow, firstPageKey, lastPageKey, lookaheadKey, '2026-04-29T10:00:00.000Z')
+    const insideWindow = await runScheduledTick('2026-04-29T00:00:00.000Z')
+    expectDshCursorPage(insideWindow, firstPageKey, lastPageKey, lookaheadKey, '2026-04-29T00:00:00.000Z')
+
+    async function runScheduledTick(scheduledTime: string) {
+      const env = createEnv({ dueSubscription: false, dshStateRow, dshUsageKeys })
+      const ctx = createExecutionContext()
+      worker.scheduled?.({ scheduledTime: Date.parse(scheduledTime), cron: '*/15 * * * *', noRetry() {} }, env, ctx)
+      await Promise.all(ctx.waitUntilPromises)
+      return env
+    }
   })
 
   test('scheduled handler refreshes the model pricing catalogue when enabled', async () => {
@@ -1337,6 +1398,58 @@ describe('worker server', () => {
   })
 })
 
+function expectDshCursorPage(
+  env: ReturnType<typeof createEnv>,
+  firstPageKey: { userId: string; usageDate: string; source: string; model: string },
+  lastPageKey: { userId: string; usageDate: string; source: string; model: string },
+  lookaheadKey: { userId: string; usageDate: string; source: string; model: string },
+  tickIso: string
+) {
+  const read = env.boundValues.find((values) => values.length === 1 && values[0] === dshUnpricedBackfillStateId)
+  expect(read).toBeDefined()
+  // The page really ran: the first daily_usage row UPDATE binds its four key columns starting at
+  // the first page key. The candidate read binds two columns, the summary read a 4xN flatMap, and
+  // the state write eight, so a length-4 tuple headed by the first key is only that UPDATE.
+  const updateIndex = env.boundValues.findIndex((values) => values.length === 4 && values[0] === firstPageKey.userId)
+  expect(updateIndex).toBeGreaterThanOrEqual(0)
+  // hasMore (pageLimit + lookahead keys > pageLimit) advances the cursor to keys.at(-1) = the last
+  // page key, completedAt stays null; the write is [stateId, phase, 4 cursor columns, completedAt,
+  // nowIso]. The 8-element state write is unique (the state read is a single-column bind).
+  const stateWriteIndex = env.boundValues.findIndex(
+    (values) => values[0] === dshUnpricedBackfillStateId && values[1] === 'dsh-usage' && values.length === 8
+  )
+  expect(stateWriteIndex).toBeGreaterThanOrEqual(0)
+  // Ordering is load-bearing: a runner that stamped the cursor before writing the page would let a
+  // crash drop those keys silently, so the first UPDATE must precede the state write.
+  expect(updateIndex).toBeLessThan(stateWriteIndex)
+  const stateWrite = env.boundValues[stateWriteIndex]
+  expect(stateWrite.slice(0, 7)).toEqual([
+    dshUnpricedBackfillStateId,
+    'dsh-usage',
+    lastPageKey.userId,
+    lastPageKey.usageDate,
+    lastPageKey.source,
+    lastPageKey.model,
+    null
+  ])
+  // The trailing column is the tick's own ISO timestamp, not an arbitrary string.
+  expect(stateWrite[7]).toBe(tickIso)
+  // The lookahead key sets hasMore but is neither written nor used as the cursor.
+  expect(stateWrite).not.toContain(lookaheadKey.userId)
+}
+
+// The fake state row the DSH runner reads, written out once: `createEnv`'s option list and `createDb`'s
+// parameter used to spell the same six columns separately. Mirrors the runner's private
+// `DshUnpricedBackfillStateRow`, which stays private on purpose — this is test scaffolding, not API.
+type DshStateRowSeed = {
+  phase: string
+  cursorUserId?: string | null
+  cursorUsageDate?: string | null
+  cursorSource?: string | null
+  cursorModel?: string | null
+  completedAt?: string | null
+}
+
 function createEnv(
   options: {
     publicProfile?: boolean
@@ -1352,6 +1465,8 @@ function createEnv(
     modelPricingSyncEnabled?: string
     modelPricingSyncIntervalHours?: string
     rateLimitCount?: number
+    dshUsageKeys?: Array<{ userId: string; usageDate: string; source: string; model: string }>
+    dshStateRow?: DshStateRowSeed | null
   } = {}
 ) {
   const boundValues: unknown[][] = []
@@ -1378,7 +1493,7 @@ function createEnv(
     dueSubscription: options.dueSubscription
   }
   return Object.assign(env, {
-    DB: createDb(env, boundValues, sqlStatements, options.rateLimitCount)
+    DB: createDb(env, boundValues, sqlStatements, options.rateLimitCount, options.dshUsageKeys, options.dshStateRow)
   })
 }
 
@@ -1395,7 +1510,9 @@ function createDb(
   } = {},
   boundValues: unknown[][] = [],
   sqlStatements: string[] = [],
-  rateLimitCount?: number
+  rateLimitCount?: number,
+  dshUsageKeys: Array<{ userId: string; usageDate: string; source: string; model: string }> = [],
+  dshStateRow: DshStateRowSeed | null = null
 ) {
   return {
     prepare: vi.fn((sql: string) => ({
@@ -1427,6 +1544,13 @@ function createDb(
               }
             }
 
+            // The DSH unpriced backfill reads its own state row by bound id; other
+            // `usage_summary_backfill_state` reads (summary backfill, daily self-heal) bind a
+            // different id and fall through to the default answer untouched.
+            if (sql.includes('FROM usage_summary_backfill_state') && values[0] === dshUnpricedBackfillStateId) {
+              return dshStateRow
+            }
+
             return {
               totalTokens: 1200,
               totalTokensWithoutCacheRead: 900,
@@ -1440,6 +1564,12 @@ function createDb(
             }
           }),
           all: vi.fn(async () => {
+            // DSH candidate read, routed on the exported fragment so it stays in lockstep with
+            // the runner. It must come BEFORE the generic `FROM daily_usage` branch below, or the
+            // candidate SELECT would pick up the codex key and the batch/keys counts would move.
+            if (sql.includes(dshUsageCandidateSqlFragment)) {
+              return { results: dshUsageKeys }
+            }
             if (sql.includes('FROM daily_usage') && !sql.includes('daily_usage_summary')) {
               return {
                 results: [
