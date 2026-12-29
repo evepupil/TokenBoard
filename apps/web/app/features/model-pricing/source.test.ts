@@ -115,6 +115,11 @@ describe('model pricing source', () => {
     expect(message).toContain('6000')
     // The refusal has to say which gate fired, not just quote a bare number.
     expect(message).toContain('2026-12-28T00:00:00.000Z')
+    // Machine-readable discriminators, so a test can tell the branches apart instead of grepping
+    // for a word that appears in both ("this is not a forced sync" contains "forced").
+    expect(message).toContain('gate=relative')
+    expect(message).toContain('forced=no')
+    expect(message).not.toContain('forced=yes')
   })
 
   test('refuses exactly one entry past the allowed boundary', () => {
@@ -197,6 +202,15 @@ describe('model pricing source', () => {
     ).toThrow('refusing')
   })
 
+  // The 26-day case above only brackets the rate between roughly 197 and 203. This is the exact
+  // equation the constant has to satisfy: 40 days of outage buys precisely 40 x 200 = 8,000 extra
+  // entries, not a rounded approximation of it. Changing `modelPricingGrowthEntriesPerDay` turns
+  // this red.
+  test('the day-aware allowance is exactly 200 entries per day of outage', () => {
+    expect(allowedModelPricingEntries(10_431, 40)).toBe(18_431)
+    expect(allowedModelPricingEntries(1_000, 40)).toBe(9_000)
+  })
+
   // `force` is the operator's escape hatch out of exactly the shape of failure this release fixes:
   // a legitimate catalogue above the heuristic allowance, with nothing to do but ship a constant.
   // It skips the relative gate only — never the absolute ceiling, which protects collector
@@ -220,8 +234,29 @@ describe('model pricing source', () => {
 
     expect(message).toContain('refusing')
     expect(message).toContain(String(maxModelPricingEntries))
-    // The operator has to be able to tell which layer answered, and that forcing already happened.
-    expect(message).toContain('forced')
+    // The operator has to be able to tell which layer answered and that forcing already happened.
+    // These two markers are the only reliable signal: with `force` honoured the allowance is the
+    // ceiling, so the numbers alone look identical to a clamped scheduled sync.
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=yes')
+    expect(message).not.toContain('forced=no')
+    expect(message).not.toContain('this is not a forced sync')
+  })
+
+  // The third refusal branch -- no baseline at all -- is the one a first sync on a fresh database
+  // takes, and until now nothing at payload level reached its text.
+  test('a refusal with no baseline names the absolute ceiling and says so', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z'
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain(String(maxModelPricingEntries))
+    expect(message).toContain('no accepted baseline')
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=no')
   })
 
   test('a fresh baseline falls back to the absolute ceiling', () => {
@@ -230,11 +265,11 @@ describe('model pricing source', () => {
   })
 
   test('allowedModelPricingEntries grows with the outage and clamps at the ceiling', () => {
-    expect(allowedModelPricingEntries(0, 1)).toBe(24_000)
+    expect(allowedModelPricingEntries(0, 1)).toBe(20_000)
     // 9,904 + max(5,000 floor, 200/day x 10 days) = 14,904.
     expect(allowedModelPricingEntries(9_904, 10)).toBe(14_904)
     expect(allowedModelPricingEntries(10_431, 1)).toBe(15_431)
-    expect(allowedModelPricingEntries(10_431, 730)).toBe(24_000)
+    expect(allowedModelPricingEntries(10_431, 730)).toBe(20_000)
     expect(allowedModelPricingEntries(10_431, 0)).toBe(15_431)
     expect(allowedModelPricingEntries(10_431, Number.NaN)).toBe(15_431)
     expect(allowedModelPricingEntries(10_431, -5)).toBe(15_431)

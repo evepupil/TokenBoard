@@ -77,6 +77,12 @@ describe('model pricing service', () => {
 
   // The entry guard is only as good as the baseline it is handed: without the stored
   // `model_count` the sync falls back to the absolute ceiling and the guard never binds.
+  //
+  // PAIRED with `ages the baseline from the last success...` below -- keep both. Alone, this case
+  // cannot prove the threading: delete `previous` from the sync and the guard falls to the
+  // absolute ceiling, but this fixture's other timestamps land on the same allowance anyway.
+  // Only the pair distinguishes "baseline threaded from last_success_at" from "no baseline at
+  // all", because the sibling case is the one whose correct answer differs under that mutation.
   test('feeds the stored baseline into the entry guard', async () => {
     const db = createDb({ claimChanges: 1, syncState: syncStateRow(1_000) })
     const fetcher = vi.fn(async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 }))
@@ -114,6 +120,11 @@ describe('model pricing service', () => {
   // claim, so ageing from it pins the allowance to the floor forever -- the self-latching shape
   // this release exists to remove. `lastSuccessAt` here is 40 days back (allowance 9,000) while
   // the attempt/update stamps are 1 day back (6,000), so only the correct anchor accepts 7,000.
+  //
+  // PAIRED with `feeds the stored baseline into the entry guard` above -- keep both. This case on
+  // its own passes when the baseline is not threaded at all (no baseline means the absolute
+  // ceiling, which accepts 7,000 just as happily); the sibling case is what pins the threading,
+  // and this one is what pins which column the age comes from.
   test('ages the baseline from the last success, not the last attempt', async () => {
     const db = createDb({
       claimChanges: 1,
