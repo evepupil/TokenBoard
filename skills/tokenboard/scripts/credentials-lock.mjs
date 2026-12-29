@@ -4,15 +4,34 @@ import { join } from 'node:path'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
 
 const lockRetryDelayMs = 20
-// Budget arithmetic: one recovery attempt costs at most a full start-identity
-// probe (`processIdentityTimeoutMs`, 2s — a PowerShell or osascript launch that
-// gets killed at its timeout really takes that long) plus a liveness probe, and
-// the acquire loop below is the retry. At 2_000 one slow probe consumed the
-// entire wait and the loop never got its second attempt, so a credential write
-// failed with the timeout error on a loaded host even though the next probe
-// would have settled it. Keep this above two probes plus margin; the value is
-// exported and pinned by the budget contract in credentials-lock.test.mjs, so
-// it cannot drift back to a single-probe budget silently.
+// Budget arithmetic against the probes one recovery iteration can actually
+// run (see `lockOwnerLiveness` below). On in-contract runtimes the worst
+// iteration is two full start-identity probes plus a transient liveness
+// probe: with a cold cache and our own pid, `currentProcessStartIdentity`
+// probes once and — because it does not cache a non-`known` result
+// (`process-liveness.mjs:49-50`) — `startIdentityForPid` falls through to its
+// fallback probe, so 2 × `processIdentityTimeoutMs` (2s — a PowerShell or
+// osascript launch killed at its timeout really takes that long) + ~0 = 4s,
+// and the budget has to afford that with a second attempt still to start.
+// The duplicate self-pid probe is not merged away here: caching the negative
+// would change `currentProcessStartIdentity`'s established semantics, and the
+// acquire loop below is the retry mechanism — a probe that failed this
+// iteration may answer on the next.
+// On out-of-contract Windows (Node below the repo `engines` floor, which the
+// entry points only warn about) liveness falls back to a tasklist spawn, so
+// that same cold-cache self-pid iteration costs 2 + 2 + 2 = 6s — exactly the
+// budget, and that corner still gets no retry; known residual, recorded, not
+// hidden.
+// The budget gates loop iterations, not a hard wall: the clock is checked only
+// at iteration start, an in-flight probe is never interrupted, and the
+// identity probe resolved before the clock starts is not charged — the
+// user-visible wait can overshoot toward roughly 8–10s.
+// At the old 2_000 one slow probe consumed the entire wait and the loop never
+// got its second attempt, so a credential write failed with the timeout error
+// on a loaded host even though the next probe would have settled it. The value
+// is exported and pinned by the two budget-contract assertions in
+// credentials-lock.test.mjs, so it cannot drift back to a single-probe budget
+// silently.
 export const lockWaitTimeoutMs = 6_000
 const malformedLockGraceMs = 500
 const sleepState = new Int32Array(new SharedArrayBuffer(4))
@@ -178,8 +197,11 @@ function readLockOwner(lockPath) {
 //
 // The mirror is not total: the coordinator threads its runtime into the probes
 // themselves (platform, runProcessIdentity, kill), while this module only
-// accepts injected probes on the recovery path, and the shortcut reads the real
-// cached identity rather than a runtime-supplied one.
+// accepts injected probes on the recovery path, the shortcut reads the real
+// cached identity rather than a runtime-supplied one, and
+// `removeCredentialsLock` names its quarantine file after the real
+// `process.pid` while the lock record's pid comes from `runtimePid` (the
+// name is never parsed back — ownership is checked from file content).
 //
 // Do not add a retry in here. The while loop in `acquireCredentialsLock` *is*
 // the retry, and an inner retry would pay twice from the same wait budget for
