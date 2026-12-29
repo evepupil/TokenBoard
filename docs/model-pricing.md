@@ -138,6 +138,8 @@ cursor.
 For an immediate refresh, configure a Worker secret once and call the protected endpoint:
 
 ```bash
+# `wrangler.production.jsonc` is the operator's local target config and is gitignored, so on a
+# fresh clone this path does not exist — copy `wrangler.production.example.jsonc` into place first.
 pnpm exec wrangler secret put TOKENBOARD_MODEL_PRICING_SYNC_TOKEN --config wrangler.production.jsonc
 curl -X POST \
   -H "Authorization: Bearer <the-secret>" \
