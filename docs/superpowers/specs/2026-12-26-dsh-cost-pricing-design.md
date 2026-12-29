@@ -471,14 +471,22 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
   扫尽那一 tick（report 阶段取到键且没有下一页）另加一行 `complete`，字段是**本页**标记数 `pageMarks`
   与**本次 tick** 的耗时 `tickElapsedMs`（落文为 `dsh-unpriced-backfill complete pageMarks=… tickElapsedMs=…`；
   载入即为空的那一 tick 走 `no-work phase=dsh-report`，不发 `complete`）—— 整轮总数不在 runner 里累加，
-  由读日志的一方把各页 `marks` 相加，与本节末「计数由读日志的一方做」同源。**`marks` 的定义**（第 11 轮 A1-P3-3）：对页内每条行级 UPDATE 结果取
-  `const raw = Number(result?.meta?.changes); marks += Number.isFinite(raw) ? raw : 1` 求和 ——
+  由读日志的一方把各页 `marks` 相加，与本节末「计数由读日志的一方做」同源。**`marks` 的定义**（第 11 轮 A1-P3-3；公式按落地代码改写，见附录修订记录）：对页内每条行级 UPDATE 结果取
+  `const changes = results[index]?.meta?.changes`、
+  `const raw = changes === undefined || changes === null ? NaN : Number(changes)`、
+  `marks += Number.isFinite(raw) ? raw : 1` 这三行求和（与 `repository/dsh-unpriced-backfill.ts` 的
+  `countMarks` 逐字一致）——
   **不能写成 `?? 1`**（第 12 轮 A1-P3-3：`??` 只挡 `undefined`，非数值会经 `Number()` 变 `NaN` 并把整页的和污染成
   `NaN`，反而比它自称对齐的 `statementChanged` 更不保守 —— 后者对非数值显式返回 `true`）。
   也不能直接用 `statementChanged`（`repository/types.ts:48-53`），
   它是**布尔**判定（`:52` 才是决定性的 `changes > 0`），给不出行数；且一条 UPDATE 覆盖同键全部 `device_id`，
-  `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2），与 `statementChanged` 对这两种输入
-  返回 `true` 的保守方向一致：引擎没回报数不等于整页不命中，宁可漏报停滞也不误报。
+  `changes` 本就可能 > 1。缺值与非数值都按 1 计（第 11 轮 B-P3-2）。两者只共享**先判值在不存在、再做
+  转换**这个检查顺序，不是同一个保守方向：`undefined` 与非数值两输入下方向确实一致（`statementChanged`
+  返回 `true`、`countMarks` 记 1），但 `changes` 为 `null` 时方向相反 —— `statementChanged` 走
+  `Number(null) = 0` → 有限 → `changes > 0` → **false**（判「未变更」），`countMarks` 记 1。这个分歧是
+  有意的，别再写成「同源」：布尔那侧判「未变更」不丢数据，该行进
+  `classifyUnchangedRecords`（`repository/outcomes.ts:133`，`upsert.ts:95` 调用）用真实库存行复核；
+  计数这侧是纯观测面，引擎没回报数不等于整页不命中，宁可报「至少这么多」也不把真实写入误报成停滞。
   **求和只数行级 UPDATE，不能把整页写语句一起加**（第 12 轮 A1-P3-2），
   而**「哪几条是 UPDATE」不能靠奇偶下标判定**（第 14 轮 A1-P1-2：我上一版写的偶数下标规则是错的 ——
   回填只对**已有摘要行**的键调 refresh（见 §2「所以回填只对已有摘要行的键调 refresh」那句），
@@ -904,7 +912,12 @@ TokenBoard 把 `deepseek-harness`（DSH）列为费用不可用来源：采集�
      `usage_date > cutover` 的命中，等于连「该重开了」的信号都看不见；判据已同时数「界内仍
      `unpriced = 0 AND cost_usd = 0` 且所属键有 token 量」的行（§2 同条与 `CHANGELOG.md` 的
      `[Unreleased]`）。为这一类加周期性重扫仍然否掉（成本，理由见 §2「代价要说准」那条），CAS 式重入
-     不属本次修复。
+     不属本次修复 —— 代价写在这里：状态行 UPSERT 没有 CAS，两个 isolate 在同一 tick 读到同一页时结果
+     仍然一致（行级 UPDATE 自带 `unpriced = 0` 守卫，标记不会重复计），但若一方已推进到 `done`、
+     另一方仍持旧页，后者的无条件写会把 `phase` 退回上一代。后果是**整代重跑一遍**：幂等、不会写坏
+     任何值、多打一行 `complete`、多吃一份 D1 读。这与仓内 `backfill.ts`、`daily-self-heal.ts` 的状态
+     写同形状（都是无条件 UPSERT），15 分钟 cron 上的跨 isolate 并发本就罕见，所以按裁定不做 CAS，
+     不做的前提是这条代价有人看得见。
   接受：不做服务端按来源特例（会硬编码来源列表），也不为此推迟宽化（会违反「先宽化后收紧」）。
 - **服务端改 `unpriced` 会让行值与该行 `snapshot_hash` 的 payload 不再一致**（`snapshotHashPayload`
   含 `unpriced`，`schema.ts:195-210`），而 `/check` 只比哈希（`ingest/service.ts:35-42`）。
@@ -1238,3 +1251,15 @@ A1 的 P2 与「谁数 20 tick」落本轮修订；§已知边界的 chaosyn 条
   分别跑通），并写明它同时是 §已知边界第 3 段**迟到类**的探测器与 `CHANGELOG.md` 重开判据 (ii) 的
   取数入口。原因：这条通道决定「整轮收敛」被怎么证明，配方写错会让执行者拿着一份没有数字的输出写下
   「已证明收敛」—— 与它自己警告过的 `--yes` silent green 同族，只是这次旗标配全了照样拿不到载荷。
+- 2026-12-29 · §2「`marks` 的定义」与 §已知边界第 3 段的 CAS 那句：前者原写
+  `const raw = Number(result?.meta?.changes); marks += Number.isFinite(raw) ? raw : 1`，这串在仓库里已经
+  不存在，而且**正好重新编码了实现刚修掉的 `null` 缺陷**（`Number(null)` 是 0、有限，缺数会被算成 0 个
+  标记）；配套那句「与 `statementChanged` 对这两种输入返回 `true` 的保守方向一致」在修复后对 `null`
+  已经为假（`statementChanged` 判「未变更」）。改成与 `countMarks` 逐字一致的三行，并把方向关系写成
+  实情：只共享「先判值在不存在、再转换」的顺序，`undefined` / 非数值同向、`null` 反向，且反向是有意的
+  （布尔那侧靠 `classifyUnchangedRecords` 用真实库存行复核、不丢数据；计数那侧是观测面，宁可报下界）。
+  后者原来只有一句「CAS 式重入不属本次修复」而没有代价，补上被否之由的量化面：无 CAS 的无条件 UPSERT
+  在跨 isolate 时可能把 `phase` 退回上一代，后果是整代重跑（幂等、不写坏值、多一行 `complete`、多一份
+  D1 读），与 `backfill.ts`、`daily-self-heal.ts` 同形状。原因：整份 §2 是被实现照抄的契约，签过的公式
+  落后于代码就是让下一位实现者把 bug 抄回来 —— 落地那一版同步了计划文件里逐字引用的同一串，却没扫
+  spec 这个落点，属本文件自己数次记录过的「修订落点没扫全」错误类再一次出现，两席复审与实现方都漏了。
