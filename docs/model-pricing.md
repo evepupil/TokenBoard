@@ -27,9 +27,9 @@ input and output token prices; modality-only rows without both token prices are 
 audio, embedding and other modality rows remain available when they also expose those numeric
 token prices. Missing or zero context limits are stored as `0` instead of inventing a context size.
 A failed sync never clears or partially replaces the last successful catalogue. The diff publish
-is a single transactional batch up to the D1 statement limit; only a single sync removing more
-than ~4,657 models (over half the catalogue) would split it, and any later sync converges on
-whatever landed. A stored row whose content no longer parses is treated as changed and
+is a single transactional batch up to the D1 statement limit; only a single sync removing 4,705 or
+more models (45% of the 10,431-entry catalogue measured 2026-12-29) would split it, and any later
+sync converges on whatever landed. A stored row whose content no longer parses is treated as changed and
 overwritten by the next publish, so one corrupt row cannot wedge the sync; only an unreadable
 primary key, which the diff cannot name, still fails closed.
 
@@ -165,55 +165,104 @@ successful generation and records the failure for the next scheduled retry.
 
 ### Sync size guards
 
-Three independent ceilings bound what one sync may publish, and they fire in a fixed order. Each
-exists for a different reason, so raising the wrong one "fixes" a failure while breaking something
-downstream.
+Three ceilings bound what one sync may publish. Each exists for a different reason, so raising the
+wrong one "fixes" a failure while breaking something downstream.
 
-1. **Entry-count gate — 80,000** (`maxModelPricingEntries`, `source.ts`). Compared against the
-   catalogue, counted in *priced* entries (10,431 on 2026-12-29). It is a collector-compatibility
-   gate, not a resource gate: the Go collector paginates the public endpoint 1,000 rows at a time
-   and stops at 100 pages, so a catalogue past **100,000** fails every user's upload path with
-   "exceeded the pagination limit"; the diff walk gives up past **200,000** active rows
-   (`catalogueDiffMaxRows`, `repository.ts`). 80,000 sits below both, so the entry gate always
-   answers first and answers cheaply.
+1. **Entry-count gate — 24,000** (`maxModelPricingEntries`, `source.ts`). Counted in the entries the
+   guard actually accepts: rows with numeric input *and* output prices, which is 10,431 of the 10,883
+   entries upstream (522 of them at 0/0) as measured 2026-12-29. It is a collector-compatibility and
+   diagnosability gate, not a memory gate. Placement: 16 MiB holds about 25,653 entries at the median
+   measured per-entry size (654 B) and about 42,473 at the leanest (395 B), so 24,000 sits just below
+   both — the entry gate therefore answers first at every density the source has actually produced,
+   and it answers with numbers an operator can act on (returned count, baseline, its date, the
+   allowance) where the byte gate can only say `response exceeded 16 MiB`. The margin is thin: once
+   the average accepted entry passes roughly 699 B the byte gate wins again. The previous 80,000 was
+   unreachable at any real density, so it was a constant that could never have been the one to answer.
+   Two harder limits stay far above it, which is the sense in which this gate "always answers first":
+   the Go collector paginates the public endpoint 1,000 rows at a time and stops at 100 pages, so a
+   catalogue past **100,000** fails every user's upload path with "exceeded the pagination limit", and
+   the diff walk gives up past **200,000** active rows (`catalogueDiffMaxRows`, `repository.ts`).
 2. **Growth allowance** (`allowedModelPricingEntries`, `source.ts`). When the sync state carries an
-   accepted baseline, the limit is `min(80,000, baseline + max(5,000, 200 per day of outage))`
-   instead of the flat ceiling. The floor covers an ordinary day's churn (measured ~55-64 new
-   priced entries per day through December 2026) many times over. The per-day term is what stops
-   the gate from latching: a refusal leaves `model_count` where it was, so a fixed allowance would
-   compare the same catalogue against the same stale baseline and refuse it forever. With the
-   allowance widening by 200 a day against ~55 a day of real growth, the gap closes on its own.
-   `serverVersion` 0.7.0 replaced the flat 10,000 that had been in place since the feature landed;
-   the upstream passed 10,431 entries on 2026-12-19 and every sync failed from then until this
-   change, which is why the ceiling now carries its derivation next to it.
+   accepted baseline, the limit is `min(24,000, baseline + max(5,000, 200 per day of outage))`. The
+   floor covers an ordinary day's churn many times over — measured ~55-64 new priced entries per day
+   across 2026-12, but ~22 per day over the longer 2026-08-17 (6,198) to 2026-12-29 (10,431) series,
+   so treat the rate as a window, not a constant. The per-day term is what stops the gate latching: a
+   refusal leaves `model_count` where it was, so a fixed allowance would re-compare the same catalogue
+   against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp,
+   not a property of the formula:** once the baseline reaches `24,000 - 5,000 = 19,000` the day-aware
+   widening is flattened by the absolute ceiling and the gate is a flat wall again, which can refuse
+   forever. Today that is unreachable because the byte gate caps the catalogue near 25,000 entries —
+   so anyone who raises `maxModelPricingSourceBytes` must re-derive `maxModelPricingEntries`, the
+   floor and the per-day term in the same change, or the self-latching shape returns through that door.
 3. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
-   string before `JSON.parse`, so this is the ceiling that actually bounds memory.
+   string before `JSON.parse`, so this is the ceiling that actually bounds memory. It shares the
+   fetch with a 20-second `AbortSignal.timeout` (`source.ts`) that covers the entire body stream, so
+   16 MiB already needs a sustained ~840 KB/s from the origin; raising the byte ceiling without
+   touching the timeout means the first failure is an opaque timeout rather than a size refusal.
 
-**The next gate to fire is the byte ceiling, not the entry gate.** At the measured 691 bytes per
-entry (7,524,113 bytes over 10,883 entries), 16 MiB holds roughly 24,000 entries — reachable at the
-observed growth in about eight months. Raising it requires measuring the peak memory of a real
-Worker isolate first: local `miniflare` runs the Node V8 allocator, not workerd's, so a local number
-says nothing about production and must not be used to justify the change.
+History of the count gate: a flat 10,000 was in place from the feature's introduction until
+`serverVersion` 0.7.0. The last sync that succeeded was 2026-12-19T23:30Z, accepting 9,904 entries;
+sometime after that the upstream crossed 10,000 (10,431 measured on 2026-12-29), and every sync in
+between was refused. The exact crossing date is not recoverable from our side — only the last success
+and the current size are.
+
+Before raising 16 MiB:
+
+- Measure this fetch+parse path's peak RSS locally. Local `wrangler dev` and miniflare run the same
+  workerd engine as production (this repository treats `wrangler d1 execute --local` as "the same
+  engine and the same limits as production"), so the number is meaningful; what local does not
+  reproduce is the enforced 128 MB isolate accounting a real deployment runs under, so read a local
+  figure as a floor, not a verdict.
+- Re-read Cloudflare's published limits at the time of the change rather than trusting anything
+  written here. As fetched from the Workers limits page on 2026-12-29: CPU time per Cron Trigger is
+  10 ms on the free plan and 5 minutes (default 30 seconds) on the paid plan, with a separate
+  15-minute CPU budget for cron intervals of one hour or more. Treat those as a snapshot of that
+  page's then-current version.
+- Re-derive the entry ceiling, the floor and the per-day term together, per point 2 above.
+
+One more cost worth naming: a refused sync retries hourly (`modelPricingFailureRetryDelayMs`,
+`repository.ts`), so a ten-day freeze is roughly 240 full upstream fetches and parses — about 7.5 MB
+each. That is the real price of a gate that is wrong, and it is why refusals carry numbers.
 
 ### Noticing that the sync stopped
 
 A failed sync used to leave only a `console.error` on the cron path and a `status` column nothing
-read, which is how ten days passed unnoticed. `GET /api/v1/health` now answers a `modelPricing`
-block — `{ enabled, status, lastSuccessAt, modelCount, hoursSinceSuccess }` — with the same
-fail-soft shape as the schema probe: a database it cannot read yields `status: "unknown"` and a
-200, never a 500. The stored failure text is deliberately not exposed (the endpoint is anonymous,
-and that text carries the upstream URL and a response excerpt).
+read. `GET /api/v1/health` now answers a `modelPricing` block —
+`{ enabled, status, lastSuccessAt, modelCount, hoursSinceSuccess }` — with the same fail-soft shape as
+the schema probe: a database it cannot read yields `status: "unknown"` and a 200, never a 500. That
+read is one indexed single-row lookup per health request, inside the same `health-read` ceiling as the
+schema probe.
 
-The alert criterion is `enabled && (hoursSinceSuccess === null || hoursSinceSuccess > 48)`. Each
-part has to be able to fire, or the rule is worse than having none:
+This is a pollable surface, not a page. Nothing in this repository alerts on a failed sync — the
+catalogue-collapse and zero-flip notices are `console.error` only, and the webhook channel delivers
+daily reports, not sync failures — so the ten-day outage is not "solved" by this field; it becomes
+detectable the first time something asks.
+
+The alert criterion is `enabled && (hoursSinceSuccess === null || hoursSinceSuccess > 48)`. Each part
+has to be able to fire, or the rule is worse than having none:
 
 - `enabled` keeps a deployment that runs no sync on purpose from paging. It comes from
   `TOKENBOARD_MODEL_PRICING_SYNC_ENABLED`; a malformed value throws rather than reading as off.
-- `hoursSinceSuccess === null` covers the never-ran and cannot-tell cases. Testing the threshold
-  alone would switch the alert off for exactly those rows, since `null > 48` is false.
+- `hoursSinceSuccess === null` covers never-ran, cannot-tell, and unusable-clock rows. Testing the
+  threshold alone would switch the alert off for exactly those, since `null > 48` is false. A future
+  dated `last_success_at` (clock skew) is reported as `null` for the same reason: a negative age
+  never exceeds a threshold, and clamping it to zero would read a broken clock as "synced moments
+  ago".
 - 48 hours is twice the default 24-hour interval. A deployment that configures a longer interval
   (`TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS`, up to 168) must raise the threshold above its own
   interval, or it pages on a healthy catalogue.
+
+The stored failure text is deliberately not exposed: the endpoint is anonymous and that text carries
+the upstream URL and a response excerpt. The consequence is that a refused catalogue and an upstream
+outage are indistinguishable here — both are `status: "failed"` over an old `lastSuccessAt`. To tell
+them apart, read `model_pricing_sync_state.last_error` or the Worker log. A refusal names the returned
+count, the accepted baseline and its date, and the allowance it exceeded, plus whether the request was
+already forced.
+
+A forced sync (`POST /api/v1/model-pricing/sync`) steps over the *relative* allowance but never over
+the absolute ceiling: forcing is the operator's lever against a heuristic that is simply wrong, and it
+must not become a lever against collector compatibility. Without it the only way out of a wrong
+allowance was to ship a new constant, which is the shape of the outage being fixed here.
 
 ## Collector integration
 
