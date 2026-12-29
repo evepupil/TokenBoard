@@ -1404,6 +1404,24 @@ function createDb(
         boundValues.push(values)
         return {
           first: vi.fn(async () => {
+            // The sync reads the accepted baseline from this row before it fetches, so the stub
+            // has to answer with a well-formed row. It reports the state the claim itself just
+            // wrote on a never-synced deployment (`model_count = 0`, `last_success_at = NULL`),
+            // which sends the size guard down its no-baseline path.
+            if (sql.includes('FROM model_pricing_sync_state') && sql.includes('model_count as modelCount')) {
+              return {
+                status: 'success',
+                sourceUrl: 'https://models.dev/api.json',
+                lastStartedAt: '2026-04-29T10:00:00.000Z',
+                lastSuccessAt: null,
+                lastFailureAt: null,
+                lastSourceUpdatedAt: null,
+                modelCount: 0,
+                activeGeneration: null,
+                lastError: null,
+                updatedAt: '2026-04-29T10:00:00.000Z'
+              }
+            }
             // The rate-limit ceiling charges with one guarded upsert whenever a request is
             // counted (pricing cache hits are not). Without an answer here the charge falls
             // back to "over the ceiling" and every request 429s, so this stub reports a

@@ -2,9 +2,32 @@ import { modelPricingProviderPattern } from './validation'
 
 export const defaultModelPricingSourceUrl = 'https://models.dev/api.json'
 export const maxModelPricingSourceBytes = 16 * 1024 * 1024
-export const maxModelPricingEntries = 10_000
+// An entry-count ceiling for the catalogue, sized for collector compatibility rather than for
+// resource protection — the payload is read whole into a string and `JSON.parse`d, so memory is
+// bounded by `maxModelPricingSourceBytes`, not by this number. It has to stay below two other
+// limits that sit downstream of a published catalogue:
+//
+// - 80,000 < 100,000: the Go collector paginates the public endpoint with
+//   `for page := 0; page < 100; page++` at `PageSize = 1_000`
+//   (`clients/go/internal/pricing/catalogue.go`). A catalogue past 100,000 makes every collector
+//   fail with "exceeded the pagination limit" — that is every user's upload path, not this sync.
+// - 80,000 < 200,000: the diff walk `catalogueDiffMaxRows` in `repository.ts` throws past that
+//   many active rows, so the entry gate always answers before the slower limit does.
+//
+// Do not read this as a memory guard. At the measured 691 bytes per entry (7,524,113 bytes over
+// 10,883 entries on 2026-12-29) the 16 MiB byte ceiling holds roughly 24,000 entries, so the next
+// sync to fail will fail on size, not on count — see "Sync size guards" in docs/model-pricing.md.
+export const maxModelPricingEntries = 80_000
+// Growth allowance over the last accepted baseline. The floor covers an ordinary day's churn
+// many times over (measured ~55-64 new priced entries per day across 2026-12) so a healthy
+// catalogue is never refused, and the per-day term is what keeps the gate from latching: see
+// `allowedModelPricingEntries`.
+export const modelPricingGrowthFloorEntries = 5_000
+export const modelPricingGrowthEntriesPerDay = 200
 export const maxModelPricingValueDepth = 32
 export const maxModelPricingValueNodes = 2_048
+
+const millisecondsPerDay = 86_400_000
 
 type JsonRecord = Record<string, unknown>
 
@@ -40,11 +63,20 @@ export type ModelPricingSourceSnapshot = {
 
 export type PricingFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
+// What this deployment last accepted, read from `model_pricing_sync_state`. `modelCount` is
+// written only on the success and unchanged paths — `claimModelPricingSync`'s `DO UPDATE SET`
+// leaves it alone — so it is the size of the last catalogue that passed this guard.
+export type ModelPricingBaseline = {
+  modelCount: number
+  lastSuccessAt: string | null
+}
+
 export async function fetchModelPricingSource(
   input: {
     sourceUrl?: string
     now?: Date
     fetcher?: PricingFetcher
+    previous?: ModelPricingBaseline
   } = {}
 ): Promise<ModelPricingSourceSnapshot> {
   const sourceUrl = validateSourceUrl(input.sourceUrl ?? defaultModelPricingSourceUrl)
@@ -82,12 +114,43 @@ export async function fetchModelPricingSource(
     throw new Error(`Model pricing source returned invalid JSON: ${errorMessage(error)}`)
   }
 
-  return normalizeModelsDevPayload(payload, { sourceUrl, fetchedAt })
+  return normalizeModelsDevPayload(payload, { sourceUrl, fetchedAt, previous: input.previous })
+}
+
+// How many priced entries a sync may accept given the last accepted catalogue.
+//
+// The allowance is time-aware on purpose. A fixed allowance would reproduce the very bug this
+// gate is meant to stop: a refusal leaves `model_count` untouched, so the next sync compares
+// against the same stale baseline and refuses again, forever. Growing the allowance by
+// `modelPricingGrowthEntriesPerDay` per day of outage — against the measured ~55-64 entries per
+// day the upstream actually adds — means the gap closes on its own, so a recovery is structural
+// rather than something an operator has to notice and fix.
+export function allowedModelPricingEntries(previousModelCount: number, staleDays: number): number {
+  // No usable baseline (never synced, or a corrupt count that cannot be compared): fall back to
+  // the absolute ceiling. Written as `!(x > 0)` instead of `x <= 0` so a NaN from a malformed
+  // state row lands on the ceiling rather than silently disabling the guard altogether.
+  if (!(previousModelCount > 0)) return maxModelPricingEntries
+  // A partial day still counts as a day, and a baseline timestamp in the future (clock skew)
+  // must not shrink the allowance below the floor.
+  const days = Number.isFinite(staleDays) ? Math.max(1, Math.ceil(staleDays)) : 1
+  const headroom = Math.max(modelPricingGrowthFloorEntries, modelPricingGrowthEntriesPerDay * days)
+  return Math.min(maxModelPricingEntries, previousModelCount + headroom)
+}
+
+// Age of the accepted baseline in days, floored at one: an absent, unparsable or future-dated
+// timestamp says nothing about how long the catalogue has been frozen, so it gets the smallest
+// allowance instead of the widest.
+function baselineStaleDays(fetchedAt: string, lastSuccessAt: string | null) {
+  const baselineAt = lastSuccessAt === null ? Number.NaN : Date.parse(lastSuccessAt)
+  if (!Number.isFinite(baselineAt)) return 1
+  const staleDays = (Date.parse(fetchedAt) - baselineAt) / millisecondsPerDay
+  if (!Number.isFinite(staleDays) || staleDays < 1) return 1
+  return staleDays
 }
 
 export function normalizeModelsDevPayload(
   payload: unknown,
-  input: { sourceUrl?: string; fetchedAt?: string } = {}
+  input: { sourceUrl?: string; fetchedAt?: string; previous?: ModelPricingBaseline } = {}
 ): ModelPricingSourceSnapshot {
   const sourceUrl = validateSourceUrl(input.sourceUrl ?? defaultModelPricingSourceUrl)
   const fetchedAt = input.fetchedAt ?? new Date().toISOString()
@@ -110,9 +173,24 @@ export function normalizeModelsDevPayload(
   if (models.length === 0) {
     throw new Error('Model pricing source did not contain any models with numeric input and output prices')
   }
-  if (models.length > maxModelPricingEntries) {
+  // Omitting `previous` means no baseline is known, which selects the absolute ceiling and keeps
+  // every existing caller and fixture on the behaviour it had before the growth gate existed.
+  const previous = input.previous
+  const allowedEntries = previous
+    ? allowedModelPricingEntries(previous.modelCount, baselineStaleDays(fetchedAt, previous.lastSuccessAt))
+    : maxModelPricingEntries
+  if (models.length > allowedEntries) {
+    // Name every number an operator needs to decide what this means: what came back, what was
+    // accepted last, when that was, and what this sync was allowed to take — and which of the two
+    // gates refused it. A bare ceiling would read as "the catalogue is too big" when the real
+    // question is whether the baseline is stale.
+    const reason = previous
+      ? `the last accepted catalogue held ${previous.modelCount} entries on ` +
+        `${previous.lastSuccessAt ?? 'an unknown date'}, and this sync allowed ${allowedEntries}`
+      : `no accepted baseline to compare against, so the absolute ceiling of ${maxModelPricingEntries} applies`
     throw new Error(
-      `Model pricing source returned ${models.length} models; refusing more than ${maxModelPricingEntries}`
+      `Model pricing source returned ${models.length} models; refusing the catalogue because it exceeds ` +
+        `the limit of ${allowedEntries} entries for this sync (${reason})`
     )
   }
 

@@ -75,6 +75,41 @@ describe('model pricing service', () => {
     expect(db.sql.join('\n')).toContain("status = 'failed'")
   })
 
+  // The entry guard is only as good as the baseline it is handed: without the stored
+  // `model_count` the sync falls back to the absolute ceiling and the guard never binds.
+  test('feeds the stored baseline into the entry guard', async () => {
+    const db = createDb({ claimChanges: 1, syncState: syncStateRow(1_000) })
+    const fetcher = vi.fn(async () => new Response(JSON.stringify(catalogueFixture(7_000)), { status: 200 }))
+
+    const message = await runModelPricingSync({
+      env: { DB: db, TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: undefined },
+      now: new Date('2026-12-29T00:00:00.000Z'),
+      fetcher
+    }).then(
+      () => {
+        throw new Error('expected the sync to refuse the catalogue, but it succeeded')
+      },
+      (error: unknown) => (error instanceof Error ? error.message : String(error))
+    )
+
+    // The refusal quotes the returned count, the accepted baseline and the allowance, so the
+    // state row really reached the guard rather than the absolute ceiling being applied.
+    expect(message).toContain('Model pricing sync failed')
+    expect(message).toContain('refusing')
+    expect(message).toContain('7000')
+    expect(message).toContain('1000')
+    expect(message).toContain('6000')
+    // The baseline has to be read after the claim: the claim is the statement that creates
+    // the row on a deployment that has never synced.
+    const claimIndex = db.sql.findIndex((query) => query.includes('INSERT INTO model_pricing_sync_state'))
+    const readIndex = db.sql.findIndex(
+      (query) => query.includes('FROM model_pricing_sync_state') && query.includes('model_count as modelCount')
+    )
+    expect(claimIndex).toBeGreaterThanOrEqual(0)
+    expect(readIndex).toBeGreaterThan(claimIndex)
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
   test('validates deployment settings instead of silently accepting invalid values', () => {
     expect(modelPricingSyncEnabled({ TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: undefined })).toBe(false)
     expect(modelPricingSyncEnabled({ TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true' })).toBe(true)
@@ -282,7 +317,7 @@ function storedState(
   }
 }
 
-function createDb(options: { claimChanges: number; lockedUntil?: string }) {
+function createDb(options: { claimChanges: number; lockedUntil?: string; syncState?: Record<string, unknown> }) {
   const sql: string[] = []
   const batch = vi.fn(async (statements: unknown[]) => statements.map(() => ({ success: true, meta: { changes: 1 } })))
   const db = {
@@ -300,6 +335,7 @@ function createDb(options: { claimChanges: number; lockedUntil?: string }) {
             },
             async first() {
               if (query.includes('locked_until')) return { lockedUntil: options.lockedUntil ?? null }
+              if (options.syncState && query.includes('model_count as modelCount')) return options.syncState
               return null
             },
             async all() {
@@ -312,6 +348,36 @@ function createDb(options: { claimChanges: number; lockedUntil?: string }) {
     batch
   }
   return db as unknown as D1Database & { sql: string[]; batch: ReturnType<typeof vi.fn> }
+}
+
+// The state row as `readModelPricingSyncState` expects it: snake_case columns aliased to camelCase.
+function syncStateRow(modelCount: number) {
+  return {
+    status: 'success',
+    sourceUrl: 'https://models.dev/api.json',
+    lastStartedAt: '2026-12-28T00:00:00.000Z',
+    lastSuccessAt: '2026-12-28T00:00:00.000Z',
+    lastFailureAt: null,
+    lastSourceUpdatedAt: '2026-12-28',
+    modelCount,
+    activeGeneration: 'generation-one',
+    lastError: null,
+    updatedAt: '2026-12-28T00:00:00.000Z'
+  }
+}
+
+// A large priced catalogue kept under a single provider, so the fixture costs one record.
+function catalogueFixture(count: number) {
+  const models: Record<string, unknown> = {}
+  for (let index = 0; index < count; index += 1) {
+    models[`model-${index}`] = { id: `model-${index}`, cost: { input: 1, output: 2 } }
+  }
+  return {
+    openai: {
+      doc: 'https://developers.openai.com/api/docs/pricing',
+      models
+    }
+  }
 }
 
 function sourceFixture() {

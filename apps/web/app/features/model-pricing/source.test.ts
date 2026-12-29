@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import {
+  allowedModelPricingEntries,
   fetchModelPricingSource,
   maxModelPricingEntries,
   maxModelPricingSourceBytes,
@@ -85,20 +86,89 @@ describe('model pricing source', () => {
     expect(normalizeModelsDevPayload(payload).models.some((model) => model.provider === 'xai')).toBe(false)
   })
 
-  test('rejects a source catalogue above the model entry limit', () => {
-    const models: Record<string, unknown> = {}
-    for (let index = 0; index <= maxModelPricingEntries; index += 1) {
-      models[`model-${index}`] = { cost: { input: 1, output: 2 } }
-    }
+  // The defect this guards: the measured upstream catalogue (10,431 priced entries on
+  // 2026-12-29) against the last accepted baseline (9,904 on 2026-12-19) was refused by the
+  // flat 10,000-entry ceiling, so every sync failed for ten days.
+  test('accepts the measured catalogue against the last accepted baseline', () => {
+    const payload = pricedCatalogue(10_431)
+
+    const result = normalizeModelsDevPayload(payload, {
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+      previous: { modelCount: 9_904, lastSuccessAt: '2026-12-19T23:30:00.000Z' }
+    })
+
+    expect(result.models).toHaveLength(10_431)
+  })
+
+  test('refuses a catalogue beyond the growth allowance and names both bounds', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(7_000), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    // Returned count, accepted baseline, and the allowance this sync was given.
+    expect(message).toContain('7000')
+    expect(message).toContain('1000')
+    expect(message).toContain('6000')
+    // The refusal has to say which gate fired, not just quote a bare number.
+    expect(message).toContain('2026-12-28T00:00:00.000Z')
+  })
+
+  test('refuses exactly one entry past the allowed boundary', () => {
+    expect(() =>
+      normalizeModelsDevPayload(pricedCatalogue(5_101), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 100, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    ).toThrow('refusing')
+  })
+
+  test('accepts exactly at the allowed boundary', () => {
+    const result = normalizeModelsDevPayload(pricedCatalogue(5_100), {
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+      previous: { modelCount: 100, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+    })
+
+    expect(result.models).toHaveLength(5_100)
+  })
+
+  // The guard must not latch. A refusal leaves `model_count` where it was, so a fixed allowance
+  // would refuse the same catalogue forever; the day-aware headroom outgrows the real drift.
+  test('the growth allowance widens with the outage so a refused sync can recover', () => {
+    const payload = pricedCatalogue(6_500)
 
     expect(() =>
-      normalizeModelsDevPayload({
-        openai: {
-          doc: 'https://developers.openai.com/api/docs/pricing',
-          models
-        }
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
       })
-    ).toThrow(`refusing more than ${maxModelPricingEntries}`)
+    ).toThrow('refusing')
+
+    expect(
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-11-29T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(6_500)
+  })
+
+  test('a fresh baseline falls back to the absolute ceiling', () => {
+    expect(allowedModelPricingEntries(0, 1)).toBe(maxModelPricingEntries)
+    expect(allowedModelPricingEntries(0, 30)).toBe(maxModelPricingEntries)
+  })
+
+  test('allowedModelPricingEntries grows with the outage and clamps at the ceiling', () => {
+    expect(allowedModelPricingEntries(0, 1)).toBe(80_000)
+    // 9,904 + max(5,000 floor, 200/day x 10 days) = 14,904.
+    expect(allowedModelPricingEntries(9_904, 10)).toBe(14_904)
+    expect(allowedModelPricingEntries(10_431, 1)).toBe(15_431)
+    expect(allowedModelPricingEntries(10_431, 730)).toBe(80_000)
+    expect(allowedModelPricingEntries(10_431, 0)).toBe(15_431)
+    expect(allowedModelPricingEntries(10_431, Number.NaN)).toBe(15_431)
+    expect(allowedModelPricingEntries(10_431, -5)).toBe(15_431)
   })
 
   test('rejects impossible calendar dates in source metadata', () => {
@@ -347,6 +417,30 @@ describe('model pricing source', () => {
     }
   })
 })
+
+// A catalogue of `count` priced entries kept under one provider, so a size-boundary test costs
+// one provider record rather than one per entry.
+function pricedCatalogue(count: number) {
+  const models: Record<string, unknown> = {}
+  for (let index = 0; index < count; index += 1) {
+    models[`model-${index}`] = { cost: { input: 1, output: 2 } }
+  }
+  return {
+    openai: {
+      doc: 'https://developers.openai.com/api/docs/pricing',
+      models
+    }
+  }
+}
+
+function thrownMessage(run: () => unknown) {
+  try {
+    run()
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+  throw new Error('expected the catalogue to be refused, but it was accepted')
+}
 
 function fixturePayload() {
   return {
