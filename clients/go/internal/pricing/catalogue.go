@@ -697,7 +697,11 @@ func normalizeCachedCatalogue(value any, endpointOrigin string) (Catalogue, erro
 // the prepare memo together assume the pricing package's tests stay
 // sequential — the package uses no t.Parallel today; enabling it must first
 // give each test isolated seam and memo state (resetPrepareMemo exists, but a
-// parallel test would still race on the seam swap itself).
+// parallel test would still race on the seam swap itself). The same premise
+// covers PaginationBudget (round-3 P3-3): tests shrink it and restore it
+// plainly (pagination_restart_test.go), so parallel tests would race on the
+// budget too. Both belong to one registered precondition — see the R2-P3-6 /
+// R3 registration in the wave report before turning on t.Parallel.
 var readPricingCache = readPricingCacheFromDisk
 
 func readPricingCacheFromDisk(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {
