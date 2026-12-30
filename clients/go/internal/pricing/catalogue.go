@@ -58,12 +58,23 @@ const RefreshMarkerFileName = "model-pricing-refresh.json"
 // enough that a run's second provider prepare and back-to-back runs do not re-hit it.
 const RefreshFailureBackoff = 10 * time.Minute
 
-// TimeoutBackoff is the window recorded when a refresh failed because the
-// pagination WALL budget fired (round-3 P2-1). A wall timeout is not evidence
-// of a broken endpoint — a merely slow link trips it while the endpoint is
-// fine — so the client must not freeze that endpoint for ten minutes on top
-// of the 90s the attempt already cost. The short window still stops the
-// same-round retry storm; the next scheduled attempt is allowed again quickly.
+// TimeoutBackoff is the window recorded when a refresh failed on a context
+// DEADLINE — which the current error chain cannot attribute precisely
+// (round-4 N1, comment-only ruling): it covers the pagination wall budget
+// firing (the intended slow-link case), but http.Client.Timeout on the
+// per-request 20s cap surfaces errors that also satisfy
+// errors.Is(err, context.DeadlineExceeded) (measured: a connected-but-never-
+// answering endpoint trips this branch at 20.009s). A truly wedged endpoint
+// therefore also gets the short window, so each non-hook process pays at most
+// one ~20s attempt per minute instead of trusting a ten-minute suppression
+// built on a misclassification. The classification deliberately keys on the
+// error alone (no net.Error / url.Error unwrapping): those shapes are tied to
+// a specific Go runtime's timeout wrapping (verified on go1.27.5) and would
+// rot on upgrade. A dead endpoint keeps costing attempts; every process still
+// fetches at most once (the failed core is not memoized, but neither is it
+// retried within the process beyond the short window).
+// Short enough that a slow link retries next round, long enough that a whole
+// run's remaining prepares do not each re-pay the ~90s attempt.
 const TimeoutBackoff = 60 * time.Second
 
 // DynamicConfigFileName is the generated ccusage config inside the state
@@ -342,18 +353,30 @@ func writeRefreshFailure(path, endpointOrigin string, now time.Time, window time
 		EndpointOrigin: endpointOrigin,
 		FailedAt:       now.UTC().Format(time.RFC3339Nano),
 	}
+	// The window always describes the LATEST failure, whatever the stored
+	// marker claimed (round-4 N2, both directions pinned by
+	// TestMarkerRecordsTheLatestFailureWindow): a timeout after a failure
+	// marker shortens it (the endpoint answered), an endpoint failure after a
+	// timeout marker re-claims the full window. The field is whole seconds;
+	// a sub-second window clamps to 1s rather than serializing as absent and
+	// reading back as the ten-minute default.
 	if window > 0 {
-		marker.BackoffSeconds = int(window / time.Second)
+		seconds := int(window / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		marker.BackoffSeconds = seconds
 	}
 	return writeJSONAtomically(path, marker, 0o600)
 }
 
-// refreshFailureWindow picks the suppression window from the failure cause:
-// the pagination wall budget firing is a slowness signal, not an
-// endpoint-failure evidence (round-3 P2-1) — it suppresses for TimeoutBackoff
-// instead of the ten-minute RefreshFailureBackoff, so a merely slow link keeps
-// retrying on later rounds instead of freezing the catalogue the way F1 set
-// out to unfreeze.
+// refreshFailureWindow picks the suppression window from the failure cause.
+// Any error whose chain satisfies context.DeadlineExceeded — the pass wall
+// budget AND the per-request client timeout alike (see TimeoutBackoff for
+// why the two are deliberately not separated, round-4 N1) — is treated as
+// slowness, not endpoint failure: a ten-minute freeze on a merely slow link
+// would re-freeze the catalogue on exactly the tool-source-only machines F1
+// set out to unfreeze (round-3 P2-1).
 func refreshFailureWindow(err error) time.Duration {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return TimeoutBackoff
@@ -418,14 +441,21 @@ func FetchCatalogue(
 // F3's restart putting ~50s on the table for a merely unlucky first pass. The
 // fix is not to shrink this budget below a healthy refresh (that would turn
 // normal syncs into mass timeouts — worse than the original problem); it is to
-// move catalogue pagination OUT of the withRunLock critical section entirely,
-// a structural change scheduled as its own wave (round-3 P2-2). Until then,
-// treat 35s as an amplification risk this bound limits (200s+ unbounded → 90s)
-// but does not eliminate.
+// move catalogue pagination OUT of the withRunLock critical section entirely.
+// That structural change is REGISTERED AND OWNED: the controller is taking it
+// as a separate wave (G4 / round-3 P2-2), cost estimate: hoisting the
+// LoadCatalogue fetch ahead of lock acquisition (a prewarm step) — a change in
+// cli.go's sync entry path plus the routing prewarm it must then tolerate,
+// not in this package. Until that wave lands, treat 35s as an amplification
+// risk this bound limits (200s+ unbounded → ≤90s per pass) but does not
+// eliminate.
 //
-// The doubled worst case (two passes plus fresh budgets, 180s) still sits
-// under the CLI's own 15-minute per-source collection budget. A test may
-// shrink it; production never does.
+// Per-source ordering (round-4 N5(c), stated precisely): claude-code builds
+// its scan budget BEFORE preparing, so its ~180s worst case is INSIDE the
+// 2×900s scan allowance; ccusage tools and codex prepare first and only then
+// apply their per-source budget, so the same worst case is ADDED to the
+// 900s, not contained in it. Both orderings keep 180s ≪ 900s, which is the
+// magnitude claim. A test may shrink the budget; production never does.
 var PaginationBudget = 90 * time.Second
 
 // fetchCataloguePass runs one bounded pagination pass under its own
@@ -695,13 +725,13 @@ func normalizeCachedCatalogue(value any, endpointOrigin string) (Catalogue, erro
 // memoization tests can count the cache reads a prepare performs; production
 // code never replaces it. Swapping a process-global (the tests' wrapping) and
 // the prepare memo together assume the pricing package's tests stay
-// sequential — the package uses no t.Parallel today; enabling it must first
-// give each test isolated seam and memo state (resetPrepareMemo exists, but a
-// parallel test would still race on the seam swap itself). The same premise
-// covers PaginationBudget (round-3 P3-3): tests shrink it and restore it
-// plainly (pagination_restart_test.go), so parallel tests would race on the
-// budget too. Both belong to one registered precondition — see the R2-P3-6 /
-// R3 registration in the wave report before turning on t.Parallel.
+// sequential — the package uses no t.Parallel today. Enabling it must FIRST
+// make these three objects per-test (the registered precondition, owned by
+// whoever turns t.Parallel on, cost about one test file's refactor):
+// readPricingCache (resetPrepareMemo only covers the memo, not the seam
+// swap), prepareMemo itself, and PaginationBudget (tests shrink it and restore
+// it plainly — round-4 P3-3). A parallel test racing on any of them produces
+// cross-test flake, not a caught bug.
 var readPricingCache = readPricingCacheFromDisk
 
 func readPricingCacheFromDisk(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {

@@ -1,17 +1,35 @@
 package pricing
 
-// Structural guard (review round 2 P3-1, hardened per round 3): the in-process
-// prepare memo is keyed on the caller's clock value, and the production shape
-// is "providers never pass Now". TestPrepareMemoHitsWithoutAnInjectedNow only
-// pins the key shape inside this package — a provider injecting
-// `Now: time.Now()` would split the round's key per call and silently kill F4
-// while every memo test stayed green. This test walks the WHOLE module (not a
-// hand-listed file set, which round 3 proved blind to a fifth call site), and
-// requires each Prepare argument to be an inline `pricing.PrepareInput`
-// composite literal — the round-3 B2 shape (build the input, set .Now, call)
-// fails as "not an inline literal", and any NEW production site fails the
-// exact-site-count assertion. Style follows the repo's other structural guards
-// (cmd/tokenboard/main_test.go, ccusagetool/import_test.go).
+// Structural guard (round 2 P3-1, module-wide per round 3, calibrated per
+// round 4 N4/N3): the in-process prepare memo is keyed on the caller's clock
+// value, and the production shape is "providers never pass Now". A provider
+// that started injecting `Now: time.Now()` would split the round's memo key
+// per call and silently kill F4 while every memo test stayed green; this test
+// walks the WHOLE module and flags the Now-bearing shapes it can see.
+//
+// What it catches:
+//   - an inline pricing.PrepareInput literal carrying a Now: key;
+//   - a prebuilt input (p := pricing.PrepareInput{...}; p.Now = ...;
+//     pricing.Prepare(p)) where the .Now assignment sits in the same function.
+//
+// What it deliberately does NOT catch — this is a REMINDER guard, not a hard
+// gate (round 4 N3, measured bypasses): an aliased import (tp "…/internal/
+// pricing"; tp.Prepare(tp.PrepareInput{Now: …})), a same-package bare
+// Prepare(PrepareInput{…}), and a function value (f := pricing.Prepare) all
+// evade name-based matching, and a prebuilt input built in a different
+// function evades the .Now scan. Tightening past this turns into an import
+// graph; the cheap property we want is that the four known sites and the
+// guard's own file stay under review when someone touches them.
+// Legitimate prebuilt inputs WITHOUT Now stay green (cmd/parity and
+// cmd/bench-collect style): needing a conditional or staged input is not a
+// violation — passing Now is. If a future production site genuinely needs a
+// non-inline input, no guard change is required; if it needs Now, that is the
+// F4 regression this guard exists to point at.
+//
+// The exact production SITE SET is also pinned: adding a fifth pricing.Prepare
+// call anywhere fails the set comparison and forces the author (and review)
+// to see the memo-shape rule. Style follows the repo's other source-scanning
+// guards (cmd/tokenboard/main_test.go, ccusagetool/import_test.go).
 
 import (
 	"go/ast"
@@ -25,10 +43,10 @@ import (
 	"testing"
 )
 
-// productionPrepareSites is the COMPLETE expected set of non-test
-// pricing.Prepare call sites, as "relative/file.go#Nth-call". Adding a call in
-// production (any file) or moving one requires updating this list AND keeps
-// the Now/literal checks.
+// productionPrepareSites is the complete expected set of non-test
+// pricing.Prepare call sites, one entry PER CALL (a file holding two calls
+// appears twice). Adding, removing, or moving a call site must update this
+// list AND keeps the Now rules above.
 var productionPrepareSites = []string{
 	"internal/collect/providers/ccusagetool/ccusagetool.go",
 	"internal/collect/providers/claudecode/native.go",
@@ -56,7 +74,6 @@ func TestProductionPrepareCallsAreInlineLiteralsWithoutNow(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		// Cheap pre-filter before parsing.
 		if !strings.Contains(string(source), "pricing.Prepare(") {
 			return nil
 		}
@@ -65,48 +82,59 @@ func TestProductionPrepareCallsAreInlineLiteralsWithoutNow(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		ast.Inspect(parsed, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "Prepare" {
-				return true
-			}
-			if pkgIdent, ok := sel.X.(*ast.Ident); !ok || pkgIdent.Name != "pricing" {
-				return true
-			}
-			rel, relErr := filepath.Rel(moduleRoot, path)
-			if relErr != nil {
-				t.Errorf("rel path for %s: %v", path, relErr)
-				return true
-			}
-			found = append(found, filepath.ToSlash(rel))
+		rel, relErr := filepath.Rel(moduleRoot, path)
+		if relErr != nil {
+			t.Errorf("rel path for %s: %v", path, relErr)
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		inspectPrepareCalls(parsed, func(call *ast.CallExpr, enclosing *ast.FuncDecl) {
+			found = append(found, rel)
 			if len(call.Args) != 1 {
 				t.Errorf("%s: pricing.Prepare takes %d args, want 1", rel, len(call.Args))
-				return true
+				return
 			}
-			literal, ok := call.Args[0].(*ast.CompositeLit)
-			if !ok {
-				t.Errorf("%s: pricing.Prepare argument must be an inline pricing.PrepareInput composite literal — "+
-					"a prebuilt input (input := ...; input.Now = ...; Prepare(input)) hides Now: from this guard", rel)
-				return true
-			}
-			if typeIdent, ok := literal.Type.(*ast.SelectorExpr); !ok || typeIdent.Sel.Name != "PrepareInput" {
-				t.Errorf("%s: pricing.Prepare argument type is not pricing.PrepareInput", rel)
-				return true
-			}
-			for _, elt := range literal.Elts {
-				keyValue, ok := elt.(*ast.KeyValueExpr)
-				if !ok {
-					continue
+			switch arg := call.Args[0].(type) {
+			case *ast.CompositeLit:
+				if typeIdent, ok := arg.Type.(*ast.SelectorExpr); !ok || typeIdent.Sel.Name != "PrepareInput" {
+					t.Errorf("%s: pricing.Prepare argument type is not pricing.PrepareInput", rel)
+					return
 				}
-				if key, ok := keyValue.Key.(*ast.Ident); ok && key.Name == "Now" {
-					t.Errorf("%s: pricing.Prepare passes Now: — the production memo shape must stay Now-free (tests may inject)", rel)
+				for _, elt := range arg.Elts {
+					keyValue, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					if key, ok := keyValue.Key.(*ast.Ident); ok && key.Name == "Now" {
+						t.Errorf("%s: pricing.Prepare passes Now: — the production memo shape must stay Now-free (tests may inject)", rel)
+					}
 				}
+			case *ast.Ident:
+				// Prebuilt input (legitimate without Now — round-4 N4). Only
+				// a same-function `argName.Now = ...` assignment trips it.
+				if enclosing == nil {
+					return
+				}
+				ast.Inspect(enclosing, func(node ast.Node) bool {
+					assign, ok := node.(*ast.AssignStmt)
+					if !ok || len(assign.Lhs) != 1 {
+						return true
+					}
+					target, ok := assign.Lhs[0].(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					base, ok := target.X.(*ast.Ident)
+					if !ok || base.Name != arg.Name {
+						return true
+					}
+					if target.Sel.Name == "Now" {
+						t.Errorf("%s: the pricing.Prepare argument %s has %s.Now assigned in this function — "+
+							"the production memo shape must stay Now-free (tests may inject)", rel, arg.Name, arg.Name)
+					}
+					return true
+				})
 			}
-			return true
 		})
 		return nil
 	})
@@ -117,7 +145,49 @@ func TestProductionPrepareCallsAreInlineLiteralsWithoutNow(t *testing.T) {
 	want := append([]string{}, productionPrepareSites...)
 	sort.Strings(want)
 	if strings.Join(found, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("pricing.Prepare production sites =\n%s\nwant exactly\n%s\n(a new or moved call site must be listed here AND stays bound by the literal/Now rules)",
+		t.Fatalf("pricing.Prepare production sites =\n%s\nwant exactly\n%s\n(a new or moved call site must be listed here AND stays bound by the Now rules)",
 			strings.Join(found, "\n"), strings.Join(want, "\n"))
 	}
+}
+
+// inspectPrepareCalls visits every pricing.Prepare(...) call in the file and
+// hands the visitor the enclosing function (nil at package level) so the
+// prebuilt-input .Now scan stays function-local.
+func inspectPrepareCalls(parsed *ast.File, visit func(call *ast.CallExpr, enclosing *ast.FuncDecl)) {
+	for _, decl := range parsed.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok {
+			ast.Inspect(fn, func(node ast.Node) bool {
+				if call := prepareCall(node); call != nil {
+					visit(call, fn)
+				}
+				return true
+			})
+			continue
+		}
+		if gen, ok := decl.(*ast.GenDecl); ok {
+			ast.Inspect(gen, func(node ast.Node) bool {
+				if call := prepareCall(node); call != nil {
+					visit(call, nil)
+				}
+				return true
+			})
+		}
+	}
+}
+
+func prepareCall(node ast.Node) *ast.CallExpr {
+	call, ok := node.(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Prepare" {
+		return nil
+	}
+	pkgIdent, ok := sel.X.(*ast.Ident)
+	if !ok || pkgIdent.Name != "pricing" {
+		return nil
+	}
+	return call
 }
