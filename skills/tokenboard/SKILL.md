@@ -203,10 +203,10 @@ Windows having no load average are recorded as not applicable and collect as nor
 probe tries `/usr/sbin/sysctl`, then `/usr/bin/sysctl`, `/sbin/sysctl` and the bare name. The accepted
 residual is stated rather than hidden: a host whose hard probes stay broken *and* which really is busy
 still never collects from a hook (the scheduled run is the backstop), because starting a multi-GB scan
-on an unverified floor is the worse bet — and it is diagnosable rather than silent, since
-`recentRuns.hardEvidenceMissing` names the signals that failed to answer **within the recent 7-day
-window** (a union over the window, not the current state: the field keeps appearing after the probe
-recovers, until that failure ages out of the window) and `hard-signals-unreadable`
+on an unverified floor is the worse bet — and it is diagnosable rather than silent.
+`recentRuns.hardEvidenceMissing` names the signals that failed to answer at some point inside
+**the recent 7-day window** (a union over the window, not the current state: the field keeps appearing
+after the probe recovers, until that failure ages out of the window), and `hard-signals-unreadable`
 counts in `skippedReasons`. Windows has no soft signal at all, so a dead memory probe there surfaces
 only through those two fields. A waiver whose budget file cannot be written is not granted at all: `waiver-unavailable`. Load is a soft signal: it is not enough
 to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
