@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,6 +85,11 @@ func TestWarmHookCursorsDoNotAdvanceTheCodexMarkOverAPrunedTree(t *testing.T) {
 	}
 	if stderr.Len() == 0 {
 		t.Fatal("skipping a warm has to be said, not swallowed")
+	}
+	// Several Codex profiles warm one cursor each, so a skip that does not name its
+	// profile cannot be acted on.
+	if !strings.Contains(stderr.String(), "profile "+filepath.Base(home)) {
+		t.Errorf("stderr = %q, want the skipped warm to name the profile", stderr.String())
 	}
 }
 

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -100,14 +101,17 @@ func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env, stderr 
 		}
 	}
 	for index := range homes {
+		// A machine can run several Codex profiles and warm one cursor each, so each
+		// line has to say which profile it is about or the operator cannot act on it.
+		label := filepath.Base(homes[index])
 		pruned, err := codex.CodexHomeHasPrunedSessions(homes[index], symlinkRoots)
 		if err != nil {
 			// Same rule: a root the walker refuses is a root nothing can claim about.
-			warnWarm(stderr, "codex hook cursor warm skipped: the session tree could not be read")
+			warnWarm(stderr, fmt.Sprintf("codex hook cursor warm skipped for profile %s: the session tree could not be read", label))
 			continue
 		}
 		if pruned {
-			warnWarm(stderr, "codex hook cursor warm skipped: the session scan cut subtrees past a scan ceiling")
+			warnWarm(stderr, fmt.Sprintf("codex hook cursor warm skipped for profile %s: the session scan cut subtrees past a scan ceiling", label))
 			continue
 		}
 		if err := sessioncursor.WarmHookCursorHighWater(sessioncursor.WarmInput{
