@@ -672,3 +672,73 @@ test('writeDeviceLink updateOnly writes the whole link when no entry exists yet'
     await rm(root, { recursive: true, force: true })
   }
 })
+
+// P2-1: `updateOnly` merged the un-rotated fields from the STORE mirror,
+// then wrote that merge back into config.json — the file `readDeviceLink`
+// treats as canonical. rotate-token writes config first and the store second,
+// so a failed store rename (exactly the K1a-3 busy-rename shape) leaves
+// "config new, store old" permanently, and the next reconnect would downgrade
+// config.json back to the store's stale device identity while the upload
+// token still belongs to the rotated device row. The merge base is now the
+// canonical link read INSIDE the lock: config wins where both exist, and the
+// diverged mirror converges to it instead of overwriting it.
+test('writeDeviceLink updateOnly merges against the canonical config when it diverges from the store', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-canonical-merge-'))
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  process.env.TOKENBOARD_CONFIG_DIR = root
+  try {
+    writeConfig({
+      activeServer: 'https://tokenboard.example',
+      servers: {
+        'https://tokenboard.example': {
+          endpoint: 'https://tokenboard.example/api/v1/ingest',
+          uploadToken: 'token-new',
+          deviceId: 'device-new',
+          installationId: 'installation-new',
+          installClaim: 'claim-old'
+        }
+      }
+    })
+    await writeFile(
+      deviceLinkPath(root),
+      `${JSON.stringify({
+        version: 2,
+        servers: {
+          'https://tokenboard.example': {
+            deviceId: 'device-stale-mirror',
+            installationId: 'installation-stale-mirror',
+            installClaim: 'claim-stale'
+          }
+        }
+      })}\n`,
+      { mode: 0o600 }
+    )
+
+    writeDeviceLink(
+      {
+        serverOrigin: 'https://tokenboard.example',
+        deviceId: 'device-snapshot',
+        installationId: 'installation-snapshot',
+        installClaim: 'claim-fresh'
+      },
+      { updateOnly: ['installClaim'] }
+    )
+
+    const profile = readConfig().servers['https://tokenboard.example']
+    assert.equal(profile.deviceId, 'device-new', 'the write-back may not downgrade config.json to the stale mirror')
+    assert.equal(
+      profile.installationId,
+      'installation-new',
+      'the write-back may not downgrade config.json to the stale mirror'
+    )
+    assert.equal(profile.installClaim, 'claim-fresh')
+    assert.equal(profile.uploadToken, 'token-new')
+    const stored = JSON.parse(await readFile(deviceLinkPath(root), 'utf8')).servers['https://tokenboard.example']
+    assert.equal(stored.deviceId, 'device-new', 'the mirror must converge to the canonical identity')
+    assert.equal(stored.installClaim, 'claim-fresh')
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    await rm(root, { recursive: true, force: true })
+  }
+})

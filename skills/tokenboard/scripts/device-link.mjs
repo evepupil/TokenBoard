@@ -31,17 +31,25 @@ export function writeDeviceLink(link, options = {}) {
   const updateOnly = resolveUpdateOnly(options.updateOnly)
   fs.mkdirSync(root, { recursive: true })
   const update = () => {
-    // The store is re-read here, inside the lock, so an `updateOnly` refresh
-    // (the reconnect write-back: only the installClaim it just received)
-    // merges onto whatever the last holder published. Without it, a caller
-    // that read the link before a 15s network window would rewrite the entry
-    // from its stale snapshot and undo a concurrent rotate-token's new
-    // deviceId/installationId — see `setup-options.mjs`
-    // `createPairingCodeFromDeviceLink`.
+    let effective = normalized
+    if (updateOnly) {
+      // The merge base is the CANONICAL link read inside the lock — config
+      // profile first, store mirror as fallback (`readDeviceLink` is the same
+      // authority the read path uses). Merging un-rotated fields from the
+      // store mirror alone could downgrade config.json back to a stale device
+      // identity: `rotate-token.mjs` writes config first and the store
+      // second, so a failed store rename leaves "config new, store old", and
+      // the reconnect write-back must converge the mirror, not resurrect the
+      // mirror's values into config.
+      const canonical = readDeviceLink({
+        ...(options.fs ? { fs: options.fs } : {}),
+        path,
+        configDir: root,
+        serverOrigin: normalized.serverOrigin
+      })
+      effective = applyUpdateOnly(normalized, canonical, updateOnly)
+    }
     const store = readDeviceLinkStore(path, fs)
-    const effective = updateOnly
-      ? applyUpdateOnly(normalized, store.servers[normalized.serverOrigin], updateOnly)
-      : normalized
     syncDeviceLinkToConfig(effective, root, { ...options, lockHeld: true })
     store.servers[effective.serverOrigin] = storedDeviceLink(effective)
     writeDeviceLinkStore(path, store, fs, root)
