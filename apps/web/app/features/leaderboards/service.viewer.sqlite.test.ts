@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -227,6 +227,20 @@ describe('leaderboard viewer highlight', () => {
       ['alice-renamed', false],
       ['alice', true]
     ])
+  })
+
+  // The oracle's equivalence is only worth anything while the board still qualifies rows the way it
+  // did, and that clause lives in another file. Pinned from the shipped source text rather than from a
+  // note: a comment can be left behind, this fails. Reading the file (instead of importing a fragment
+  // of the statement) keeps `queries.ts`' public surface exactly as it is.
+  test('the board still ranks only public, leaderboard-participating profiles', () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'queries.ts'), 'utf8')
+    const normalized = source.replace(/\s+/g, ' ')
+
+    expect(
+      /WHERE profiles\.is_public = 1 AND profiles\.participates_in_leaderboards = 1/.test(normalized) ||
+        /WHERE profiles\.participates_in_leaderboards = 1 AND profiles\.is_public = 1/.test(normalized)
+    ).toBe(true)
   })
 })
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { getLeaderboard } from './service'
 
 // The service consults the Worker cache when the runtime provides one; these tests install a
@@ -25,6 +25,16 @@ function installCache() {
     }
   } as unknown as CacheStorage
   return { entries, cacheControls }
+}
+
+// Collects `console.warn` for the degradation cases. Callers must `restore()` in a `finally`, so a
+// leaked spy cannot make a later test's warning invisible.
+function captureWarnings() {
+  const lines: string[] = []
+  const spy = vi.spyOn(console, 'warn').mockImplementation((line: unknown) => {
+    lines.push(String(line))
+  })
+  return { lines, restore: () => spy.mockRestore() }
 }
 
 // Two counters, because a request now costs the ranked aggregate plus, for a signed-in viewer,
@@ -163,15 +173,29 @@ describe('leaderboard worker cache', () => {
   test('a failed profile lookup still renders the board and stores it', async () => {
     const { entries } = installCache()
     const { db, aggregates } = countingDb([boardRow('alice'), boardRow('bob')], { fail: true })
+    const warnings = captureWarnings()
 
-    const view = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
+    try {
+      const view = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
 
-    expect(aggregates()).toBe(1)
-    expect(view.entries.map((entry) => entry.slug)).toEqual(['alice', 'bob'])
-    expect(view.entries.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
-    expect(entries.size).toBe(1)
-    const stored = JSON.parse([...entries.values()][0])
-    expect(stored.entries.map((entry: { slug: string }) => entry.slug)).toEqual(['alice', 'bob'])
+      expect(aggregates()).toBe(1)
+      expect(view.entries.map((entry) => entry.slug)).toEqual(['alice', 'bob'])
+      expect(view.entries.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
+      expect(entries.size).toBe(1)
+      const stored = JSON.parse([...entries.values()][0])
+      expect(stored.entries.map((entry: { slug: string }) => entry.slug)).toEqual(['alice', 'bob'])
+
+      // And the failure is visible. A lookup that fails forever (a migration that dropped the
+      // column, a permission gap) would otherwise mean the 「我」marker is quietly missing for
+      // every signed-in viewer, with a healthy board and a healthy cache and no surface to spot it.
+      expect(warnings.lines).toHaveLength(1)
+      expect(warnings.lines[0]).toContain('highlight')
+      // Worker logs are not where a viewer's internal identity goes, so the line names the failure
+      // without naming the viewer.
+      expect(warnings.lines[0]).not.toContain('u_alice')
+    } finally {
+      warnings.restore()
+    }
   })
 
   // On a hit the lookup runs inside the cache block, so a rejection used to be swallowed as a
@@ -181,18 +205,27 @@ describe('leaderboard worker cache', () => {
     const { entries } = installCache()
     const lookup: { fail?: boolean } = {}
     const { db, aggregates } = countingDb([boardRow('alice'), boardRow('bob')], lookup)
+    const warnings = captureWarnings()
 
-    const first = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
-    expect(first.entries.map((entry) => entry.isCurrentViewer)).toEqual([true, false])
+    try {
+      const first = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
+      expect(first.entries.map((entry) => entry.isCurrentViewer)).toEqual([true, false])
+      expect(warnings.lines).toHaveLength(0)
 
-    lookup.fail = true
-    const second = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
+      lookup.fail = true
+      const second = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
 
-    // Degraded to no highlight, and still a hit.
-    expect(aggregates()).toBe(1)
-    expect(second.entries.map((entry) => entry.slug)).toEqual(['alice', 'bob'])
-    expect(second.entries.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
-    expect(entries.size).toBe(1)
+      // Degraded to no highlight, and still a hit.
+      expect(aggregates()).toBe(1)
+      expect(second.entries.map((entry) => entry.slug)).toEqual(['alice', 'bob'])
+      expect(second.entries.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
+      expect(entries.size).toBe(1)
+      // The hit path is the one a silent catch would hide worst: the body is healthy, so nothing on
+      // the page distinguishes "this viewer has no row" from "the read that finds their row broke".
+      expect(warnings.lines).toHaveLength(1)
+    } finally {
+      warnings.restore()
+    }
   })
 
   test('keys the entry by the whole ranked window and the summary mode', async () => {

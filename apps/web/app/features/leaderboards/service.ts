@@ -171,8 +171,12 @@ function leaderboardCacheRequest(input: {
  * same identity the statement used to compare: `slug` is user-editable and the cached body can be
  * a TTL old. Inside that window a rename moves the highlight — the viewer who renamed gets no flag,
  * and whoever claims the released slug gets the flag on the row the body still labels with the old
- * slug. Both are bounded by `leaderboardCacheTtlSeconds`, neither discloses anything the board does
- * not already show publicly, and both are tested rather than assumed. Comparing `user_id` inside the
+ * slug. Both are pinned in `service.viewer.sqlite.test.ts`: `a rename loses the highlight for one
+ * entry lifetime and no longer` and `a slug claimed inside the window takes the flag on the stale
+ * row` show the drift and its end, and the length of that end is held by
+ * `keeps the 30 second freshness window on the shared entry` — the rename cases stand in for expiry
+ * by clearing the entry, so on their own they do not read `leaderboardCacheTtlSeconds`. Neither case
+ * discloses anything the board does not already show publicly. Comparing `user_id` inside the
  * statement was immune to renames; that immunity is the price of the shared entry, taken on purpose.
  *
  * The old statement's answer for every kind of viewer is pinned too, including the ones it flagged
@@ -205,11 +209,13 @@ function decorateForViewer(view: LeaderboardView, viewerSlug: string | null): Le
  * cache fault and falls through to the very aggregate the cache exists to avoid.
  *
  * This is a second read of the viewer's own `profiles` row: the routes already read that row for
- * their timezone, through `resolveViewerTimezone`. Folding the two into one `SELECT timezone, slug`
- * would mean either reaching into `features/settings`' accessor from this feature or duplicating it
- * here — including its `timezone_source` defaulting and its NOT_FOUND contract, which is what lets a
- * signed-in visitor without a profile still render. One indexed single-row read is the cheaper price
- * than a second owner for that query, so it stays separate on purpose.
+ * their timezone, through `resolveViewerTimezone`, which delegates to the settings feature's
+ * `getProfileTimezoneSettings`. Folding the two into one `SELECT timezone, slug` therefore costs
+ * either extending that accessor (outside this wave's files) or replicating here what it owns — the
+ * `COALESCE(timezone_source, 'default')` fallback and the NOT_FOUND it throws for a missing profile,
+ * which is precisely what lets a signed-in visitor without a profile row still see this page. One
+ * indexed single-row read is the cheaper price than a second owner for that query, so it stays
+ * separate on purpose.
  */
 async function readViewerSlug(db: D1Database, viewerUserId: string | null): Promise<string | null> {
   if (!viewerUserId) return null
@@ -219,7 +225,17 @@ async function readViewerSlug(db: D1Database, viewerUserId: string | null): Prom
       .bind(viewerUserId)
       .first<{ slug: string | null }>()
     return row?.slug ?? null
-  } catch {
+  } catch (error) {
+    // Degraded to no highlight, as the contract above requires — but not silently. At most one read
+    // fails per request, so this cannot flood, and the alternative is an invisible permanent loss:
+    // if `slug` stops being readable (a migration, a permission gap) every signed-in viewer loses the
+    // 「我」marker while the board itself renders and caches normally, and no surface shows that.
+    // The viewer's id is deliberately absent: a Worker log is not where it belongs.
+    const reason = error instanceof Error ? error.message : String(error)
+    console.warn(
+      'TokenBoard leaderboard: the viewer profile read failed, showing the board without the ' +
+        `own-row highlight: ${reason}`
+    )
     return null
   }
 }
