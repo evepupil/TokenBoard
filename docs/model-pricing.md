@@ -27,9 +27,9 @@ input and output token prices; modality-only rows without both token prices are 
 audio, embedding and other modality rows remain available when they also expose those numeric
 token prices. Missing or zero context limits are stored as `0` instead of inventing a context size.
 A failed sync never clears or partially replaces the last successful catalogue. The diff publish
-is a single transactional batch up to the D1 statement limit; only a single sync removing more
-than ~4,657 models (over half the catalogue) would split it, and any later sync converges on
-whatever landed. A stored row whose content no longer parses is treated as changed and
+is a single transactional batch up to the D1 statement limit; only a single sync removing 4,705 or
+more models (45% of the 10,431-entry catalogue measured 2026-12-29) would split it, and any later
+sync converges on whatever landed. A stored row whose content no longer parses is treated as changed and
 overwritten by the next publish, so one corrupt row cannot wedge the sync; only an unreadable
 primary key, which the diff cannot name, still fails closed.
 
@@ -138,6 +138,8 @@ cursor.
 For an immediate refresh, configure a Worker secret once and call the protected endpoint:
 
 ```bash
+# `wrangler.production.jsonc` is the operator's local target config and is gitignored, so on a
+# fresh clone this path does not exist — copy `wrangler.production.example.jsonc` into place first.
 pnpm exec wrangler secret put TOKENBOARD_MODEL_PRICING_SYNC_TOKEN --config wrangler.production.jsonc
 curl -X POST \
   -H "Authorization: Bearer <the-secret>" \
@@ -158,10 +160,196 @@ ownership lock. A rate-limited response is HTTP 429 and includes `Retry-After` i
 
 A manual request forces a refresh, but still uses the same due-check override, lock and atomic
 publish path as the scheduled job (forced, so it republishes and bumps the generation even when
-the fetched catalogue is identical). The protected manual response reports sync status, model
+the fetched catalogue is identical). Forcing also steps over the relative growth allowance while
+leaving the absolute entry ceiling in place; see "Sync size guards" below for what each gate covers. The protected manual response reports sync status, model
 count, and a redacted sync state (it never returns the lock token); the public catalogue only
 returns model rows and the pagination cursor. A failed fetch or activation keeps the last
 successful generation and records the failure for the next scheduled retry.
+
+### Sync size guards
+
+Three ceilings bound what one sync may publish. Each exists for a different reason, so raising the
+wrong one "fixes" a failure while breaking something downstream.
+
+1. **Entry-count gate — 20,000** (`maxModelPricingEntries`, `source.ts`). Counted in the entries the
+   guard actually accepts: rows with numeric input *and* output prices, which is 10,431 of the 10,883
+   entries upstream (522 of them at 0/0) as measured 2026-12-29. It is a collector-compatibility and
+   diagnosability gate, not a memory gate.
+   The placement arithmetic has to use the byte gate's own denominator: the 16 MiB limit is charged
+   against the *whole payload* — provider metadata, JSON syntax, and the 452 entries the guard never
+   accepted — while this counter only sees accepted entries. The measured payload is 7,524,100 bytes
+   over 10,431 accepted entries, i.e. **721 bytes per accepted entry**, so 16 MiB carries about
+   **23,259** accepted entries today (23,258 if you take the 7,524,113-byte reading). A ceiling of
+   20,000 therefore answers before the byte gate for as long as the average stays at or below
+   `16 MiB / 20,000` — about **839 bytes per accepted entry** (exactly 838.9, so at a flat 839 the
+   byte gate would answer first, around 19,997 entries) — 16% above the measured 721. Answering first is
+   what makes the refusal actionable: this gate names the returned count, the baseline, its date and
+   the allowance, where the byte gate can only say `response exceeded 16 MiB`.
+   **The guarantee is conditional.** Once the average passes about 839 bytes per accepted entry (larger
+   price objects, more metadata per model), the byte gate answers first again and the operator loses
+   the numbered explanation; the response is then the same as for raising the byte ceiling — re-derive
+   both gates together.
+   Two harder limits stay far above it, and that is the sense in which this gate answers first: the Go
+   collector paginates the public endpoint 1,000 rows at a time and stops at 100 pages, so a catalogue
+   past **100,000** fails every user's upload path with "exceeded the pagination limit", and the diff
+   walk gives up past **200,000** active rows (`catalogueDiffMaxRows`, `repository.ts`).
+   Recording the missteps, because they are easy to repeat: 80,000 was unreachable (no real density
+   fits it under 16 MiB). It was replaced by 24,000, which was *also* unreachable — that derivation
+   used the median size of a single model's own JSON (654 B) as if it were the payload cost per
+   accepted entry, ignoring everything else in the document, and 24,000 exceeded the 23,259 the byte
+   gate actually allows. 20,000 is the first value derived from bytes-per-accepted-entry.
+2. **Growth allowance** (`allowedModelPricingEntries`, `source.ts`). When the sync state carries an
+   accepted baseline, the limit is `min(20,000, baseline + max(5,000, 200 per day of outage))`. The
+   floor covers an ordinary day's churn many times over — measured ~55-64 new priced entries per day
+   across 2026-12, but ~22 per day over the longer 2026-08-17 (6,198) to 2026-12-29 (10,431) series,
+   so treat the rate as a window, not a constant. The per-day term is what stops the gate latching: a
+   refusal leaves `model_count` where it was, so a fixed allowance would re-compare the same catalogue
+   against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp:**
+   once the baseline reaches `20,000 - 5,000 = 15,000`, the day-aware widening is flattened by the
+   absolute ceiling and the gate becomes a flat wall that can refuse forever.
+   Do not read the byte gate as a reason that is unreachable: 15,000 is below the ~23,259 accepted
+   entries 16 MiB carries, so the byte gate never blocks growth from reaching 15,000. What actually
+   happens is that growth past **this** ceiling transfers the refusal to the byte gate — the outage
+   does not disappear, it reappears as an opaque size error instead of a numbered one. The conclusion
+   is therefore procedural, not physical: anyone who raises `maxModelPricingSourceBytes` (or sees the
+   average density pass 839 bytes) must re-derive `maxModelPricingEntries`, the floor and the per-day
+   term in the same change, or the self-latching shape returns through that door.
+3. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
+   string before `JSON.parse`, so this is the ceiling that actually bounds memory. It shares the
+   fetch with a 20-second `AbortSignal.timeout` (`source.ts`) that covers the entire body stream, so
+   16 MiB already needs a sustained ~840 KB/s from the origin; raising the byte ceiling without
+   touching the timeout means the first failure is an opaque timeout rather than a size refusal.
+
+History of the count gate: a flat 10,000 was in place from the feature's introduction until
+`serverVersion` 0.7.0. Two deployments are involved and their numbers are **not interchangeable** —
+they were last fed at different moments and disagree by a few hundred rows.
+
+**Operator's private deployment.** Read from D1 `tokenboard-independent` — the `database_name` bound as
+`DB` in the operator's local target config `apps/web/wrangler.production.jsonc`, which is gitignored
+and so not in the repo (its role in `deploy.mjs`'s resolution order is in `AGENTS.md`), measured
+2026-12-29:
+
+- `model_pricing_sync_state`: `status = 'failed'`, `last_success_at = 2026-12-19T23:30:54.674Z`,
+  `model_count = 9,904`, `last_error` ending in `refusing more than 10000`.
+- `model_pricing` where `is_active = 1`: **9,904 rows**, newest `fetched_at = 2026-12-19T23:30:42.328Z`.
+- Frozen **9.0 days** as of 2026-12-29T00:00Z.
+- Against the upstream: **652** accepted keys absent from what it serves, **233** accepted model names
+  that carry no price under any served provider. The first successful sync after this change is
+  expected to write roughly 955 rows (the 652 missing keys plus the rows whose content moved).
+
+**Public Worker `tokenboard.chaosyn.com`.** Counted by paging its public endpoint, measured 2026-12-29:
+
+- **9,909 served rows**, newest `fetchedAt = 2026-12-20T06:00:02.010Z`.
+- Frozen **8.7 days** as of 2026-12-29T00:00Z.
+- Against the upstream: **647** missing keys, **231** names with no price anywhere; roughly 943 rows
+  expected on the next successful sync.
+- The upstream account's D1 is not readable from the operator account, so this side is the one anyone
+  can verify; the private side is verifiable only by whoever holds that Cloudflare account.
+
+Read the private state row with (note `--remote`: without it wrangler queries the local Miniflare
+snapshot, where this table does not exist, and the query fails with
+`no such table: model_pricing_sync_state` — which reads exactly like "this deployment never synced"):
+
+```bash
+cd apps/web && npx wrangler --config wrangler.production.jsonc \
+  d1 execute tokenboard-independent --remote \
+  --command "SELECT status, last_success_at, model_count, substr(last_error,1,72) FROM model_pricing_sync_state"
+```
+
+The crossing date itself is not recoverable from either side: only the last success and the current
+upstream size are. Both deployments last succeeded on 2026-12-19/20, and the upstream reached 10,431
+accepted entries by 2026-12-29, so every sync in between was refused.
+
+### Checking whether a sync has recovered
+
+Page the deployment's public catalogue until the response stops carrying `nextCursor`, then diff the
+served `(provider, modelId)` key set against the upstream's **accepted** key set — the entries of
+`https://models.dev/api.json` whose `model.cost.input` and `model.cost.output` are both non-negative
+numbers. Report two counts:
+
+- **missing keys**: accepted upstream keys that the deployment does not serve. This is a gross count,
+  not a subtraction of totals — the served side also carries keys the upstream no longer publishes,
+  so `accepted − served` (10,431 − 9,909 = 522 on the public Worker) is *not* the same number and
+  should not be quoted as one. Measured 2026-12-29: **647 keys** public, **652** private.
+- **names with no price anywhere**: accepted upstream model ids that appear under no served provider.
+  These are the models a collector cannot price at all. Measured 2026-12-29: **231** public, **233**
+  private.
+
+Both should fall toward zero on the first successful sync after this change.
+
+Use `curl` (or any client that sends a non-default User-Agent) rather than Python's `urllib` defaults:
+Cloudflare's managed bot rules answer the stock `Python-urllib/X.Y` UA with **403**, which looks like
+an outage from the client side while the endpoint is healthy — the same request with `curl` returns
+200. Verified on 2026-12-29 against both deployments.
+
+Before raising 16 MiB:
+
+- Measure this fetch+parse path's peak RSS locally. Local `wrangler dev` and miniflare run the same
+  workerd engine as production (this repository treats `wrangler d1 execute --local` as "the same
+  engine and the same limits as production"), so the number is meaningful; what local does not
+  reproduce is the enforced 128 MB isolate accounting a real deployment runs under, so read a local
+  figure as a floor, not a verdict.
+- Re-read Cloudflare's published limits at the time of the change rather than trusting anything
+  written here. As fetched from the Workers limits page on 2026-12-29: CPU time per Cron Trigger is
+  10 ms on the free plan and 5 minutes (default 30 seconds) on the paid plan, with a separate
+  15-minute CPU budget for cron intervals of one hour or more. Treat those as a snapshot of that
+  page's then-current version.
+- Re-derive the entry ceiling, the floor and the per-day term together, per point 2 above.
+
+One more cost worth naming: a refused sync retries hourly (`modelPricingFailureRetryDelayMs`,
+`repository.ts`), so a ten-day freeze is roughly 240 full upstream fetches and parses — about 7.5 MB
+each. That is the real price of a gate that is wrong, and it is why refusals carry numbers.
+
+### Noticing that the sync stopped
+
+A failed sync used to leave only a `console.error` on the cron path and a `status` column nothing
+read. `GET /api/v1/health` now answers a `modelPricing` block —
+`{ enabled, status, lastSuccessAt, modelCount, hoursSinceSuccess }` — with the same fail-soft shape as
+the schema probe: a database it cannot read yields `status: "unknown"` and a 200, never a 500. That
+read is one indexed single-row lookup per health request, inside the same `health-read` ceiling as the
+schema probe.
+
+This is a pollable surface, not a page. Nothing in this repository alerts on a failed sync — the
+catalogue-collapse and zero-flip notices are `console.error` only, and the webhook channel delivers
+daily reports, not sync failures — so the ten-day outage is not "solved" by this field; it becomes
+detectable the first time something asks.
+
+The alert criterion is `enabled && (hoursSinceSuccess === null || hoursSinceSuccess > 48)`. Each part
+has to be able to fire, or the rule is worse than having none:
+
+- `enabled` keeps a deployment that runs no sync on purpose from paging. It comes from
+  `TOKENBOARD_MODEL_PRICING_SYNC_ENABLED`; a malformed value throws rather than reading as off.
+- `hoursSinceSuccess === null` covers never-ran, cannot-tell, and unusable-clock rows. Testing the
+  threshold alone would switch the alert off for exactly those, since `null > 48` is false. A future
+  dated `last_success_at` (clock skew) is reported as `null` for the same reason: a negative age
+  never exceeds a threshold, and clamping it to zero would read a broken clock as "synced moments
+  ago".
+- 48 hours is twice the default 24-hour interval. A deployment that configures a longer interval
+  (`TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS`, up to 168) must raise the threshold above its own
+  interval, or it pages on a healthy catalogue.
+
+The stored failure text is deliberately not exposed: the endpoint is anonymous and that text carries
+the upstream URL and a response excerpt. The consequence is that a refused catalogue and an upstream
+outage are indistinguishable here — both are `status: "failed"` over an old `lastSuccessAt`. To tell
+them apart, read `model_pricing_sync_state.last_error` or the Worker log. A refusal names the returned
+count, the accepted baseline and its date, and the allowance it exceeded, and carries two
+machine-readable discriminators: `gate=relative|absolute` for the ceiling that actually bound this
+sync, and `forced=yes|no` for whether the run had already stepped over the allowance. `gate` is
+classified by the effective bound, not by whether a baseline row exists: an allowance clamped to the
+ceiling (a baseline at or above 15,000 entries) and the `model_count = 0` bootstrap row that
+`claimModelPricingSync` inserts before the first success are both refusals by the absolute ceiling —
+`force` steps over neither. For the clamped case the refusal says so in its detail and the lever is
+the ceiling itself, not the growth floor or per-day term; a zero count is reported as no accepted
+baseline, matching the absolute-ceiling fallback that `allowedModelPricingEntries` applies to a
+`model_count` of zero. The four refusal branches
+(relative, clamped-to-ceiling, forced absolute, no-baseline absolute) each have a payload-level test
+asserting its own markers — prose alone is not assertable, since the earlier wording "this is
+not a forced sync" contains the word `forced` and so passed on both branches.
+
+A forced sync (`POST /api/v1/model-pricing/sync`) steps over the *relative* allowance but never over
+the absolute ceiling: forcing is the operator's lever against a heuristic that is simply wrong, and it
+must not become a lever against collector compatibility. Without it the only way out of a wrong
+allowance was to ship a new constant, which is the shape of the outage being fixed here.
 
 ## Collector integration
 

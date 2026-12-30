@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import {
+  allowedModelPricingEntries,
   fetchModelPricingSource,
   maxModelPricingEntries,
   maxModelPricingSourceBytes,
@@ -85,20 +86,236 @@ describe('model pricing source', () => {
     expect(normalizeModelsDevPayload(payload).models.some((model) => model.provider === 'xai')).toBe(false)
   })
 
-  test('rejects a source catalogue above the model entry limit', () => {
-    const models: Record<string, unknown> = {}
-    for (let index = 0; index <= maxModelPricingEntries; index += 1) {
-      models[`model-${index}`] = { cost: { input: 1, output: 2 } }
-    }
+  // The defect this guards: the measured upstream catalogue (10,431 priced entries on
+  // 2026-12-29) against the last accepted baseline (9,904 on 2026-12-19) was refused by the
+  // flat 10,000-entry ceiling, so every sync failed for roughly nine days.
+  test('accepts the measured catalogue against the last accepted baseline', () => {
+    const payload = pricedCatalogue(10_431)
+
+    const result = normalizeModelsDevPayload(payload, {
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+      previous: { modelCount: 9_904, lastSuccessAt: '2026-12-19T23:30:00.000Z' }
+    })
+
+    expect(result.models).toHaveLength(10_431)
+  })
+
+  test('refuses a catalogue beyond the growth allowance and names both bounds', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(7_000), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    // Returned count, accepted baseline, and the allowance this sync was given.
+    expect(message).toContain('7000')
+    expect(message).toContain('1000')
+    expect(message).toContain('6000')
+    // The refusal has to say which gate fired, not just quote a bare number.
+    expect(message).toContain('2026-12-28T00:00:00.000Z')
+    // Machine-readable discriminators, so a test can tell the branches apart instead of grepping
+    // for a word that appears in both ("this is not a forced sync" contains "forced").
+    expect(message).toContain('gate=relative')
+    expect(message).toContain('forced=no')
+    expect(message).not.toContain('forced=yes')
+    // The ceiling did not bind this sync (6,000 < 20,000), so the new by-effective-ceiling
+    // criterion must still classify it as relative -- guarding that the fix did not rewrite this
+    // branch along with the two lying ones.
+    expect(message).not.toContain('clamped')
+  })
+
+  // The clamped shape: a usable baseline whose day-aware allowance is flattened against the
+  // absolute ceiling (18,000 + 5,000 floor -> min(20,000, 23,000) = 20,000). What refuses this
+  // sync is the ceiling, not the allowance, and `force` steps over neither -- labelling it
+  // `gate=relative` would send the operator to the growth floor or per-day term, knobs that
+  // cannot change this outcome.
+  test('a refusal at a clamped allowance reports the absolute ceiling and says it was clamped', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 18_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=no')
+    expect(message).toContain('clamped')
+  })
+
+  // `claimModelPricingSync`'s INSERT bootstraps `model_count = 0` with `last_success_at = NULL`
+  // on a deployment that has never succeeded (repository.ts), and service.ts hands that row to
+  // the guard verbatim. A zero count is not a baseline -- `allowedModelPricingEntries` returns
+  // the absolute ceiling for it -- so the refusal must not claim a relative allowance over
+  // "0 entries accepted on an unknown date", which would contradict the fresh-baseline fallback
+  // the docs promise.
+  test('a bootstrap zero-count baseline is refused at the absolute ceiling with no baseline claim', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 0, lastSuccessAt: null }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=no')
+    expect(message).toContain('no accepted baseline')
+  })
+
+  test('refuses exactly one entry past the allowed boundary', () => {
+    expect(() =>
+      normalizeModelsDevPayload(pricedCatalogue(5_101), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 100, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    ).toThrow('refusing')
+  })
+
+  test('accepts exactly at the allowed boundary', () => {
+    const result = normalizeModelsDevPayload(pricedCatalogue(5_100), {
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+      previous: { modelCount: 100, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+    })
+
+    expect(result.models).toHaveLength(5_100)
+  })
+
+  // The guard must not latch. A refusal leaves `model_count` where it was, so a fixed allowance
+  // would refuse the same catalogue forever; the day-aware headroom outgrows the real drift.
+  test('the growth allowance widens with the outage so a refused sync can recover', () => {
+    const payload = pricedCatalogue(6_500)
 
     expect(() =>
-      normalizeModelsDevPayload({
-        openai: {
-          doc: 'https://developers.openai.com/api/docs/pricing',
-          models
-        }
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
       })
-    ).toThrow(`refusing more than ${maxModelPricingEntries}`)
+    ).toThrow('refusing')
+
+    expect(
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-11-29T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(6_500)
+  })
+
+  // The day-aware term has to be the one doing the work: below the crossover the floor binds, so
+  // 25 and 26 days of outage differ by exactly one day's allowance (200 entries). This pins the
+  // per-day rate at the payload level, where a fractional-day or floor-instead-of-ceil change in
+  // `baselineStaleDays` would otherwise be invisible.
+  test('the per-day term takes over from the floor at 26 days of outage', () => {
+    const payload = pricedCatalogue(6_100)
+
+    expect(() =>
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-04T00:00:00.000Z' }
+      })
+    ).toThrow('refusing')
+
+    expect(
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-03T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(6_100)
+  })
+
+  // A baseline that is missing or lies in the future (clock skew) says nothing about the outage
+  // length, so it must earn the smallest allowance, not the widest.
+  test('an unparsable or future baseline date is treated as a one-day outage', () => {
+    const payload = pricedCatalogue(7_000)
+
+    expect(() =>
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: null }
+      })
+    ).toThrow('refusing')
+
+    expect(() =>
+      normalizeModelsDevPayload(payload, {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2027-02-01T00:00:00.000Z' }
+      })
+    ).toThrow('refusing')
+  })
+
+  // The 26-day case above only brackets the rate between roughly 197 and 203. This is the exact
+  // equation the constant has to satisfy: 40 days of outage buys precisely 40 x 200 = 8,000 extra
+  // entries, not a rounded approximation of it. Changing `modelPricingGrowthEntriesPerDay` turns
+  // this red.
+  test('the day-aware allowance is exactly 200 entries per day of outage', () => {
+    expect(allowedModelPricingEntries(10_431, 40)).toBe(18_431)
+    expect(allowedModelPricingEntries(1_000, 40)).toBe(9_000)
+  })
+
+  // `force` is the operator's escape hatch out of exactly the shape of failure this release fixes:
+  // a legitimate catalogue above the heuristic allowance, with nothing to do but ship a constant.
+  // It skips the relative gate only — never the absolute ceiling, which protects collector
+  // compatibility rather than encoding a guess about growth.
+  test('a forced sync skips the relative gate but not the absolute ceiling', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(7_000), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' },
+        force: true
+      }).models
+    ).toHaveLength(7_000)
+
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 1_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' },
+        force: true
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain(String(maxModelPricingEntries))
+    // The operator has to be able to tell which layer answered and that forcing already happened.
+    // These two markers are the only reliable signal: with `force` honoured the allowance is the
+    // ceiling, so the numbers alone look identical to a clamped scheduled sync.
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=yes')
+    expect(message).not.toContain('forced=no')
+    expect(message).not.toContain('this is not a forced sync')
+  })
+
+  // The third refusal branch -- no baseline at all -- is the one a first sync on a fresh database
+  // takes, and until now nothing at payload level reached its text.
+  test('a refusal with no baseline names the absolute ceiling and says so', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z'
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain(String(maxModelPricingEntries))
+    expect(message).toContain('no accepted baseline')
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=no')
+  })
+
+  test('a fresh baseline falls back to the absolute ceiling', () => {
+    expect(allowedModelPricingEntries(0, 1)).toBe(maxModelPricingEntries)
+    expect(allowedModelPricingEntries(0, 30)).toBe(maxModelPricingEntries)
+  })
+
+  test('allowedModelPricingEntries grows with the outage and clamps at the ceiling', () => {
+    expect(allowedModelPricingEntries(0, 1)).toBe(20_000)
+    // 9,904 + max(5,000 floor, 200/day x 10 days) = 14,904.
+    expect(allowedModelPricingEntries(9_904, 10)).toBe(14_904)
+    expect(allowedModelPricingEntries(10_431, 1)).toBe(15_431)
+    expect(allowedModelPricingEntries(10_431, 730)).toBe(20_000)
+    expect(allowedModelPricingEntries(10_431, 0)).toBe(15_431)
+    expect(allowedModelPricingEntries(10_431, Number.NaN)).toBe(15_431)
+    expect(allowedModelPricingEntries(10_431, -5)).toBe(15_431)
   })
 
   test('rejects impossible calendar dates in source metadata', () => {
@@ -347,6 +564,30 @@ describe('model pricing source', () => {
     }
   })
 })
+
+// A catalogue of `count` priced entries kept under one provider, so a size-boundary test costs
+// one provider record rather than one per entry.
+function pricedCatalogue(count: number) {
+  const models: Record<string, unknown> = {}
+  for (let index = 0; index < count; index += 1) {
+    models[`model-${index}`] = { cost: { input: 1, output: 2 } }
+  }
+  return {
+    openai: {
+      doc: 'https://developers.openai.com/api/docs/pricing',
+      models
+    }
+  }
+}
+
+function thrownMessage(run: () => unknown) {
+  try {
+    run()
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+  throw new Error('expected the catalogue to be refused, but it was accepted')
+}
 
 function fixturePayload() {
   return {
