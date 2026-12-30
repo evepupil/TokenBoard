@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -298,6 +299,12 @@ func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 			ccusageConfig: core.explicitConfig,
 		}, nil
 	}
+	// An all-$0 catalogue group still emits its free override key, which wins
+	// over the built-in corpus's rate for that id. The controller's ruling is to
+	// keep that precedence (a genuinely free model must bill free) and make the
+	// silent mask visible: one stderr line naming the ids whose corpus price was
+	// replaced by $0.
+	reportCatalogueZeroOverrides(core, stderr)
 	stderr(fmt.Sprintf("TokenBoard model pricing: prepared ccusage config at %s", configPath))
 	return PreparedConfig{
 		ConfigPath:                 configPath,
@@ -334,6 +341,11 @@ type preparedCore struct {
 	// catalogueExactOnlyModelIDs is nil on the static fallback, exactly like
 	// PreparedConfig.CatalogueExactOnlyModelIDs.
 	catalogueExactOnlyModelIDs map[string]bool
+	// zeroPriceCatalogueIDs lists the canonical ids the catalogue prices at $0
+	// (nil on the static fallback). Prepare consults it for the one-line
+	// diagnostic that makes a silent catalogue-$0-over-corpus-price visible;
+	// nothing that bills reads it.
+	zeroPriceCatalogueIDs []string
 }
 
 // computePreparedCore ports the merge prepareDynamicCcusageConfig performs: the
@@ -351,6 +363,7 @@ func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore
 
 	var overrides map[string]any
 	var catalogueExactOnlyModelIDs map[string]bool
+	var zeroPriceCatalogueIDs []string
 	// The non-representable verdict only ever acts on the dynamic layer: it
 	// drops the long-context keys a bundled row carries when the dynamic row
 	// that replaces it cannot express its tiers. The static fallback's dynamic
@@ -367,6 +380,7 @@ func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore
 		built := buildCcusagePricingOverrides(catalogue.Models, rules)
 		overrides = built.Overrides
 		catalogueExactOnlyModelIDs = built.ExactOnlyModelIDs
+		zeroPriceCatalogueIDs = built.ZeroPriceCanonicalIDs
 		nonRepresentable = nonRepresentableContextPricingModelIDs(catalogue.Models, overrides, rules)
 	}
 	merged, err := mergeCcusageConfig(staticConfig, overrides, explicitConfig, nonRepresentable)
@@ -406,6 +420,7 @@ func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore
 		mergedOverrides:            mergedOverrides,
 		covered:                    covered,
 		catalogueExactOnlyModelIDs: catalogueExactOnlyModelIDs,
+		zeroPriceCatalogueIDs:      zeroPriceCatalogueIDs,
 	}, nil
 }
 
@@ -673,6 +688,12 @@ type CatalogueOverrides struct {
 	// carries the set beside the map and the corpus keeps those names out of
 	// the scan.
 	ExactOnlyModelIDs map[string]bool
+	// ZeroPriceCanonicalIDs lists the canonical ids whose selected row prices
+	// both input and output at $0 — the all-$0 group that still emits its free
+	// override key (pickCanonicalDynamicPricingRow). The prepare reads it to
+	// warn when that $0 masks a positive rate the built-in corpus carries for
+	// the same id; it changes nothing about which rate bills.
+	ZeroPriceCanonicalIDs []string
 }
 
 // CreateCcusagePricingOverrides is the exported override builder (tests and
@@ -694,10 +715,14 @@ func createCcusagePricingOverrides(models []Model) (CatalogueOverrides, error) {
 // instead of parsing the artifact twice.
 func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRules) CatalogueOverrides {
 	overrides := map[string]any{}
+	var zeroPrice []string
 	for _, model := range selectCanonicalDynamicPricingModels(models, rules) {
 		override := toCcusagePricingOverride(model)
 		if override != nil {
 			overrides[model.ModelID] = override
+			if model.InputCostPerMillion == 0 && model.OutputCostPerMillion == 0 {
+				zeroPrice = append(zeroPrice, model.ModelID)
+			}
 		}
 	}
 	applyCaseVariantAliases(models, overrides)
@@ -707,7 +732,63 @@ func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRul
 			exactOnly[modelID] = true
 		}
 	}
-	return CatalogueOverrides{Overrides: overrides, ExactOnlyModelIDs: exactOnly}
+	return CatalogueOverrides{
+		Overrides:             overrides,
+		ExactOnlyModelIDs:     exactOnly,
+		ZeroPriceCanonicalIDs: zeroPrice,
+	}
+}
+
+// reportCatalogueZeroOverrides prints the one-line diagnostic for ids whose
+// $0-by-catalogue override replaces a positive built-in corpus price — the
+// client mirror of the server's zero-flip sync warning (model-pricing sync in
+// server.ts). It reads the MERGED block so a model the user's own explicit
+// config re-priced above $0 is not reported, and it reports nothing on the
+// static fallback (no catalogue was applied). The names are model ids only: no
+// paths, tokens or user data. Under the process-level prepare memo this fires
+// at most once per distinct configuration per run.
+func reportCatalogueZeroOverrides(core preparedCore, stderr func(string)) {
+	if core.catalogue.Source == "static" || len(core.zeroPriceCatalogueIDs) == 0 {
+		return
+	}
+	corpus, err := nativepricing.LoadEmbeddedCorpus()
+	if err != nil {
+		// The corpus is embedded data; a load failure breaks the in-process
+		// pricing itself, where it is reported. This diagnostic stays silent.
+		return
+	}
+	flipped := []string{}
+	for _, modelID := range core.zeroPriceCatalogueIDs {
+		if entry, ok := corpus.FindExact(modelID); !ok || (entry.Input <= 0 && entry.Output <= 0) {
+			// A brand-new free model: the $0 is its real price, not a mask.
+			continue
+		}
+		merged, ok := core.mergedOverrides[modelID].(map[string]any)
+		if !ok {
+			continue
+		}
+		input, inputOK := asNumber(merged["inputCostPerToken"])
+		output, outputOK := asNumber(merged["outputCostPerToken"])
+		if !inputOK || !outputOK || input > 0 || output > 0 {
+			// The explicit config already lifted this id above $0.
+			continue
+		}
+		flipped = append(flipped, modelID)
+	}
+	if len(flipped) == 0 {
+		return
+	}
+	slices.Sort(flipped)
+	names := flipped
+	suffix := ""
+	if len(names) > 5 {
+		suffix = fmt.Sprintf(", and %d more", len(names)-5)
+		names = names[:5]
+	}
+	stderr(fmt.Sprintf(
+		"TokenBoard model pricing: %d model(s) are priced $0 by the catalogue but priced above $0 in the built-in corpus; "+
+			"costs for them may be understated: %s%s",
+		len(flipped), strings.Join(names, ", "), suffix))
 }
 
 // applyCaseVariantAliases ports applyCaseVariantAliases: ccusage matches an
