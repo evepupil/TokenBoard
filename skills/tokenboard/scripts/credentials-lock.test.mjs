@@ -542,27 +542,42 @@ test('release rejects a vanished lock file by default', async () => {
   }
 })
 
-test('release rejects a displaced lock file with another owner, with or without the option', async () => {
+// Without the option (the four credential writers) a foreign record at the
+// path keeps the baseline throw. WITH the option it must NOT throw: CI
+// (ubuntu-latest, ext4) showed a foreign file recreated after the directory
+// wipe can land on the SAME dev/ino as our deleted record, so "same inode"
+// cannot distinguish an in-place rewrite from a recreate-after-wipe. Release
+// is therefore content-governed: the option skips any foreign state and
+// never removes it; unlinking still requires our pid+token to match.
+test('release rejects a displaced lock file only without the option', async () => {
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
   const lockPath = join(root, 'device-link.json.lock')
   try {
     const { withCredentialsLock } = await import('./credentials-lock.mjs')
-    for (const tolerate of [false, true]) {
-      assert.throws(
-        () =>
-          withCredentialsLock(
-            root,
-            () => {
-              writeFileSync(lockPath, JSON.stringify({ pid: 999_998, token: 'replacement' }))
-            },
-            {},
-            { tolerateLockRemoval: tolerate }
-          ),
-        /credentials lock ownership changed/,
-        `a present foreign record must throw regardless of tolerateLockRemoval=${tolerate}`
-      )
-      rmSync(lockPath, { force: true })
-    }
+    assert.throws(
+      () =>
+        withCredentialsLock(root, () => {
+          writeFileSync(lockPath, JSON.stringify({ pid: 999_998, token: 'replacement' }))
+        }),
+      /credentials lock ownership changed/
+    )
+    rmSync(lockPath, { force: true })
+
+    const value = withCredentialsLock(
+      root,
+      () => {
+        writeFileSync(lockPath, JSON.stringify({ pid: 999_998, token: 'replacement' }))
+        return 'tolerated'
+      },
+      {},
+      { tolerateLockRemoval: true }
+    )
+    assert.equal(value, 'tolerated', 'the option must skip a foreign record instead of failing the caller')
+    assert.deepEqual(
+      JSON.parse(readFileSync(lockPath, 'utf8')),
+      { pid: 999_998, token: 'replacement' },
+      'skipping must never delete the foreign record either'
+    )
   } finally {
     await rm(root, { recursive: true, force: true })
   }

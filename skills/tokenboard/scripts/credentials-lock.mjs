@@ -57,19 +57,23 @@ export function credentialsLockPath(root) {
 // carry `process`, `probeProcessStartIdentity` and `probeProcessLiveness`, and
 // every default is the real implementation, so the callers in config.mjs,
 // device-link.mjs, rotate-token.mjs and setup.mjs keep working untouched.
-// `options.tolerateLockRemoval` is reserved for `uninstall.mjs`: its own
-// critical section deletes the locked directory (the lock file included), so
-// at release time "our record is no longer at the path" — gone, or replaced
-// by a fresh foreign file after the wipe — is the expected outcome, not an
-// ownership failure that would make a successful uninstall report an error
-// (P3-2). Every other credential writer keeps the baseline strictness. An
-// in-place rewrite of our own record (same dev/ino, foreign token) throws
-// under both settings: that is displacement, not the caller's own removal.
+// `options.tolerateLockRemoval` is reserved for `uninstall.mjs`, and release
+// under it is CONTENT-GOVERNED. The r2 implementation also compared the
+// record's dev/ino against the file we linked, assuming an inode mismatch
+// would separate "our lock is gone, a foreign file took the path" (tolerable
+// for uninstall) from "our file was rewritten in place" (a theft worth
+// reporting). That distinction does not exist: after the directory wipe,
+// ext4 hands a recreated file the SAME dev/ino the deleted record had —
+// observed on the ubuntu CI runner, invisible on APFS — so inode equality
+// proves nothing about provenance. Content is the only ownership truth:
+// unlinking requires this lease's pid+token to match, always. Everything
+// else at release time is skipped under the option (uninstall's report comes
+// from the post-delete `removed.*` sampling, not from release) and reported
+// to the baseline error without it.
 export function withCredentialsLock(root, callback, runtime = {}, options = {}) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const lockPath = credentialsLockPath(root)
   const owner = acquireCredentialsLock(lockPath, runtime)
-  const acquireIdentity = readLockIdentity(lockPath)
   const previousLease = activeLease
   const heldKey = leaseKey(lockPath, owner.token)
   activeLease = { root, lockPath, owner }
@@ -84,7 +88,7 @@ export function withCredentialsLock(root, callback, runtime = {}, options = {}) 
     activeLease = previousLease
     heldLeaseKeys.delete(heldKey)
     try {
-      releaseCredentialsLock(lockPath, owner, acquireIdentity, options.tolerateLockRemoval === true)
+      releaseCredentialsLock(lockPath, owner, options.tolerateLockRemoval === true)
     } catch (error) {
       if (!callbackFailed) throw error
     }
@@ -126,20 +130,14 @@ function acquireCredentialsLock(lockPath, runtime) {
   throw new Error('Timed out waiting for TokenBoard credentials lock')
 }
 
-function releaseCredentialsLock(lockPath, owner, acquireIdentity = null, tolerateLockRemoval = false) {
+function releaseCredentialsLock(lockPath, owner, tolerateLockRemoval = false) {
   const identity = readLockIdentity(lockPath)
   if (!identity) {
     if (tolerateLockRemoval) return
     throw new Error('TokenBoard credentials lock ownership changed')
   }
-  if (acquireIdentity && (identity.dev !== acquireIdentity.dev || identity.ino !== acquireIdentity.ino)) {
-    // The bytes at the path are not the file we linked. `uninstall.mjs`'s wipe
-    // makes this the normal ending; for everybody else it is the displaced
-    // lock the baseline reported as an ownership change.
-    if (tolerateLockRemoval) return
-    throw new Error('TokenBoard credentials lock ownership changed')
-  }
   if (!sameLockOwner(lockPath, owner)) {
+    if (tolerateLockRemoval) return
     throw new Error('TokenBoard credentials lock ownership changed')
   }
   removeCredentialsLock(lockPath, identity, owner)
