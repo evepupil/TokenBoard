@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, normalize, parse, sep } from 'node:path'
 import { assertCredentialsLockOwnership, withCredentialsLock } from './credentials-lock.mjs'
+import { renameWithRetry } from './rename-with-retry.mjs'
 import { usageSources } from './usage-sources.mjs'
 
 export function configDir() {
@@ -218,7 +219,7 @@ export function jsonErrorLocation(error) {
   return match ? `parse error at position ${match[1]}` : 'parse error'
 }
 
-export function writeConfig(config) {
+export function writeConfig(config, options = {}) {
   // 0700 up front rather than waiting for the first sync to tighten it: the directory holds the
   // upload token in `config.json`, and between `setup` and the first sync it would otherwise sit
   // at the umask default. `recursive: true` does not change an existing directory's mode, so a
@@ -229,10 +230,19 @@ export function writeConfig(config) {
   chmodConfigDirPrivate(dir)
   const file = configPath()
   const tempFile = `${file}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`
+  const rename = options.rename || renameSync
   try {
     writeFileSync(tempFile, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
     assertCredentialsLockOwnership(configDir())
-    renameSync(tempFile, file)
+    // A scanner or backup tool briefly holding the temp file answers the
+    // rename with EPERM/EBUSY. One bare try loses a just-earned upload token
+    // (shown once, pairing code burned) and forces the whole pair again, so
+    // the rename goes through the bounded retry shared with the device-link
+    // store (`rename-with-retry.mjs`, same delays as the binary-swap path in
+    // `client-binary.mjs`). Non-busy errors still propagate; a rename that
+    // never clears fails loudly with the temp file cleaned up, never falling
+    // back to a direct write.
+    renameWithRetry(tempFile, file, rename)
   } catch (error) {
     rmSync(tempFile, { force: true })
     throw error

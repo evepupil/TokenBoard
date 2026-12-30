@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import test from 'node:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { homedir } from 'node:os'
 import { join, parse } from 'node:path'
@@ -897,7 +908,7 @@ test('mergeConfig preserves concurrent server profile updates across processes',
         stdio: ['ignore', 'ignore', 'pipe']
       })
     )
-    const errors = await Promise.all(writers.map(collectChildExit))
+    const errors = await Promise.all(writers.map((writer) => collectChildExit(writer)))
     assert.deepEqual(errors, Array(12).fill(''))
 
     const config = readConfig()
@@ -924,14 +935,35 @@ test('mergeConfig creates a missing config directory before locking', () => {
   }
 })
 
-function collectChildExit(child) {
+function collectChildExit(child, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // already gone
+      }
+      resolve(stderr ? `timed out after ${timeoutMs}ms: ${stderr}` : `timed out after ${timeoutMs}ms (no stderr)`)
+    }, timeoutMs)
     child.stderr.on('data', (chunk) => {
       stderr += chunk
     })
-    child.on('error', reject)
-    child.on('close', (status) => resolve(status === 0 ? '' : stderr || `exit ${status}`))
+    child.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (status) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(status === 0 ? '' : stderr || `exit ${status}`)
+    })
   })
 }
 
@@ -1077,3 +1109,88 @@ test('withServerProfile keeps a recorded gatewayRoutingBudgetMs in the profile a
   assert.equal(rebuilt.gatewayRoutingBudgetMs, 30000)
   assert.equal(rebuilt.servers['https://private.example.com'].gatewayRoutingBudgetMs, 30000)
 })
+
+// K1a-3: a scanner or backup tool holding the freshly written temp file makes
+// the atomic rename answer EPERM/EBUSY for a moment. On `setup.mjs` the
+// pairing response is already in hand — the upload token shows once and the
+// pairing code is burned — so a single failed rename loses the credential and
+// forces the whole pair again. The rename must retry with backoff, bounded,
+// and a rename that never clears must fail visibly (no silent direct write).
+test('writeConfig retries a busy rename and writes the config', () => {
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-rename-retry-'))
+  process.env.TOKENBOARD_CONFIG_DIR = directory
+  try {
+    const realRename = renameSync
+    let attempts = 0
+    writeConfig(
+      { endpoint: 'https://tokenboard.example/api/v1/ingest', uploadToken: 'busy-token' },
+      {
+        rename: (from, to) => {
+          attempts += 1
+          if (attempts === 1) {
+            const error = new Error('EPERM')
+            error.code = 'EPERM'
+            throw error
+          }
+          realRename(from, to)
+        }
+      }
+    )
+    assert.equal(attempts, 2, 'a transient EPERM must be retried once, not fatal')
+    assert.deepEqual(JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8')).uploadToken, 'busy-token')
+    // the temp file is not left behind after the retried rename
+    assert.deepEqual(
+      readdirSyncSafe(directory).filter((name) => name.includes('.tmp-')),
+      [],
+      'no temp file may survive a successful write'
+    )
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('writeConfig gives up after the bounded retries instead of falling back to a direct write', () => {
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  const directory = mkdtempSync(join(tmpdir(), 'tokenboard-config-rename-fail-'))
+  process.env.TOKENBOARD_CONFIG_DIR = directory
+  try {
+    let attempts = 0
+    assert.throws(
+      () =>
+        writeConfig(
+          { endpoint: 'https://tokenboard.example/api/v1/ingest', uploadToken: 'busy-token' },
+          {
+            rename: () => {
+              attempts += 1
+              const error = new Error('EPERM')
+              error.code = 'EPERM'
+              throw error
+            }
+          }
+        ),
+      /EPERM/
+    )
+    assert.equal(attempts, 4, 'exactly one attempt plus the three backoff retries, then the error propagates')
+    assert.equal(existsSync(join(directory, 'config.json')), false, 'a failed rename must not leave a config behind')
+    assert.deepEqual(
+      readdirSyncSafe(directory).filter((name) => name.includes('.tmp-')),
+      [],
+      'the temp file must be cleaned up when the rename fails'
+    )
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+function readdirSyncSafe(dir) {
+  try {
+    return readdirSync(dir)
+  } catch {
+    return []
+  }
+}

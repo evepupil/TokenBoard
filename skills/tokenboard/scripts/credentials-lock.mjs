@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
 
 const lockRetryDelayMs = 20
@@ -36,6 +36,17 @@ export const lockWaitTimeoutMs = 6_000
 const malformedLockGraceMs = 500
 const sleepState = new Int32Array(new SharedArrayBuffer(4))
 let activeLease = null
+// Every lease this process currently holds, keyed by `${lockPath}\u0000${token}`.
+// A bare pid cannot prove liveness for our own process once a crashed holder's
+// pid gets recycled onto it, so the in-memory registry — the same mechanism as
+// `activeLockOwners` in `coordinator-lock.mjs` — is what distinguishes a live
+// self-pid lease from a recycled one. Nesting is fine here because every
+// successfully acquired lease registers until its release runs.
+const heldLeaseKeys = new Set()
+
+function leaseKey(lockPath, token) {
+  return `${lockPath}\u0000${token}`
+}
 
 export function credentialsLockPath(root) {
   return join(root, 'device-link.json.lock')
@@ -46,12 +57,27 @@ export function credentialsLockPath(root) {
 // carry `process`, `probeProcessStartIdentity` and `probeProcessLiveness`, and
 // every default is the real implementation, so the callers in config.mjs,
 // device-link.mjs, rotate-token.mjs and setup.mjs keep working untouched.
-export function withCredentialsLock(root, callback, runtime = {}) {
+// `options.tolerateLockRemoval` is reserved for `uninstall.mjs`, and release
+// under it is CONTENT-GOVERNED. The r2 implementation also compared the
+// record's dev/ino against the file we linked, assuming an inode mismatch
+// would separate "our lock is gone, a foreign file took the path" (tolerable
+// for uninstall) from "our file was rewritten in place" (a theft worth
+// reporting). That distinction does not exist: after the directory wipe,
+// ext4 hands a recreated file the SAME dev/ino the deleted record had —
+// observed on the ubuntu CI runner, invisible on APFS — so inode equality
+// proves nothing about provenance. Content is the only ownership truth:
+// unlinking requires this lease's pid+token to match, always. Everything
+// else at release time is skipped under the option (uninstall's report comes
+// from the post-delete `removed.*` sampling, not from release) and reported
+// to the baseline error without it.
+export function withCredentialsLock(root, callback, runtime = {}, options = {}) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const lockPath = credentialsLockPath(root)
   const owner = acquireCredentialsLock(lockPath, runtime)
   const previousLease = activeLease
+  const heldKey = leaseKey(lockPath, owner.token)
   activeLease = { root, lockPath, owner }
+  heldLeaseKeys.add(heldKey)
   let callbackFailed = false
   try {
     return callback()
@@ -60,8 +86,9 @@ export function withCredentialsLock(root, callback, runtime = {}) {
     throw error
   } finally {
     activeLease = previousLease
+    heldLeaseKeys.delete(heldKey)
     try {
-      releaseCredentialsLock(lockPath, owner)
+      releaseCredentialsLock(lockPath, owner, options.tolerateLockRemoval === true)
     } catch (error) {
       if (!callbackFailed) throw error
     }
@@ -91,6 +118,7 @@ function acquireCredentialsLock(lockPath, runtime) {
         releaseCredentialsLock(lockPath, owner)
         throw new Error('TokenBoard credentials lock pending file could not be removed', { cause: error })
       }
+      sweepSelfPendingRemnants(lockPath, pid)
       return owner
     } catch (error) {
       rmSync(pendingPath, { force: true })
@@ -102,9 +130,14 @@ function acquireCredentialsLock(lockPath, runtime) {
   throw new Error('Timed out waiting for TokenBoard credentials lock')
 }
 
-function releaseCredentialsLock(lockPath, owner) {
+function releaseCredentialsLock(lockPath, owner, tolerateLockRemoval = false) {
   const identity = readLockIdentity(lockPath)
-  if (!identity || !sameLockOwner(lockPath, owner)) {
+  if (!identity) {
+    if (tolerateLockRemoval) return
+    throw new Error('TokenBoard credentials lock ownership changed')
+  }
+  if (!sameLockOwner(lockPath, owner)) {
+    if (tolerateLockRemoval) return
     throw new Error('TokenBoard credentials lock ownership changed')
   }
   removeCredentialsLock(lockPath, identity, owner)
@@ -113,6 +146,17 @@ function releaseCredentialsLock(lockPath, owner) {
 function recoverCredentialsLock(lockPath, runtime) {
   const identity = readLockIdentity(lockPath)
   if (!identity) return
+  // Directory fence (the shape `coordinator-lock.mjs` calls `record.directory`
+  // in `releaseLock` and `removeStaleLock`): a directory cannot be this
+  // module's lock record, and
+  // the quarantine rename below would MOVE somebody's directory into a
+  // `.stale-*` name and then fail non-recursive cleanup with a bare
+  // ERR_FS_EISDIR — raw error, evidence parked in a remnant, nothing left at
+  // the lock path. Refuse with the real diagnosis and touch nothing; removing
+  // the directory is a human call, not a lock-recovery one.
+  if (isDirectoryLockPath(lockPath)) {
+    throw new Error('TokenBoard credentials lock path is a directory, not a lock file. Remove it by hand and retry.')
+  }
   const owner = readLockOwner(lockPath)
   const ageMs = readLockAgeMs(lockPath)
   if (!owner) {
@@ -120,14 +164,24 @@ function recoverCredentialsLock(lockPath, runtime) {
     removeCredentialsLock(lockPath, identity)
     return
   }
-  if (lockOwnerLiveness(owner, runtime) !== 'dead') return
+  if (lockOwnerLiveness(owner, runtime, lockPath) !== 'dead') return
   removeCredentialsLock(lockPath, identity, owner)
+}
+
+function isDirectoryLockPath(lockPath) {
+  try {
+    return statSync(lockPath).isDirectory()
+  } catch {
+    // Gone between the identity read and this check: not a directory, and the
+    // recovery path handles the vanished file with its existing ENOENT checks.
+    return false
+  }
 }
 
 function removeCredentialsLock(lockPath, identity, owner) {
   if (!sameLockIdentity(lockPath, identity)) return
   if (owner && !sameLockOwner(lockPath, owner)) return
-  const quarantinePath = `${lockPath}.stale-${process.pid}-${randomBytes(8).toString('hex')}`
+  const quarantinePath = quarantinePathFor(lockPath)
   try {
     renameSync(lockPath, quarantinePath)
   } catch (error) {
@@ -138,7 +192,37 @@ function removeCredentialsLock(lockPath, identity, owner) {
     restoreCredentialsLock(lockPath, quarantinePath)
     return
   }
-  rmSync(quarantinePath, { force: true })
+  removeQuarantinedLock(quarantinePath, lockPath)
+}
+
+function quarantinePathFor(lockPath) {
+  return `${lockPath}.stale-${process.pid}-${randomBytes(8).toString('hex')}`
+}
+
+// `removeQuarantinedLock` backs up the directory fence in
+// `recoverCredentialsLock`: if a directory took the lock path in the window
+// between the fence check and the rename, the quarantine now holds that
+// directory and a non-recursive `rmSync` refuses it. Never delete a foreign
+// tree — put the directory back at the lock path (only while nothing else
+// claimed it; the quarantine file stays as evidence otherwise) and report the
+// shape with a message that says what to do, instead of a bare EISDIR.
+function removeQuarantinedLock(quarantinePath, lockPath) {
+  try {
+    rmSync(quarantinePath, { force: true })
+  } catch (error) {
+    if (isDirectoryLockPath(quarantinePath)) {
+      if (lockPath && !readLockIdentity(lockPath)) {
+        try {
+          renameSync(quarantinePath, lockPath)
+        } catch {
+          // Lost the race for the lock path: leaving the quarantine file is
+          // better than clobbering a live owner's record or their directory.
+        }
+      }
+      throw new Error('TokenBoard credentials lock path is a directory, not a lock file', { cause: error })
+    }
+    throw error
+  }
 }
 
 export function restoreCredentialsLock(lockPath, quarantinePath) {
@@ -152,7 +236,10 @@ export function restoreCredentialsLock(lockPath, quarantinePath) {
     }
     throw new Error('TokenBoard replacement credentials lock could not be restored', { cause: error })
   }
-  rmSync(quarantinePath, { force: true })
+  // The quarantine's old slot now holds another owner's lock, so there is no
+  // path to restore to: on an EISDIR-shaped cleanup failure the quarantine
+  // file stays (evidence) and the replacement owner at `lockPath` is untouched.
+  removeQuarantinedLock(quarantinePath, null)
 }
 
 export function assertCredentialsLockOwnership(root) {
@@ -185,7 +272,7 @@ function readLockOwner(lockPath) {
 // back to the plain liveness probe.
 //
 // This mirrors the coordinator lock's same-pid shortcut
-// (`coordinator-lock.mjs:407-411`), and the shortcut is both safe and free: our
+// (`isLockOwnerActive` in `coordinator-lock.mjs`), and the shortcut is both safe and free: our
 // own start identity is already cached under `pid:platform:nodeVersion`
 // (`process-liveness.mjs`), and `acquireCredentialsLock` resolves it before
 // starting the wait clock because that is what it writes into its own record —
@@ -206,7 +293,28 @@ function readLockOwner(lockPath) {
 // Do not add a retry in here. The while loop in `acquireCredentialsLock` *is*
 // the retry, and an inner retry would pay twice from the same wait budget for
 // the outcome the next loop iteration already gets for free.
-function lockOwnerLiveness(owner, runtime) {
+//
+// The own-pid rule mirrors `isLockOwnerActive` in `coordinator-lock.mjs` —
+// the `activeOwners.has(lockOwnerKey(...))` lease check ahead of the identity
+// branch and the bare-own-pid stale verdict ahead of the liveness fallback
+// (the branch order is pinned by the cross-file guard in
+// credentials-lock.test.mjs). A record
+// that names this process is alive only while this process actually holds it
+// (the in-memory `heldLeaseKeys` registry). Without that rule a crashed
+// holder's bare pid recycled onto this process reads as permanently alive —
+// there is no start identity on the record to falsify it, and a liveness probe
+// on our own pid always answers `alive` — so every credential write burns the
+// full wait budget until the pid changes again. A self-pid record that matches
+// a live lease stays `alive`: reclaiming it would let a nested acquisition
+// walk over the outer critical section, breaking mutual exclusion. Records
+// that carry a start identity keep the identity verdict above; a self-pid
+// record whose identity probe is indeterminate falls through to the liveness
+// probe, conservative, exactly like the coordinator.
+function lockOwnerLiveness(owner, runtime, lockPath) {
+  if (owner.pid === runtimePid(runtime)) {
+    if (heldLeaseKeys.has(leaseKey(lockPath, owner.token))) return 'alive'
+    if (!owner.processStartIdentity) return 'dead'
+  }
   if (owner.processStartIdentity) {
     const identity = startIdentityForPid(owner.pid, runtime)
     if (identity.status === 'dead') return 'dead'
@@ -251,6 +359,43 @@ function readLockAgeMs(lockPath) {
     return Math.max(0, Date.now() - statSync(lockPath).mtimeMs)
   } catch {
     return 0
+  }
+}
+
+// State-directory hygiene: every acquire attempt writes the pending file just
+// before linking it, so a kill between the two leaves a
+// `${lockPath}.pending-<pid>-<token>` nobody otherwise removes. A successful
+// acquire sweeps the remnants named for its own pid — they can only come from
+// this process's interrupted attempts, and a lock is the `lockPath` file
+// itself, never a pending file, so sweeping cannot disturb any live holder.
+// `.stale-*` quarantines are deliberately not reclaimed here: they preserve
+// the displaced lock record for post-mortem inspection (a restore can fail
+// with the quarantine still on disk, and deleting that evidence would erase
+// the only trace of who held what), while a self-pid pending file has no
+// forensic value and grows the state directory on every crashed attempt.
+// Failures are best-effort by design: hygiene must never change the acquire
+// outcome of a lock we now hold.
+function sweepSelfPendingRemnants(lockPath, pid) {
+  // Seam hygiene (P3-7): the prefix is only safe to sweep when it names THIS
+  // real process. A `runtime.process` seam pointing at another (live) pid
+  // would unlink that process's in-flight pending file between its write and
+  // its link, making its `linkSync` fail with a bare ENOENT instead of a
+  // retry.
+  if (pid !== process.pid) return
+  const prefix = `${basename(lockPath)}.pending-${pid}-`
+  let names
+  try {
+    names = readdirSync(dirname(lockPath))
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue
+    try {
+      rmSync(join(dirname(lockPath), name), { force: true })
+    } catch {
+      // best-effort hygiene, see above
+    }
   }
 }
 

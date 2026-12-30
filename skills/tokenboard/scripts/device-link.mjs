@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { configDir, jsonErrorLocation } from './config.mjs'
 import { assertCredentialsLockOwnership, withCredentialsLock } from './credentials-lock.mjs'
 import { readCanonicalDeviceLink, syncDeviceLinkToConfig } from './device-link-config.mjs'
+import { renameWithRetry } from './rename-with-retry.mjs'
 
 const deviceLinkStoreVersion = 2
 const defaultFs = {
@@ -20,21 +21,64 @@ export function deviceLinkPath(root = configDir()) {
   return join(root, 'device-link.json')
 }
 
+const updateOnlyFields = new Set(['deviceId', 'installationId', 'installClaim'])
+
 export function writeDeviceLink(link, options = {}) {
   const root = options.configDir || configDir()
   const path = options.path || deviceLinkPath(root)
   const fs = options.fs || defaultFs
   const normalized = normalizeDeviceLink(link)
+  const updateOnly = resolveUpdateOnly(options.updateOnly)
   fs.mkdirSync(root, { recursive: true })
   const update = () => {
-    syncDeviceLinkToConfig(normalized, root, { ...options, lockHeld: true })
+    let effective = normalized
+    if (updateOnly) {
+      // The merge base is the CANONICAL link read inside the lock — config
+      // profile first, store mirror as fallback (`readDeviceLink` is the same
+      // authority the read path uses). Merging un-rotated fields from the
+      // store mirror alone could downgrade config.json back to a stale device
+      // identity: `rotate-token.mjs` writes config first and the store
+      // second, so a failed store rename leaves "config new, store old", and
+      // the reconnect write-back must converge the mirror, not resurrect the
+      // mirror's values into config.
+      const canonical = readDeviceLink({
+        ...(options.fs ? { fs: options.fs } : {}),
+        path,
+        configDir: root,
+        serverOrigin: normalized.serverOrigin
+      })
+      effective = applyUpdateOnly(normalized, canonical, updateOnly)
+    }
     const store = readDeviceLinkStore(path, fs)
-    store.servers[normalized.serverOrigin] = storedDeviceLink(normalized)
+    syncDeviceLinkToConfig(effective, root, { ...options, lockHeld: true })
+    store.servers[effective.serverOrigin] = storedDeviceLink(effective)
     writeDeviceLinkStore(path, store, fs, root)
   }
   if (options.fs || options.lockHeld) update()
   else withCredentialsLock(root, update)
   return path
+}
+
+function resolveUpdateOnly(updateOnly) {
+  if (updateOnly === undefined) return null
+  if (!Array.isArray(updateOnly) || updateOnly.length === 0) {
+    throw new Error('Invalid writeDeviceLink updateOnly: expected a non-empty list of link fields')
+  }
+  for (const field of updateOnly) {
+    if (typeof field !== 'string' || !updateOnlyFields.has(field)) {
+      throw new Error(`Invalid writeDeviceLink updateOnly field: ${String(field)}`)
+    }
+  }
+  return [...new Set(updateOnly)]
+}
+
+function applyUpdateOnly(normalized, existing, updateOnly) {
+  if (!existing) return normalized
+  const effective = { ...normalized }
+  for (const field of updateOnlyFields) {
+    if (!updateOnly.includes(field)) effective[field] = existing[field]
+  }
+  return effective
 }
 
 export function readDeviceLink(options = {}) {
@@ -112,7 +156,10 @@ function writeDeviceLinkStore(path, store, fs, root) {
   try {
     fs.writeFileSync(tempPath, content, { mode: 0o600 })
     assertCredentialsLockOwnership(root)
-    fs.renameSync(tempPath, path)
+    // Same bounded busy-rename retry as the config write (K1a-3): the install
+    // claim in this store is the reconnect credential, and a scanner's
+    // transient EPERM must not lose a rotation the server already accepted.
+    renameWithRetry(tempPath, path, fs.renameSync)
     fs.chmodSync?.(path, 0o600)
   } catch (error) {
     fs.rmSync(tempPath, { force: true })
