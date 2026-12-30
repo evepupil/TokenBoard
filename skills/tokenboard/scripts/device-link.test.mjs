@@ -814,6 +814,14 @@ test('the rename-with-retry module matches the client-binary twin', async () => 
   const normalize = (text) =>
     text
       .replace(/^export /gm, '')
+      // A1 (r3): strip comments before comparing. This repo's own style is to
+      // annotate the twin implementations with "keep in step" notes, and a
+      // pure doc-comment on one side must not read as divergence — the guard
+      // is code-sensitive, not comment-sensitive. None of the compared bodies
+      // or the delay table contain a `//` or `/*` inside a string literal, so
+      // the strip cannot eat real code.
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/\/\/[^\n]*/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
 
