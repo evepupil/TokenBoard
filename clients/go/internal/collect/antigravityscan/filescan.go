@@ -92,6 +92,17 @@ func ListDirectoryEntries(directoryPath string, yield func(DirectoryEntry) error
 // The cap counts entries read, not files kept: a directory that is merely
 // large — even if most of it is not files — is exactly the shape a bounded
 // scan has to survive.
+//
+// Registering a divergence rather than hiding one (2026-12-30, Wave G2): this is the
+// client's third bounded session walker, and the only one that still turns a ceiling trip
+// into a hard source failure. sessionwalk and sessionscan agree on "cut the subtree, report
+// it, keep collecting" (docs/specs/go-client-spec.md hard contract 9 explains why: one
+// over-deep copy under a project directory stopped hook collection for 41 hours here). This
+// scan is not on that path - it enumerates Antigravity conversation directories, whose
+// ceiling trip means the metadata projection cannot trust its own view of a database
+// directory, and callers key off the error. Unifying it means giving those callers an
+// "incomplete" signal first, so it is deliberately left alone; do not copy the pruning
+// change across here without that.
 func ListDirectoryEntryNames(entries func(yield func(DirectoryEntry) error) error) ([]string, error) {
 	names := []string{}
 	entriesRead := 0
