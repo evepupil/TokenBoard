@@ -177,9 +177,14 @@ describe('notification report queries', () => {
   // statements the report builds, and require each to be byte-identical to what the builder renders
   // for the same column pair, over the shared source list. So it does not care how many aggregations
   // a later revision has, nor whether they are table-qualified (the style the rest of the repo uses)
-  // — and it still rejects a copy that merely agrees in value, whether re-wrapped across lines or
-  // carrying its own `IN (...)` list. The money itself stays pinned by the SQLite cases above.
-  test('builds every billable-cost clause in the report through the shared builder', async () => {
+  // — and it rejects a copy that merely agrees in value, whether re-wrapped across lines or carrying
+  // its own `IN (...)` list. The money itself stays pinned by the SQLite cases above.
+  //
+  // What this cannot see is a single-line copy typed out from the builder's own output: that is
+  // byte-identical by construction. Provenance is covered next door, in
+  // `report-queries.billable-guard.test.ts`, which replaces the builder with a marker and fails if
+  // any billable clause still reads like a `CASE`.
+  test('matches every billable-cost clause to the shared builder rendering for the same columns', async () => {
     const statements = await capturedReportStatements()
     const clauses = statements.flatMap((sql) => [...sql.matchAll(billableClausePattern)])
 
