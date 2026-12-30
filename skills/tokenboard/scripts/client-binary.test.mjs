@@ -2031,3 +2031,57 @@ test('version probes kill an unresponsive binary with an uncatchable signal', (t
   )
   assert.deepEqual(renames, [], 'the wedged staged binary must not even be renamed toward the target')
 })
+
+test('extractBinary bounds the tar helper it runs over release bytes', () => {
+  const root = join(tmpdir(), 'tokenboard-extract-bound')
+  const extractDir = join(root, 'out')
+  const archivePath = join(root, 'tokenboard_windows_amd64.tar.gz')
+  const name = binaryFileName('win32')
+  mkdirSync(extractDir, { recursive: true })
+
+  const calls = []
+  try {
+    extractBinary({
+      archivePath,
+      extractDir,
+      name,
+      platform: 'win32',
+      log: () => {},
+      spawn: (command, args, options) => {
+        calls.push({ command, options })
+        writeFileSync(join(extractDir, name), 'stub')
+        return { status: 0, stdout: '', stderr: '' }
+      }
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].command, 'tar')
+    assert.equal(calls[0].options.timeout, 30_000, 'tar parses release-supplied bytes and must not run unbounded')
+    assert.equal(calls[0].options.killSignal, 'SIGKILL', 'the kill must be uncatchable')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+
+  // A wedged tar must fail with the timeout diagnosis, not a hang and not the
+  // generic "does not contain" fallback the missing-member path uses.
+  const wedged = () => ({
+    error: Object.assign(new Error('spawnSync tar ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+    status: null,
+    signal: 'SIGKILL',
+    stdout: '',
+    stderr: ''
+  })
+  const secondDir = join(root, 'out2')
+  mkdirSync(secondDir, { recursive: true })
+  try {
+    // A leftover member from an earlier partial run keeps extractBinary
+    // reporting the original error instead of the missing-member wording.
+    writeFileSync(join(secondDir, name), 'leftover')
+    assert.throws(
+      () =>
+        extractBinary({ archivePath, extractDir: secondDir, name, platform: 'win32', log: () => {}, spawn: wedged }),
+      /tar timed out after 30000 ms and was killed/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

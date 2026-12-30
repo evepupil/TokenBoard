@@ -128,6 +128,10 @@ const uncatchableKillSignal = 'SIGKILL'
 // that the Go self-update is step-bounded. 20 minutes covers the real chain
 // with room on a slow disk, while a wedged older binary still releases.
 const selfUpdateTimeoutMs = 20 * 60_000
+// tar parses an archive the release feed supplied; 30s is far above any
+// honest extraction of a release tarball and keeps a wedged helper from
+// running unbounded.
+const externalToolTimeoutMs = 30_000
 
 export function binaryFileName(platform = process.platform) {
   return platform === 'win32' ? 'tokenboard.exe' : 'tokenboard'
@@ -534,6 +538,8 @@ function runExternal(command, args, { spawn, platform = process.platform, log = 
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
+    timeout: externalToolTimeoutMs,
+    killSignal: uncatchableKillSignal,
     // tar is a system tool, but it parses an archive the release feed supplied
     // and runs with whatever the caller's environment holds. The credential
     // keys have no use for it (or for any child), so they are stripped here
@@ -547,6 +553,9 @@ function runExternal(command, args, { spawn, platform = process.platform, log = 
   if (stderr) log(redactUrlCredentials(stderr))
   if (result.error?.code === 'ENOBUFS') {
     throw new Error(`${command} produced more than 64 MiB of output and was stopped`)
+  }
+  if (result.error?.code === 'ETIMEDOUT') {
+    throw new Error(`${command} timed out after ${externalToolTimeoutMs} ms and was killed`)
   }
   if (result.error) throw new Error(`${command} failed to start: ${errorMessage(result.error)}`)
   if (result.signal) throw new Error(`${command} was terminated by ${result.signal}`)
