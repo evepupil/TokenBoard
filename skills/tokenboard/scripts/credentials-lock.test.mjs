@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { restoreCredentialsLock } from './credentials-lock.mjs'
 
 test('stale lock rollback preserves both owners and reports the conflict', async () => {
@@ -401,4 +402,117 @@ test('releasing a lock whose file was removed by the callback is a no-op', async
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// The own-pid reclaim rule in `lockOwnerLiveness` claims to mirror the
+// coordinator lock's `isLockOwnerActive` (lease registry ahead of the identity
+// branch, bare-own-pid stale ahead of the external liveness fallback, and an
+// indeterminate identity probe staying conservative). Comments cannot hold a
+// mirror honest — this guard parses both function bodies and asserts the
+// branch order, so a drift in either half goes red the way the
+// usage-sources/usage-core mirror does. The marker regexes are the contract:
+// renaming a branch shape here means consciously re-deriving the mirror in
+// both modules, not editing this test alone.
+test('the credentials lock own-pid rule mirrors the coordinator lock', () => {
+  const read = (name) => readFileSync(fileURLToPath(new URL(`./${name}`, import.meta.url)), 'utf8')
+
+  const functionBody = (source, name, file) => {
+    const start = source.indexOf(`function ${name}(`)
+    assert.notEqual(start, -1, `${file}: function ${name} is gone — the mirror half drifted`)
+    const end = source.indexOf('\n}', start)
+    assert.notEqual(end, -1, `${file}: could not find the end of ${name}`)
+    return source.slice(start, end)
+  }
+
+  const coordinator = functionBody(read('coordinator-lock.mjs'), 'isLockOwnerActive', 'coordinator-lock.mjs')
+  const credentials = functionBody(read('credentials-lock.mjs'), 'lockOwnerLiveness', 'credentials-lock.mjs')
+
+  const marker = (body, pattern, file, label) => {
+    const index = body.search(pattern)
+    assert.notEqual(index, -1, `${file}: ${label} is missing — the mirror half drifted`)
+    return index
+  }
+
+  // 1) both consult the in-memory lease registry before honoring a record's
+  //    start identity.
+  const coordinatorLease = marker(
+    coordinator,
+    /activeOwners\.has\(lockOwnerKey/,
+    'coordinator-lock.mjs',
+    'the activeLease registry check'
+  )
+  const coordinatorIdentity = marker(
+    coordinator,
+    /if \(record\.processStartIdentity\) \{/,
+    'coordinator-lock.mjs',
+    'the identity branch'
+  )
+  assert.ok(coordinatorLease < coordinatorIdentity, 'coordinator: the lease check must precede the identity branch')
+
+  const credentialsLease = marker(
+    credentials,
+    /heldLeaseKeys\.has\(leaseKey/,
+    'credentials-lock.mjs',
+    'the activeLease registry check'
+  )
+  const credentialsIdentity = marker(
+    credentials,
+    /if \(owner\.processStartIdentity\) \{/,
+    'credentials-lock.mjs',
+    'the identity branch'
+  )
+  assert.ok(credentialsLease < credentialsIdentity, 'credentials: the lease check must precede the identity branch')
+
+  // 2) a bare own-pid record with no lease is declared stale before the
+  //    external liveness probe is consulted (own-pid liveness answers alive).
+  const coordinatorSelfStale = marker(
+    coordinator,
+    /if \(pid === runtime\.process\.pid\) return false/,
+    'coordinator-lock.mjs',
+    'the bare-own-pid stale rule'
+  )
+  const coordinatorProbe = coordinator.lastIndexOf('probeProcessLiveness')
+  assert.notEqual(coordinatorProbe, -1, 'coordinator-lock.mjs: the liveness fallback is gone')
+  assert.ok(
+    coordinatorIdentity < coordinatorSelfStale,
+    'coordinator: the identity verdict must outrank the bare-own-pid rule'
+  )
+  assert.ok(
+    coordinatorSelfStale < coordinatorProbe,
+    'coordinator: the bare-own-pid stale rule must precede the external probe'
+  )
+
+  const credentialsSelfStale = marker(
+    credentials,
+    /if \(!owner\.processStartIdentity\) return 'dead'/,
+    'credentials-lock.mjs',
+    'the bare-own-pid stale rule'
+  )
+  const credentialsProbe = credentials.lastIndexOf('probeProcessLiveness')
+  assert.notEqual(credentialsProbe, -1, 'credentials-lock.mjs: the liveness fallback is gone')
+  assert.ok(
+    credentialsLease < credentialsSelfStale,
+    'credentials: the stale verdict may only fire for a record with no live lease'
+  )
+  assert.ok(
+    credentialsSelfStale < credentialsIdentity,
+    "credentials: the bare-own-pid 'dead' verdict must stay gated on the missing identity"
+  )
+  assert.ok(
+    credentialsSelfStale < credentialsProbe,
+    'credentials: the bare-own-pid stale rule must precede the external probe'
+  )
+
+  // 3) neither half short-circuits an indeterminate identity probe to
+  //    dead/alive; both keep the conservative liveness fallthrough.
+  assert.equal(
+    /status === 'unknown'/.test(coordinator),
+    false,
+    'coordinator: an unknown identity verdict must not be short-circuited'
+  )
+  assert.equal(
+    /status === 'unknown'/.test(credentials),
+    false,
+    'credentials: an unknown identity verdict must not be short-circuited'
+  )
 })

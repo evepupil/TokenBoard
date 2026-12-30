@@ -140,8 +140,9 @@ function releaseCredentialsLock(lockPath, owner) {
 function recoverCredentialsLock(lockPath, runtime) {
   const identity = readLockIdentity(lockPath)
   if (!identity) return
-  // Directory fence (the shape `coordinator-lock.mjs:49/128` calls
-  // `record.directory`): a directory cannot be this module's lock record, and
+  // Directory fence (the shape `coordinator-lock.mjs` calls `record.directory`
+  // in `releaseLock` and `removeStaleLock`): a directory cannot be this
+  // module's lock record, and
   // the quarantine rename below would MOVE somebody's directory into a
   // `.stale-*` name and then fail non-recursive cleanup with a bare
   // ERR_FS_EISDIR — raw error, evidence parked in a remnant, nothing left at
@@ -287,7 +288,11 @@ function readLockOwner(lockPath) {
 // the retry, and an inner retry would pay twice from the same wait budget for
 // the outcome the next loop iteration already gets for free.
 //
-// The own-pid rule mirrors `coordinator-lock.mjs:370-372` and `:396`: a record
+// The own-pid rule mirrors `isLockOwnerActive` in `coordinator-lock.mjs` —
+// the `activeOwners.has(lockOwnerKey(...))` lease check ahead of the identity
+// branch and the bare-own-pid stale verdict ahead of the liveness fallback
+// (the branch order is pinned by the cross-file guard in
+// credentials-lock.test.mjs). A record
 // that names this process is alive only while this process actually holds it
 // (the in-memory `heldLeaseKeys` registry). Without that rule a crashed
 // holder's bare pid recycled onto this process reads as permanently alive —
