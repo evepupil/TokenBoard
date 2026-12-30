@@ -1117,13 +1117,13 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
     'function normalizeNotifyPath(value)'
   )
 
-  const run = ({ nodeVersion, killBehavior, tasklistStdout = '' }) => {
+  const run = ({ nodeVersion, killBehavior, tasklistStdout = '', platform = 'win32' }) => {
     const spawnCalls = []
     const handlerErrors = []
     const context = {
       process: {
         pid: 1,
-        platform: 'win32',
+        platform,
         versions: { node: nodeVersion },
         kill: () => {
           if (killBehavior === 'ok') return true
@@ -1138,7 +1138,9 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
       },
       TASKLIST_COMMAND: 'tasklist.exe',
       TASKLIST_TIMEOUT_MS: 2000,
-      recordHandlerError: (stage) => handlerErrors.push(stage),
+      // Array.from (not spread) so VM-realm arrays become host arrays before
+      // the strict deepEqual compares prototypes.
+      recordHandlerError: (stage, error, detail) => handlerErrors.push({ stage, detail: Array.from(detail ?? []) }),
       result: undefined
     }
     runInNewContext(`${block}\nresult = isProcessAlive(4321);`, context)
@@ -1147,6 +1149,7 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
 
   const csvWithPid = '"node.exe","4321","Console","1","10,000 K"'
   const csvWithoutPid = '"node.exe","777","Console","1","10,000 K"'
+  const livenessRecord = [{ stage: 'process-liveness', detail: ['kill'] }]
 
   // Reliable signal-zero runtimes answer from kill(pid, 0) and start no process.
   for (const nodeVersion of ['22.16.0', '24.4.1']) {
@@ -1166,13 +1169,26 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
       `${nodeVersion}: EPERM proves existence, not death, and must not fall through to tasklist`
     )
     // Any other error leaves the answer unknown; like the POSIX branch the
-    // handler keeps the lock fail-open rather than paying for a spawn.
+    // handler keeps the lock fail-open rather than paying for a spawn. But
+    // fail-open must not be INVISIBLE: the tasklist branch this replaced
+    // logged every probe failure, so a permanently broken kill-0 host would
+    // suppress dispatch on every event with zero trace in the log — exactly
+    // the "no new record == healthy" acceptance the Windows check reads.
+    // Neither ESRCH nor EPERM means the signal-0 answer itself broke.
     assert.deepEqual(
       run({ nodeVersion, killBehavior: 'ERR_UNKNOWN' }),
-      { alive: true, spawnCalls: [], handlerErrors: [] },
-      `${nodeVersion}: an unclassified kill error must stay fail-open without spawning tasklist`
+      { alive: true, spawnCalls: [], handlerErrors: livenessRecord },
+      `${nodeVersion}: an unclassified kill error must stay fail-open without spawning tasklist, and must leave a process-liveness record`
     )
   }
+
+  // The POSIX branch predates this gate and its noise surface stays as is:
+  // fail-open verdict, no log record for the same class of error.
+  assert.deepEqual(
+    run({ nodeVersion: '24.4.1', killBehavior: 'EINVAL', platform: 'linux' }),
+    { alive: true, spawnCalls: [], handlerErrors: [] },
+    'linux must keep the pre-existing silent fail-open'
+  )
 
   // Legacy Windows runtimes (Node < 22.16, and the 23.x line process-liveness
   // refuses to trust) keep the bounded tasklist probe exactly as before.

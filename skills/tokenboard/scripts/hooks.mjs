@@ -1030,6 +1030,16 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
+    // Fail open, but never invisibly on the runtimes this gate switched to
+    // signal-zero: the tasklist branch it replaced logged every probe
+    // failure, so a Windows host whose kill(pid, 0) permanently misbehaves
+    // would suppress dispatch on every event with zero trace in the handler
+    // log — indistinguishable from a healthy machine. Neither ESRCH nor EPERM
+    // means the signal-0 answer itself broke. The POSIX branch predates this
+    // gate and its silent fail-open is left as is (noise surface unchanged).
+    if (process.platform === "win32" && error && error.code !== "ESRCH" && error.code !== "EPERM") {
+      recordHandlerError("process-liveness", error, ["kill"]);
+    }
     return error && error.code !== "ESRCH";
   }
 }
