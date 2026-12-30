@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import test from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { uninstallClient } from './uninstall.mjs'
@@ -661,4 +661,65 @@ test('the collector checkout is deleted outside the credentials lock', () => {
     'rm:/home/tokenboard/.tokenboard',
     'rm:/home/tokenboard/.tokenboard/TokenBoard'
   ])
+})
+
+// P2-4: a symlinked config directory made `existsSync` report everything
+// "present", `rmSync(link, {recursive})` unlink only the link, and the
+// post-delete sample then confirmed the LINK's disappearance — so the report
+// claimed `configDir:true / deviceLink:true` while config.json and
+// device-link.json survived in the target. Worse, this wave's lock call
+// writes `device-link.json.lock` through the link into that target (against
+// the client-binary invariant "no lock file may be written through the
+// link"). An lstat check in the guard phase refuses before hooks, schedule,
+// or the lock ever run.
+test('refuses to uninstall a symlinked config directory before any teardown', async (t) => {
+  const parent = mkdtempSync(join(tmpdir(), 'tokenboard-uninstall-symlink-'))
+  const target = join(parent, 'linked-target')
+  mkdirSync(target)
+  writeFileSync(join(target, 'config.json'), JSON.stringify({ uploadToken: 'token-through-link' }))
+  writeFileSync(join(target, 'device-link.json'), JSON.stringify({ version: 2, servers: {} }))
+  const link = join(parent, '.tokenboard')
+  try {
+    symlinkSync(target, link)
+  } catch {
+    t.skip('this host refuses symlink creation (Windows without privilege)')
+    rmSync(parent, { recursive: true, force: true })
+    return
+  }
+  let hookCalls = 0
+  let scheduleCalls = 0
+  try {
+    assert.throws(
+      () =>
+        uninstallClient({
+          configDir: link,
+          configPath: join(link, 'config.json'),
+          deviceLinkPath: join(link, 'device-link.json'),
+          collectorDir: join(link, 'TokenBoard'),
+          fallbackCwd: parent,
+          homeDir: parent,
+          argv: ['--remove-config-dir'],
+          log: () => {},
+          uninstallHooks: () => {
+            hookCalls += 1
+            return { hooks: [] }
+          },
+          uninstallSchedule: () => {
+            scheduleCalls += 1
+          }
+        }),
+      /symbolic link/
+    )
+    assert.equal(hookCalls, 0, 'the refusal must precede hook teardown')
+    assert.equal(scheduleCalls, 0, 'the refusal must precede schedule teardown')
+    assert.equal(existsSync(join(target, 'config.json')), true, 'the refusal must not have touched the target')
+    assert.ok(
+      !readdirSync(target).includes('device-link.json.lock'),
+      'uninstall may not write a credentials lock through the link'
+    )
+    assert.equal(existsSync(link), true, 'the refusal must not even unlink the link')
+  } finally {
+    rmSync(target, { recursive: true, force: true })
+    rmSync(parent, { recursive: true, force: true })
+  }
 })

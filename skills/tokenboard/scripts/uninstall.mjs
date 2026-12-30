@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix, win32 as windowsPath } from 'node:path'
 import { isMainModule } from './is-main.mjs'
@@ -33,6 +33,17 @@ export function uninstallClient(options = {}) {
   // same directory guard applies: that file only ever lives in the tool's own directory.
   const removeConfigFile = plan.removeConfig && !plan.removeConfigDir && runtime.exists(runtime.configPath)
   if (removeConfigFile) assertRemovableConfigDir(runtime)
+
+  // P2-4: `existsSync` follows symlinks and `rmSync(link, {recursive:true})`
+  // unlinks only the link, so a symlinked config directory made the removal
+  // "succeed" with config.json and device-link.json intact inside the target,
+  // and the credentials lock this function now takes would be written through
+  // the link into that target (against the client-binary invariant "no lock
+  // file may be written through the link"). The final path component gets an
+  // lstat check in the guard phase — before hooks, schedule, and the lock.
+  // Node reports reparse points (Windows junctions included) through
+  // `isSymbolicLink`; anything that is not a plain directory here is refused.
+  if (removeConfigDir || removeConfigFile) assertConfigDirNotSymlinked(runtime)
 
   const removed = {
     hook: plan.removeHooks,
@@ -139,6 +150,7 @@ function createUninstallRuntime(options) {
     deviceLinkPath: options.deviceLinkPath || deviceLinkPath(options.configDir || configDir()),
     exists: options.exists || existsSync,
     rm: options.rm || rmSync,
+    lstat: options.lstat || lstatSync,
     withCredentialsLock: options.withCredentialsLock || withCredentialsLock,
     cwd: options.cwd || process.cwd,
     chdir: options.chdir || process.chdir,
@@ -265,6 +277,32 @@ function assertRemovableCollectorDir(runtime) {
   if (isHome || segments.length < 2 || !hasCheckoutMarkers) {
     throw new Error(
       `Refusing to remove ${target}: the TokenBoard collector checkout must contain package.json and skills/tokenboard, and must not be a home directory or a filesystem root. Remove it by hand if that is really what you want.`
+    )
+  }
+}
+
+// P2-4 guard. The `--remove-config-dir` path deletes the config directory
+// recursively, and the credentials lock lives inside it: a symlink (or any
+// reparse point Node surfaces as one) would make the unlink report a clean
+// removal while the target keeps `config.json`, `device-link.json`, and the
+// `.lock` file this wave writes. The check is lstat-based, on the final
+// component only — an intermediate component may legitimately live under a
+// relocated home, and the state-directory contract (AGENTS: `cleanStateDirPath`
+// / `EnsurePrivateDir`) is about the tool's own directory not being a link.
+function assertConfigDirNotSymlinked(runtime) {
+  let stats
+  try {
+    stats = runtime.lstat(runtime.configDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return
+    throw error
+  }
+  if (stats?.isSymbolicLink?.()) {
+    throw new Error(
+      `Refusing to remove ${runtime.configDir}: the TokenBoard config directory is a symbolic link. ` +
+        'Removing the link would leave config.json and device-link.json behind in the link target, and the ' +
+        'credentials lock would be written through the link. Point TOKENBOARD_CONFIG_DIR at the real directory ' +
+        '(or replace the link with it) and uninstall again; clean the target by hand if you really meant it.'
     )
   }
 }
