@@ -352,16 +352,24 @@ function normalizeModel(
   modelKey: string,
   model: JsonRecord
 ): NormalizedModelPricing | null {
-  // Mirrors the client's `isValidModelID` (clients/go/internal/pricing/catalogue.go), which ports
-  // the TS pattern /^(?![.]{1,2}$).{1,512}$/u: "." and ".." pass a plain length check (1 and 2) and
-  // carry no control/format/surrogate character, so without this exclusion they would be accepted
-  // here, stored, and then fail the client's own validation on read -- which does not just drop
-  // that one row, it breaks the whole page the row lands on and every collector walking that page.
+  // Mirrors the client's `isValidModelID` (clients/go/internal/pricing/catalogue.go:83-99), which
+  // ports the TS pattern /^(?![.]{1,2}$).{1,512}$/u. Two exclusions in that pattern are invisible to
+  // the checks this function already had:
+  //   - "." and ".." pass a plain length check (1 and 2) and carry no unsafe character;
+  //   - U+2028 / U+2029 are category Zl/Zp, so the control/format/surrogate class
+  //     `[\p{Cc}\p{Cf}\p{Cs}]` (the client's own `controlCharacters`, catalogue.go:75, checked at
+  //     :691) does not catch them either -- the client refuses them through a separate
+  //     `modelIDLineTerminators` regex (catalogue.go:78) because `.` in `u` mode excludes line
+  //     terminators.
+  // Either way the consequence is the same shape: the key is accepted here, stored, served, and then
+  // fails the client's validation on read, which does not just drop that row -- it makes the whole
+  // page it lands on undecodable for every collector walking pagination.
   if (
     modelKey.length === 0 ||
     modelKey.length > 512 ||
     modelKey === '.' ||
     modelKey === '..' ||
+    hasModelIdLineTerminators(modelKey) ||
     hasUnsafeModelTextCharacters(modelKey)
   ) {
     throw new Error(`Model pricing source returned an invalid model id: ${definition.id}/${JSON.stringify(modelKey)}`)
@@ -419,6 +427,14 @@ function hasUnsafeModelTextCharacters(value: string) {
   // Reject control, format, and surrogate code points. This covers zero-width
   // characters and bidirectional overrides that can hide or reorder an ID.
   return /[\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+}
+
+// The client's `modelIDLineTerminators` (catalogue.go:78) as its own predicate, for the same
+// reason: U+2028 and U+2029 are Zl/Zp, outside `[\p{Cc}\p{Cf}\p{Cs}]`, and the client refuses them
+// separately. `\n` and `\r` are already caught by the control class; naming the set in full keeps
+// this the literal counterpart of the client's regex.
+function hasModelIdLineTerminators(value: string) {
+  return /[\n\r\u2028\u2029]/.test(value)
 }
 
 function normalizePricingObject(value: JsonRecord, path: string): JsonRecord {

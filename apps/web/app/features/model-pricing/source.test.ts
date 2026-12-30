@@ -486,6 +486,26 @@ describe('model pricing source', () => {
     }
   })
 
+  // The other half of the client's model-id rule. clients/go/internal/pricing/catalogue.go checks
+  // line terminators separately from its control/format/surrogate class (`modelIDLineTerminators`,
+  // catalogue.go:78 -- `[\n\r\u2028\u2029]`) precisely because U+2028/U+2029 are category Zl/Zp: JS
+  // `\p{Cc}\p{Cf}\p{Cs}` does not match them (measured), and the TS pattern that rule ports
+  // (`/^(?![.]{1,2}$).{1,512}$/u`) refuses them because `.` in `u` mode excludes line terminators.
+  // Without this exclusion the server is still looser than the client on exactly the trigger shape
+  // the dot case above has: such a key is accepted here, stored, served, and then makes the whole
+  // page the client is reading undecodable, which keeps the collector degraded on backoff.
+  test('rejects line-terminator model ids the client refuses separately', () => {
+    for (const suffix of ['\u2028', '\u2029']) {
+      const payload = fixturePayload()
+      const modelId = `gpt-5.6-sol${suffix}`
+      const models = payload.openai.models as Record<string, unknown>
+      models[modelId] = { cost: { input: 1, output: 2 } }
+      delete models['gpt-5.6-sol']
+
+      expect(() => normalizeModelsDevPayload(payload)).toThrow('invalid model id')
+    }
+  })
+
   test('rejects invisible and bidirectional display name controls', () => {
     for (const displayName of ['Model\u200bName', 'Model\u202eName', 'Model\u2066Name']) {
       const payload = fixturePayload()
