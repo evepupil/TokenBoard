@@ -4,6 +4,7 @@ import { coordinatedSync } from './coordinator.mjs'
 import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
 import { appendSignal } from './coordinator-signal.mjs'
 import { createResourcePressureProbe } from './resource-pressure.mjs'
+import { skipReasons } from './skip-reasons.mjs'
 
 // Everything a G5 test needs to stand up the real probe without touching the host: the load
 // numbers are injected, so a busy CI box cannot flip these verdicts.
@@ -388,50 +389,53 @@ test('an expired or failed scheduled row does not count as collected', () => {
   }
 })
 
-test('a waived run that loses the collector lock schedules no trailing retries', () => {
+test('a failed waiver is paced by its own budget, not by a failure backoff', () => {
   const fs = memoryRuntime()
-  const trailing = []
-  const result = runStarvedHook(fs, {
-    pid: 803,
-    scheduleTrailing: (trigger) => {
-      trailing.push(trigger)
-      return true
-    },
-    executeSync: () => {
-      throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
-    }
-  })
-  assert.deepEqual(trailing, [], 'a waiver buys one attempt, not a 60s chain behind it')
-  assert.equal(result.transientRetriesSkipped, true)
-})
-
-test('a failed waiver is paced, so the next hook defers instead of scanning again', () => {
-  const fs = memoryRuntime()
-  // Round one: waived, and it fails.
-  const first = runStarvedHook(fs, {
+  const first = starvedHook({
+    fs,
     pid: 804,
-    scheduleTrailing: () => true,
+    clock: () => pressureNowMs,
+    pressure: alwaysBusyLoad(),
     executeSync: () => {
       throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
     }
   })
   assert.equal(first.starvationWaiver, true)
-  assert.ok(fs.files.get('/state/last-failure.json'), 'the failed waiver left a checkpoint')
+  assert.ok(fs.files.has('/state/starvation-attempt.json'), 'the granted waiver left its own record')
+  assert.equal(fs.files.has('/state/last-failure.json'), false, 'and it is not a failure to back off from')
 
-  // Round two: same readings, still starved. It must not spend another scan.
+  // Round two, five minutes later: still starved, but the budget is spent, so no second scan.
   const runs = []
-  const second = runStarvedHook(fs, {
+  const second = starvedHook({
+    fs,
     pid: 805,
+    clock: () => pressureNowMs + 5 * 60 * 1000,
+    pressure: alwaysBusyLoad(),
     executeSync: (trigger) => {
       runs.push(trigger.source)
       return { source: trigger.source }
     }
   })
-  assert.deepEqual(runs, [], 'waived attempts are bounded by the failure backoff')
-  assert.equal(second.skippedReason, 'failure-backoff')
+  assert.deepEqual(runs, [], 'a waived attempt costs one scan per gap, not one per hook')
+  assert.equal(second.skippedReason, skipReasons.resourcePressure)
+  assert.equal(second.starvationWaiver, undefined)
+
+  // And once the gap has elapsed the budget refills: the bound is a rate, not a permanent lockout.
+  const later = []
+  starvedHook({
+    fs,
+    pid: 806,
+    clock: () => pressureNowMs + 31 * 60 * 1000,
+    pressure: alwaysBusyLoad(),
+    executeSync: (trigger) => {
+      later.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(later, ['codex'], 'the budget refills after the gap')
 })
 
-test('consecutive starved hooks cost one scan per backoff window, not one per hook', () => {
+test('consecutive starved hooks cost one scan per waiver gap, not one per hook', () => {
   // The bound the review asked for. Sixty hooks in an hour on a permanently loaded, never-collected
   // machine: unbounded waivers would run all 60 and hold the lock 60 times 60 seconds. Paced by the
   // ten-minute failure backoff, exactly six attempts fit (minutes 1, 11, 21, 31, 41, 51) and every
@@ -463,9 +467,9 @@ test('consecutive starved hooks cost one scan per backoff window, not one per ho
     )
     if (result.starvationWaiver === true) waivers += 1
   }
-  assert.equal(waivers, 6, 'one waiver per ten-minute window, not one per hook')
-  assert.equal(runs, 6, `sixty starved hooks must not buy sixty scans (got ${runs})`)
-  assert.ok(heldLockSeconds <= 6 * 60, `held-lock budget exceeded: ${heldLockSeconds}s`)
+  assert.equal(waivers, 2, 'one waiver per 30-minute gap, not one per hook')
+  assert.equal(runs, 2, `sixty starved hooks must not buy sixty scans (got ${runs})`)
+  assert.ok(heldLockSeconds <= 2 * 60, `held-lock budget exceeded: ${heldLockSeconds}s`)
 })
 
 // ---------------------------------------------------------------------------
@@ -510,7 +514,11 @@ test('raising the starvation window also extends how far back a collection is se
       env: { TOKENBOARD_RESOURCE_STALE_AFTER_MS: String(7 * 24 * 60 * 60 * 1000) },
       now: () => pressureNowMs,
       process: fakeProcess(831),
-      resourcePressure: saturatedRoute({ loadAverage: [151, 148, 120], cpuCount: 16, env: { TOKENBOARD_RESOURCE_STALE_AFTER_MS: String(7 * 24 * 60 * 60 * 1000) } }),
+      resourcePressure: saturatedRoute({
+        loadAverage: [151, 148, 120],
+        cpuCount: 16,
+        env: { TOKENBOARD_RESOURCE_STALE_AFTER_MS: String(7 * 24 * 60 * 60 * 1000) }
+      }),
       executeSync: (trigger) => {
         runs.push(trigger.source)
         return { source: trigger.source }
@@ -534,4 +542,136 @@ test('a collection older than the starvation window does not count', () => {
     }
   })
   assert.deepEqual(runs, ['codex'], 'past the window it is not evidence, and the hook is starved')
+})
+
+// ---------------------------------------------------------------------------
+// N1-A: pacing a waiver through `last-failure.json` was the wrong instrument.
+// The bound then disappeared entirely whenever the operator set the documented
+// `TOKENBOARD_NOTIFY_FAILURE_BACKOFF_MS=0`, and a purely contended lock wrote a
+// failure checkpoint that held back the *next* hook even after the machine went
+// quiet — which contradicts `coordinator.mjs`'s own rule that lock contention
+// never triggers a backoff.
+// ---------------------------------------------------------------------------
+
+function starvedHook({ fs, pid, clock, env, pressure, executeSync, scheduleTrailing }) {
+  return coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      failureBackoffMs: 10 * 60 * 1000,
+      env: env || {},
+      now: clock,
+      process: fakeProcess(pid),
+      resourcePressure: pressure,
+      scheduleTrailing: scheduleTrailing || (() => true),
+      executeSync
+    }
+  )
+}
+
+const alwaysBusyLoad = () => saturatedRoute({ loadAverage: [151, 148, 120], cpuCount: 16 })
+
+test('the waiver bound holds with the failure backoff switched off', () => {
+  // README and SKILL.md both document 0 as a legal setting; the bound must not depend on it.
+  const fs = memoryRuntime()
+  let clockMs = pressureNowMs
+  let runs = 0
+  let waivers = 0
+  for (let minute = 1; minute <= 60; minute += 1) {
+    clockMs = pressureNowMs + minute * 60 * 1000
+    const result = starvedHook({
+      fs,
+      pid: 840 + minute,
+      clock: () => clockMs,
+      env: { TOKENBOARD_NOTIFY_FAILURE_BACKOFF_MS: '0' },
+      pressure: alwaysBusyLoad(),
+      executeSync: () => {
+        runs += 1
+        throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+      }
+    })
+    if (result.starvationWaiver === true) waivers += 1
+    if (minute === 1) {
+      // coordinator failure-backoff is configured off here; the waiver budget is its own knob.
+      assert.ok(fs.files.has('/state/starvation-attempt.json'), 'a granted waiver is recorded')
+    }
+  }
+  // Default 30-minute gap over a 60-minute hour: minutes 1 and 31.
+  assert.equal(waivers, 2, `waivers should be paced by their own gap, got ${waivers}`)
+  assert.equal(runs, 2, `scans should match waivers, got ${runs}`)
+})
+
+test('a waiver that lost the lock does not create a failure backoff', () => {
+  // Pure contention must not poison `last-failure.json`: the next hook on a machine that has
+  // gone quiet should run immediately, not wait out ten minutes.
+  const fs = memoryRuntime()
+  starvedHook({
+    fs,
+    pid: 841,
+    clock: () => pressureNowMs,
+    pressure: alwaysBusyLoad(),
+    executeSync: () => {
+      throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+    }
+  })
+  assert.equal(fs.files.has('/state/last-failure.json'), false, 'contention is not a failure to back off')
+
+  // Quiet machine, one minute later: the hook runs rather than being held back.
+  const runs = []
+  const quiet = saturatedRoute({ loadAverage: [1, 1, 1], cpuCount: 16 })
+  const result = starvedHook({
+    fs,
+    pid: 842,
+    clock: () => pressureNowMs + 60 * 1000,
+    pressure: quiet,
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, ['codex'])
+  assert.equal(result.skippedSync, false)
+})
+
+test('a waived run keeps the ordinary transient retry chain', () => {
+  // The bound lives in the waiver budget, so the retry chain for every source in the run is
+  // left alone; suppressing it wholesale cost the other merged sources their documented retry.
+  const fs = memoryRuntime()
+  const trailing = []
+  const result = starvedHook({
+    fs,
+    pid: 843,
+    clock: () => pressureNowMs,
+    pressure: alwaysBusyLoad(),
+    scheduleTrailing: (trigger) => {
+      trailing.push(trigger.source)
+      return true
+    },
+    executeSync: () => {
+      throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+    }
+  })
+  assert.deepEqual(trailing, ['codex'], 'the transient retry is still scheduled')
+  assert.equal(result.transientRetriesSkipped, undefined)
+})
+
+test('two hooks in the same minute do not both spend a waiver', () => {
+  const fs = memoryRuntime()
+  const runs = []
+  for (const pid of [844, 845]) {
+    const result = starvedHook({
+      fs,
+      pid,
+      clock: () => pressureNowMs,
+      pressure: alwaysBusyLoad(),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    })
+    if (result.starvationWaiver === true) runs.push(`waived-${pid}`)
+  }
+  assert.deepEqual(runs, ['codex', 'waived-844'], 'the second hook sees the budget already spent')
 })

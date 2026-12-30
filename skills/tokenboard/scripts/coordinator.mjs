@@ -32,7 +32,7 @@ import {
 } from './scheduled-coverage.mjs'
 import { isWithinScheduleWindow, scheduleDayCandidate } from './schedule.mjs'
 import { skipReasons } from './skip-reasons.mjs'
-import { resolveStarvationWindowMs } from './resource-pressure.mjs'
+import { resolveStarvationAttemptGapMs, resolveStarvationWindowMs } from './resource-pressure.mjs'
 
 const defaultLockTimeoutMs = 60_000
 const defaultLockTimeoutRetryDelayMs = 60_000
@@ -275,11 +275,15 @@ function runCoordinator(trigger, runtime, result) {
     // forever the way it did on the reporting machine between 2026-12-26 and 12-30. The probe
     // decides the trade; this side only supplies the state it cannot see.
     const staleAfterMs = resolveStarvationWindowMs(runtime.env)
+    const attemptGapMs = resolveStarvationAttemptGapMs(runtime.env)
+    const lastAttemptMs = lastStarvationAttemptMs(runtime)
+    const waiverBudgetOpen = lastAttemptMs === null || runtime.now() - lastAttemptMs >= attemptGapMs
     const pressure = runtime.resourcePressure
       ? runtime.resourcePressure({
           lastCollectionMs: lastCollectionMs(runtime, trigger.source, staleAfterMs),
           nowMs: runtime.now(),
-          staleAfterMs
+          staleAfterMs,
+          waiverBudgetOpen
         })
       : null
     if (pressure?.pressured) {
@@ -292,23 +296,13 @@ function runCoordinator(trigger, runtime, result) {
         resourcePressure: pressure.detail
       }
     }
-    // The waiver is spent, not free: a run let through because nothing has collected still has to
-    // get the collector lock and finish to count. If the previous waived run failed, the failure
-    // checkpoint it wrote holds the next ones back, so a host whose every attempt loses the lock
-    // costs one scan per backoff window instead of one per hook event. Without this the waiver
-    // feeds on itself — a waived run that fails never writes the success checkpoint, so the next
-    // run reads just as starved, and the machine trades "never collects" for "always scans".
-    if (pressure?.starved === true && failureBackoffRemainingMs(runtime) > 0) {
-      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
-      return {
-        ...result,
-        waitedForLock: lock.waited,
-        skippedSync: true,
-        skippedReason: skipReasons.failureBackoff,
-        failureBackoffRemainingMs: failureBackoffRemainingMs(runtime)
-      }
-    }
+    // Granting a waiver is a spend, not a free pass: the attempt is recorded before the scan starts,
+    // so a run that dies on the lock, crashes, or never reaches the upload still costs the next hook
+    // the gap. Without this the waiver feeds on itself — a failed waiver never writes the success
+    // checkpoint, so the following run reads just as starved and the machine trades "never collects"
+    // for "always scans".
     const starvationWaiver = pressure?.starved === true
+    if (starvationWaiver) recordStarvationAttempt(runtime)
     // The cooldown above is scoped to the last *success*. Without this check a failing upload
     // endpoint means every session-end trigger starts a fresh scan that fails again — on
     // 2026-11-24 one such run spent 26.4 minutes scanning and then timed out at upload, with
@@ -882,6 +876,54 @@ function lastCollectionMs(runtime, source, staleAfterMs) {
   return Math.max(hookMs, scheduledMs)
 }
 
+// The waiver budget: one file holding the instant of the last granted waiver. Deliberately separate
+// from `last-failure.json`, which means "a rerun would fail the same way" — a waiver that lost a lock
+// race is not that, and reusing it would both vanish when the documented backoff is set to 0 and
+// punish a machine that has already gone quiet, which `coordinator.mjs` refuses to do for contention.
+// Best-effort in both directions: a missing or damaged record reads as "no recent waiver", costing at
+// most one extra attempt.
+function lastStarvationAttemptMs(runtime) {
+  const path = join(runtime.stateDir, 'starvation-attempt.json')
+  if (!runtime.exists(path)) return null
+  let raw
+  try {
+    raw = readTimestamp(path, runtime)
+  } catch {
+    return null
+  }
+  const timestamp = new Date(raw).getTime()
+  return Number.isNaN(timestamp) ? null : timestamp
+}
+
+function recordStarvationAttempt(runtime) {
+  const path = join(runtime.stateDir, 'starvation-attempt.json')
+  const value = new Date(runtime.now()).toISOString()
+  try {
+    if (typeof runtime.rename !== 'function') {
+      runtime.writeFile(path, value, { mode: 0o600 })
+      return true
+    }
+    const temporaryPath = `${path}.tmp-${randomBytes(8).toString('hex')}`
+    try {
+      runtime.writeFile(temporaryPath, value, { flag: 'wx', mode: 0o600 })
+      runtime.rename(temporaryPath, path)
+      return true
+    } catch (error) {
+      try {
+        runtime.unlink(temporaryPath)
+      } catch {
+        // The temp file may not exist yet; the write error is the one worth reporting.
+      }
+      throw error
+    }
+  } catch (error) {
+    // Same treatment as the failure checkpoint: losing it costs at most one extra scan, and failing
+    // a hook over bookkeeping would bury the real outcome. It is still recorded.
+    runtime.starvationAttemptError = errorMessage(error)
+    return false
+  }
+}
+
 function isInsideScheduledWindow(runtime, now = runtime.now()) {
   const window = runtime.scheduleWindow
   if (!window) return false
@@ -959,12 +1001,6 @@ function scheduleDeferredFollowUps(trigger, runtime, result) {
 // deferral bookkeeping is not overwritten.
 function scheduleTransientRetries(trigger, runtime, result) {
   if (!result.transientSources?.length) return result
-  // A waived run that lost the collector lock is not retried out of process. The waiver exists to
-  // buy one attempt at collecting; chaining three more 60-second attempts behind it turns "the hook
-  // never runs" into "the hook always runs and never finishes", which is the failure this wave is
-  // meant to remove, not introduce. The sources stay queued, and the failure checkpoint paces the
-  // next real trigger instead.
-  if (result.starvationWaiver === true) return { ...result, transientRetriesSkipped: true }
   const attempt = numberOrDefault(runtime.transientAttempts, 0) + 1
   if (attempt > numberOrDefault(runtime.maxTransientRetries, defaultMaxTransientRetries)) {
     // Out of attempts: report it as such rather than scheduling another link in the chain. The
@@ -1041,10 +1077,7 @@ function writeFailureCheckpoint(result, runtime) {
   // permanently down, one transiently busy — does record: without it the permanently failing
   // source re-scans through every minute of the retry chain.
   const hasPermanentFailure = (result.cycles || []).some((cycle) => cycle?.error && cycle.transient !== true)
-  // A run let through by the starvation waiver is the exception to the transient exclusion. Those
-  // attempts have no retry chain of their own (see `scheduleTransientRetries`), so without a
-  // checkpoint nothing would pace them and every hook event would start another losing scan.
-  if (!hasPermanentFailure && result.starvationWaiver !== true) return
+  if (!hasPermanentFailure) return
   const path = join(runtime.stateDir, 'last-failure.json')
   const value = new Date(runtime.now()).toISOString()
   try {
@@ -1111,6 +1144,8 @@ function writeRunLogEntry(result, startedAtMs, runtime) {
         ? { failureBackoffRemainingMs: result.failureBackoffRemainingMs }
         : {}),
       ...(result.failureCheckpointError ? { failureCheckpointError: result.failureCheckpointError } : {}),
+      ...(result.starvationWaiver ? { starvationWaiver: true } : {}),
+      ...(runtime.starvationAttemptError ? { starvationAttemptError: runtime.starvationAttemptError } : {}),
       ...(result.trailingScheduled != null ? { trailingScheduled: result.trailingScheduled } : {}),
       ...(result.trailingDelayMs != null ? { trailingDelayMs: result.trailingDelayMs } : {}),
       ...(result.trailingSources ? { trailingSources: result.trailingSources } : {}),

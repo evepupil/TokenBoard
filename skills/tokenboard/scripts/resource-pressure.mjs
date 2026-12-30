@@ -49,6 +49,14 @@ const severityByReason = new Map([
 // sync starved forever, and every hook event would then buy a lock wait plus a redundant scan.
 export const defaultStarvationStaleAfterMs = 48 * 60 * 60_000
 
+// Minimum spacing between two starvation waivers. This is its own instrument, not
+// `TOKENBOARD_NOTIFY_FAILURE_BACKOFF_MS`: that knob is documented as switchable to 0, so pacing a
+// waiver through it would make the bound vanish for any operator who turned the backoff off, and a
+// waiver that merely lost a lock race would write a failure checkpoint that also holds back the next
+// hook on a machine that has gone quiet — which is exactly what `coordinator.mjs` refuses to do for
+// pure contention.
+export const defaultStarvationAttemptGapMs = 30 * 60 * 1000
+
 export function readResourcePressure({
   platform = process.platform,
   env = process.env,
@@ -59,7 +67,8 @@ export function readResourcePressure({
   freemem = () => os.freemem(),
   totalmem = () => os.totalmem(),
   nowMs = Date.now(),
-  lastCollectionMs = undefined
+  lastCollectionMs = undefined,
+  waiverBudgetOpen = true
 } = {}) {
   if (!isGuardEnabled(env)) {
     return { enabled: false, pressured: false, detail: 'resource guard disabled' }
@@ -121,7 +130,10 @@ export function readResourcePressure({
   // A starved run is one that has not collected anything for the whole staleness window, or one
   // with no usable record at all — never collected, a damaged checkpoint, or a checkpoint ahead of
   // this clock. All four mean the same thing to this decision: waiting has not been paying off.
-  const starved = softOnly && isStarved({ lastCollectionMs, nowMs, staleAfterMs })
+  // `waiverBudgetOpen` is the coordinator's answer to "has the last waiver had its gap". A soft
+  // breach with the budget closed blocks like any other, so one starved window buys a bounded number
+  // of scans rather than one per hook event.
+  const starved = softOnly && waiverBudgetOpen && isStarved({ lastCollectionMs, nowMs, staleAfterMs })
   const pressured = !starved
 
   return {
@@ -196,6 +208,17 @@ function readLoadPerCpuEnv(env) {
 // against it reads the same value the gate will, instead of keeping a second copy of the rule.
 export function resolveStarvationWindowMs(env = process.env) {
   return readStaleAfterMsEnv(env)
+}
+
+// Same single-owner argument as `resolveStarvationWindowMs`: whoever has to record or compare an
+// attempt reads the same number the gate will.
+export function resolveStarvationAttemptGapMs(env = process.env) {
+  const raw = env?.TOKENBOARD_RESOURCE_WAIVER_GAP_MS
+  if (raw === undefined || raw === '') return defaultStarvationAttemptGapMs
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    throw new Error('TOKENBOARD_RESOURCE_WAIVER_GAP_MS must be a positive whole number of milliseconds')
+  }
+  return Number(raw)
 }
 
 function readStaleAfterMsEnv(env) {
