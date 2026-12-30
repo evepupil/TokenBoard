@@ -1768,3 +1768,120 @@ test('status surfaces the starvation streak through the CLI from a temp state di
     rmSync(stateRoot, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// G5 follow-up (same proposition as #116's `degradedSources` bound): the
+// seven-day `skippedReasons` map took the run log's `coordination.skippedReason`
+// verbatim as an object key. Run logs are user-writable and this report is pasted
+// into issues, so a tampered file put arbitrary text — paths, URLs, tokens — into
+// the output. Unknown values now bucket under `other`, with their count kept.
+// ---------------------------------------------------------------------------
+
+const tamperedReasonA = 'https://user:tb_upload_SECRET@example.com/Users/mison/.tokenboard'
+const tamperedReasonB = '/Users/mison/.claude/projects/-x/session.jsonl leaked'
+
+test('an unknown skip reason buckets under other and is never used as a key', () => {
+  const files = {
+    '2026-10-13T09-00-00.000Z-a.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'resource-pressure' }
+    }),
+    '2026-10-13T09-10-00.000Z-b.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: tamperedReasonA }
+    }),
+    '2026-10-13T09-20-00.000Z-c.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: tamperedReasonB }
+    }),
+    // A skip that recorded no reason at all is not "an unknown reason": it stays out of the map.
+    '2026-10-13T09-30-00.000Z-d.json': JSON.stringify({ status: 'skipped', coordination: {} })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.skippedReasons, { 'resource-pressure': 1, other: 2 })
+  const serialized = JSON.stringify(summary)
+  assert.equal(serialized.includes('mison'), false, 'no local path may reach the report')
+  assert.equal(serialized.includes('tb_upload_SECRET'), false, 'no credential may reach the report')
+  assert.equal(serialized.includes(tamperedReasonB), false, 'no run-log text may reach the report')
+})
+
+test('known reasons are still counted by name, and the key set stays bounded', () => {
+  const files = {}
+  const reasons = [
+    'scheduled-covered',
+    'scheduled-window',
+    'cooldown',
+    'resource-pressure',
+    'failure-backoff',
+    'lock-timeout'
+  ]
+  reasons.forEach((reason, index) => {
+    files[`2026-10-13T09-${String(index).padStart(2, '0')}-00.000Z-k${index}.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: reason }
+    })
+  })
+  // Six distinct unknown reasons must collapse into the one `other` key, not six.
+  for (let index = 0; index < 6; index += 1) {
+    files[`2026-10-13T10-${String(index).padStart(2, '0')}-00.000Z-u${index}.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: `unknown-reason-${index}-${'x'.repeat(500)}` }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.skippedReasons, {
+    'scheduled-covered': 1,
+    'scheduled-window': 1,
+    cooldown: 1,
+    'resource-pressure': 1,
+    'failure-backoff': 1,
+    'lock-timeout': 1,
+    other: 6
+  })
+  assert.equal(Object.keys(summary.skippedReasons).length, 7, 'the map cannot grow past the closed set + other')
+  assert.ok(JSON.stringify(summary).length < 1000, `report grew to ${JSON.stringify(summary).length} characters`)
+})
+
+test('a non-string or oversized skippedReason is bucketed, not thrown or echoed', () => {
+  const files = {
+    '2026-10-13T09-00-00.000Z-num.json': JSON.stringify({ status: 'skipped', coordination: { skippedReason: 42 } }),
+    '2026-10-13T09-05-00.000Z-arr.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: ['a', 'b'] }
+    }),
+    '2026-10-13T09-10-00.000Z-big.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'y'.repeat(200_000) }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal(summary.skipped, 3)
+  // A number, an array and a 200k string are all "not one of ours": counted, never rendered.
+  assert.deepEqual(summary.skippedReasons, { other: 3 })
+})
+
+test('lastErrorAt is only ever a canonical ISO stamp read from the filename', () => {
+  // The value comes from the run-id prefix, never from the file body, so a record claiming an
+  // absurd startedAt (or an unparseable filename) cannot put free text into the report.
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => ['2026-13-45T99-99-99.000Z-bad.json', '2026-10-13T11-00-00.000Z-ok.json'],
+    readFile: (path) => JSON.stringify({ status: 'error', startedAt: 'not-a-date', error: '/Users/mison/private path' })
+  })
+  assert.equal(summary.lastErrorAt, '2026-10-13T11:00:00.000Z')
+  const serialized = JSON.stringify(summary)
+  assert.equal(serialized.includes('mison'), false)
+  assert.equal(serialized.includes('99-99'), false, 'an unparseable run id must not become a timestamp')
+})

@@ -282,15 +282,18 @@ export function collectRecentRunSummary(
         ordered.push({ kind: 'error', atMs })
       } else if (parsed.status === 'skipped') {
         summary.skipped += 1
-        const reason = parsed.coordination?.skippedReason
-        if (typeof reason === 'string' && reason) {
-          summary.skippedReasons[reason] = (summary.skippedReasons[reason] || 0) + 1
+        // The reason is used two ways below — as a `skippedReasons` key and as `lastSkippedReason` —
+        // and both go through the closed set, so a run log that carries free text is counted (in
+        // `other`) but never rendered. A skip that recorded no reason at all is not "an unknown
+        // reason": it stays out of the map entirely, which is what it has always meant.
+        const rawReason = parsed.coordination?.skippedReason
+        const hasReason = typeof rawReason === 'string' ? rawReason.length > 0 : rawReason != null
+        const knownReason = knownSkipReasons.has(rawReason) ? rawReason : undefined
+        if (hasReason) {
+          const bucket = knownReason ?? 'other'
+          summary.skippedReasons[bucket] = (summary.skippedReasons[bucket] || 0) + 1
         }
-        ordered.push({
-          kind: 'skipped',
-          atMs,
-          ...(knownSkipReasons.has(reason) ? { reason } : {})
-        })
+        ordered.push({ kind: 'skipped', atMs, ...(knownReason ? { reason: knownReason } : {}) })
       } else {
         summary.invalid += 1
         ordered.push({ kind: 'invalid', atMs })
