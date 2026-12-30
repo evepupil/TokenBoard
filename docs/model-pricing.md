@@ -257,7 +257,8 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    (`catalogueDiffMaxRows`, `repository.ts`). Reaching 100,000 does **not** block the upload path:
    `FetchCatalogue`'s caller `LoadCatalogue` (`catalogue.go:168`) treats that failure like any other
    refresh failure — it records a backoff marker, falls back to the last successful cached catalogue
-   or the bundled static pricing, and returns no error to the caller (`catalogue.go:236-260`). What degrades is price accuracy, silently except for a stderr
+   or the bundled static pricing, and returns no error to the caller (`catalogue.go:236-260`). What
+   degrades is price accuracy, silently except for a stderr
    diagnostic, and the backoff means the next refresh does not retry immediately. It is still worth
    staying well clear of: a catalogue that big would leave every collector pricing from a stale
    snapshot indefinitely, not just this sync.
@@ -296,8 +297,9 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    would then be bounded by the *same* day-aware allowance in item 2, climbing back at roughly 200
    entries per day — a collapse from 10,431 to 500 takes about 50 days to pass the growth gate again
    (49 days: allowance still short; 50 days: just clears).
-   The scheduled path refuses a catalogue below `max(0, min(modelPricingShrinkFloorEntries, baseline
-   - allowance))`, reusing the same `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
+   The scheduled path refuses a catalogue below
+   `max(0, min(modelPricingShrinkFloorEntries, baseline - allowance))`, reusing the same
+   `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
    constants as item 2 rather than inventing new ones: a real day's churn (the 55-64/day window item 2
    records is an *upward* count from dated endpoints; equal downward churn is an inference from that
    same order of magnitude, not a measured deprecation series — re-derive both directions from item 1's
