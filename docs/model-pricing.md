@@ -211,9 +211,9 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    past **100,000** makes `FetchCatalogue` fail with "exceeded the pagination limit"
    (`clients/go/internal/pricing/catalogue.go`) — the diff walk gives up past **200,000** active rows
    (`catalogueDiffMaxRows`, `repository.ts`). Reaching 100,000 does **not** block the upload path:
-   `Refresh` treats that failure like any other refresh failure — it records a backoff marker, falls
-   back to the last successful cached catalogue or the bundled static pricing, and returns no error to
-   the caller (`catalogue.go:236-260`). What degrades is price accuracy, silently except for a stderr
+   `FetchCatalogue`'s caller `LoadCatalogue` (`catalogue.go:168`) treats that failure like any other
+   refresh failure — it records a backoff marker, falls back to the last successful cached catalogue
+   or the bundled static pricing, and returns no error to the caller (`catalogue.go:236-260`). What degrades is price accuracy, silently except for a stderr
    diagnostic, and the backoff means the next refresh does not retry immediately. It is still worth
    staying well clear of: a catalogue that big would leave every collector pricing from a stale
    snapshot indefinitely, not just this sync.

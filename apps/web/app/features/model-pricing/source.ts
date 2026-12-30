@@ -29,9 +29,10 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 // `for page := 0; page < 100; page++` at `PageSize = 1_000`
 // (`clients/go/internal/pricing/catalogue.go`), so a catalogue past 100,000 makes `FetchCatalogue`
 // fail with "exceeded the pagination limit" -- but that failure does not block the upload path:
-// `Refresh` treats it like any other refresh failure, writing a backoff marker, falling back to the
-// last cached catalogue or the bundled static pricing, and returning no error to its caller
-// (catalogue.go:236-260). What degrades is price accuracy, plus a stderr diagnostic, not ingestion.
+// its caller `LoadCatalogue` (catalogue.go:168) treats it like any other refresh failure, writing a
+// backoff marker, falling back to the last cached catalogue or the bundled static pricing, and
+// returning no error to its own caller (catalogue.go:236-260). What degrades is price accuracy, plus
+// a stderr diagnostic, not ingestion.
 // The diff walk `catalogueDiffMaxRows` in `repository.ts` still throws past 200,000 active rows.
 //
 // This is not a memory guard: the payload is read whole into a string and `JSON.parse`d, so memory
