@@ -319,7 +319,6 @@ test('never reclaims this process own active lease on a same-root re-entry', asy
   }
 })
 
-
 // K1a-7: when the lock path is a directory, the old recovery renamed the
 // whole directory into a `.stale-*` quarantine and the non-recursive cleanup
 // then threw a bare ERR_FS_EISDIR — leaving the "lock" parked in a leftover
@@ -371,14 +370,17 @@ test('a successful acquire sweeps pending remnants left by this pid only', async
       ran = true
     })
     assert.equal(ran, true)
-    assert.equal(existsSync(selfRemnant), false, 'this pid\'s stale pending remnant must be swept after a successful acquire')
-    assert.equal(existsSync(otherRemnant), true, 'another pid\'s pending file must not be touched')
+    assert.equal(
+      existsSync(selfRemnant),
+      false,
+      "this pid's stale pending remnant must be swept after a successful acquire"
+    )
+    assert.equal(existsSync(otherRemnant), true, "another pid's pending file must not be touched")
     assert.equal(existsSync(staleRemnant), true, '.stale quarantines are forensic evidence and stay unclaimed')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
-
 
 // K1a-1 support: `uninstall.mjs` deletes the whole config directory — the
 // lock file included — from inside its own critical section. Release must
