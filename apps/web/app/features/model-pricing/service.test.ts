@@ -240,11 +240,16 @@ describe('model pricing service', () => {
     expect(() => modelPricingSyncIntervalHours({ TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: '169' })).toThrow()
   })
 
+  // `'10001'` here dates from the previous 10,000-page-era limit and only asserted the substring
+  // `'from 1 to'`: raised to any larger bound, `'10001'` still throws and the truncated message
+  // still matches, so the case could not tell a real regression from a healthy one. `'1001'` is one
+  // past the actual page cap (`maxModelPricingPageSize`, validation.ts) and the full message names
+  // it, so moving that constant in either direction turns this red.
   test('validates model pricing page sizes', () => {
     expect(parseModelPricingLimit(undefined)).toBeUndefined()
     expect(parseModelPricingLimit('25')).toBe(25)
     expect(() => parseModelPricingLimit('0')).toThrow('from 1 to')
-    expect(() => parseModelPricingLimit('10001')).toThrow('from 1 to')
+    expect(() => parseModelPricingLimit('1001')).toThrow('from 1 to 1000')
     expect(() => parseModelPricingLimit('1.5')).toThrow('from 1 to')
     expect(normalizeModelPricingLimit(25)).toBe(25)
     expect(() => normalizeModelPricingLimit(0)).toThrow('from 1 to')
