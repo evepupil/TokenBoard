@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import test from 'node:test'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -307,11 +308,47 @@ test('preserves all server links across concurrent writers', async () => {
   }
 })
 
-test('does not reclaim an old device-link lock while its owner pid is alive', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-reused-pid-'))
+// A crashed holder's bare pid recycled onto this process is not a live
+// owner: the record carries no start identity, nothing in this process
+// matches it, and waiting on the plain liveness probe (which answers
+// `alive` for our own pid) would wedge every credential write until the
+// pid changed. The lock now reclaims that shape (K1a-2, mirroring
+// coordinator-lock.mjs:396).
+test('reclaims a device-link lock whose bare pid was recycled onto this process', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-recycled-pid-'))
   const lockPath = join(root, 'device-link.json.lock')
   try {
-    await writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'stale-owner' }))
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'recycled-owner' }))
+    const expiredAt = new Date(Date.now() - 120_000)
+    await utimes(lockPath, expiredAt, expiredAt)
+
+    writeDeviceLink(
+      {
+        serverOrigin: 'https://tokenboard.example',
+        deviceId: 'dev_1',
+        installationId: 'inst_1',
+        installClaim: 'claim-new'
+      },
+      { configDir: root }
+    )
+
+    const stored = JSON.parse(await readFile(join(root, 'device-link.json'), 'utf8'))
+    assert.equal(stored.servers['https://tokenboard.example'].installClaim, 'claim-new')
+    assert.equal(existsSync(lockPath), false, 'the reclaimed lock must be released after the write')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// The mutual-exclusion direction the old own-pid test stood for, kept
+// honest with a genuinely alive foreign process: age alone is not
+// evidence of death, and a live pid must never be dispossessed.
+test('does not reclaim an old device-link lock while a foreign owner pid is alive', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-alive-owner-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' })
+  try {
+    await writeFile(lockPath, JSON.stringify({ pid: holder.pid, token: 'live-foreign-owner' }))
     const expiredAt = new Date(Date.now() - 120_000)
     await utimes(lockPath, expiredAt, expiredAt)
 
@@ -329,10 +366,12 @@ test('does not reclaim an old device-link lock while its owner pid is alive', as
       /Timed out waiting for TokenBoard credentials lock/
     )
     assert.deepEqual(JSON.parse(await readFile(lockPath, 'utf8')), {
-      pid: process.pid,
-      token: 'stale-owner'
+      pid: holder.pid,
+      token: 'live-foreign-owner'
     })
+    assert.equal(existsSync(join(root, 'device-link.json')), false, 'a refused write must not touch the store')
   } finally {
+    holder.kill()
     await rm(root, { recursive: true, force: true })
   }
 })
