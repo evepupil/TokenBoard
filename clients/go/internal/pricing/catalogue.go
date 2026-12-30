@@ -329,6 +329,16 @@ func isCacheFresh(catalogue Catalogue, now time.Time) bool {
 
 // FetchCatalogue reads every catalogue page. The first page carries the cached
 // ETag; a 304 refreshes the timestamp instead of the models.
+//
+// A server-side catalogue generation change (the daily models.dev sync) expires
+// live cursors: the endpoint answers a cursored page with 400 "cursor has
+// expired; restart pagination" or 503 (model-pricing/repository.ts). Failing
+// the whole run for that is what made the user-visible window systematic — the
+// marker pushed every later prepare in the run back to the stale cache for
+// ~24h. One page already fetched under the old generation cannot be stitched
+// onto pages under the new one, so restart the whole pass from page 0 — without
+// the cached ETag, which describes the expired generation — and only report the
+// failure (which writes the backoff marker) if the restart also fails.
 func FetchCatalogue(
 	endpointOrigin string,
 	cached Catalogue,
@@ -336,17 +346,38 @@ func FetchCatalogue(
 	now time.Time,
 	fetcher func(*http.Request) (*http.Response, error),
 ) (Catalogue, error) {
+	catalogue, restartable, err := fetchCataloguePass(endpointOrigin, cached, hasCached, now, fetcher, true)
+	if err == nil || !restartable {
+		return catalogue, err
+	}
+	restarted, _, err := fetchCataloguePass(endpointOrigin, cached, hasCached, now, fetcher, false)
+	return restarted, err
+}
+
+// fetchCataloguePass runs one bounded pagination pass. sendETag controls whether
+// the first page offers the cached ETag (the restart pass must not). The second
+// result reports a failure that a from-page-0 restart can recover: a 400/503 on
+// a page beyond the first — a first-page failure means the restart would issue
+// the same request again.
+func fetchCataloguePass(
+	endpointOrigin string,
+	cached Catalogue,
+	hasCached bool,
+	now time.Time,
+	fetcher func(*http.Request) (*http.Response, error),
+	sendETag bool,
+) (Catalogue, bool, error) {
 	models := []Model{}
 	seen := map[string]bool{}
 	cursor := ""
 	etag := cached.ETag
-	hasETag := hasCached && cached.HasETag
+	hasETag := hasCached && cached.HasETag && sendETag
 	seenCursors := map[string]bool{}
 	for page := 0; page < 100; page++ {
 		requestURL := ModelPricingURL(endpointOrigin, cursor)
 		request, err := http.NewRequest(http.MethodGet, requestURL, nil)
 		if err != nil {
-			return Catalogue{}, err
+			return Catalogue{}, false, err
 		}
 		request.Header.Set("accept", "application/json")
 		if page == 0 && hasETag {
@@ -354,29 +385,30 @@ func FetchCatalogue(
 		}
 		response, err := doRequest(fetcher, request)
 		if err != nil {
-			return Catalogue{}, err
+			return Catalogue{}, false, err
 		}
 		body, status, responseETag, readErr := readResponse(response)
 		if status == http.StatusNotModified {
 			if !hasCached {
-				return Catalogue{}, errors.New("Model pricing source returned 304 without a cache")
+				return Catalogue{}, false, errors.New("Model pricing source returned 304 without a cache")
 			}
 			refreshed := cached
 			refreshed.FetchedAt = now.UTC().Format("2006-01-02T15:04:05.000Z")
-			return refreshed, nil
+			return refreshed, false, nil
 		}
 		if readErr != nil {
-			return Catalogue{}, readErr
+			return Catalogue{}, false, readErr
 		}
 		if status >= 300 && status < 400 {
-			return Catalogue{}, fmt.Errorf("Model pricing source returned an unexpected redirect HTTP %d", status)
+			return Catalogue{}, false, fmt.Errorf("Model pricing source returned an unexpected redirect HTTP %d", status)
 		}
 		if status < 200 || status >= 300 {
-			return Catalogue{}, fmt.Errorf("Model pricing source returned HTTP %d", status)
+			restartable := page > 0 && (status == http.StatusBadRequest || status == http.StatusServiceUnavailable)
+			return Catalogue{}, restartable, fmt.Errorf("Model pricing source returned HTTP %d", status)
 		}
 		parsed, err := ValidateResponse(body)
 		if err != nil {
-			return Catalogue{}, err
+			return Catalogue{}, false, err
 		}
 		if page == 0 && responseETag != "" {
 			etag = responseETag
@@ -385,7 +417,7 @@ func FetchCatalogue(
 		for _, model := range parsed.Models {
 			key := model.Provider + "\x00" + model.ModelID
 			if seen[key] {
-				return Catalogue{}, fmt.Errorf("Model pricing response returned duplicate model %s", key)
+				return Catalogue{}, false, fmt.Errorf("Model pricing response returned duplicate model %s", key)
 			}
 			seen[key] = true
 			models = append(models, model)
@@ -395,19 +427,19 @@ func FetchCatalogue(
 			break
 		}
 		if seenCursors[parsed.NextCursor] {
-			return Catalogue{}, errors.New("Model pricing response returned a cursor loop")
+			return Catalogue{}, false, errors.New("Model pricing response returned a cursor loop")
 		}
 		seenCursors[parsed.NextCursor] = true
 		cursor = parsed.NextCursor
 	}
 	if cursor != "" {
-		return Catalogue{}, errors.New("Model pricing response exceeded the pagination limit")
+		return Catalogue{}, false, errors.New("Model pricing response exceeded the pagination limit")
 	}
 	if len(models) == 0 {
-		return Catalogue{}, errors.New("Model pricing response did not contain any models")
+		return Catalogue{}, false, errors.New("Model pricing response did not contain any models")
 	}
 	if err := assertUniqueModels(models); err != nil {
-		return Catalogue{}, err
+		return Catalogue{}, false, err
 	}
 	return Catalogue{
 		Models:         models,
@@ -416,7 +448,7 @@ func FetchCatalogue(
 		FetchedAt:      now.UTC().Format("2006-01-02T15:04:05.000Z"),
 		ETag:           etag,
 		HasETag:        hasETag,
-	}, nil
+	}, false, nil
 }
 
 // doRequest applies the catalogue's timeout and refuses redirects: a redirect
