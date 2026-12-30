@@ -245,10 +245,11 @@ describe('leaderboard viewer highlight', () => {
   //   Without the edge a prefix match succeeds on the appended form, which is precisely the hole this
   //   case was written to close; pinning the edge also pins the count to exactly two predicates.
   // - SQL comments are stripped before matching, so the edge costs nothing in robustness: inserting
-  //   `-- both gates required` inside a block no longer trips the guard, while appending a condition
-  //   still does. (The repo's other text guard, the twin-schedule check in
-  //   `skills/tokenboard/scripts/device-link.test.mjs`, normalizes the same way; it also strips `//`,
-  //   which is deliberately *not* done here so a `https://` inside a string literal cannot be eaten.)
+  //   `-- both gates required` or `/* … */` inside a block no longer trips the guard, while appending a
+  //   condition still does. `//` is deliberately *not* stripped: it is not a SQL comment, so inserting
+  //   one inside the block makes the statement unparseable and the behaviour tests fail on the SQL
+  //   error rather than this guard firing — no legitimate edit looks like that. Stripping it would also
+  //   risk eating `https://` inside a string literal.
   test('the board still ranks only public, leaderboard-participating profiles', () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'queries.ts'), 'utf8')
     const normalized = source
@@ -299,14 +300,21 @@ describe('leaderboard viewer highlight', () => {
 // sit immediately before `GROUP BY` and the CTE pair immediately before the `)` that closes its block,
 // so neither can pick up a third condition unnoticed.
 //
-// What that edge buys is specifically the class of change no behaviour test can see: a condition
-// appended inside one of the blocks, or the pair relocated somewhere equivalent (into the join's `ON`),
-// leaves today's rows identical, so the behaviour cases stay green and only this case goes red.
-// Removing a condition is the other case and the claim should stay off it: three existing behaviour
-// tests (`only ranks public, leaderboard-participating profiles` for tokens, cost and
-// tokens-without-cache-read) fail along with it, so there this case is redundancy rather than the only
-// net. Both directions are covered; neither is covered only by this file. Text edits inside a block no
-// longer trip it, since SQL comments are stripped before matching.
+// What that edge buys is the one class of change no behaviour test can see: a condition appended
+// inside either block, or the pair relocated somewhere equivalent (into the join's `ON`), leaves
+// today's rows identical — measured, the appended forms go red *here only* (CTE append: 1 failed /
+// 11 passed single-file, 1 failed / 339 passed across three directories; outer append likewise), so for
+// that direction this file is the only net.
+//
+// Removing a condition is the other direction and the claim stays off it: there this case is
+// redundancy, not the only net, and the behaviour tests that fail with it differ by which copy was
+// touched — dropping a condition from the outer `WHERE` also fails
+// `only ranks public, leaderboard-participating profiles` (tokens / cost / tokens-without-cache-read,
+// three cases), while dropping it from the CTE also fails
+// `scopes both detail aggregates to public participants` in `queries.sqlite.test.ts` (two cases, the
+// strict and the fallback variant). Either way the change is caught; this note exists so nobody reads
+// this guard as more than the net it is. Text edits inside a block no longer trip it, since SQL
+// comments are stripped before matching.
 //
 // Splicing the oracle from an exported fragment would be tidier, but the statement's privacy clause is
 // not exported today and reshaping the module around a test would widen its public surface for no
