@@ -378,6 +378,12 @@ function readLockAgeMs(lockPath) {
 // Failures are best-effort by design: hygiene must never change the acquire
 // outcome of a lock we now hold.
 function sweepSelfPendingRemnants(lockPath, pid) {
+  // Seam hygiene (P3-7): the prefix is only safe to sweep when it names THIS
+  // real process. A `runtime.process` seam pointing at another (live) pid
+  // would unlink that process's in-flight pending file between its write and
+  // its link, making its `linkSync` fail with a bare ENOENT instead of a
+  // retry.
+  if (pid !== process.pid) return
   const prefix = `${basename(lockPath)}.pending-${pid}-`
   let names
   try {

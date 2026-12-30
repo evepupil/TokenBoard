@@ -597,3 +597,33 @@ test('tolerateLockRemoval survives a foreign lock recreated right after the wipe
     await rm(root, { recursive: true, force: true })
   }
 })
+
+// P3-7: the sweep prefix comes from `runtimePid(runtime)`, so a `runtime`
+// seam that names another (live) pid would unlink that process's in-flight
+// `.pending-*` between its write and link — turning its next `linkSync` into
+// a bare ENOENT instead of a retry. The seam is test-only today, but the
+// sweep must be gated on the process identity that actually names the files:
+// only this real pid may sweep its own remnants.
+test('the pending sweep never fires under an injected foreign pid', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  const foreignPid = process.pid + 1_000_001
+  try {
+    const foreignPending = `${lockPath}.pending-${foreignPid}-their-live-attempt`
+    writeFileSync(foreignPending, '{}')
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    withCredentialsLock(
+      root,
+      () => {
+        ran = true
+      },
+      { process: { pid: foreignPid } }
+    )
+    assert.equal(ran, true, 'acquire itself must still work under the injected pid')
+    assert.equal(existsSync(foreignPending), true, 'the sweep must not delete pending files named for a pid that is not ours')
+    rmSync(foreignPending, { force: true })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
