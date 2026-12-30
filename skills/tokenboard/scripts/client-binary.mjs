@@ -116,6 +116,18 @@ const childOutputMaxBuffer = 64 * 1024 * 1024
 // inside the sync lock, so an unbounded wait there holds sync.lock until the process dies.
 // Go's selfupdate uses the same 10s bound; this is the git-side counterpart.
 const versionProbeTimeoutMs = 10_000
+// A timeout is only a bound if the kill behind it cannot be ignored: every
+// probe here targets a binary the skill does not trust yet (a just-downloaded
+// or half-swapped artifact) or a third-party helper, and an ignored SIGTERM
+// turns the bound back into an unbounded wait that holds self-update.lock.
+// Same rule process-liveness.mjs states for the identity probes.
+const uncatchableKillSignal = 'SIGKILL'
+// The upgrade chain (download, checksum, extract, swap) runs under sync.lock
+// and the notify coordinator has no follow-up watcher by default, so the wait
+// on the installed binary must be bounded by this side, not by the promise
+// that the Go self-update is step-bounded. 20 minutes covers the real chain
+// with room on a slow disk, while a wedged older binary still releases.
+const selfUpdateTimeoutMs = 20 * 60_000
 
 export function binaryFileName(platform = process.platform) {
   return platform === 'win32' ? 'tokenboard.exe' : 'tokenboard'
@@ -1277,12 +1289,20 @@ export function runSelfUpdate({
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
+    // The Go client bounds each self-update step, but this wait must not
+    // depend on that promise across versions: a wedged or mid-swap binary
+    // would otherwise hold sync.lock forever (maxFollowUps is 0 by default).
+    timeout: selfUpdateTimeoutMs,
+    killSignal: uncatchableKillSignal,
     env
   })
   const stdout = String(result.stdout ?? '')
   const stderr = String(result.stderr ?? '')
   if (stdout.trim()) log(redactUrlCredentials(stdout.trim()))
   if (stderr.trim()) log(redactUrlCredentials(stderr.trim()))
+  if (result.error?.code === 'ETIMEDOUT') {
+    throw new Error(`TokenBoard self-update timed out after ${selfUpdateTimeoutMs} ms and was killed`)
+  }
   if (result.error) throw new Error(`TokenBoard self-update failed to start: ${errorMessage(result.error)}`)
   if (result.status !== 0) {
     throw new Error(`TokenBoard self-update failed with exit code ${result.status ?? 1}`)

@@ -1935,3 +1935,48 @@ test('recovery skips a truncated backup and restores the older runnable one', as
   assert.equal(readFileSync(binaryPath, 'utf8'), stubBinary('1.2.3'))
   assert.equal(existsSync(truncated), true, 'the unusable backup is left for inspection')
 })
+
+// K1b-2/K1b-3/K1b-6: every spawn in the upgrade chain is the skill's own
+// bound, not the child's promise. A wedged helper that is waited on without a
+// timeout parks sync.lock (the notify coordinator has no follow-up watcher by
+// default), and a bound that relies on the DEFAULT kill signal is only as
+// bounded as the child's signal handlers: verifyExecutable probes the just
+// downloaded, not yet trusted artifact, and tar parses release-supplied bytes.
+// The probes are pinned through the injected spawn: the options contract is
+// what makes the real spawnSync bounded, and the wedged answers below are the
+// exact shape real spawnSync returns when the kill lands (error.code
+// ETIMEDOUT), so "bounded" is asserted without hanging the suite on a truly
+// unkillable fixture.
+test('runSelfUpdate bounds the client it hands the upgrade to', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-selfupdate-bound-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  writeFileSync(binaryPath, stubBinary('1.2.3'), { mode: 0o755 })
+
+  const calls = []
+  const record = (command, args, options) => {
+    calls.push({ command, args, options })
+    return { status: 0, stdout: 'already up to date\n', stderr: '' }
+  }
+  runSelfUpdate({ binaryPath, spawn: record, log: () => {} })
+  assert.equal(calls.length, 1)
+  assert.equal(
+    calls[0].options.timeout,
+    20 * 60_000,
+    'a wedged older binary must not hold sync.lock with an unbounded wait'
+  )
+  assert.equal(calls[0].options.killSignal, 'SIGKILL', 'the kill must be uncatchable')
+
+  const wedged = () => ({
+    error: Object.assign(new Error('spawnSync tokenboard ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+    status: null,
+    signal: 'SIGKILL',
+    stdout: '',
+    stderr: ''
+  })
+  assert.throws(
+    () => runSelfUpdate({ binaryPath, spawn: wedged, log: () => {} }),
+    /timed out/,
+    'a killed self-update must surface as a failed run, never a silent success'
+  )
+})
