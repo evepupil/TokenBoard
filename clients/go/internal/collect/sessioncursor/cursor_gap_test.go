@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
@@ -151,5 +152,65 @@ func TestGapMarkerTransitionAlwaysReachesTheDisk(t *testing.T) {
 	}
 	if scanGapMarker(readCursorFile(t, cursorPath)) {
 		t.Fatal("the closed gap did not reach the cursor file")
+	}
+}
+
+// The shape the warm guard misses: a hook round that cut a subtree freezes the
+// watermark and leaves lastScanIncomplete in the cursor. Once the obstacle is deleted
+// the tree looks complete to a fresh probe, so a warm that only asks "is the tree cut
+// right now?" advances the mark over a region this cursor has never read - and if those
+// sessions are now older than the full collection's window, nothing reads them again.
+func TestWarmDoesNotAdvanceACursorLeftIncompleteByAnEarlierScan(t *testing.T) {
+	root := t.TempDir()
+	sessionsDir := filepath.Join(root, "sessions")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cursorPath := filepath.Join(stateDir, FileName(contract.SourceClaudeCode, ""))
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	shallow := writeSessionFile(t, sessionsDir, "shallow.jsonl", `{"type":"session"}`)
+	if err := os.Chtimes(shallow, base, base); err != nil {
+		t.Fatal(err)
+	}
+	buried := writeSessionFile(t, sessionsDir, "buried.jsonl", `{"type":"session"}`)
+	if err := os.Chtimes(buried, base.Add(time.Hour), base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	moveUnderTooDeepTree(t, sessionsDir, "buried.jsonl", 9)
+
+	input := ScanInput{Source: contract.SourceClaudeCode, SessionsDir: sessionsDir, CursorPath: cursorPath}
+	scan, err := CollectChangedSessionFiles(input)
+	if err != nil {
+		t.Fatalf("pruned scan: %v", err)
+	}
+	drainScanFiles(t, scan)
+	if err := scan.Commit(contract.SourceClaudeCode); err != nil {
+		t.Fatal(err)
+	}
+	frozen := highWater(readCursorFile(t, cursorPath))
+	if !scanGapMarker(readCursorFile(t, cursorPath)) {
+		t.Fatal("fixture must leave the cursor declaring an unread region")
+	}
+
+	// The obstacle goes away. Nothing has ever read `buried.jsonl`.
+	if err := os.RemoveAll(filepath.Join(sessionsDir, "d1")); err != nil {
+		t.Fatal(err)
+	}
+	startedAt := time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC)
+	reason := ""
+	if err := WarmHookCursorHighWater(WarmInput{
+		StateDir:    stateDir,
+		Source:      contract.SourceClaudeCode,
+		HighWaterMs: float64(startedAt.UnixMilli()),
+		OnSkip:      func(text string) { reason = text },
+	}); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	if reason == "" {
+		t.Fatal("declining to warm has to say why; a silent skip is the failure mode this whole wave is about")
+	}
+	if after := highWater(readCursorFile(t, cursorPath)); after != frozen {
+		t.Fatalf("warm moved the mark from %v to %v across the region this cursor never read", frozen, after)
 	}
 }

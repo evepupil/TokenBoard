@@ -36,14 +36,18 @@ func warmHookCursors(
 		case contract.SourceClaudeCode:
 			// Claude Code's full collection walks adapters/claude, which is
 			// deliberately unbounded in depth (paths.go: collectJSONLFiles - "ccusage
-			// has no depth cap"), so a completed full scan really did see the whole
-			// tree and the claim holds even while the hook walk keeps pruning subtrees.
-			// The Codex branch below cannot say the same: its full collection goes
-			// through sessionwalk, which now cuts instead of failing.
+			// has no depth cap"), so a completed full scan saw the tree in the *depth*
+			// dimension. That is not the whole claim: if the hook cursor still declares
+			// an unread region, WarmHookCursorHighWater declines on its own, because a
+			// file that was buried behind a cut subtree has never been read by anything
+			// that records it here.
 			if err := sessioncursor.WarmHookCursorHighWater(sessioncursor.WarmInput{
 				StateDir:    stateDir,
 				Source:      contract.SourceClaudeCode,
 				HighWaterMs: float64(startedAt.UnixMilli()),
+				OnSkip: func(reason string) {
+					warnWarm(stderr, fmt.Sprintf("%s hook cursor warm skipped: %s", source, reason))
+				},
 			}); err != nil {
 				return fmt.Errorf("%s hook cursor warm failed: %w", source, err)
 			}
@@ -74,6 +78,12 @@ func warmHookCursors(
 // the mark where it is. Skipping the warm is cheap - the next hook scan re-reads a
 // wider window - and wrong claiming is not.
 func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env, stderr io.Writer) error {
+	// Precondition worth knowing before adding a caller: the collection resolves homes by
+	// preferring explicit options and only then these two variables, while warm reads the
+	// environment alone. Nothing in the CLI sets explicit Codex homes today, so both see the
+	// same tree; a caller that starts passing them would make this probe inspect one home and
+	// advance a cursor belonging to another. providers/codex/scan_gap_test.go pins both the
+	// agreement and the shape of that divergence.
 	homes, err := codex.ResolveHomes(codex.ResolveHomesInput{
 		JSONValue:   env("TOKENBOARD_CODEX_HOMES_JSON"),
 		LegacyValue: env("CODEX_HOME"),
@@ -119,6 +129,9 @@ func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env, stderr 
 			Source:      contract.SourceCodex,
 			CursorScope: plan.CursorScopes[index],
 			HighWaterMs: float64(startedAt.UnixMilli()),
+			OnSkip: func(reason string) {
+				warnWarm(stderr, fmt.Sprintf("codex hook cursor warm skipped for profile %s: %s", label, reason))
+			},
 		}); err != nil {
 			return err
 		}

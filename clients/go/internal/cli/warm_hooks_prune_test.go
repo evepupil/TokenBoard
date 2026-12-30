@@ -120,3 +120,40 @@ func TestWarmHookCursorsAdvanceTheCodexMarkForAWholeTree(t *testing.T) {
 		t.Errorf("high-water = %v, want %v", value, float64(startedAt.UnixMilli()))
 	}
 }
+
+// The same protection one level up, through the CLI entry and for the branch that has
+// no tree probe at all: a cursor that still declares an unread region must not get its
+// mark moved just because today's obstacle happens to be gone.
+func TestWarmHookCursorsDoNotAdvanceACursorDeclaringAnUnreadRegion(t *testing.T) {
+	stateDir := t.TempDir()
+	cursorPath := filepath.Join(stateDir, "claude-code-cursor.json")
+	seed := `{"version":1,"source":"claude-code","lastScanIncomplete":true,"lastScanHighWaterMs":1000,` +
+		`"files":{}}`
+	if err := os.WriteFile(cursorPath, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(string) string { return "" }
+	var stderr bytes.Buffer
+	if err := warmHookCursors([]string{"claude-code"}, stateDir,
+		time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC), Options{}, env, "all", "", &stderr); err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := sessioncursor.Read(cursorPath, "claude-code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := cursor.ExtraValue("lastScanHighWaterMs")
+	if !ok {
+		t.Fatal("fixture must carry a mark to protect")
+	}
+	var value float64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	if value != 1000 {
+		t.Fatalf("high-water moved to %v over a cursor that declares an unread region", value)
+	}
+	if !strings.Contains(stderr.String(), "warm skipped") {
+		t.Errorf("stderr = %q, want the declined warm reported", stderr.String())
+	}
+}
