@@ -32,22 +32,31 @@ import (
 
 // MaxWalkDepth caps recursion below the root (the root itself is depth 0).
 //
-// Where the number comes from. The two trees this walker reads have a fixed,
-// shallow shape: Claude Code keeps `projects/<project directory>/<session>.jsonl`,
-// one directory deep, and Codex keeps `sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl`,
-// three directories deep (the archived_sessions root matches). Eight levels is the
-// deepest real layout plus five spare levels, which is enough room for another
-// nesting decision (a profile directory, a per-machine split) without admitting a
-// checkout, a build output, or a cache tree — those nest without bound, which is the
-// shape the field report actually hit: 104 directories past the cap, all of them
-// inside one repository copy somebody had dropped under a project directory, and
-// none of them outside it.
+// Where the number comes from, and how much it is actually worth. The layouts are
+// shallow but not one level deep. Codex keeps
+// `sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl`: three directories under the root. Claude
+// Code keeps `projects/<project>/<session>.jsonl` for the ordinary case, but that is the
+// *shallowest* shape, not the deepest one: `PathSessionParts` (adapters/claude/paths.go)
+// documents subagent transcripts at `<session>/subagents/<file>` and workflow transcripts
+// at `<session>/subagents/workflows/<workflow>/<file>`, which is already five directories
+// under `projects` (project, session, subagents, workflows, workflow id) with the file at
+// six, and its catch-all branch attributes "anything else" by position rather than by a
+// known depth. So eight is roughly three spare levels over the deepest *documented* shape,
+// not five over a one-level tree, and the claim that legitimate data can never reach nine
+// is not something measured here - the same repository's full-path scanner refuses to assume
+// it at all, walking `collectJSONLFiles` unbounded in depth because "a transcript tree nests
+// as deep as the subagent/workflow layout does".
 //
-// sessionscan.MaxScanDepth is the same 8 for the same reason, and the two ceilings
-// are now asserted to agree (TestDefaultWalkBounds): a session tree should not be
-// walkable by one scanner and refused by the other because the numbers drifted apart.
-// Raise this only with a measurement of a real layout that needs it, not to make a
-// diagnostic go away.
+// That asymmetry is the real reason this number needs the pruning behaviour rather than the
+// old hard failure. If a future layout does nest past eight, the hook path must degrade to
+// under-collecting with a loud report, not to failing the source for 41 hours; and what stops
+// the under-collection from becoming permanent is not the depth maths, it is Files.Gap plus
+// the cursor's lastScanIncomplete (which also blocks the warm from claiming the skipped
+// region). Disposal when someone reports a cut that looks legitimate: read the diagnostic's
+// find hint to see the shape, and only then raise this constant - with a measurement of the
+// real layout, keeping sessionscan.MaxScanDepth equal (TestDefaultWalkBounds pins both
+// numbers and the shared reason strings), and remembering that raising the cap does not by
+// itself re-read the buried history.
 const MaxWalkDepth = 8
 
 // MaxWalkEntries caps one directory listing.
