@@ -291,46 +291,49 @@ test('verifyChecksum refuses a missing entry and a mismatch', () => {
   assert.throws(() => verifyChecksum(data, 'absent.tar.gz', manifest), /no entry/)
 })
 
-test('extractBinary never hands tar an absolute path', () => {
+test('extractBinary never hands tar an absolute path', (t) => {
   // An absolute `C:\...` argument reads as a remote host to GNU tar (first on
   // PATH with Git for Windows): every Windows binary install failed with
   // "Cannot connect to C: resolve failed". The archive must be named
   // relatively from its own directory; the destination must be forward-slash.
+  // (Round-2 P3-b) Unique mkdtemp root instead of the shared fixed path:
+  // the finally-block rmSync used to wipe whatever else lived under
+  // tmpdir()/tokenboard-extract-shape — proven by a foreign-marker probe.
   const calls = []
-  const extractDir = join(tmpdir(), 'tokenboard-extract-shape', 'out')
-  const archivePath = join(tmpdir(), 'tokenboard-extract-shape', 'tokenboard_windows_amd64.tar.gz')
-  try {
-    extractBinary({
-      archivePath,
-      extractDir,
-      name: binaryFileName('win32'),
-      platform: 'win32',
-      spawn: (command, args, options) => {
-        calls.push({ command, args, options })
-        writeFileSync(join(extractDir, binaryFileName('win32')), 'stub')
-        return { status: 0, stdout: '', stderr: '' }
-      }
-    })
-  } finally {
-    rmSync(join(tmpdir(), 'tokenboard-extract-shape'), { recursive: true, force: true })
-  }
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-extract-shape-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const extractDir = join(root, 'out')
+  const archivePath = join(root, 'tokenboard_windows_amd64.tar.gz')
+  extractBinary({
+    archivePath,
+    extractDir,
+    name: binaryFileName('win32'),
+    platform: 'win32',
+    spawn: (command, args, options) => {
+      calls.push({ command, args, options })
+      writeFileSync(join(extractDir, binaryFileName('win32')), 'stub')
+      return { status: 0, stdout: '', stderr: '' }
+    }
+  })
   assert.equal(calls.length, 1)
   const { command, args, options } = calls[0]
   assert.equal(command, 'tar')
   assert.equal(args[0], '-xzf')
   assert.equal(args[1], 'tokenboard_windows_amd64.tar.gz', 'the archive must be a bare file name')
-  assert.equal(options.cwd, join(tmpdir(), 'tokenboard-extract-shape'), 'tar must run from the archive directory')
+  assert.equal(options.cwd, root, 'tar must run from the archive directory')
   const destination = args[args.indexOf('-C') + 1]
   assert.doesNotMatch(destination, /\\/, 'the -C destination must not contain backslashes')
   assert.doesNotMatch(args[1], /^[A-Za-z]:|^\//, 'no tar argument may be an absolute path')
 })
 
-test('extractBinary redacts credentials in the tar output it logs', () => {
+test('extractBinary redacts credentials in the tar output it logs', (t) => {
   // tar's stderr echoes whatever the caller put on its command line — a
   // release base URL carrying userinfo is exactly the shape an operator
   // configures. runExternal redacts before logging; this pins that wiring
   // for extraction, whose only other consumer is the extract plan above.
-  const root = join(tmpdir(), 'tokenboard-extract-redact')
+  // (Round-2 P3-b) see the sibling test: shared fixed tmp roots get wiped.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-extract-redact-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
   const extractDir = join(root, 'out')
   const logs = []
   try {
