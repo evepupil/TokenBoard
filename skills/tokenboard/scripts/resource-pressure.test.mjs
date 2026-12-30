@@ -736,9 +736,7 @@ test('soft breach plus unreadable swap refuses the waiver', () => {
 test('darwin distinguishes a swapless machine from an unreadable swap probe', () => {
   // The discriminator the brief demands: what differs is the *reason for the absence*, not
   // whether a memory reading happens to exist. Swapping the two answers must redden this.
-  const noSwap = readResourcePressure(
-    darwinProbe({ swapStdout: 'total = 0.00M  used = 0.00M  free = 0.00M' }).options
-  )
+  const noSwap = readResourcePressure(darwinProbe({ swapStdout: 'total = 0.00M  used = 0.00M  free = 0.00M' }).options)
   const unreadable = readResourcePressure(darwinProbe({ swapStdout: 'command not found' }).options)
   assert.deepEqual(noSwap.hardEvidenceMissing, undefined)
   assert.deepEqual(unreadable.hardEvidenceMissing, ['swap'])

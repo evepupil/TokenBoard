@@ -370,9 +370,7 @@ function runCoordinator(trigger, runtime, result) {
       ...(starvationWaiver ? { starvationWaiver: true } : {}),
       // R4-2 visibility: since a blind probe no longer blocks an idle machine, the only way to learn
       // that this host's floor is not answering is to record it on the run that went ahead anyway.
-      ...(pressure?.hardEvidenceMissing?.length
-        ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] }
-        : {})
+      ...(pressure?.hardEvidenceMissing?.length ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] } : {})
     }
     completedResult = completed
     writeFailureCheckpoint(completed, runtime)
