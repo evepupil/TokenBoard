@@ -1087,7 +1087,13 @@ func (run *providerRun) collectUnboundedUsageAttempt(input unboundedRunInput) ([
 		if !needsPricing() {
 			return projected, nil
 		}
-		return nil, fmt.Errorf("Codex context pricing scan exceeds %d session files", MaxCodexContextPricingFiles)
+		// Overflow now means two things: the file budget was passed, or the bounded
+		// walk cut a subtree past its ceiling. Naming only the first one sent an
+		// operator hunting for an oversized tree when the real cause was a directory
+		// the walker refused to enter.
+		return nil, fmt.Errorf(
+			"Codex context pricing inventory is incomplete: the scan passed its %d-session-file budget or skipped subtrees past a session scan ceiling",
+			MaxCodexContextPricingFiles)
 	}
 	canonicalSessions := sessions
 	if hasDuplicateCodexInventoryPaths(input.codexHomes, inventory) {
