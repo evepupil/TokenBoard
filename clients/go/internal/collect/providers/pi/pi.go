@@ -62,9 +62,14 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	// appears in more than one fork.
 	seenEntryIDs := map[string]bool{}
 	scannedFiles := 0
+	depthCuts := 0
 	err = sessionscan.Scan(root, sessionscan.Options{
 		Matches: func(name string) bool { return strings.HasSuffix(name, ".jsonl") },
 		OnSkipped: func(path, reason string) {
+			// G6: count the subtree cuts so the round can say it once, per source, without a path.
+			if reason == "max-depth" {
+				depthCuts++
+			}
 			if options.Stderr != nil {
 				options.Stderr("Skipping " + label + " session path (" + reason + "): " + path)
 			}
@@ -81,11 +86,18 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	// Signals "nothing to collect here" so an all-source run skips this source
 	// instead of reporting it as collected with zero usage.
 	if scannedFiles == 0 {
 		return nil, errors.New("No " + label + " sessions found: " + root)
+	}
+	// One line per source for the whole scan, and only for a round that is otherwise delivered:
+	// the totals below are a floor rather than an exact count. Placed after the empty-tree failure so
+	// a round the caller will record as `failed` never also claims partial success - that case is
+	// already loud on its own. The `Skipping … (max-depth)` lines above stay for humans; they carry
+	// paths and `sync.mjs` cannot attribute them.
+	if line := sessionscan.PartialLine(string(source), depthCuts); line != "" && options.Stderr != nil {
+		options.Stderr(line)
 	}
 	return aggregate.Snapshots()
 }

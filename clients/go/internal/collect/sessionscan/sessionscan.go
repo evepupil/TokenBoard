@@ -143,6 +143,20 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 }
 
 // readDirectoryEntries lists a directory, bounding the listing before it is
+// PartialLine renders the compact per-source pruned-subtree line for a sessionscan walk: the same
+// shape `sessionwalk` produces, so one parser on the skill side covers both walkers.
+//
+// Only depth cuts are counted. A `symlink` skip is the policy refusing a link (not a lost subtree the
+// tool owns), and `max-size` is one oversized file rather than a directory of them - folding either
+// in would report a different fact than the one the walk established. Sources that turn truncation
+// into a failure (DeepSeek Harness) never call this: their round is already loud.
+func PartialLine(source string, depthCuts int) string {
+	if depthCuts <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("Partial %s source: scan gap (%d subtree(s) pruned: depth)", source, depthCuts)
+}
+
 // sorted. ok=false means the directory was skipped (reported via OnSkipped).
 func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bool, error) {
 	maxEntries := options.MaxDirectoryEntries

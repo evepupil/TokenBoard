@@ -63,10 +63,15 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 
 	roots := sessionRoots(options.GrokHome, options.Env)
 	scannedFiles := 0
+	depthCuts := 0
 	for _, root := range roots {
 		err := sessionscan.Scan(root, sessionscan.Options{
 			Matches: func(name string) bool { return name == usageFileName },
 			OnSkipped: func(path, reason string) {
+				// G6: count the subtree cuts so the round can say it once, per source, without a path.
+				if reason == "max-depth" {
+					depthCuts++
+				}
 				if options.Stderr != nil {
 					options.Stderr("Skipping " + label + " session path (" + reason + "): " + path)
 				}
@@ -89,6 +94,12 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	// source instead of reporting it as collected with zero usage.
 	if scannedFiles == 0 {
 		return nil, errors.New("No " + label + " sessions found: " + strings.Join(roots, ", "))
+	}
+	// One line per source across both roots (sessions + archived_sessions): the walk cut these
+	// subtrees, so the totals that follow are a floor, not an exact count. The path-carrying
+	// `Skipping … (max-depth)` lines above stay for humans; `sync.mjs` cannot attribute them.
+	if line := sessionscan.PartialLine(string(source), depthCuts); line != "" && options.Stderr != nil {
+		options.Stderr(line)
 	}
 	return aggregate.Snapshots()
 }
