@@ -28,6 +28,7 @@ import {
   releaseFeedOrigin,
   namesVersion,
   readChecksums,
+  readVersion,
   recoverOrphanedBinary,
   releasePlatform,
   resolveRelease,
@@ -1979,4 +1980,54 @@ test('runSelfUpdate bounds the client it hands the upgrade to', (t) => {
     /timed out/,
     'a killed self-update must surface as a failed run, never a silent success'
   )
+})
+
+test('version probes kill an unresponsive binary with an uncatchable signal', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-probe-kill-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  writeFileSync(`${binaryPath}.new`, 'staged', { mode: 0o755 })
+
+  const seen = []
+  const record = (path, args, options) => {
+    seen.push({ path, options })
+    return { status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' }
+  }
+  verifyExecutable('/staged/tokenboard', '1.2.3', { spawn: record })
+  readVersion('/bin/ccusage', record, ['--version'])
+  recoverOrphanedBinary({ binaryPath, readDir: () => [], rename: () => {}, remove: () => {}, spawn: record })
+
+  assert.ok(seen.length >= 3, 'verifyExecutable, readVersion and the recovery runsVersion probe must all run')
+  for (const call of seen) {
+    assert.ok(Number.isFinite(call.options.timeout) && call.options.timeout > 0, `${call.path}: probes stay bounded`)
+    assert.equal(
+      call.options.killSignal,
+      'SIGKILL',
+      `${call.path}: a helper that ignores SIGTERM must still be killed at the boundary`
+    )
+  }
+
+  // A probe killed at the boundary is a failure, not a pass or a null crash.
+  const wedged = () => ({
+    error: Object.assign(new Error('spawnSync /staged/tokenboard ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+    status: null,
+    signal: 'SIGKILL',
+    stdout: '',
+    stderr: ''
+  })
+  assert.throws(() => verifyExecutable('/staged/tokenboard', '1.2.3', { spawn: wedged }), /does not run/)
+  assert.equal(readVersion('/staged/tokenboard', wedged, ['version']), null)
+  const renames = []
+  assert.equal(
+    recoverOrphanedBinary({
+      binaryPath,
+      readDir: () => [],
+      rename: (from, to) => renames.push([from, to]),
+      remove: () => {},
+      spawn: wedged
+    }),
+    null,
+    'a wedged staged binary must not be promoted'
+  )
+  assert.deepEqual(renames, [], 'the wedged staged binary must not even be renamed toward the target')
 })

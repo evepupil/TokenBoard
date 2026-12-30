@@ -626,6 +626,9 @@ export function verifyExecutable(path, version, { spawn = spawnSync } = {}) {
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
     timeout: versionProbeTimeoutMs,
+    // The probed artifact is just downloaded and not yet trusted; the bound
+    // only holds if the kill it delivers cannot be caught.
+    killSignal: uncatchableKillSignal,
     // The staged binary is probed before it is trusted, and this is the one
     // spawn in the upgrade path that used to inherit the full environment.
     // A substituted or half-written download must not get the upload token.
@@ -1210,6 +1213,9 @@ function runsVersion(path, spawn, withOutput = false) {
       encoding: 'utf8',
       maxBuffer: childOutputMaxBuffer,
       timeout: versionProbeTimeoutMs,
+      // The recovery candidates are downloaded artifacts; an ignored SIGTERM
+      // here would park the whole recovery (and the lock above it) forever.
+      killSignal: uncatchableKillSignal,
       // The staged binary is a downloaded release artifact; it is probed before it is trusted,
       // so it must not see the upload token either.
       env: scrubbedChildEnv()
@@ -1238,6 +1244,9 @@ export function readVersion(path, spawn = spawnSync, args = ['--version']) {
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
       timeout: 5000,
+      // The probed binary is third-party; the 5s bound only holds when the
+      // kill at its edge cannot be ignored.
+      killSignal: uncatchableKillSignal,
       env: scrubbedChildEnv()
     })
   } catch {
