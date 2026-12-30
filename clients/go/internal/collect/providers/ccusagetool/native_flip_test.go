@@ -35,6 +35,7 @@ func TestNativeToolsAreTheDefaultPath(t *testing.T) {
 	// runner, and a regression that wanted a report would have to fail here
 	// rather than answer from a stub.
 	snapshots, err := Collect(context.Background(), contract.Source("amp"), Options{
+		StateDir: t.TempDir(),
 		Env: func(key string) string {
 			if key == "AMP_DATA_DIR" {
 				return filepath.Join(home, "amp")
@@ -71,7 +72,8 @@ func TestCollectHandsTheDefaultPathItsTimeoutBudget(t *testing.T) {
 	// no deadline at all. The stub runner sees the options Collect built.
 	var seen ccusage.CommandOptions
 	_, err := Collect(context.Background(), contract.Source("amp"), Options{
-		Env: env,
+		StateDir: t.TempDir(),
+		Env:      env,
 		Runner: func(_ context.Context, _ string, _ []string, options ccusage.CommandOptions) (any, error) {
 			seen = options
 			return map[string]any{"daily": []any{}}, nil
@@ -86,6 +88,7 @@ func TestCollectHandsTheDefaultPathItsTimeoutBudget(t *testing.T) {
 
 	seen = ccusage.CommandOptions{}
 	if _, err := Collect(context.Background(), contract.Source("amp"), Options{
+		StateDir: t.TempDir(),
 		Env: func(key string) string {
 			if key == "TOKENBOARD_CCUSAGE_TIMEOUT_MS" {
 				return "1234"

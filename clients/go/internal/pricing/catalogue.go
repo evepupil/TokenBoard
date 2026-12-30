@@ -9,6 +9,7 @@ package pricing
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -56,6 +57,25 @@ const RefreshMarkerFileName = "model-pricing-refresh.json"
 // Short enough that a recovered endpoint is picked up by the next scheduled run, long
 // enough that a run's second provider prepare and back-to-back runs do not re-hit it.
 const RefreshFailureBackoff = 10 * time.Minute
+
+// TimeoutBackoff is the window recorded when a refresh failed on a context
+// DEADLINE — which the current error chain cannot attribute precisely
+// (round-4 N1, comment-only ruling): it covers the pagination wall budget
+// firing (the intended slow-link case), but http.Client.Timeout on the
+// per-request 20s cap surfaces errors that also satisfy
+// errors.Is(err, context.DeadlineExceeded) (measured: a connected-but-never-
+// answering endpoint trips this branch at 20.009s). A truly wedged endpoint
+// therefore also gets the short window, so each non-hook process pays at most
+// one ~20s attempt per minute instead of trusting a ten-minute suppression
+// built on a misclassification. The classification deliberately keys on the
+// error alone (no net.Error / url.Error unwrapping): those shapes are tied to
+// a specific Go runtime's timeout wrapping (verified on go1.27.5) and would
+// rot on upgrade. A dead endpoint keeps costing attempts; every process still
+// fetches at most once (the failed core is not memoized, but neither is it
+// retried within the process beyond the short window).
+// Short enough that a slow link retries next round, long enough that a whole
+// run's remaining prepares do not each re-pay the ~90s attempt.
+const TimeoutBackoff = 60 * time.Second
 
 // DynamicConfigFileName is the generated ccusage config inside the state
 // directory.
@@ -128,6 +148,9 @@ type LoadInput struct {
 	HookMode bool
 	Now      time.Time
 	// Fetcher replaces the HTTP client; tests use it to answer without network.
+	// Injected fetchers receive requests carrying the PaginationBudget context
+	// and must observe request.Context() cancellation, or the budget only
+	// bounds the real client.
 	Fetcher func(*http.Request) (*http.Response, error)
 	Stderr  func(line string)
 }
@@ -243,7 +266,8 @@ func LoadCatalogue(input LoadInput) (Catalogue, error) {
 		if !input.Now.IsZero() {
 			failureTime = input.Now
 		}
-		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin, failureTime); markerErr != nil {
+		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin,
+			failureTime, refreshFailureWindow(err)); markerErr != nil {
 			stderr(fmt.Sprintf(
 				"TokenBoard model pricing: refresh backoff could not be recorded (%s)", markerErr.Error()))
 		}
@@ -280,6 +304,12 @@ type refreshMarker struct {
 	Version        int    `json:"version"`
 	EndpointOrigin string `json:"endpointOrigin"`
 	FailedAt       string `json:"failedAt"`
+	// BackoffSeconds overrides the default RefreshFailureBackoff for this
+	// failure (a wall timeout records TimeoutBackoff). Optional and capped on
+	// read: a marker written by an older client has no field and keeps the
+	// ten-minute window, and a field larger than the default is clamped to it
+	// (the marker is a suppression, never a license to extend one).
+	BackoffSeconds int `json:"backoffSeconds,omitempty"`
 }
 
 // recentRefreshFailure reports the remaining backoff window when the marker records a
@@ -302,20 +332,56 @@ func recentRefreshFailure(path, endpointOrigin string, now time.Time) (time.Dura
 	if err != nil {
 		return 0, false
 	}
+	window := RefreshFailureBackoff
+	// A recorded shorter window (wall timeout) is honored; a longer or absent
+	// value keeps the standard failure window.
+	if marker.BackoffSeconds > 0 {
+		if short := time.Duration(marker.BackoffSeconds) * time.Second; short < window {
+			window = short
+		}
+	}
 	elapsed := now.Sub(failedAt)
-	if elapsed < 0 || elapsed >= RefreshFailureBackoff {
+	if elapsed < 0 || elapsed >= window {
 		return 0, false
 	}
-	return RefreshFailureBackoff - elapsed, true
+	return window - elapsed, true
 }
 
-func writeRefreshFailure(path, endpointOrigin string, now time.Time) error {
+func writeRefreshFailure(path, endpointOrigin string, now time.Time, window time.Duration) error {
 	marker := refreshMarker{
 		Version:        CacheSchemaVersion,
 		EndpointOrigin: endpointOrigin,
 		FailedAt:       now.UTC().Format(time.RFC3339Nano),
 	}
+	// The window always describes the LATEST failure, whatever the stored
+	// marker claimed (round-4 N2, both directions pinned by
+	// TestMarkerRecordsTheLatestFailureWindow): a timeout after a failure
+	// marker shortens it (the endpoint answered), an endpoint failure after a
+	// timeout marker re-claims the full window. The field is whole seconds;
+	// a sub-second window clamps to 1s rather than serializing as absent and
+	// reading back as the ten-minute default.
+	if window > 0 {
+		seconds := int(window / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		marker.BackoffSeconds = seconds
+	}
 	return writeJSONAtomically(path, marker, 0o600)
+}
+
+// refreshFailureWindow picks the suppression window from the failure cause.
+// Any error whose chain satisfies context.DeadlineExceeded — the pass wall
+// budget AND the per-request client timeout alike (see TimeoutBackoff for
+// why the two are deliberately not separated, round-4 N1) — is treated as
+// slowness, not endpoint failure: a ten-minute freeze on a merely slow link
+// would re-freeze the catalogue on exactly the tool-source-only machines F1
+// set out to unfreeze (round-3 P2-1).
+func refreshFailureWindow(err error) time.Duration {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return TimeoutBackoff
+	}
+	return RefreshFailureBackoff
 }
 
 func isCacheFresh(catalogue Catalogue, now time.Time) bool {
@@ -329,6 +395,20 @@ func isCacheFresh(catalogue Catalogue, now time.Time) bool {
 
 // FetchCatalogue reads every catalogue page. The first page carries the cached
 // ETag; a 304 refreshes the timestamp instead of the models.
+//
+// A server-side catalogue generation change (the daily models.dev sync) expires
+// live cursors: the endpoint answers a cursored page with 400 "cursor has
+// expired; restart pagination" or 503 (model-pricing/repository.ts). Failing
+// the whole run for that is what made the user-visible window systematic — the
+// marker pushed every later prepare in the run back to the stale cache for
+// ~24h. One page already fetched under the old generation cannot be stitched
+// onto pages under the new one, so restart the whole pass from page 0 — without
+// the cached ETag, which describes the expired generation — and only report the
+// failure (which writes the backoff marker) if the restart also fails.
+//
+// Cost bound (round-2 P2-2): every pass carries PaginationBudget as a wall
+// deadline; the worst case per Prepare is two passes plus fresh budgets, with
+// no other way to hold the round open.
 func FetchCatalogue(
 	endpointOrigin string,
 	cached Catalogue,
@@ -336,47 +416,114 @@ func FetchCatalogue(
 	now time.Time,
 	fetcher func(*http.Request) (*http.Response, error),
 ) (Catalogue, error) {
+	catalogue, restartable, err := fetchCataloguePass(endpointOrigin, cached, hasCached, now, fetcher, true)
+	if err == nil || !restartable {
+		return catalogue, err
+	}
+	restarted, _, err := fetchCataloguePass(endpointOrigin, cached, hasCached, now, fetcher, false)
+	return restarted, err
+}
+
+// PaginationBudget bounds ONE catalogue pagination pass end to end.
+//
+// Sizing, measured (round-3 review, 2026-12-30, against the real production
+// endpoint over the exact ModelPricingURL shape the client uses): the live
+// catalogue is 11 pages / 10,436 rows / 7.09 MB; a full pass took 24.17s and
+// 25.05s on two runs, 1.17–3.83s per page. 90s is therefore ~3.6x a healthy
+// pass. The implied per-page tolerance is 90s / 11 pages ≈ 8.2s: a link three
+// to four times slower than healthy trips the budget — which is why such a
+// trip backs off for only TimeoutBackoff (P2-1) instead of the ten-minute
+// failure window.
+//
+// What this budget does NOT claim: respect for the collector run lock. That
+// lock (cli.go withRunLock) waits only 35s before a hook times out or yields,
+// and even the HEALTHY ~25s pass already spends ~71% of that window, with
+// F3's restart putting ~50s on the table for a merely unlucky first pass. The
+// fix is not to shrink this budget below a healthy refresh (that would turn
+// normal syncs into mass timeouts — worse than the original problem); it is to
+// move catalogue pagination OUT of the withRunLock critical section entirely.
+// That structural change is REGISTERED AND OWNED: the controller is taking it
+// as a separate wave (G4 / round-3 P2-2), cost estimate: hoisting the
+// LoadCatalogue fetch ahead of lock acquisition (a prewarm step) — a change in
+// cli.go's sync entry path plus the routing prewarm it must then tolerate,
+// not in this package. Until that wave lands, treat 35s as an amplification
+// risk this bound limits (200s+ unbounded → ≤90s per pass) but does not
+// eliminate.
+//
+// Per-source ordering (round-4 N5(c), stated precisely): claude-code builds
+// its scan budget BEFORE preparing, so its ~180s worst case is INSIDE the
+// 2×900s scan allowance; ccusage tools and codex prepare first and only then
+// apply their per-source budget, so the same worst case is ADDED to the
+// 900s, not contained in it. Both orderings keep 180s ≪ 900s, which is the
+// magnitude claim. A test may shrink the budget; production never does.
+var PaginationBudget = 90 * time.Second
+
+// fetchCataloguePass runs one bounded pagination pass under its own
+// PaginationBudget deadline. sendETag controls whether
+// the first page offers the cached ETag (the restart pass must not). The second
+// result reports a failure that a from-page-0 restart can recover: a 400/503 on
+// a page beyond the first — a first-page failure means the restart would issue
+// the same request again.
+func fetchCataloguePass(
+	endpointOrigin string,
+	cached Catalogue,
+	hasCached bool,
+	now time.Time,
+	fetcher func(*http.Request) (*http.Response, error),
+	sendETag bool,
+) (Catalogue, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), PaginationBudget)
+	defer cancel()
 	models := []Model{}
 	seen := map[string]bool{}
 	cursor := ""
 	etag := cached.ETag
-	hasETag := hasCached && cached.HasETag
+	hasETag := hasCached && cached.HasETag && sendETag
 	seenCursors := map[string]bool{}
 	for page := 0; page < 100; page++ {
 		requestURL := ModelPricingURL(endpointOrigin, cursor)
-		request, err := http.NewRequest(http.MethodGet, requestURL, nil)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {
-			return Catalogue{}, err
+			return Catalogue{}, false, err
 		}
 		request.Header.Set("accept", "application/json")
+		sentConditional := false
 		if page == 0 && hasETag {
 			request.Header.Set("if-none-match", etag)
+			sentConditional = true
 		}
 		response, err := doRequest(fetcher, request)
 		if err != nil {
-			return Catalogue{}, err
+			return Catalogue{}, false, err
 		}
 		body, status, responseETag, readErr := readResponse(response)
 		if status == http.StatusNotModified {
+			if !sentConditional {
+				// A 304 that was never asked for — an intermediating box on the
+				// restart pass — is not a conditional answer. Accepting it
+				// would re-stamp the stale cache as freshly fetched.
+				return Catalogue{}, false, errors.New("Model pricing source returned 304 without a conditional request")
+			}
 			if !hasCached {
-				return Catalogue{}, errors.New("Model pricing source returned 304 without a cache")
+				return Catalogue{}, false, errors.New("Model pricing source returned 304 without a cache")
 			}
 			refreshed := cached
 			refreshed.FetchedAt = now.UTC().Format("2006-01-02T15:04:05.000Z")
-			return refreshed, nil
+			return refreshed, false, nil
 		}
 		if readErr != nil {
-			return Catalogue{}, readErr
+			return Catalogue{}, false, readErr
 		}
 		if status >= 300 && status < 400 {
-			return Catalogue{}, fmt.Errorf("Model pricing source returned an unexpected redirect HTTP %d", status)
+			return Catalogue{}, false, fmt.Errorf("Model pricing source returned an unexpected redirect HTTP %d", status)
 		}
 		if status < 200 || status >= 300 {
-			return Catalogue{}, fmt.Errorf("Model pricing source returned HTTP %d", status)
+			restartable := page > 0 && (status == http.StatusBadRequest || status == http.StatusServiceUnavailable)
+			return Catalogue{}, restartable, fmt.Errorf("Model pricing source returned HTTP %d", status)
 		}
 		parsed, err := ValidateResponse(body)
 		if err != nil {
-			return Catalogue{}, err
+			return Catalogue{}, false, err
 		}
 		if page == 0 && responseETag != "" {
 			etag = responseETag
@@ -385,7 +532,7 @@ func FetchCatalogue(
 		for _, model := range parsed.Models {
 			key := model.Provider + "\x00" + model.ModelID
 			if seen[key] {
-				return Catalogue{}, fmt.Errorf("Model pricing response returned duplicate model %s", key)
+				return Catalogue{}, false, fmt.Errorf("Model pricing response returned duplicate model %s", key)
 			}
 			seen[key] = true
 			models = append(models, model)
@@ -395,19 +542,19 @@ func FetchCatalogue(
 			break
 		}
 		if seenCursors[parsed.NextCursor] {
-			return Catalogue{}, errors.New("Model pricing response returned a cursor loop")
+			return Catalogue{}, false, errors.New("Model pricing response returned a cursor loop")
 		}
 		seenCursors[parsed.NextCursor] = true
 		cursor = parsed.NextCursor
 	}
 	if cursor != "" {
-		return Catalogue{}, errors.New("Model pricing response exceeded the pagination limit")
+		return Catalogue{}, false, errors.New("Model pricing response exceeded the pagination limit")
 	}
 	if len(models) == 0 {
-		return Catalogue{}, errors.New("Model pricing response did not contain any models")
+		return Catalogue{}, false, errors.New("Model pricing response did not contain any models")
 	}
 	if err := assertUniqueModels(models); err != nil {
-		return Catalogue{}, err
+		return Catalogue{}, false, err
 	}
 	return Catalogue{
 		Models:         models,
@@ -416,7 +563,7 @@ func FetchCatalogue(
 		FetchedAt:      now.UTC().Format("2006-01-02T15:04:05.000Z"),
 		ETag:           etag,
 		HasETag:        hasETag,
-	}, nil
+	}, false, nil
 }
 
 // doRequest applies the catalogue's timeout and refuses redirects: a redirect
@@ -574,7 +721,20 @@ func normalizeCachedCatalogue(value any, endpointOrigin string) (Catalogue, erro
 	}, nil
 }
 
-func readPricingCache(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {
+// readPricingCache is the disk seam for the catalogue cache. It is a var so the
+// memoization tests can count the cache reads a prepare performs; production
+// code never replaces it. Swapping a process-global (the tests' wrapping) and
+// the prepare memo together assume the pricing package's tests stay
+// sequential — the package uses no t.Parallel today. Enabling it must FIRST
+// make these three objects per-test (the registered precondition, owned by
+// whoever turns t.Parallel on, cost about one test file's refactor):
+// readPricingCache (resetPrepareMemo only covers the memo, not the seam
+// swap), prepareMemo itself, and PaginationBudget (tests shrink it and restore
+// it plainly — round-4 P3-3). A parallel test racing on any of them produces
+// cross-test flake, not a caught bug.
+var readPricingCache = readPricingCacheFromDisk
+
+func readPricingCacheFromDisk(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {
 	if _, err := os.Stat(path); err != nil {
 		return Catalogue{}, false
 	}

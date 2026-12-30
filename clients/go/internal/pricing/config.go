@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
@@ -99,7 +101,142 @@ type PreparedConfig struct {
 
 // Prepare ports prepareDynamicCcusageConfig. The returned path is always a
 // real file ccusage can read; an empty path never escapes.
+//
+// One `--source all` run prepares the same config from every provider (claude,
+// codex, DSH and the twelve ccusage tools), and each prepare read the multi-MB
+// catalogue cache, re-normalized ~9,909 rows and re-merged every layer. The
+// MEMO therefore covers only the side-effect-free half — LoadCatalogue's
+// result and computePreparedCore (preparedCore is exactly that, by its own
+// contract): identical calls inside one process reuse it without touching the
+// cache file or the network. The file materialization and the view assembly run
+// PER CALL on top of the memoized core, which is what keeps both failure modes
+// survivable (review round 2, P2-1):
+//
+//   - a config write that fails (busy file, Windows rename EPERM) returns a
+//     SUCCESS-shaped fallback view; the next prepare in the same run retries
+//     the write and can self-heal, because nothing about the write outcome is
+//     memoized.
+//   - a state directory that is permanently unwritable costs ONE catalogue
+//     fetch and ONE build per run, not one per provider: the expensive pure
+//     half still hits, and only the cheap MkdirAll+write is retried each
+//     prepare. Keeping the whole PreparedConfig out of the memo on failure
+//     (the round-1 fix) would re-fetch the whole catalogue per source on such
+//     machines — fifteen full pages, against the endpoint's IP rate limit.
 func Prepare(input PrepareInput) (PreparedConfig, error) {
+	key := newPrepareMemoKey(input)
+	core, hit := lookupPrepareMemo(key)
+	if !hit {
+		var err error
+		core, err = computePrepared(input)
+		if err != nil {
+			return PreparedConfig{}, err
+		}
+		storePrepareMemo(key, core)
+		// A prepare that refreshed rewrote the cache file, moving its
+		// mtime/size past the key the next call will compute. Record the same
+		// core under the post-write key too — reading the file it just wrote
+		// yields this very core, and when the file did not move the two keys
+		// are identical.
+		if post := newPrepareMemoKey(input); post != key {
+			storePrepareMemo(post, core)
+		}
+	}
+	return assemblePrepared(input, core)
+}
+
+func lookupPrepareMemo(key prepareMemoKey) (preparedCore, bool) {
+	prepareMemoMu.Lock()
+	defer prepareMemoMu.Unlock()
+	core, ok := prepareMemo[key]
+	return core, ok
+}
+
+// prepareMemoKey names everything computePrepared reads: the resolved endpoint
+// origin, the resolved state directory (the cache file and the written configs
+// live in it), the explicit config path, the offline flag, the caller's clock
+// value, the injected-fetcher shape, and the cache file's mtime/size. Known
+// boundaries, accepted deliberately (the CLI round is short-lived and the
+// memo's whole point is to reuse work within it):
+//   - the refresh marker (model-pricing-refresh.json) is not part of the key.
+//     A catalogue load that errored is never stored (computePrepared surfaces
+//     it as an error), and a success clears the marker inside the very call
+//     that produced the memoized core.
+//   - an explicit config whose CONTENTS change under an unchanged path is not
+//     detected until the next process; a run never rewrites its own config
+//     mid-flight, and the disk cache's 24h freshness window already tolerates
+//     far longer staleness.
+//   - the key costs one os.Stat per Prepare — negligible next to the build it
+//     replaces, and it covers only CacheFileName by design.
+//
+// The fetcher itself cannot be a map key, so only its presence is: a caller
+// injecting a different fetcher under an otherwise identical key gets the
+// first caller's result inside one process.
+type prepareMemoKey struct {
+	endpointOrigin string
+	stateDir       string
+	explicitConfig string
+	hookMode       bool
+	hasFetcher     bool
+	nowSet         bool
+	nowNanos       int64
+	cacheModTime   time.Time
+	cacheSize      int64
+}
+
+const prepareMemoLimit = 16
+
+var (
+	prepareMemoMu sync.Mutex
+	prepareMemo   = make(map[prepareMemoKey]preparedCore, prepareMemoLimit)
+)
+
+// resolvedPrepareStateDir is the state directory Prepare reads and writes:
+// the trimmed input, else the pricing default. Both the memo key and the
+// materialization resolve it through this one function so the key can never
+// name a different directory than the one the files land in.
+func resolvedPrepareStateDir(input PrepareInput) string {
+	stateDir := strings.TrimSpace(input.StateDir)
+	if stateDir == "" {
+		stateDir = defaultStateDir()
+	}
+	return stateDir
+}
+
+func newPrepareMemoKey(input PrepareInput) prepareMemoKey {
+	stateDir := resolvedPrepareStateDir(input)
+	key := prepareMemoKey{
+		endpointOrigin: EndpointOriginFromEndpoint(input.Endpoint),
+		stateDir:       stateDir,
+		explicitConfig: strings.TrimSpace(input.ExplicitConfig),
+		hookMode:       input.HookMode,
+		hasFetcher:     input.Fetcher != nil,
+	}
+	if !input.Now.IsZero() {
+		key.nowSet = true
+		key.nowNanos = input.Now.UnixNano()
+	}
+	if info, err := os.Stat(filepath.Join(stateDir, CacheFileName)); err == nil {
+		key.cacheModTime = info.ModTime()
+		key.cacheSize = info.Size()
+	}
+	return key
+}
+
+func storePrepareMemo(key prepareMemoKey, core preparedCore) {
+	prepareMemoMu.Lock()
+	defer prepareMemoMu.Unlock()
+	if len(prepareMemo) >= prepareMemoLimit {
+		// The CLI round keys this small; hitting the cap means a long-lived
+		// process with varying inputs. Drop the memo rather than track an LRU.
+		clear(prepareMemo)
+	}
+	prepareMemo[key] = core
+}
+
+// computePrepared is the side-effect-free half of the prepare (modulo the
+// catalogue cache write that records what was fetched): LoadCatalogue +
+// computePreparedCore. Prepare memoizes exactly this value.
+func computePrepared(input PrepareInput) (preparedCore, error) {
 	stderr := input.Stderr
 	if stderr == nil {
 		stderr = func(string) {}
@@ -113,17 +250,23 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 		Stderr:   stderr,
 	})
 	if err != nil {
-		return PreparedConfig{}, err
+		return preparedCore{}, err
 	}
-	core, err := computePreparedCore(catalogue, input.ExplicitConfig)
-	if err != nil {
-		return PreparedConfig{}, err
-	}
+	return computePreparedCore(catalogue, input.ExplicitConfig)
+}
 
-	stateDir := strings.TrimSpace(input.StateDir)
-	if stateDir == "" {
-		stateDir = defaultStateDir()
+// assemblePrepared materializes the config files and builds the provider-facing
+// view from a (possibly memoized) core. Everything here is side-effectful or
+// cheap, so it runs on EVERY Prepare call: a transient write failure retries on
+// the next source and can self-heal within the round, and a permanently
+// unwritable state directory costs one fetch and one build for the round
+// instead of one per provider.
+func assemblePrepared(input PrepareInput, core preparedCore) (PreparedConfig, error) {
+	stderr := input.Stderr
+	if stderr == nil {
+		stderr = func(string) {}
 	}
+	stateDir := resolvedPrepareStateDir(input)
 	// Static fallback already is the bundled file. Materialize the embedded
 	// copy once so ccusage gets a real path without a second generated config.
 	if core.catalogue.Source == "static" && core.explicitConfig == nil {
@@ -201,6 +344,12 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 			ccusageConfig: core.explicitConfig,
 		}, nil
 	}
+	// An all-$0 catalogue group still emits its free override key, which wins
+	// over the built-in corpus's rate for that id. The controller's ruling is to
+	// keep that precedence (a genuinely free model must bill free) and make the
+	// silent mask visible: one stderr line naming the ids whose corpus price was
+	// replaced by $0.
+	reportCatalogueZeroOverrides(core, stderr)
 	stderr(fmt.Sprintf("TokenBoard model pricing: prepared ccusage config at %s", configPath))
 	return PreparedConfig{
 		ConfigPath:                 configPath,
@@ -237,6 +386,11 @@ type preparedCore struct {
 	// catalogueExactOnlyModelIDs is nil on the static fallback, exactly like
 	// PreparedConfig.CatalogueExactOnlyModelIDs.
 	catalogueExactOnlyModelIDs map[string]bool
+	// zeroPriceCatalogueIDs lists the canonical ids the catalogue prices at $0
+	// (nil on the static fallback). Prepare consults it for the one-line
+	// diagnostic that makes a silent catalogue-$0-over-corpus-price visible;
+	// nothing that bills reads it.
+	zeroPriceCatalogueIDs []string
 }
 
 // computePreparedCore ports the merge prepareDynamicCcusageConfig performs: the
@@ -254,6 +408,7 @@ func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore
 
 	var overrides map[string]any
 	var catalogueExactOnlyModelIDs map[string]bool
+	var zeroPriceCatalogueIDs []string
 	// The non-representable verdict only ever acts on the dynamic layer: it
 	// drops the long-context keys a bundled row carries when the dynamic row
 	// that replaces it cannot express its tiers. The static fallback's dynamic
@@ -270,6 +425,7 @@ func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore
 		built := buildCcusagePricingOverrides(catalogue.Models, rules)
 		overrides = built.Overrides
 		catalogueExactOnlyModelIDs = built.ExactOnlyModelIDs
+		zeroPriceCatalogueIDs = built.ZeroPriceCanonicalIDs
 		nonRepresentable = nonRepresentableContextPricingModelIDs(catalogue.Models, overrides, rules)
 	}
 	merged, err := mergeCcusageConfig(staticConfig, overrides, explicitConfig, nonRepresentable)
@@ -309,6 +465,7 @@ func computePreparedCore(catalogue Catalogue, explicitPath string) (preparedCore
 		mergedOverrides:            mergedOverrides,
 		covered:                    covered,
 		catalogueExactOnlyModelIDs: catalogueExactOnlyModelIDs,
+		zeroPriceCatalogueIDs:      zeroPriceCatalogueIDs,
 	}, nil
 }
 
@@ -576,6 +733,12 @@ type CatalogueOverrides struct {
 	// carries the set beside the map and the corpus keeps those names out of
 	// the scan.
 	ExactOnlyModelIDs map[string]bool
+	// ZeroPriceCanonicalIDs lists the canonical ids whose selected row prices
+	// both input and output at $0 — the all-$0 group that still emits its free
+	// override key (pickCanonicalDynamicPricingRow). The prepare reads it to
+	// warn when that $0 masks a positive rate the built-in corpus carries for
+	// the same id; it changes nothing about which rate bills.
+	ZeroPriceCanonicalIDs []string
 }
 
 // CreateCcusagePricingOverrides is the exported override builder (tests and
@@ -597,10 +760,14 @@ func createCcusagePricingOverrides(models []Model) (CatalogueOverrides, error) {
 // instead of parsing the artifact twice.
 func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRules) CatalogueOverrides {
 	overrides := map[string]any{}
+	var zeroPrice []string
 	for _, model := range selectCanonicalDynamicPricingModels(models, rules) {
 		override := toCcusagePricingOverride(model)
 		if override != nil {
 			overrides[model.ModelID] = override
+			if model.InputCostPerMillion == 0 && model.OutputCostPerMillion == 0 {
+				zeroPrice = append(zeroPrice, model.ModelID)
+			}
 		}
 	}
 	applyCaseVariantAliases(models, overrides)
@@ -610,7 +777,97 @@ func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRul
 			exactOnly[modelID] = true
 		}
 	}
-	return CatalogueOverrides{Overrides: overrides, ExactOnlyModelIDs: exactOnly}
+	return CatalogueOverrides{
+		Overrides:             overrides,
+		ExactOnlyModelIDs:     exactOnly,
+		ZeroPriceCanonicalIDs: zeroPrice,
+	}
+}
+
+// zeroFlipReport is the once-per-process guard for the catalogue-zero
+// diagnostic: the "at most one line per run" promise must not depend on every
+// prepare sharing one memo key (diverging keys would re-log the same line).
+// Production only claims; the tests reset the flag themselves (see
+// zero_override_diagnostic_test.go).
+var (
+	zeroFlipReportMu sync.Mutex
+	zeroFlipReported bool
+)
+
+// claimZeroFlipReport lets exactly one caller per process print the line.
+func claimZeroFlipReport() bool {
+	zeroFlipReportMu.Lock()
+	defer zeroFlipReportMu.Unlock()
+	if zeroFlipReported {
+		return false
+	}
+	zeroFlipReported = true
+	return true
+}
+
+// reportCatalogueZeroOverrides prints the one-line diagnostic for ids whose
+// $0-by-catalogue override replaces a positive built-in corpus price — the
+// client mirror of the server's zero-flip sync warning (model-pricing sync in
+// server.ts). It reads the MERGED block so a model the user's own explicit
+// config re-priced above $0 is not reported, and it reports nothing on the
+// static fallback (no catalogue was applied). The names are model ids only: no
+// paths, tokens or user data. A process-level claim makes the line print at
+// most once per run regardless of how many memo keys diverge (round-1 P3-5).
+//
+// Accepted boundaries (round-1 register, follow-up candidates): the listing
+// caps at five names, so the log carries the count, not an enumerable full set
+// — a cap-agnostic dump would size with the whole catalogue. The report is
+// catalogue-vs-corpus and says nothing about whether THIS run billed the named
+// models. Widening either side is a follow-up, not a defect.
+func reportCatalogueZeroOverrides(core preparedCore, stderr func(string)) {
+	if core.catalogue.Source == "static" || len(core.zeroPriceCatalogueIDs) == 0 {
+		return
+	}
+	corpus, err := nativepricing.LoadEmbeddedCorpus()
+	if err != nil {
+		// The corpus is embedded data; a load failure breaks the in-process
+		// pricing itself, where it is reported. This diagnostic stays silent.
+		return
+	}
+	flipped := []string{}
+	for _, modelID := range core.zeroPriceCatalogueIDs {
+		if entry, ok := corpus.FindExact(modelID); !ok || (entry.Input <= 0 && entry.Output <= 0) {
+			// A brand-new free model: the $0 is its real price, not a mask.
+			continue
+		}
+		merged, ok := core.mergedOverrides[modelID].(map[string]any)
+		if !ok {
+			continue
+		}
+		input, inputOK := asNumber(merged["inputCostPerToken"])
+		output, outputOK := asNumber(merged["outputCostPerToken"])
+		if !inputOK || !outputOK || input > 0 || output > 0 {
+			// The explicit config already lifted this id above $0.
+			continue
+		}
+		flipped = append(flipped, modelID)
+	}
+	if len(flipped) == 0 {
+		return
+	}
+	// Once per process, not once per memo key: a diverging key (hook vs sync,
+	// an explicit config appearing on one prepare) must not re-log this line.
+	// The claim is taken before printing — a lost race or a mid-line failure
+	// errs toward silence, which is the right trade for a diagnostic.
+	if !claimZeroFlipReport() {
+		return
+	}
+	slices.Sort(flipped)
+	names := flipped
+	suffix := ""
+	if len(names) > 5 {
+		suffix = fmt.Sprintf(", and %d more", len(names)-5)
+		names = names[:5]
+	}
+	stderr(fmt.Sprintf(
+		"TokenBoard model pricing: %d model(s) are priced $0 by the catalogue but priced above $0 in the built-in corpus; "+
+			"costs for them may be understated: %s%s",
+		len(flipped), strings.Join(names, ", "), suffix))
 }
 
 // applyCaseVariantAliases ports applyCaseVariantAliases: ccusage matches an

@@ -7,16 +7,19 @@
 // that is not installed, so an empty report ends the collection without the
 // second spawn: most machines have none of these tools.
 //
-// Unlike the claude-code and codex providers this one never prepares a
-// dynamic pricing catalogue. The TS side does not either: the tool reports
-// carry their own cost figures, so a config produced here would only change
-// arguments the tools do not read. An ambient TOKENBOARD_CCUSAGE_CONFIG still
-// reaches ccusage through the package runner, exactly as it does in TS.
+// The tool reports carry their own cost figures, but the in-process native
+// adapters still price from the merged catalogue layer, so this provider
+// prepares the dynamic pricing catalogue like the claude-code and codex
+// providers do — reading TOKENBOARD_ENDPOINT from the environment, staying
+// offline in hook mode, and narrating pricing only when an endpoint is
+// configured. An ambient TOKENBOARD_CCUSAGE_CONFIG still reaches the reports
+// through the prepared config, exactly as it did on the ccusage path.
 package ccusagetool
 
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -26,6 +29,7 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
+	"github.com/MisonL/TokenBoard/clients/go/internal/state"
 )
 
 // DefaultCcusageTimeoutMs matches the claude-code budget: ccusage walks the
@@ -47,6 +51,10 @@ type Options struct {
 	// Runner answers one report call; nil means the in-process adapter for the
 	// source. Tests inject a stub.
 	Runner ccusage.CommandRunner
+	// PricingFetcher replaces the catalogue HTTP client; tests use it. It is
+	// threaded into the pricing prepare the same way the claude-code and codex
+	// providers thread theirs.
+	PricingFetcher func(request *http.Request) (*http.Response, error)
 }
 
 // Collect gathers one ccusage-tool source's usage.
@@ -76,12 +84,38 @@ func Collect(ctx context.Context, source contract.Source, options Options) ([]co
 	if err != nil {
 		return nil, err
 	}
+	// Same consumption rule as the claude-code and codex providers: the
+	// endpoint comes from the environment, hook mode stays offline, and the
+	// pricing narration only belongs in the log when a server is configured.
+	// The state directory resolves through the provider's own env and home the
+	// same way the other three do — letting pricing fall back to its
+	// process-environment default would write prepare artifacts into the
+	// developer's home even when the caller injected TOKENBOARD_STATE_DIR,
+	// and the prepare memo keys on the resolved directory.
+	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	stateDir := strings.TrimSpace(options.StateDir)
+	if stateDir == "" {
+		stateDir = state.ResolveDir(env, homeDir(options))
+	}
+	var pricingStderr func(string)
+	if endpoint != "" {
+		pricingStderr = stderr
+	}
 	prepared, err := pricing.Prepare(pricing.PrepareInput{
-		StateDir:       options.StateDir,
+		Endpoint:       endpoint,
+		StateDir:       stateDir,
+		HookMode:       env("TOKENBOARD_HOOK_MODE") == "1",
 		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
-		Stderr:         stderr,
+		Fetcher:        options.PricingFetcher,
+		Stderr:         pricingStderr,
 	})
 	if err != nil {
+		// Same as the claude-code and DeepSeek Harness providers: the parse
+		// error alone ("unexpected EOF") names no file; the operator has to
+		// know which config broke collection.
+		if explicit := strings.TrimSpace(env("TOKENBOARD_CCUSAGE_CONFIG")); explicit != "" {
+			return nil, fmt.Errorf("ccusagetool: model pricing config %s: %w", explicit, err)
+		}
 		return nil, err
 	}
 	runner := options.Runner
@@ -159,6 +193,23 @@ func readCcusageTimeoutMs(env func(string) string) int {
 		return value
 	}
 	return DefaultCcusageTimeoutMs
+}
+
+// homeDir mirrors the codex helper: an explicit option home wins, otherwise the
+// process home, otherwise "". claudecode and DeepSeek Harness return "." on the
+// error leg instead; the values differ only textually — state.ResolveDir's
+// filepath.Join collapses both to the same relative ".tokenboard" — so the
+// memo keys cannot actually split on this (round-2 P3-3, verified rather than
+// unified).
+func homeDir(options Options) string {
+	if options.HomeDir != "" {
+		return options.HomeDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
 }
 
 func init() {
