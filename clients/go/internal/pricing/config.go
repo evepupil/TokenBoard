@@ -791,8 +791,14 @@ func claimZeroFlipReport() bool {
 // server.ts). It reads the MERGED block so a model the user's own explicit
 // config re-priced above $0 is not reported, and it reports nothing on the
 // static fallback (no catalogue was applied). The names are model ids only: no
-// paths, tokens or user data. Under the process-level prepare memo this fires
-// at most once per distinct configuration per run.
+// paths, tokens or user data. A process-level claim makes the line print at
+// most once per run regardless of how many memo keys diverge (round-1 P3-5).
+//
+// Accepted boundaries (round-1 register, follow-up candidates): the listing
+// caps at five names, so the log carries the count, not an enumerable full set
+// — a cap-agnostic dump would size with the whole catalogue. The report is
+// catalogue-vs-corpus and says nothing about whether THIS run billed the named
+// models. Widening either side is a follow-up, not a defect.
 func reportCatalogueZeroOverrides(core preparedCore, stderr func(string)) {
 	if core.catalogue.Source == "static" || len(core.zeroPriceCatalogueIDs) == 0 {
 		return

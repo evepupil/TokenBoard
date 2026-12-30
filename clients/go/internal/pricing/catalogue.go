@@ -339,6 +339,13 @@ func isCacheFresh(catalogue Catalogue, now time.Time) bool {
 // onto pages under the new one, so restart the whole pass from page 0 — without
 // the cached ETag, which describes the expired generation — and only report the
 // failure (which writes the backoff marker) if the restart also fails.
+//
+// Cost bound (round-1 P3-6, registered not fixed): two passes × 100 pages ×
+// the 20s per-request cap, with no backoff between the passes — a slow server
+// can hold a prepare for minutes. The pre-restart worst case was already
+// 100×20s per prepare and fifteen prepares per round, so the restart adds to an
+// existing budget problem rather than introducing one; a total wall-clock
+// budget across the round belongs in the request layer, not here.
 func FetchCatalogue(
 	endpointOrigin string,
 	cached Catalogue,
