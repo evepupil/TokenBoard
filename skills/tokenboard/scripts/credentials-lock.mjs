@@ -36,6 +36,17 @@ export const lockWaitTimeoutMs = 6_000
 const malformedLockGraceMs = 500
 const sleepState = new Int32Array(new SharedArrayBuffer(4))
 let activeLease = null
+// Every lease this process currently holds, keyed by `${lockPath}\u0000${token}`.
+// A bare pid cannot prove liveness for our own process once a crashed holder's
+// pid gets recycled onto it, so the in-memory registry — the same mechanism as
+// `activeLockOwners` in `coordinator-lock.mjs` — is what distinguishes a live
+// self-pid lease from a recycled one. Nesting is fine here because every
+// successfully acquired lease registers until its release runs.
+const heldLeaseKeys = new Set()
+
+function leaseKey(lockPath, token) {
+  return `${lockPath}\u0000${token}`
+}
 
 export function credentialsLockPath(root) {
   return join(root, 'device-link.json.lock')
@@ -51,7 +62,9 @@ export function withCredentialsLock(root, callback, runtime = {}) {
   const lockPath = credentialsLockPath(root)
   const owner = acquireCredentialsLock(lockPath, runtime)
   const previousLease = activeLease
+  const heldKey = leaseKey(lockPath, owner.token)
   activeLease = { root, lockPath, owner }
+  heldLeaseKeys.add(heldKey)
   let callbackFailed = false
   try {
     return callback()
@@ -60,6 +73,7 @@ export function withCredentialsLock(root, callback, runtime = {}) {
     throw error
   } finally {
     activeLease = previousLease
+    heldLeaseKeys.delete(heldKey)
     try {
       releaseCredentialsLock(lockPath, owner)
     } catch (error) {
@@ -120,7 +134,7 @@ function recoverCredentialsLock(lockPath, runtime) {
     removeCredentialsLock(lockPath, identity)
     return
   }
-  if (lockOwnerLiveness(owner, runtime) !== 'dead') return
+  if (lockOwnerLiveness(owner, runtime, lockPath) !== 'dead') return
   removeCredentialsLock(lockPath, identity, owner)
 }
 
@@ -206,7 +220,24 @@ function readLockOwner(lockPath) {
 // Do not add a retry in here. The while loop in `acquireCredentialsLock` *is*
 // the retry, and an inner retry would pay twice from the same wait budget for
 // the outcome the next loop iteration already gets for free.
-function lockOwnerLiveness(owner, runtime) {
+//
+// The own-pid rule mirrors `coordinator-lock.mjs:370-372` and `:396`: a record
+// that names this process is alive only while this process actually holds it
+// (the in-memory `heldLeaseKeys` registry). Without that rule a crashed
+// holder's bare pid recycled onto this process reads as permanently alive —
+// there is no start identity on the record to falsify it, and a liveness probe
+// on our own pid always answers `alive` — so every credential write burns the
+// full wait budget until the pid changes again. A self-pid record that matches
+// a live lease stays `alive`: reclaiming it would let a nested acquisition
+// walk over the outer critical section, breaking mutual exclusion. Records
+// that carry a start identity keep the identity verdict above; a self-pid
+// record whose identity probe is indeterminate falls through to the liveness
+// probe, conservative, exactly like the coordinator.
+function lockOwnerLiveness(owner, runtime, lockPath) {
+  if (owner.pid === runtimePid(runtime)) {
+    if (heldLeaseKeys.has(leaseKey(lockPath, owner.token))) return 'alive'
+    if (!owner.processStartIdentity) return 'dead'
+  }
   if (owner.processStartIdentity) {
     const identity = startIdentityForPid(owner.pid, runtime)
     if (identity.status === 'dead') return 'dead'

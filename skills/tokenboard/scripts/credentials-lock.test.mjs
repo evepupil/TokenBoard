@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -239,3 +240,82 @@ test('the credentials wait budget can afford two identity probes', async () => {
     `lockWaitTimeoutMs ${lockWaitTimeoutMs} must stay at least 1s above one identity probe plus one tasklist probe (${processIdentityTimeoutMs} + ${tasklistTimeoutMs})`
   )
 })
+
+// K1a-2: a crashed holder's bare pid can be recycled onto this very process.
+// Without an identity on the record, the plain liveness probe answers `alive`
+// forever for our own pid, and every credential write times out on the full
+// budget until the pid changes — the permanent-wedge shape. The coordinator
+// locks refuse this (`coordinator-lock.mjs:396`): a self-pid record that is
+// not one of this process's live leases is stale.
+test('reclaims a lock recorded for this pid with no identity and no active lease', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'recycled-owner' }))
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    // Both probes say the holder is alive: only the lease registry can tell a
+    // recycled pid from a genuinely held lease, so it must decide the outcome.
+    withCredentialsLock(
+      root,
+      () => {
+        ran = true
+      },
+      {
+        probeProcessLiveness: () => 'alive',
+        probeProcessStartIdentity: () => ({ status: 'unknown' })
+      }
+    )
+    assert.equal(ran, true, 'a self-pid record with no live lease must be reclaimed, not waited on')
+    assert.equal(existsSync(lockPath), false, 'the reclaimed lock must be released once the callback returns')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// The same rule read from the other side: a self-pid record that IS this
+// process's own active lease must stay alive. Stealing it would let a nested
+// acquisition walk over the outer critical section — the mutual-exclusion
+// direction the reclaim must not weaken.
+test('never reclaims this process own active lease on a same-root re-entry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const { assertCredentialsLockOwnership, withCredentialsLock } = await import('./credentials-lock.mjs')
+    let innerRan = false
+    let innerTimedOut = false
+    let stillOwnedAfterInner = false
+    withCredentialsLock(
+      root,
+      () => {
+        try {
+          withCredentialsLock(
+            root,
+            () => {
+              innerRan = true
+            },
+            { probeProcessLiveness: () => 'alive' }
+          )
+        } catch (error) {
+          innerTimedOut = /Timed out waiting for TokenBoard credentials lock/.test(error.message)
+        }
+        stillOwnedAfterInner = (() => {
+          try {
+            assertCredentialsLockOwnership(root)
+            return true
+          } catch {
+            return false
+          }
+        })()
+      },
+      { probeProcessLiveness: () => 'alive' }
+    )
+    assert.equal(innerRan, false, 'a re-entry must not steal this process own lease')
+    assert.equal(innerTimedOut, true, 'the re-entry has to wait the budget and fail')
+    assert.equal(stillOwnedAfterInner, true, 'the outer lease must still be intact after the failed re-entry')
+    assert.equal(existsSync(lockPath), false, 'the outer release must remove the lock it still owns')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
