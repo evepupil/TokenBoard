@@ -26,3 +26,14 @@ HANDOFF-*.md
 # `go build ./cmd/shadow-fixtures` from clients/go drops the binary here; the
 # command is a dev helper, never a release artifact.
 clients/go/shadow-fixtures
+
+# Linked git worktrees made with a relative path land inside the repository
+# (a bare `git worktree add worktrees/<name>` while cwd is the repo root). They
+# are separate checkouts of the same history, so an `git add -A` during a
+# commit sweep would try to pull a whole nested tree into the index.
+/worktrees/
+
+# Agent scratch under .superpowers/sdd/ is self-ignoring only where the skill created
+# its own .gitignore. A fresh worktree has no such file, so the directory shows up
+# as untracked noise (and gets swept into `git add -A`). Ignore it at the root.
+.superpowers/
