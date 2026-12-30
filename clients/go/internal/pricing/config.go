@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
@@ -99,7 +100,103 @@ type PreparedConfig struct {
 
 // Prepare ports prepareDynamicCcusageConfig. The returned path is always a
 // real file ccusage can read; an empty path never escapes.
+//
+// One `--source all` run prepares the same config from every provider (claude,
+// codex, DSH and the twelve ccusage tools), and each prepare read the multi-MB
+// catalogue cache, re-normalized ~9,909 rows and re-merged every layer. The
+// result is a pure function of the inputs below, so identical calls inside one
+// process are served from a small in-process memo; the on-disk cache file, its
+// mtime and size remain the shared cross-process state and are untouched here.
 func Prepare(input PrepareInput) (PreparedConfig, error) {
+	key := newPrepareMemoKey(input)
+	prepareMemoMu.Lock()
+	cached, hit := prepareMemo[key]
+	prepareMemoMu.Unlock()
+	if hit {
+		return cached, nil
+	}
+	prepared, err := prepareUncached(input)
+	if err != nil {
+		return PreparedConfig{}, err
+	}
+	storePrepareMemo(key, prepared)
+	// A prepare that refreshed rewrote the cache file, moving its mtime/size
+	// past the key the next call will compute. Record the same result under the
+	// post-write key too — the refresh's output is exactly what reading the
+	// file it just wrote would yield, and when the file did not move the two
+	// keys are identical.
+	if post := newPrepareMemoKey(input); post != key {
+		storePrepareMemo(post, prepared)
+	}
+	return prepared, nil
+}
+
+// prepareMemoKey names everything prepareUncached reads: the resolved endpoint
+// origin, the resolved state directory (the cache file and the written configs
+// live in it), the explicit config path, the offline flag, the caller's clock
+// value, the injected-fetcher shape, and the cache file's mtime/size. An
+// explicit config whose CONTENTS change under an unchanged path is not detected
+// until the next process; a run never rewrites its own config mid-flight, and
+// the disk cache's 24h freshness window already tolerates far longer staleness.
+// The fetcher itself cannot be a map key, so only its presence is: a caller
+// injecting a different fetcher under an otherwise identical key gets the
+// first caller's result inside one process.
+type prepareMemoKey struct {
+	endpointOrigin string
+	stateDir       string
+	explicitConfig string
+	hookMode       bool
+	hasFetcher     bool
+	nowSet         bool
+	nowNanos       int64
+	cacheModTime   time.Time
+	cacheSize      int64
+}
+
+const prepareMemoLimit = 16
+
+var (
+	prepareMemoMu sync.Mutex
+	prepareMemo   = make(map[prepareMemoKey]PreparedConfig, prepareMemoLimit)
+)
+
+func newPrepareMemoKey(input PrepareInput) prepareMemoKey {
+	stateDir := strings.TrimSpace(input.StateDir)
+	if stateDir == "" {
+		stateDir = defaultStateDir()
+	}
+	key := prepareMemoKey{
+		endpointOrigin: EndpointOriginFromEndpoint(input.Endpoint),
+		stateDir:       stateDir,
+		explicitConfig: strings.TrimSpace(input.ExplicitConfig),
+		hookMode:       input.HookMode,
+		hasFetcher:     input.Fetcher != nil,
+	}
+	if !input.Now.IsZero() {
+		key.nowSet = true
+		key.nowNanos = input.Now.UnixNano()
+	}
+	if info, err := os.Stat(filepath.Join(stateDir, CacheFileName)); err == nil {
+		key.cacheModTime = info.ModTime()
+		key.cacheSize = info.Size()
+	}
+	return key
+}
+
+func storePrepareMemo(key prepareMemoKey, prepared PreparedConfig) {
+	prepareMemoMu.Lock()
+	defer prepareMemoMu.Unlock()
+	if len(prepareMemo) >= prepareMemoLimit {
+		// The CLI round keys this small; hitting the cap means a long-lived
+		// process with varying inputs. Drop the memo rather than track an LRU.
+		clear(prepareMemo)
+	}
+	prepareMemo[key] = prepared
+}
+
+// prepareUncached is the original prepare: resolve the catalogue, compute the
+// merged layers and materialize the config file ccusage reads.
+func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 	stderr := input.Stderr
 	if stderr == nil {
 		stderr = func(string) {}

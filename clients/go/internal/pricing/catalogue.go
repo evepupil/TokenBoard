@@ -606,7 +606,12 @@ func normalizeCachedCatalogue(value any, endpointOrigin string) (Catalogue, erro
 	}, nil
 }
 
-func readPricingCache(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {
+// readPricingCache is the disk seam for the catalogue cache. It is a var so the
+// memoization tests can count the cache reads a prepare performs; production
+// code never replaces it.
+var readPricingCache = readPricingCacheFromDisk
+
+func readPricingCacheFromDisk(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {
 	if _, err := os.Stat(path); err != nil {
 		return Catalogue{}, false
 	}
