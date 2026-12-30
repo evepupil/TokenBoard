@@ -25,6 +25,11 @@ const report: DailyTokenReport = {
   topModels: [{ model: 'gpt-5', totalTokens: 800, totalTokensWithoutCacheRead: 620, costUsd: 0.8 }]
 }
 
+// The label the whole product already uses for `totalTokensWithoutCacheRead`, everywhere except the
+// chat templates that briefly invented a second name for it.
+const canonicalMeasureName = '不含缓存读'
+const forbiddenMeasureName = '去缓存读'
+
 describe('notification adapters', () => {
   // The webhook text is the report a user reads in chat; it must not present a
   // priced-only sum as the day's full cost, and a model with no price must not show
@@ -92,9 +97,44 @@ describe('notification adapters', () => {
 
     for (const text of templates) {
       // Both figures stay on the card; they just cannot both be called "token" without a label.
-      expect(text).toContain('去缓存读 620')
-      expect(text).toContain('去缓存读 280')
+      expect(text).toContain(`${canonicalMeasureName} 620`)
+      expect(text).toContain(`${canonicalMeasureName} 280`)
     }
+  })
+
+  // One metric, one name across every surface. The web dashboard, the leaderboard, the public card
+  // and the report page all label this column 不含缓存读; the chat templates had started to write
+  // 不含缓存读, which is the same number under a different name — a user comparing the pushed card to
+  // the board would reasonably read them as two different measures, which is the same failure class
+  // as printing two measures under the word "token".
+  //
+  // Scanned the same way `lib/security-headers.test.ts` scans for inline `style=`: walk the source
+  // tree, collect offenders, no file list to keep in sync. Test files are out of scope because they
+  // assert against the renderer's real output, so a test that expected the old term would fail on
+  // its own — this guard is for the term surviving in shipped text, comments included.
+  test('the app never names this measure anything but 不含缓存读', async () => {
+    const { readdir, readFile } = await import('node:fs/promises')
+    const { join } = await import('node:path')
+    const root = new URL('../../', import.meta.url).pathname
+
+    async function walk(dir: string): Promise<string[]> {
+      const entries = await readdir(dir, { withFileTypes: true })
+      const files: string[] = []
+      for (const entry of entries) {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) files.push(...(await walk(path)))
+        else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) files.push(path)
+      }
+      return files
+    }
+
+    const offenders: string[] = []
+    for (const file of await walk(root)) {
+      const source = await readFile(file, 'utf8')
+      if (source.includes(forbiddenMeasureName)) offenders.push(file.slice(root.length))
+    }
+
+    expect(offenders).toEqual([])
   })
 
   // The add-up property is a property of what the card actually prints, and three of the four
@@ -152,10 +192,10 @@ describe('notification adapters', () => {
 
     expect(text).toContain('Example token 日报 2026-04-29')
     expect(text).toContain('Example 在 2026-04-29 共消耗 1,200 token')
-    expect(text).toContain('去掉缓存读后为 900 token')
+    expect(text).toContain('不含缓存读 900 token')
     expect(text).toContain('缓存率 25%')
-    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23%')
-    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%')
+    expect(text).toContain('Codex：800 token，不含缓存读 620 token，缓存率 23%')
+    expect(text).toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%')
     expect(text).toContain(
       '[查看本次日报](https://tokenboard.example.com/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)'
     )
@@ -204,21 +244,21 @@ describe('notification adapters', () => {
 
     const text = formatDailyReport(hitRateReport)
     expect(text).toContain('缓存率 25% / 命中率 30%。')
-    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23% / 命中率 45%')
-    expect(text).toContain('Claude Code：400 token，去缓存读 280 token，缓存率 30% / 命中率 20%')
-    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23% / 命中率 45%，$0.80')
+    expect(text).toContain('Codex：800 token，不含缓存读 620 token，缓存率 23% / 命中率 45%')
+    expect(text).toContain('Claude Code：400 token，不含缓存读 280 token，缓存率 30% / 命中率 20%')
+    expect(text).toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23% / 命中率 45%，$0.80')
 
     const wecomText = formatWeComDailyReport(hitRateReport)
     expect(wecomText).toContain('> 缓存率：<font color="comment">25% / 命中率 30%</font>')
-    expect(wecomText).toContain('去缓存读 620 / 缓存率 23% / 命中率 45%</font>')
+    expect(wecomText).toContain('不含缓存读 620 / 缓存率 23% / 命中率 45%</font>')
 
     const dingtalkText = formatDingTalkDailyReport(hitRateReport)
     expect(dingtalkText).toContain('**缓存率**：25% / 命中率 30%')
-    expect(dingtalkText).toContain('去缓存读 620 token / 缓存率 23% / 命中率 45%')
+    expect(dingtalkText).toContain('不含缓存读 620 token / 缓存率 23% / 命中率 45%')
 
     const feishuText = formatFeishuDailyReport(hitRateReport)
     expect(feishuText).toContain('> **缓存率**：25% / 命中率 30%')
-    expect(feishuText).toContain('去缓存读 620 token / 缓存率 23% / 命中率 45%')
+    expect(feishuText).toContain('不含缓存读 620 token / 缓存率 23% / 命中率 45%')
   })
 
   test('derives the hit rate from stored input totals when only those exist', () => {
@@ -230,9 +270,9 @@ describe('notification adapters', () => {
       topModels: [{ model: 'gpt-5', totalTokens: 800, totalTokensWithoutCacheRead: 620, costUsd: 0.8 }]
     })
 
-    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23% / 命中率 45%')
+    expect(text).toContain('Codex：800 token，不含缓存读 620 token，缓存率 23% / 命中率 45%')
     // The model row has neither a rate nor input totals, so it stays bare.
-    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80')
+    expect(text).toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%，$0.80')
   })
 
   test('omits the hit rate when only one input-side total is stored', () => {
@@ -242,7 +282,7 @@ describe('notification adapters', () => {
       sourceSplit: [{ source: 'codex', totalTokens: 800, totalTokensWithoutCacheRead: 620, inputTokens: 220 }]
     })
 
-    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23%')
+    expect(text).toContain('Codex：800 token，不含缓存读 620 token，缓存率 23%')
     expect(text).not.toContain('命中率')
   })
 
@@ -270,7 +310,7 @@ describe('notification adapters', () => {
     expect(text).toContain('Antigravity CLI 费用不可用')
     expect(text).toContain('预估费用 $0.80 (Antigravity CLI 费用不可用)')
     expect(text).toContain(
-      'Gemini 3.5 Flash (Medium)：300 token，去缓存读 260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)'
+      'Gemini 3.5 Flash (Medium)：300 token，不含缓存读 260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)'
     )
   })
 
@@ -331,10 +371,10 @@ describe('notification adapters', () => {
     const wecomText = formatWeComDailyReport(mixedReport)
     const dingtalkText = formatDingTalkDailyReport(mixedReport)
 
-    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80')
-    expect(text).not.toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (Antigravity')
+    expect(text).toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%，$0.80')
+    expect(text).not.toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%，$0.80 (Antigravity')
     expect(text).toContain(
-      'Gemini 3.5 Flash (Medium)：300 token，去缓存读 260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)'
+      'Gemini 3.5 Flash (Medium)：300 token，不含缓存读 260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)'
     )
     expect(wecomText).toContain('**gpt-5**：800 token / <font color="warning">$0.80</font>')
     expect(dingtalkText).toContain('**gpt\\-5**：800 token / $0.80')
@@ -390,8 +430,8 @@ describe('notification adapters', () => {
       topModels: [{ ...report.topModels[0], sourceSplit: undefined }]
     })
 
-    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (费用可用性未知)')
-    expect(text).not.toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (Antigravity')
+    expect(text).toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%，$0.80 (费用可用性未知)')
+    expect(text).not.toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%，$0.80 (Antigravity')
   })
 
   test('treats an empty model source split as unavailable history metadata', () => {
@@ -404,7 +444,7 @@ describe('notification adapters', () => {
       topModels: [{ ...report.topModels[0], sourceSplit: [] }]
     })
 
-    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (费用可用性未知)')
+    expect(text).toContain('gpt-5：800 token，不含缓存读 620 token，缓存率 23%，$0.80 (费用可用性未知)')
   })
 
   test('falls back to the public leaderboards when no shared report URL exists', () => {
@@ -480,11 +520,11 @@ describe('notification adapters', () => {
     expect(text).toContain('## TokenBoard：&lt;Example&gt; token 日报')
     expect(text).toContain('日期：2026\\-04\\-29 / Asia/Shanghai')
     expect(text).toContain('**总消耗**：1,200 token')
-    expect(text).toContain('**去缓存读**：900 token')
+    expect(text).toContain('**不含缓存读**：900 token')
     expect(text).toContain('**费用**：$1.23 / 会话：4')
     expect(text).toContain('**主要来源**')
     expect(text).toContain('**Codex**：800 token')
-    expect(text).toContain('  - 去缓存读 620 token / 缓存率 23%')
+    expect(text).toContain('  - 不含缓存读 620 token / 缓存率 23%')
     expect(text).toContain('**gpt\\-5\\[preview\\]**：800 token / $0.80')
     expect(text).not.toContain('<font')
     expect(text).toContain(
