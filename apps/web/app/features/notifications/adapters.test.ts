@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'vitest'
 import {
   buildWebhookPayload,
@@ -26,9 +27,12 @@ const report: DailyTokenReport = {
 }
 
 // The label the whole product already uses for `totalTokensWithoutCacheRead`, everywhere except the
-// chat templates that briefly invented a second name for it.
+// chat templates that briefly invented a second name for it, and the public card caption that
+// abbreviated it. The lookahead matches the abbreviation without matching the canonical term, so
+// `总量不含缓存读` passes and `不含缓存 9,850` does not.
 const canonicalMeasureName = '不含缓存读'
 const forbiddenMeasureName = '去缓存读'
+const truncatedMeasureNamePattern = /不含缓存(?!读)/
 
 describe('notification adapters', () => {
   // The webhook text is the report a user reads in chat; it must not present a
@@ -102,20 +106,26 @@ describe('notification adapters', () => {
     }
   })
 
-  // One metric, one name across every surface. The web dashboard, the leaderboard, the public card
-  // and the report page all label this column 不含缓存读; the chat templates had started to write
-  // 不含缓存读, which is the same number under a different name — a user comparing the pushed card to
-  // the board would reasonably read them as two different measures, which is the same failure class
-  // as printing two measures under the word "token".
+  // One metric, one name across every surface. The web dashboard, the leaderboard, the public card's
+  // own label table and the report page all call this column 不含缓存读; the chat templates had
+  // invented 去缓存读 for it, and the public card caption abbreviated to 不含缓存 next to a label that
+  // reads 今日不含缓存读. Either way a reader comparing surfaces sees two names for one number and
+  // reasonably asks whether they are two measures — the same failure class as printing two measures
+  // under the word "token".
   //
   // Scanned the same way `lib/security-headers.test.ts` scans for inline `style=`: walk the source
-  // tree, collect offenders, no file list to keep in sync. Test files are out of scope because they
-  // assert against the renderer's real output, so a test that expected the old term would fail on
-  // its own — this guard is for the term surviving in shipped text, comments included.
+  // tree, collect offenders, no file list to keep in sync. The truncated form is caught by a
+  // lookahead, so the canonical term itself (and 总量不含缓存读, which ends in it) stays untouched.
+  // Test files are out of scope because they assert against rendered output — a stale expectation
+  // there fails on its own; this guard is for the name surviving in shipped text and comments.
   test('the app never names this measure anything but 不含缓存读', async () => {
     const { readdir, readFile } = await import('node:fs/promises')
     const { join } = await import('node:path')
-    const root = new URL('../../', import.meta.url).pathname
+    // `fileURLToPath`, not `URL#pathname`: on win32 the pathname of `file:///C:/...` is `/C:/...`,
+    // and `readdir` reads that as the current drive's root, so the walk would silently find nothing.
+    // The other tests that locate fixtures from `import.meta.url` in this package do the same
+    // (`lib/version.test.ts`, `db/worker-schema.sqlite.test.ts`).
+    const root = fileURLToPath(new URL('../../', import.meta.url))
 
     async function walk(dir: string): Promise<string[]> {
       const entries = await readdir(dir, { withFileTypes: true })
@@ -129,9 +139,16 @@ describe('notification adapters', () => {
     }
 
     const offenders: string[] = []
-    for (const file of await walk(root)) {
+    const scanned = await walk(root)
+    // A walk that found nothing would make the assertion below vacuously true, and "found nothing" is
+    // exactly the failure this guard had on win32 before the path was built with `fileURLToPath`.
+    // The number is a floor, not a target: `app/` has far more sources than this today.
+    expect(scanned.length, `scanned ${scanned.length} files under ${root}`).toBeGreaterThan(100)
+    for (const file of scanned) {
       const source = await readFile(file, 'utf8')
-      if (source.includes(forbiddenMeasureName)) offenders.push(file.slice(root.length))
+      if (source.includes(forbiddenMeasureName) || truncatedMeasureNamePattern.test(source)) {
+        offenders.push(file.slice(root.length))
+      }
     }
 
     expect(offenders).toEqual([])
