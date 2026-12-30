@@ -509,7 +509,7 @@ test('scheduled sync state refuses a malformed partial marker', () => {
       [{ source: 'codex', reason: 'entries|depth' }], // wrong order is not a canonical join
       [{ source: 'codex', reason: '' }],
       [{ source: '/Users/dev/.codex', reason: 'depth' }],
-      [{ source: 'not-a-source', reason: 'depth' }],
+      [{ source: 'not-a-source', reason: 'depth' }]
     ]) {
       assert.throws(
         () => writeScheduledSyncState({ ...base, partialSources }),
@@ -543,6 +543,19 @@ test('scheduled sync state refuses a malformed partial marker', () => {
       partialSources: Array.from({ length: 40 }, (unused, index) => ({ source: 'codex', reason: `x${index}` }))
     }
     writeFileSync(path, `${JSON.stringify(forged)}\n`)
+    assert.deepEqual(readScheduledSyncState(path), { status: 'invalid' })
+
+    // The same file without the length overflow: one entry whose reason is off the closed set.
+    // Without this case the read side can drop the reason check entirely and nothing reddens,
+    // because the writer's own validation hides it from every other test.
+    const oneBad = { ...forged, partialSources: [{ source: 'codex', reason: 'symlink' }] }
+    writeFileSync(path, `${JSON.stringify(oneBad)}\n`)
+    assert.deepEqual(readScheduledSyncState(path), { status: 'invalid' }, 'a reason off the closed set is refused')
+
+    // A wrong-order join is not the canonical form either: it would let two spellings of the same
+    // fact reach the report and make `complete` depend on the writer's iteration order.
+    const unsorted = { ...forged, partialSources: [{ source: 'codex', reason: 'entries|depth' }] }
+    writeFileSync(path, `${JSON.stringify(unsorted)}\n`)
     assert.deepEqual(readScheduledSyncState(path), { status: 'invalid' })
   } finally {
     rmSync(stateDir, { recursive: true, force: true })

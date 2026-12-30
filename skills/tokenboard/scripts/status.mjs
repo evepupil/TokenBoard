@@ -477,7 +477,9 @@ function publicScheduledSync(value) {
       ? { complete: (degradedSources?.length ?? 0) === 0 && (partialSources?.length ?? 0) === 0 }
       : {}),
     ...(collection ? { collection } : {}),
-    ...(degradedSources && degradedSources.length > 0 ? { notice: degradedNotice(degradedSources, partialSources) } : {}),
+    ...(degradedSources && degradedSources.length > 0
+      ? { notice: degradedNotice(degradedSources, partialSources) }
+      : {}),
     // Pruning on its own still deserves a line, or the only trace of a half-read tree is a key
     // nobody reads.
     ...(!(degradedSources && degradedSources.length > 0) && partialSources && partialSources.length > 0
