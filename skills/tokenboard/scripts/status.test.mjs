@@ -1376,3 +1376,208 @@ test('status normalizes a recorded gateway routing spelling and flags an invalid
   })
   assert.equal(badBudget.gatewayRoutingBudgetMs, 'invalid')
 })
+
+// Wave G3-A: a scheduled round can exit 0 while the collector skipped a source for the whole
+// night. `status: "success"` alone sent the operator and the README-facing status report to the
+// wrong conclusion, so the markers have to reach the report — as source names and a reason
+// category only, never the collector's own message (which carries absolute paths).
+test('status marks a scheduled round that did not collect every source', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      completedAt: '2026-12-23T16:41:00.000Z',
+      exitCode: 0,
+      degradedSources: [
+        { source: 'claude-code', reason: 'scan-timeout' },
+        { source: 'qwen', reason: 'source-error' }
+      ],
+      collection: { upserted: 4, skipped: 231 }
+    }
+  })
+
+  assert.equal(status.scheduledSync.status, 'success')
+  assert.equal(status.scheduledSync.complete, false)
+  assert.deepEqual(status.scheduledSync.degradedSources, [
+    { source: 'claude-code', reason: 'scan-timeout' },
+    { source: 'qwen', reason: 'source-error' }
+  ])
+  assert.deepEqual(status.scheduledSync.collection, { upserted: 4, skipped: 231 })
+  assert.match(status.scheduledSync.notice, /claude-code/)
+  assert.match(status.scheduledSync.notice, /qwen/)
+  assert.match(status.scheduledSync.notice, /未采完/)
+})
+
+// A round that was watched and lost nothing says so, and it is not described as incomplete.
+test('status reports a complete scheduled round without a notice', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-26T16:00:00.000Z',
+      updatedAt: '2026-12-26T16:41:00.000Z',
+      exitCode: 0,
+      degradedSources: [],
+      collection: { upserted: 77, skipped: 226 }
+    }
+  })
+
+  assert.equal(status.scheduledSync.complete, true)
+  assert.deepEqual(status.scheduledSync.degradedSources, [])
+  assert.equal('notice' in status.scheduledSync, false)
+})
+
+// State files written before the field exists are the normal case the day an install upgrades.
+// The report must look exactly as it did before, and a private `error` value must stay out of it.
+test('status leaves an older scheduled sync row untouched', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-20T16:00:00.000Z',
+      updatedAt: '2026-12-20T16:41:00.000Z',
+      exitCode: 0,
+      error: '/home/user/.tokenboard/private-error'
+    }
+  })
+
+  assert.deepEqual(status.scheduledSync, {
+    status: 'success',
+    source: 'all',
+    startedAt: '2026-12-20T16:00:00.000Z',
+    updatedAt: '2026-12-20T16:41:00.000Z',
+    exitCode: 0
+  })
+  assert.equal(JSON.stringify(status).includes('private-error'), false)
+})
+
+// End to end through the CLI, because the report an operator pastes into an issue is this
+// process's stdout: no absolute path from the state file may appear in it.
+test('status CLI surfaces the degraded round and never the private error text', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-degraded-'))
+  try {
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ source: 'all' }))
+    writeFileSync(
+      scheduledSyncStatePath(root),
+      JSON.stringify({
+        schemaVersion: 'tokenboard-scheduled-sync/v1',
+        source: 'all',
+        status: 'success',
+        startedAt: '2026-12-23T16:00:00.000Z',
+        updatedAt: '2026-12-23T16:41:00.000Z',
+        completedAt: '2026-12-23T16:41:00.000Z',
+        exitCode: 0,
+        error: 'claude-code scan timed out reading /home/dev/.claude/projects/x.jsonl',
+        degradedSources: [{ source: 'claude-code', reason: 'scan-timeout' }],
+        collection: { upserted: 4, skipped: 231 }
+      })
+    )
+
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: root },
+      encoding: 'utf8'
+    })
+
+    assert.equal(result.status, 0)
+    const reported = JSON.parse(result.stdout).scheduledSync
+    assert.equal(reported.complete, false)
+    assert.deepEqual(reported.degradedSources, [{ source: 'claude-code', reason: 'scan-timeout' }])
+    assert.match(reported.notice, /claude-code 未采完/)
+    assert.equal(result.stdout.includes('/home/dev'), false)
+    assert.equal(result.stdout.includes('.jsonl'), false)
+    assert.equal(result.stdout.includes('private-error'), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// The report is the artifact that gets pasted into an issue, and its desensitisation rests on the
+// reader refusing anything the writer could not produce. Pin that through the CLI rather than only
+// at the module: a state file naming a source that is not in the usage set, or carrying a reason
+// that is free text, must come back as `invalid` with nothing echoed.
+test('status never echoes a degraded marker outside the closed sets', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-degraded-hostile-'))
+  try {
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ source: 'all' }))
+    const statePath = scheduledSyncStatePath(root)
+    const base = {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z'
+    }
+    const run = () =>
+      spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+        env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: root },
+        encoding: 'utf8'
+      })
+
+    for (const degradedSources of [
+      [{ source: 'evil', reason: 'boom' }],
+      [{ source: '/Users/dev/.claude/projects/x.jsonl', reason: 'scan-timeout' }],
+      [{ source: 'claude-code', reason: 'scan timed out reading /Users/dev/x.jsonl' }]
+    ]) {
+      writeFileSync(statePath, JSON.stringify({ ...base, degradedSources }))
+      const result = run()
+      assert.equal(result.status, 0)
+      assert.deepEqual(JSON.parse(result.stdout).scheduledSync, { status: 'invalid' })
+      assert.equal(result.stdout.includes('evil'), false)
+      assert.equal(result.stdout.includes('.jsonl'), false)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// A list longer than one entry per usage source cannot come from the writer, and accepting it would
+// let a corrupted file size the report: the array is echoed and its names joined into the notice, so
+// an unbounded list grows both without limit.
+test('status keeps the degraded report bounded against a blown-up state file', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-degraded-blowup-'))
+  try {
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ source: 'all' }))
+    writeFileSync(
+      scheduledSyncStatePath(root),
+      JSON.stringify({
+        schemaVersion: 'tokenboard-scheduled-sync/v1',
+        source: 'all',
+        status: 'success',
+        startedAt: '2026-12-23T16:00:00.000Z',
+        updatedAt: '2026-12-23T16:41:00.000Z',
+        degradedSources: Array.from({ length: 5000 }, () => ({ source: 'claude-code', reason: 'scan-timeout' }))
+      })
+    )
+
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: root },
+      encoding: 'utf8'
+    })
+
+    assert.equal(result.status, 0)
+    assert.deepEqual(JSON.parse(result.stdout).scheduledSync, { status: 'invalid' })
+    // A well-formed report of this shape is under a kilobyte (685 characters measured here). Before
+    // the reader capped the list, the same fixture printed 485,897 characters with a 60,011-character
+    // notice line.
+    assert.ok(result.stdout.length < 20_000, `status output grew to ${result.stdout.length} characters`)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

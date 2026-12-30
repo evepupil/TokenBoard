@@ -197,3 +197,41 @@ test('a completion older than a day does not cover a signal even though it is af
   })
   assert.equal(covered(recent, { requestedAt: '2026-11-26T10:00:00.000Z' }), true)
 })
+
+// Wave G3-A: a round that skipped the very source the signal asks about did not scan it, so it
+// cannot be the run that covers the request — that is the difference between a nightly
+// claude-code timeout and a completed collection. The cost of answering "not covered" is one
+// duplicate scan, which is the direction this gate is written to prefer; the other direction
+// drops the queued retry and loses the data.
+test('a run that skipped the requested source does not cover it', () => {
+  assert.equal(
+    covered(
+      stateFs({
+        degradedSources: [{ source: 'codex', reason: 'scan-timeout' }]
+      })
+    ),
+    false
+  )
+})
+
+// The marker is per-source, not a verdict on the whole round: the other twenty sources were
+// collected, and refusing them too would turn one slow provider into a nightly duplicate scan
+// of everything.
+test('a run that skipped another source still covers this one', () => {
+  assert.equal(
+    covered(
+      stateFs({
+        degradedSources: [{ source: 'claude-code', reason: 'scan-timeout' }]
+      })
+    ),
+    true
+  )
+  assert.equal(covered(stateFs({ degradedSources: [] })), true)
+})
+
+// Files written by an older client carry no marker at all. Absence is "nothing recorded", not
+// "nothing failed", and the pre-existing behaviour (a successful all-source run covers it) must
+// not change on the day the skill upgrades.
+test('a state file without the degraded marker keeps its old verdict', () => {
+  assert.equal(covered(stateFs()), true)
+})

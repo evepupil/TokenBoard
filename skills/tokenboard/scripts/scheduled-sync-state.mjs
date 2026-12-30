@@ -2,11 +2,20 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { cleanStateDirPath } from './config.mjs'
+import { usageSources } from './usage-sources.mjs'
 
 export const scheduledSyncStateFileName = 'scheduled-sync-state.json'
 export const scheduledSyncStateSchemaVersion = 'tokenboard-scheduled-sync/v1'
 
 const scheduledSyncStatuses = new Set(['running', 'success', 'failed', 'deferred'])
+// Why a source was lost this round, in categories only. The collector's own message is never
+// stored: it embeds absolute session paths (`…/No Pi sessions found: /Users/dev/.pi/…`), and this
+// file is printed by `status.mjs`, which gets pasted into issues.
+const degradedSourceReasons = new Set(['scan-timeout', 'source-error'])
+// The closed usage set, so a hand-edited or corrupted file cannot name an arbitrary string as a
+// source and have it echoed back.
+const degradedSourceNames = new Set(usageSources)
+const collectionCountKeys = ['upserted', 'skipped']
 
 export function scheduledSyncStatePath(stateDir, source = 'all') {
   if (typeof stateDir !== 'string' || !stateDir.trim()) {
@@ -36,6 +45,11 @@ export function writeScheduledSyncState(input, providedRuntime) {
   const startedAt = canonicalTimestamp(input?.startedAt ?? updatedAt, 'startedAt')
   const completedAt =
     input?.completedAt === undefined ? undefined : canonicalTimestamp(input.completedAt, 'completedAt')
+  // `undefined` means the caller knows nothing (the `running` row, or a round whose output was
+  // never watched). An empty array is a claim: the round was watched and nothing was skipped.
+  // Collapsing the two would make "no failures" and "nobody looked" read the same.
+  const degradedSources = canonicalDegradedSources(input?.degradedSources)
+  const collection = canonicalCollectionSummary(input?.collection)
   const runtime = providedRuntime || productionRuntime()
   const path = scheduledSyncStatePath(stateDir, source)
   const state = {
@@ -46,7 +60,9 @@ export function writeScheduledSyncState(input, providedRuntime) {
     updatedAt,
     ...(completedAt ? { completedAt } : {}),
     ...(input?.exitCode === undefined ? {} : { exitCode: canonicalExitCode(input.exitCode) }),
-    ...(typeof input?.error === 'string' && input.error.trim() ? { error: input.error } : {})
+    ...(typeof input?.error === 'string' && input.error.trim() ? { error: input.error } : {}),
+    ...(degradedSources ? { degradedSources } : {}),
+    ...(collection ? { collection } : {})
   }
 
   ensurePrivateStateDir(runtime, stateDir)
@@ -92,7 +108,9 @@ export function isScheduledSyncState(value) {
     isIsoTimestamp(value.updatedAt) &&
     (value.completedAt === undefined || isIsoTimestamp(value.completedAt)) &&
     (value.exitCode === undefined || Number.isSafeInteger(value.exitCode)) &&
-    (value.error === undefined || (typeof value.error === 'string' && value.error.length > 0))
+    (value.error === undefined || (typeof value.error === 'string' && value.error.length > 0)) &&
+    (value.degradedSources === undefined || isDegradedSourceList(value.degradedSources)) &&
+    (value.collection === undefined || isCollectionSummary(value.collection))
   )
 }
 
@@ -152,6 +170,92 @@ function canonicalExitCode(value) {
     throw new Error(`Invalid TokenBoard scheduled sync exit code: ${String(value)}`)
   }
   return value
+}
+
+function canonicalDegradedSources(value) {
+  if (value === undefined) return null
+  if (!Array.isArray(value)) {
+    throw new Error('Invalid TokenBoard scheduled sync degraded sources: an array is required')
+  }
+  // One entry per source, in first-seen order, and a timeout wins over a plain error: a source
+  // can fail twice in a round (a daily and a session report) and the more actionable reason is
+  // the one worth showing. Unknown properties are dropped rather than rejected, so the raw
+  // collector message can never be persisted even if a caller passes it in.
+  const reasons = new Map()
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Invalid TokenBoard scheduled sync degraded source: an entry must be an object')
+    }
+    const source = entry.source
+    if (typeof source !== 'string' || !degradedSourceNames.has(source)) {
+      throw new Error('Invalid TokenBoard scheduled sync degraded source: not a usage source')
+    }
+    const reason = entry.reason
+    if (typeof reason !== 'string' || !degradedSourceReasons.has(reason)) {
+      throw new Error(`Invalid TokenBoard scheduled sync degraded source reason for ${source}`)
+    }
+    const previous = reasons.get(source)
+    if (previous === undefined || (previous === 'source-error' && reason === 'scan-timeout')) {
+      reasons.set(source, reason)
+    }
+  }
+  return [...reasons].map(([source, reason]) => ({ source, reason }))
+}
+
+// The per-round collection surface: what the client's own payload says it delivered. `upserted`
+// counts rows the server wrote this round, `skipped` counts rows it already had; neither is
+// per-source (the payload does not split them, and this wave adds no client protocol field), so
+// the pair is the round-level signal that "this machine has delivered nothing for a week" is
+// checkable without reading logs.
+function canonicalCollectionSummary(value) {
+  if (value === undefined) return null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid TokenBoard scheduled sync collection summary')
+  }
+  const summary = {}
+  for (const key of collectionCountKeys) {
+    const count = value[key]
+    if (count === undefined) continue
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new Error(`Invalid TokenBoard scheduled sync collection ${key}`)
+    }
+    summary[key] = count
+  }
+  if (Object.keys(summary).length === 0) {
+    throw new Error('Invalid TokenBoard scheduled sync collection summary: no counts given')
+  }
+  if (Object.keys(value).some((key) => !collectionCountKeys.includes(key))) {
+    throw new Error('Invalid TokenBoard scheduled sync collection summary: unknown key')
+  }
+  return summary
+}
+
+function isDegradedSourceList(value) {
+  // The writer dedupes through a Map, so one entry per usage source is the longest list a scheduled
+  // round can produce. Holding that bound on the read side is what keeps the report finite:
+  // `status.mjs` echoes this array and joins its names into a one-line notice, and its comment
+  // argues that nothing free-text can reach the output *because* this reader refused it — an
+  // argument that stops being true the moment the list is unbounded or duplicated.
+  // An empty list stays valid: it is the writer's claim that the round was watched and nothing was
+  // skipped, which is the distinction this field exists to carry.
+  if (!Array.isArray(value) || value.length > degradedSourceNames.size) return false
+  const seen = new Set()
+  return value.every((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+    if (Object.keys(entry).length !== 2) return false
+    if (typeof entry.source !== 'string' || !degradedSourceNames.has(entry.source)) return false
+    if (typeof entry.reason !== 'string' || !degradedSourceReasons.has(entry.reason)) return false
+    if (seen.has(entry.source)) return false
+    seen.add(entry.source)
+    return true
+  })
+}
+
+function isCollectionSummary(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length === 0 || keys.some((key) => !collectionCountKeys.includes(key))) return false
+  return keys.every((key) => Number.isSafeInteger(value[key]) && value[key] >= 0)
 }
 
 function readRequiredString(value, label) {

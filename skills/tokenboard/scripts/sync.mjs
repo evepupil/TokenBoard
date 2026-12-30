@@ -48,6 +48,7 @@ import { writeScheduledSyncState } from './scheduled-sync-state.mjs'
 import { redactUrlCredentials } from './redact-credentials.mjs'
 import { ensureLauncher } from './launcher.mjs'
 import { describeGitClientSource, tsCollectorRetiredError } from './ts-retirement.mjs'
+import { usageSources } from './usage-sources.mjs'
 
 const defaultSyncLockTimeoutMs = 60_000
 
@@ -226,11 +227,13 @@ export async function runSyncInvocation({
   runRetry = runScheduledRetry,
   writeState = writeScheduledSyncState,
   onStateError = (message) => console.error(message),
+  collect = runSync,
   now = Date.now
 }) {
   const scheduled = flags.scheduled === true
   const source = invocation?.source || flags.source || 'all'
   const startedAt = new Date(now()).toISOString()
+  const runReport = {}
   const recordState = (status, details = {}) => {
     if (!scheduled) return
     try {
@@ -242,7 +245,16 @@ export async function runSyncInvocation({
         updatedAt: now(),
         ...(status === 'running' ? {} : { completedAt: now() }),
         ...(Number.isSafeInteger(details.exitCode) ? { exitCode: recordableExitCode(details.exitCode) } : {}),
-        ...(details.error ? { error: redactUrlCredentials(errorMessage(details.error)) } : {})
+        ...(details.error ? { error: redactUrlCredentials(errorMessage(details.error)) } : {}),
+        // Carried on every row after the collector ran, whichever branch recorded it: a round that
+        // failed as well as one that exited 0 lost the same source. An unwitnessed round (a numeric
+        // run result, or a scheduled run whose log directory could not be opened, so the child
+        // inherited the terminal) writes no marker at all rather than an empty one, because
+        // `degradedSources: []` is the claim that nothing was skipped.
+        ...(Array.isArray(runReport.degradedSources) ? { degradedSources: runReport.degradedSources } : {}),
+        ...(runReport.collection && typeof runReport.collection === 'object'
+          ? { collection: runReport.collection }
+          : {})
       })
     } catch (error) {
       try {
@@ -256,7 +268,7 @@ export async function runSyncInvocation({
     runWithLock({
       flags: runFlags,
       stateDir,
-      run: () => runSync({ flags: runFlags, invocation, logs })
+      run: () => collect({ flags: runFlags, invocation, logs, report: runReport })
     })
 
   let deferredBy
@@ -523,7 +535,17 @@ export async function upgradeThenRecordVersion({
   return changed
 }
 
-async function runSync({ flags, invocation, logs }) {
+// runSync is the step that runs the client for one attempt. It must return a plain number:
+// `runScheduledRetry` reads the same value through `readExitCode`, which refuses anything but an
+// integer 0-255, and the retry chain calls this same closure. Anything the attempt learns that is
+// not an exit code therefore travels through `report`.
+export async function runSync({ flags, invocation, logs, report = null, collectProcess = runCollectorProcess }) {
+  // Each attempt replaces the previous one's claims: the row describes the round that ended, so a
+  // source that failed on attempt 1 and collected fine on attempt 2 must not stay marked.
+  if (report) {
+    report.degradedSources = undefined
+    report.collection = undefined
+  }
   await upgradeThenRecordVersion({ flags, invocation, logs })
 
   // buildSyncInvocation refuses the retired git client, so the only
@@ -535,7 +557,11 @@ async function runSync({ flags, invocation, logs }) {
   }
 
   const hookTimeoutMs = flags.hook === true ? readHookSyncTimeoutMs() : undefined
-  const result = await runCollectorProcess(invocation, logs, { hookTimeoutMs })
+  const result = await collectProcess(invocation, logs, { hookTimeoutMs })
+  if (report) {
+    report.degradedSources = result.degradedSources
+    report.collection = result.collection
+  }
 
   if (result.error) {
     if (result.error.code === 'ETIMEDOUT') {
@@ -641,13 +667,14 @@ export async function runCollectorProcess(invocation, logs, options = {}) {
     return { status: outcome.code ?? (outcome.signal ? 1 : 0), error: null }
   }
 
+  const watch = createCollectorWatch()
   const child = spawnChild(
     invocation.command,
     invocation.args,
     spawnOptionsFor(invocation, ['ignore', 'pipe', 'pipe'], Boolean(options.hookTimeoutMs))
   )
-  const stdoutPipe = pipeRedacted(child.stdout, logs.stdoutFd, write)
-  const stderrPipe = pipeRedacted(child.stderr, logs.stderrFd, write)
+  const stdoutPipe = pipeRedacted(child.stdout, logs.stdoutFd, write, (line) => watch.observeStdout(line))
+  const stderrPipe = pipeRedacted(child.stderr, logs.stderrFd, write, (line) => watch.observeStderr(line))
   let timedOut = false
   let timer
   if (options.hookTimeoutMs) {
@@ -665,6 +692,10 @@ export async function runCollectorProcess(invocation, logs, options = {}) {
   clearTimeout(timer)
   await drainPipes([stdoutPipe, stderrPipe], options.streamDrainTimeoutMs)
 
+  // A spawn error means the child never ran, so nothing was watched and no claim is made. Once it
+  // did run the watched output is reported even on the timeout path: the lines printed before the
+  // kill are the evidence, and dropping them would make a half-read round look unobserved.
+  const watched = outcome.error ? {} : watch.result()
   if (outcome.error) return { status: 1, error: outcome.error, stdout: '', stderr: '' }
   if (timedOut) {
     return {
@@ -673,20 +704,101 @@ export async function runCollectorProcess(invocation, logs, options = {}) {
         code: 'ETIMEDOUT'
       }),
       stdout: '',
-      stderr: ''
+      stderr: '',
+      ...watched
     }
   }
-  return { status: outcome.code ?? (outcome.signal ? 1 : 0), stdout: '', stderr: '' }
+  return { status: outcome.code ?? (outcome.signal ? 1 : 0), stdout: '', stderr: '', ...watched }
 }
 
-function pipeRedacted(stream, fd, write) {
+// The exit code alone cannot tell a complete scheduled round from a partial one, and the shape that
+// hides it is reachable: a claude-code/codex failure is recorded non-fatal by the collector
+// (`clients/go/internal/cli/cli.go`, the `fatal:` field of `sourceFailure`), and
+// `buildSyncInvocation` injects `TOKENBOARD_FAIL_ON_SOURCE_ERROR` through `onlyWhenUnset`, which
+// keys on the variable *name* — so an environment that already carries it with any value other than
+// `1` (an empty value included) leaves the collector non-strict, and the round exits 0 with a source
+// it never read. A round that exits non-zero is recorded as `failed` either way, and still gains the
+// source name, which is the thing it could not report before.
+//
+// This watch turns the captured child output into two claims the state file can carry:
+//
+//   - `degradedSources`: every `Skipping <source> source:` line that names a real usage source.
+//     `Skipping unavailable <source> source:` is excluded on purpose: that is the collector's
+//     "this tool is not installed here" line, which the run itself does not count as a failure,
+//     and it is the normal state of any machine without all 21 tools. Other `Skipping …` warnings
+//     name a file, not a source, and are excluded by the ` source:` anchor plus the closed set.
+//     The coverage is therefore exactly "sources the collector reported in that one form": the three
+//     Antigravity sources fail through
+//     `Antigravity collection: source=… status=failed category=…` instead (`cli.go:1756-1759`), so
+//     they never land here. That is not a silent-success hole — their failures carry `fatal: true`
+//     (`cli.go:1754`), which makes the whole round fail — but an empty list means "no source skipped
+//     in this form", not "every source was collected in full".
+//   - `collection`: the `upserted`/`skipped` counts from the sync payload the client prints to
+//     stdout, so "this machine has delivered nothing for a week" is checkable without reading
+//     logs. Per-source row counts do not exist in any output this wave may read, and adding one
+//     would be a new client protocol field, which this wave must not do.
+//
+// Only a source slug and a reason *category* are retained. The line text is dropped deliberately:
+// it embeds absolute session paths, and both values are printed by `status.mjs`, whose output is
+// pasted into issues.
+const skippedSourcePattern = /^Skipping (unavailable )?(\S+) source: (.*)$/
+// The payload is `json.MarshalIndent(…, "", "  ")`, so its top-level numbers sit at exactly two
+// spaces. Only `upserted`/`skipped` are read; `timings` and the self-update payload are ignored.
+const collectorPayloadCountPattern = /^ {2}"(upserted|skipped)":\s*(\d+),?\s*$/
+const degradedSourceNames = new Set(usageSources)
+
+export function createCollectorWatch() {
+  const reasons = new Map()
+  let counts = null
+  return {
+    observeStderr(line) {
+      const match = skippedSourcePattern.exec(line)
+      // Group 1 is the `unavailable ` marker: a source that is simply not installed here.
+      if (!match || match[1] !== undefined) return
+      const source = match[2]
+      if (!degradedSourceNames.has(source)) return
+      const reason = /timed out|timeout/i.test(match[3]) ? 'scan-timeout' : 'source-error'
+      const previous = reasons.get(source)
+      // One entry per source, first-seen order, and a timeout wins over a plain error: the
+      // actionable cause must not be hidden behind a generic line printed earlier in the round.
+      if (previous === undefined || (previous === 'source-error' && reason === 'scan-timeout')) {
+        reasons.set(source, reason)
+      }
+    },
+    observeStdout(line) {
+      const match = collectorPayloadCountPattern.exec(line)
+      if (!match) return
+      const count = Number(match[2])
+      if (!Number.isSafeInteger(count)) return
+      counts = { ...(counts || {}), [match[1]]: count }
+    },
+    result() {
+      return {
+        degradedSources: [...reasons].map(([source, reason]) => ({ source, reason })),
+        ...(counts ? { collection: counts } : {})
+      }
+    }
+  }
+}
+
+function pipeRedacted(stream, fd, write, onLine) {
   const pipe = new Promise((resolve) => {
     if (!stream) {
       resolve()
       return
     }
     stream.setEncoding('utf8')
-    createInterface({ input: stream }).on('line', (line) => writeRedactedOutput(fd, line, write))
+    createInterface({ input: stream }).on('line', (line) => {
+      // The watcher only classifies, so it must never disturb the log write it rides along with.
+      if (onLine) {
+        try {
+          onLine(line)
+        } catch {
+          // A diagnostic must never change the sync result.
+        }
+      }
+      writeRedactedOutput(fd, line, write)
+    })
     stream.once('end', resolve)
     stream.once('error', resolve)
   })

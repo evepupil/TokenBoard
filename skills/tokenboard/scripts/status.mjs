@@ -276,14 +276,53 @@ export function collectRecentRunSummary(
 
 function publicScheduledSync(value) {
   if (value.status === 'invalid') return { status: 'invalid' }
+  // The marker set only reaches here through `readScheduledSyncState`, which has already refused
+  // a file whose entries are not a known source plus a known reason category, so no free text from
+  // the state file can be echoed. A file written before the field exists stays exactly as it
+  // looked: absence means "this round recorded nothing about sources", not "nothing failed".
+  const degradedSources = Array.isArray(value.degradedSources) ? publicDegradedSources(value.degradedSources) : null
+  const collection =
+    value.collection && typeof value.collection === 'object' ? publicCollection(value.collection) : null
+  // `complete` is absent rather than `false` when the row carries no marker. It answers "was this
+  // round watched, and did it lose a source", and a row written before the field existed — or one
+  // whose child inherited the terminal, so nothing was watched — knows neither half. Consumers must
+  // therefore test `complete === false` and not `!complete`: the latter reads "unknown" as
+  // "incomplete", which is the exact confusion this field exists to remove.
   return {
     status: value.status,
     source: value.source,
     startedAt: value.startedAt,
     updatedAt: value.updatedAt,
     ...(value.completedAt ? { completedAt: value.completedAt } : {}),
-    ...(Number.isSafeInteger(value.exitCode) ? { exitCode: value.exitCode } : {})
+    ...(Number.isSafeInteger(value.exitCode) ? { exitCode: value.exitCode } : {}),
+    ...(degradedSources ? { degradedSources, complete: degradedSources.length === 0 } : {}),
+    ...(collection ? { collection } : {}),
+    ...(degradedSources && degradedSources.length > 0 ? { notice: degradedNotice(degradedSources) } : {})
   }
+}
+
+// One line for a human reading the report: `status: "success"` with a lost source is precisely the
+// claim this wave exists to stop, and the notice is what makes it visible without diffing fields.
+function degradedNotice(degradedSources) {
+  const names = degradedSources.map((entry) => entry.source).join('、')
+  return `本轮 ${names} 未采完，数据偏低`
+}
+
+function publicDegradedSources(entries) {
+  return entries
+    .filter(
+      (entry) =>
+        entry && typeof entry === 'object' && typeof entry.source === 'string' && typeof entry.reason === 'string'
+    )
+    .map((entry) => ({ source: entry.source, reason: entry.reason }))
+}
+
+function publicCollection(collection) {
+  const summary = {}
+  for (const key of ['upserted', 'skipped']) {
+    if (Number.isSafeInteger(collection[key]) && collection[key] >= 0) summary[key] = collection[key]
+  }
+  return Object.keys(summary).length > 0 ? summary : null
 }
 
 function publicScheduledRetry(value) {
