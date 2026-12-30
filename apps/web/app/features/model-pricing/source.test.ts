@@ -362,8 +362,9 @@ describe('model pricing source', () => {
   })
 
   // The floor is `min(modelPricingShrinkFloorEntries, baseline - allowance)`, not a flat number:
-  // ordinary deprecations (measured churn is a handful of entries per day, ~55-64/day upward and
-  // roughly the same order downward) must stay well clear of it, or the guard would refuse a
+  // ordinary deprecations (~32 entries/day from the 2026-08-17..2026-12-29 endpoints, ~55-64/day
+  // quoted for 2026-12 off deployment history with no per-day artifact in the repo, and the same
+  // order downward only by inference) must stay well clear of it, or the guard would refuse a
   // healthy catalogue the way the old flat 10,000-entry ceiling refused a growing one.
   test('accepts a shrink inside the allowance', () => {
     expect(

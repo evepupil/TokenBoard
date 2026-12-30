@@ -253,15 +253,20 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    byte gate would answer first, around 19,997 entries) — 16% above either density (16.3% over 721.3,
    16.25% over 721.6). Answering first is
    what makes the refusal actionable: this gate names the returned count, the baseline, its date and
-   the allowance, where the byte gate can only say `response exceeded 16 MiB`.
+   the allowance, where the byte gate can only say
+   `Model pricing source response exceeds 16777216 bytes` — the text is built in `readBoundedBody`
+   (`source.ts`) from `maxModelPricingSourceBytes`, so it quotes a byte count and never an entry
+   count, and it never renders the "16 MiB" spelling. To find it in the Worker log, grep the stable
+   prefix `Model pricing source response exceeds`.
    **The guarantee is conditional.** Once the average passes about 839 bytes per accepted entry (larger
-   price objects, more metadata per model -- against the two dated readings above it sits at 721.3 and
+   price objects, more metadata per model — against the two dated readings above it sits at 721.3 and
    721.6, so the margin today is about 16%), the byte gate answers first again and the operator loses
    the numbered explanation; the response is then the same as for raising the byte ceiling — re-derive
    both gates together.
    Two harder limits stay far above it, and that is the sense in which this gate answers first: the Go
    collector paginates the public endpoint 1,000 rows at a time and stops at 100 pages, so a catalogue
-   past **100,000** makes `FetchCatalogue` fail with "exceeded the pagination limit"
+   past **100,000** makes `FetchCatalogue` fail with
+   `Model pricing response exceeded the pagination limit`
    (`clients/go/internal/pricing/catalogue.go`) — the diff walk gives up past **200,000** active rows
    (`catalogueDiffMaxRows`, `repository.ts`). Reaching 100,000 does **not** block the upload path:
    `FetchCatalogue`'s caller `LoadCatalogue` (`catalogue.go:168`) treats that failure like any other
@@ -275,11 +280,18 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    fits it under 16 MiB). It was replaced by 24,000, which was *also* unreachable — that derivation
    used the median size of a single model's own JSON (654 B) as if it were the payload cost per
    accepted entry, ignoring everything else in the document, and 24,000 exceeded the byte gate's own
-   capacity on either dated reading above (23,249-23,259). 20,000 is the first value derived from bytes-per-accepted-entry.
+   capacity on either dated reading above (23,249 to 23,259). 20,000 is the first value derived from
+   bytes-per-accepted-entry.
 2. **Growth allowance** (`allowedModelPricingEntries`, `source.ts`). When the sync state carries an
-   accepted baseline, the limit is `min(20,000, baseline + max(5,000, 200 per day of outage))`. The
-   floor covers an ordinary day's churn many times over. The dated endpoints in this file reproduce
-   as follows: 2026-08-17 (6,198 accepted) to 2026-12-29 (10,431) is 4,233 entries over 134 days, i.e.
+   accepted baseline, the limit is `min(20,000, baseline + max(5,000, 200 per day of outage))`. Both
+   terms are multiples of the same churn readings, and they are stated as multiples so nobody has to
+   re-derive them: the 5,000 floor is about **158x** the ~32/day long-window rate and **78-91x** the
+   ~55-64/day December band, while the 200/day term is **6.3x** the ~32/day rate and **3.1-3.6x** the
+   December band. So the floor covers an ordinary day's churn many times over. The dated endpoints are
+   the "The source was manually checked on 2026-08-17" note near the end of this file (it records
+   6,617 raw model records reduced to 6,198 accepted under the Worker's own validation, so the two
+   counts are on the same basis as item 1) plus item 1's own 2026-12-29 result. They give: 2026-08-17
+   (6,198 accepted) to 2026-12-29 (10,431) is 4,233 entries over 134 days, i.e.
    **~32 per day** — an earlier revision of this paragraph wrote ~22 there, which does not follow from
    its own endpoints — while the single day-pair measured here (10,431 on 2026-12-29, 10,436 on
    2026-12-30) moved by only 5. The ~55-64/day band quoted for 2026-12 comes off deployment history
@@ -290,8 +302,9 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp:**
    once the baseline reaches `20,000 - 5,000 = 15,000`, the day-aware widening is flattened by the
    absolute ceiling and the gate becomes a flat wall that can refuse forever.
-   Do not read the byte gate as a reason that is unreachable: 15,000 is below the ~23,25x accepted
-   entries 16 MiB carries on either dated reading above (23,249 to 23,259), so the byte gate never blocks growth from reaching 15,000. What actually
+   Do not read the byte gate as a reason that is unreachable: 15,000 is below the 23,249 to 23,259
+   accepted entries 16 MiB carries on either dated reading above, so the byte gate never blocks growth
+   from reaching 15,000. What actually
    happens is that growth past **this** ceiling transfers the refusal to the byte gate — the outage
    does not disappear, it reappears as an opaque size error instead of a numbered one. The conclusion
    is therefore procedural, not physical: anyone who raises `maxModelPricingSourceBytes` (or sees the
@@ -311,7 +324,7 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    `max(0, min(modelPricingShrinkFloorEntries, baseline - allowance))`, reusing the same
    `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
    constants as item 2 rather than inventing new ones: a real day's churn (item 2's dated endpoints
-   reproduce as ~32 entries/day and its December band is ~55-64/day off deployment history -- both are
+   reproduce as ~32 entries/day and its December band is ~55-64/day off deployment history — both are
    *upward* counts; equal downward churn is an inference from that same order of magnitude, not a
    measured deprecation series — re-derive both directions from item 1's
    command on two dates before moving this constant) has to stay clear of the guard in

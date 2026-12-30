@@ -21,7 +21,9 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 // That is a conditional guarantee, not an absolute one, and the condition is stated so the next
 // reader can check it: once the average density passes about 839 bytes per accepted entry (bigger price
 // objects, more metadata per model), the byte gate answers first again and the refusal degrades to
-// "response exceeded 16 MiB". At that point the action is the same as raising the byte gate --
+// the size error this file throws -- `Model pricing source response exceeds <maxModelPricingSourceBytes>
+// bytes`, i.e. a byte count with no entry count in it (see `readBoundedBody`). At that point the
+// action is the same as raising the byte gate --
 // re-derive both ceilings together, since either one moved without the other is what makes a
 // constant unreachable.
 //
@@ -180,8 +182,9 @@ export async function fetchModelPricingSource(
 // is flattened by the absolute ceiling and the gate becomes a flat wall again, which can refuse
 // forever. Growing past this ceiling does not make refusals disappear -- it hands the refusal to
 // the byte gate at whatever capacity the current density gives (23,259 on the 2026-12-29 reading,
-// 23,249 on 2026-12-30), so the same outage reappears as an opaque
-// "response exceeded 16 MiB" instead of a numbered refusal. That is why the ceiling needs a human
+// 23,249 on 2026-12-30), so the same outage reappears as the opaque byte-count error from
+// `readBoundedBody` (`Model pricing source response exceeds <bytes>`) instead of a numbered refusal.
+// That is why the ceiling needs a human
 // to re-derive it (with the byte gate, the floor and the per-day term) rather than being treated
 // as unreachable-in-practice: the failure shape moves, it is not removed.
 export function allowedModelPricingEntries(previousModelCount: number, staleDays: number): number {
@@ -217,7 +220,7 @@ export function allowedModelPricingEntries(previousModelCount: number, staleDays
 // less likely to be refused; taking the max instead would raise the false-rejection line and buy
 // nothing for the collapse class this gate exists to stop. Reusing
 // `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
-// rather than inventing new constants is the point: an ordinary day's churn is a handful of entries
+// rather than inventing new constants is the point: an ordinary day's churn is tens of entries
 // either direction, so the tolerance for shrinking is the same tolerance granted for growing.
 // Clamped at zero: a baseline smaller than one allowance has no floor worth protecting, since
 // `models.length >= 1` already cleared the empty-catalogue check above.
