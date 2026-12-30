@@ -785,14 +785,14 @@ func stringExtra(state State, key string) (string, bool) {
 	return value, true
 }
 
-// scanGapMarker reports whether a cursor records an incomplete last scan. This
-// writer only ever emits `true`; any other stored shape reads as absent, so a
-// hand-edited or future-validated value cannot silently turn into "everything was
-// cut". validateTopLevel has no rule for the key yet (cursor.go), which is what makes
-// the shape check here the guard.
+// scanGapMarker reports whether a cursor records an incomplete last scan. Presence
+// alone is the answer, in the conservative direction: this writer only ever emits
+// `true`, validateTopLevel rejects any other shape on read, and if a value somehow
+// reaches here malformed it still says "the tree was cut" rather than quietly
+// re-opening reclamation and watermark advance.
 func scanGapMarker(state State) bool {
-	raw, ok := state.ExtraValue(incompleteKey)
-	return ok && string(raw) == "true"
+	_, ok := state.ExtraValue(incompleteKey)
+	return ok
 }
 
 func highWater(state State) float64 {
