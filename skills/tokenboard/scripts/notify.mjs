@@ -113,7 +113,10 @@ export function executeTokenBoardSync(source, options = {}) {
   // fails here with the same message) plus a minute for its self-kill first,
   // saturating at the int32 ceiling the budget validator itself allows: past
   // it spawnSync stops enforcing the timeout at all, and an unenforced bound
-  // is the silent-unbounded wait this wave removed.
+  // is the silent-unbounded wait this wave removed. At the ceiling itself the
+  // outer bound saturates to the child's own budget, so the promised one
+  // minute of self-kill headroom collapses to zero there — still strictly
+  // better than the unenforced overflow, never worse than the child's timer.
   const outerTimeoutMs = Math.min(readHookSyncTimeoutMs(options.env || process.env) + 60_000, maxHookSyncTimeoutMs)
   const result = spawn(
     options.nodePath || process.execPath,
@@ -837,11 +840,19 @@ function publishTrailingLock(lockPath, record, runtime) {
     //   that gap sees no record and refuses our OWN publish even though the
     //   lock returns to ours right after; at the child-pid call site the
     //   spawn already happened, so the published identity never lands and
-    //   the record keeps the (soon-exiting) parent pid.
-    // Both are bounded: the child still releases by token (an absent or
-    // replaced record is left alone), the downstream sync.lock /
-    // collector-run.lock serialize real worker runs, and the next event
-    // re-acquires with a fresh record.
+    //   the record keeps the (soon-exiting) parent pid. Second landing of
+    //   that same ordering: if the reclaimer's restore completes BEFORE the
+    //   catch-path releaseTrailingLock, the release reads our own restored
+    //   record and deletes it successfully — the spawned child then runs
+    //   with NO trailing record and a later event may dispatch a second
+    //   worker. That case points the DOUBLE-dispatch direction (the one
+    //   these fences exist to prevent), not the fail-open one; it stays
+    //   bounded only downstream, by sync.lock / collector-run.lock
+    //   serializing real worker runs.
+    // Bounded, but asymmetrically: the false refusal degrades to
+    // re-acquisition on the next event (fewer dispatches), while the
+    // record-deleted-after-spawn case is covered by downstream locks plus the
+    // token-checked release (an absent or replaced record is left alone).
     const current = readTrailingLockRecord(lockPath, runtime)
     if (!current || current.token !== record.token) {
       throw new Error('TokenBoard trailing lock publication refused: the lock is no longer ours')
