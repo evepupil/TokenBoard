@@ -654,7 +654,8 @@ test('a waived run keeps the ordinary transient retry chain', () => {
     }
   })
   assert.deepEqual(trailing, ['codex'], 'the transient retry is still scheduled')
-  assert.equal(result.transientRetriesSkipped, undefined)
+  assert.equal(result.starvationWaiver, true, 'the run was a waiver, not an ordinary deferral')
+  assert.ok(fs.files.has('/state/starvation-attempt.json'), 'and the spend is on disk, not only in memory')
 })
 
 test('two hooks in the same minute do not both spend a waiver', () => {
@@ -726,4 +727,31 @@ test('a damaged waiver record reads as no recent waiver, and never fails the hoo
     assert.equal(result.error, undefined, `${label}: reading the budget is best-effort`)
     assert.deepEqual(runs, ['codex'], `${label}: an unusable record must not block the waiver forever`)
   }
+})
+
+test('a waiver deferred by the failure backoff does not spend the budget', () => {
+  // The attempt used to be recorded before the backoff gate, so an endpoint outage — during which
+  // nothing scans at all — consumed a 30-minute waiver budget on every hook.
+  const fs = memoryRuntime({
+    '/state/last-failure.json': new Date(pressureNowMs - 60_000).toISOString(),
+    '/state/starvation-attempt.json': new Date(pressureNowMs - 40 * 60 * 1000).toISOString()
+  })
+  const runs = []
+  const result = starvedHook({
+    fs,
+    pid: 880,
+    clock: () => pressureNowMs,
+    pressure: alwaysBusyLoad(),
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, [])
+  assert.equal(result.skippedReason, skipReasons.failureBackoff)
+  assert.equal(
+    fs.files.get('/state/starvation-attempt.json'),
+    new Date(pressureNowMs - 40 * 60 * 1000).toISOString(),
+    'the record must be untouched: no scan ran, so nothing was spent'
+  )
 })

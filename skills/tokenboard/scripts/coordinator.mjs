@@ -302,7 +302,6 @@ function runCoordinator(trigger, runtime, result) {
     // checkpoint, so the following run reads just as starved and the machine trades "never collects"
     // for "always scans".
     const starvationWaiver = pressure?.starved === true
-    if (starvationWaiver) recordStarvationAttempt(runtime)
     // The cooldown above is scoped to the last *success*. Without this check a failing upload
     // endpoint means every session-end trigger starts a fresh scan that fails again — on
     // 2026-11-24 one such run spent 26.4 minutes scanning and then timed out at upload, with
@@ -322,6 +321,11 @@ function runCoordinator(trigger, runtime, result) {
         failureBackoffRemainingMs: failureRemainingMs
       }
     }
+
+    // Spend the waiver only once the run is actually going to scan. Recording it above the
+    // failure-backoff gate let an endpoint outage burn a 30-minute budget on a run that never
+    // started, which is the cost of the waiver without any of its collection.
+    if (starvationWaiver) recordStarvationAttempt(runtime)
 
     const completed = {
       ...result,

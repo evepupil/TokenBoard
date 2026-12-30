@@ -2,12 +2,22 @@
 // the producer (`coordinator.mjs`, one per skip path) and the consumer (`status.mjs`, which decides
 // which names may be printed in a report that operators paste into issues).
 //
-// Keeping them here rather than as literals at each site is the point. When they were literals plus a
-// hand-copied whitelist, the only thing linking the two was a text scan in a test, and a scan sees
-// exactly the spelling it was written for: `skippedReason: someVariable`, or a name hoisted into a
-// local const, drifts silently and the report degrades that reason into `other` while still looking
-// healthy. Producers now have to name this module, and `skip-reasons.test.mjs` fails any site that
-// does not.
+// Keeping them here rather than as literals at each site is the point: one place to add a name, and
+// the report's whitelist is derived instead of copied.
+//
+// What the guard actually catches, stated narrowly because an earlier version of this comment
+// overclaimed it. It scans `coordinator.mjs` for `skippedReason: <value>` in object-literal position
+// and requires the value to be `skipReasons.<key>`. So it catches: a bare literal at such a site, a
+// reference to a key that does not exist (which resolves to `undefined` and loses the field), and a
+// declared name no producer emits.
+//
+// It does not catch a reason set some other way — `result.skippedReason = 'device-drained'`, or a
+// value imported from elsewhere and assigned. Both were measured: each left the suite green
+// (56/56 and 129/129). Those forms would need a producer function that validates its argument, which
+// is a wider change than this wave; until then this is a reminder-level guard for the dominant
+// spelling, not a proof that every emitted name is registered. The behavioural counterpart —
+// a name reaching `/state/last-run.json` — exists for one branch
+// (`no-pending-signal`) and is the only place the property is actually demonstrated.
 //
 // Frozen, and exported as a predicate plus a frozen list rather than a live `Set`: an imported
 // mutable Set is the redaction whitelist, and one `.add()` call by any importer would widen what the
