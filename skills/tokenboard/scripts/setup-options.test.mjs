@@ -12,6 +12,10 @@ import {
   shouldUseDeviceLink,
   shouldWarmHookCursorsBeforeInstall
 } from './setup-options.mjs'
+import { readDeviceLink, writeDeviceLink } from './device-link.mjs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 test('setup install options inherit saved server profile values', () => {
   assert.deepEqual(
@@ -838,4 +842,58 @@ test('setup reads a blank TOKENBOARD_ROUTING environment as unset and keeps the 
     resolveSetupInstallOptions({ flags: {}, env: { TOKENBOARD_ROUTING: '' }, profile: {} }).gatewayRouting,
     undefined
   )
+})
+
+// K1a-4: the reconnect flow reads the link without the lock, spends up to 15s
+// on the network round-trip, then writes back. A rotate-token that finished
+// inside that window (simulated in the fetcher) has published a new device
+// identity; the write-back rotates only the installClaim the response
+// returned, so the rotated identity must survive. Red on the old code: the
+// pre-network snapshot overwrote `dev_rotated`/`inst_rotated`.
+test('reconnect write-back keeps a rotated identity from the network window', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-setup-options-rotate-window-'))
+  const previousConfigDir = process.env.TOKENBOARD_CONFIG_DIR
+  process.env.TOKENBOARD_CONFIG_DIR = root
+  try {
+    writeDeviceLink({
+      serverOrigin: 'https://tokenboard.example.com',
+      deviceId: 'dev_1',
+      installationId: 'inst_1',
+      installClaim: 'claim-old'
+    })
+
+    const pairingCode = await createPairingCodeFromDeviceLink({
+      baseUrl: 'https://tokenboard.example.com',
+      readDeviceLink: () => ({
+        serverOrigin: 'https://tokenboard.example.com',
+        deviceId: 'dev_1',
+        installationId: 'inst_1',
+        installClaim: 'claim-old'
+      }),
+      writeDeviceLink,
+      fetcher: async () => {
+        writeDeviceLink({
+          serverOrigin: 'https://tokenboard.example.com',
+          deviceId: 'dev_rotated',
+          installationId: 'inst_rotated',
+          installClaim: 'claim_rotated'
+        })
+        return Response.json({ pairingCode: 'pairing-code', installClaim: 'claim_refreshed' })
+      }
+    })
+
+    assert.equal(pairingCode, 'pairing-code')
+    const stored = readDeviceLink({ serverOrigin: 'https://tokenboard.example.com' })
+    assert.equal(stored.deviceId, 'dev_rotated', 'the write-back may not stomp a rotated deviceId with its snapshot')
+    assert.equal(
+      stored.installationId,
+      'inst_rotated',
+      'the write-back may not stomp a rotated installationId with its snapshot'
+    )
+    assert.equal(stored.installClaim, 'claim_refreshed')
+  } finally {
+    if (previousConfigDir === undefined) delete process.env.TOKENBOARD_CONFIG_DIR
+    else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
+    await rm(root, { recursive: true, force: true })
+  }
 })

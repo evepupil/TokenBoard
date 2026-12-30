@@ -575,3 +575,71 @@ test('writeDeviceLink gives up after the bounded retries with the error visible'
     'the temp file must be cleaned up when the rename fails'
   )
 })
+
+// K1a-4: `createPairingCodeFromDeviceLink` reads the link without the lock,
+// spends up to 15s on the network, and writes back what it read. A
+// rotate-token that completed inside that window already published a new
+// deviceId/installationId under the lock; the reconnect's write-back (which
+// only ever rotates the installClaim it got from the server) must not stomp
+// those values back to the stale snapshot. `updateOnly` re-reads the store
+// inside the lock and refreshes only the named fields.
+test('writeDeviceLink updateOnly keeps fields it did not rotate', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-updateonly-'))
+  try {
+    writeDeviceLink(
+      {
+        serverOrigin: 'https://tokenboard.example',
+        deviceId: 'device-rotated',
+        installationId: 'installation-rotated',
+        installClaim: 'claim-old'
+      },
+      { configDir: root }
+    )
+
+    writeDeviceLink(
+      {
+        serverOrigin: 'https://tokenboard.example',
+        deviceId: 'device-snapshot-stale',
+        installationId: 'installation-snapshot-stale',
+        installClaim: 'claim-refreshed'
+      },
+      { configDir: root, updateOnly: ['installClaim'] }
+    )
+
+    const stored = readDeviceLink({ configDir: root, serverOrigin: 'https://tokenboard.example' })
+    assert.equal(stored.deviceId, 'device-rotated', 'a rotated deviceId must survive an installClaim-only refresh')
+    assert.equal(
+      stored.installationId,
+      'installation-rotated',
+      'a rotated installationId must survive an installClaim-only refresh'
+    )
+    assert.equal(stored.installClaim, 'claim-refreshed')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('writeDeviceLink updateOnly writes the whole link when no entry exists yet', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-updateonly-new-'))
+  try {
+    writeDeviceLink(
+      {
+        serverOrigin: 'https://tokenboard.example',
+        deviceId: 'dev_first',
+        installationId: 'inst_first',
+        installClaim: 'claim_first'
+      },
+      { configDir: root, updateOnly: ['installClaim'] }
+    )
+    const stored = readDeviceLink({ configDir: root, serverOrigin: 'https://tokenboard.example' })
+    assert.deepEqual(stored, {
+      version: 1,
+      serverOrigin: 'https://tokenboard.example',
+      deviceId: 'dev_first',
+      installationId: 'inst_first',
+      installClaim: 'claim_first'
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

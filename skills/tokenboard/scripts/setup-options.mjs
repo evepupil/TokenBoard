@@ -297,12 +297,21 @@ export async function createPairingCodeFromDeviceLink({
       throw new Error('Failed to refresh TokenBoard device link after reconnect')
     }
     try {
-      await writeDeviceLink({
-        serverOrigin: baseOrigin,
-        deviceId: deviceLink.deviceId,
-        installationId: deviceLink.installationId,
-        installClaim: result.installClaim
-      })
+      // The link above was read before the (up to 15s) network call, so only
+      // the installClaim this response actually rotates gets written; a
+      // rotate-token that completed during the window keeps its newer
+      // deviceId/installationId on disk (`writeDeviceLink` re-reads inside
+      // the lock and merges). Without this the stale snapshot would overwrite
+      // the rotated pair with pre-network values.
+      await writeDeviceLink(
+        {
+          serverOrigin: baseOrigin,
+          deviceId: deviceLink.deviceId,
+          installationId: deviceLink.installationId,
+          installClaim: result.installClaim
+        },
+        { updateOnly: ['installClaim'] }
+      )
     } catch {
       throw new Error('Failed to refresh TokenBoard device link after reconnect')
     }

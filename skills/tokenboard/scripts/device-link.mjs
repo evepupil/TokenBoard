@@ -21,21 +21,56 @@ export function deviceLinkPath(root = configDir()) {
   return join(root, 'device-link.json')
 }
 
+const updateOnlyFields = new Set(['deviceId', 'installationId', 'installClaim'])
+
 export function writeDeviceLink(link, options = {}) {
   const root = options.configDir || configDir()
   const path = options.path || deviceLinkPath(root)
   const fs = options.fs || defaultFs
   const normalized = normalizeDeviceLink(link)
+  const updateOnly = resolveUpdateOnly(options.updateOnly)
   fs.mkdirSync(root, { recursive: true })
   const update = () => {
-    syncDeviceLinkToConfig(normalized, root, { ...options, lockHeld: true })
+    // The store is re-read here, inside the lock, so an `updateOnly` refresh
+    // (the reconnect write-back: only the installClaim it just received)
+    // merges onto whatever the last holder published. Without it, a caller
+    // that read the link before a 15s network window would rewrite the entry
+    // from its stale snapshot and undo a concurrent rotate-token's new
+    // deviceId/installationId — see `setup-options.mjs`
+    // `createPairingCodeFromDeviceLink`.
     const store = readDeviceLinkStore(path, fs)
-    store.servers[normalized.serverOrigin] = storedDeviceLink(normalized)
+    const effective = updateOnly
+      ? applyUpdateOnly(normalized, store.servers[normalized.serverOrigin], updateOnly)
+      : normalized
+    syncDeviceLinkToConfig(effective, root, { ...options, lockHeld: true })
+    store.servers[effective.serverOrigin] = storedDeviceLink(effective)
     writeDeviceLinkStore(path, store, fs, root)
   }
   if (options.fs || options.lockHeld) update()
   else withCredentialsLock(root, update)
   return path
+}
+
+function resolveUpdateOnly(updateOnly) {
+  if (updateOnly === undefined) return null
+  if (!Array.isArray(updateOnly) || updateOnly.length === 0) {
+    throw new Error('Invalid writeDeviceLink updateOnly: expected a non-empty list of link fields')
+  }
+  for (const field of updateOnly) {
+    if (typeof field !== 'string' || !updateOnlyFields.has(field)) {
+      throw new Error(`Invalid writeDeviceLink updateOnly field: ${String(field)}`)
+    }
+  }
+  return [...new Set(updateOnly)]
+}
+
+function applyUpdateOnly(normalized, existing, updateOnly) {
+  if (!existing) return normalized
+  const effective = { ...normalized }
+  for (const field of updateOnlyFields) {
+    if (!updateOnly.includes(field)) effective[field] = existing[field]
+  }
+  return effective
 }
 
 export function readDeviceLink(options = {}) {
