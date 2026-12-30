@@ -4,12 +4,11 @@ import {
   getModelPricing,
   modelPricingSyncEnabled,
   modelPricingSyncIntervalHours,
-  normalizeModelPricingLimit,
   parsePricingSyncToken,
-  parseModelPricingLimit,
   runModelPricingSync,
   verifyPricingSyncToken
 } from './service'
+import { normalizeModelPricingLimit, parseModelPricingLimit } from './validation'
 
 describe('model pricing service', () => {
   test('uses a single successful source snapshot and records the sync state', async () => {
