@@ -63,6 +63,11 @@ test('coordinator uses a Windows-safe run log filename', () => {
   )
 
   const runLogPath = [...fs.files.keys()].find((path) => path.startsWith('/state/runs/') && path.endsWith('.json'))
+  // Splitting on '/' is safe here, and it is not the Windows pattern the round-9 commit fixed: these
+  // keys come from the memory filesystem's own Map, and `MemoryFiles.set` normalises every path
+  // through `normalizeMemoryPath` (backslashes to '/') before storing. That wave's failures were
+  // fixtures matching paths the *implementation* passed in from `path.join`, which arrive with
+  // platform separators intact; reading already-normalised keys back is a different case.
   const runLogName = runLogPath?.split('/').pop() || ''
   assert.match(runLogName, /\.json$/)
   assert.doesNotMatch(runLogName, /[<>:"\\|?*]/)

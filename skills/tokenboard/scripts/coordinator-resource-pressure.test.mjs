@@ -969,3 +969,45 @@ test('a run deferred for real pressure still names the signal it could not read'
   assert.deepEqual(asReadByStatus.hardEvidenceMissing, ['swap'])
   assert.deepEqual(asReadByStatus.skippedReasons, { 'resource-pressure': 1 })
 })
+
+test('the waiver-unavailable refusal carries whatever the probe reported as unreadable', () => {
+  // Round 10 P3-C. With the probe's own invariant in place (see
+  // `a granted waiver never coexists with unreadable hard evidence`) this list is empty on every
+  // reachable path, so the spread below cannot be exercised through the real probe. It is still the
+  // coordinator's contract that whatever the probe named is carried into the run record, and the
+  // user-facing promise in SKILL.md is stated for every refusal reason. So this case injects a
+  // probe that *violates* the invariant on purpose: the subject here is the pass-through, not the
+  // probe's shape (that coupling is pinned by the real-probe cases above).
+  const fs = memoryRuntime()
+  const writeFile = fs.writeFile
+  fs.writeFile = (path, value, options) => {
+    if (String(path).includes('starvation-attempt.json')) {
+      throw Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' })
+    }
+    return writeFile(path, value, options)
+  }
+  const runs = []
+  const result = starvedHook({
+    fs,
+    pid: 951,
+    clock: () => pressureNowMs,
+    pressure: () => ({
+      enabled: true,
+      pressured: false,
+      starved: true,
+      softOnly: true,
+      hardEvidenceMissing: ['swap'],
+      detail: 'load 148 (9.3/cpu, 5m) > 2/cpu'
+    }),
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, [], 'the waiver was refused, so nothing scanned')
+  assert.equal(result.skippedReason, skipReasons.waiverUnavailable)
+  assert.deepEqual(result.hardEvidenceMissing, ['swap'])
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.deepEqual(lastRun.coordination.hardEvidenceMissing, ['swap'])
+  assert.equal(lastRun.coordination.skippedReason, skipReasons.waiverUnavailable)
+})

@@ -1631,6 +1631,10 @@ test('a host that has collected nothing for over a day reports the streak', () =
   assert.deepEqual(summary.skippedSinceLastSuccessReasons, { 'resource-pressure': 4, 'lock-timeout': 2 })
   assert.equal(summary.lastSkippedAt, '2026-10-13T21:10:00.000Z')
   assert.equal(summary.lastSkippedReason, 'lock-timeout')
+  // The round is judged starved from a *trustworthy* past success, so this absence is a real
+  // statement: stamping the marker unconditionally, or laundering a future record into a past one,
+  // reddens here.
+  assert.equal('lastSuccessInFuture' in summary, false, 'a usable record carries no marker')
   assert.match(summary.notice, /6 次/)
   assert.match(summary.notice, /resource-pressure/)
   assert.match(summary.notice, /lock-timeout/)
@@ -2113,7 +2117,10 @@ test('the starvation notice keeps its 24-hour floor, and a fresh success still c
     readFile: (path) => files[basename(path)]
   })
   assert.equal(summary.starved, undefined, 'a collection 30 minutes ago is not starvation')
-  assert.equal('lastSuccessInFuture' in summary, false, 'a usable record carries no marker')
+  // No marker assertion here on purpose: this fixture returns early (`starved` is absent), so an
+  // `in summary` check would be trivially true and could not catch an unconditional marker. That
+  // assertion lives in `a host that has collected nothing for over a day reports the streak`,
+  // where the notice actually fires.
 })
 
 // ---------------------------------------------------------------------------

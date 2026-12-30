@@ -776,3 +776,48 @@ test('a Windows host whose memory probe is dead is reported, not just waved thro
   assert.equal(result.pressured, false, 'nothing was breached; blindness is not pressure')
   assert.deepEqual(result.hardEvidenceMissing, ['memory'], 'and the blind signal is named on the result')
 })
+
+// ---------------------------------------------------------------------------
+// Round 10 P3-C. SKILL.md tells users that a refused waiver names the signal that could not be read.
+// The coordinator branch that refuses a waiver because its budget could not be written is written
+// *after* the probe granted `starved`, and a waiver is only ever granted on verified hard evidence -
+// so the invariant "starved implies nothing unreadable" is what makes that promise true by
+// construction rather than by an argument about which branch is reachable.
+// ---------------------------------------------------------------------------
+
+test('a granted waiver never coexists with unreadable hard evidence', () => {
+  const granted = [
+    // darwin: memory and swap both answer, load breached, stale
+    () => darwinProbe({ swapStdout: 'total = 12288.00M  used = 3000.00M  free = 9288.00M' }).options,
+    // linux: meminfo and PSI answer
+    () => ({
+      platform: 'linux',
+      env: {},
+      readFile: (path) => {
+        if (path === '/proc/meminfo')
+          return 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nSwapTotal: 800000 kB\nSwapFree: 700000 kB\n'
+        if (path === '/proc/pressure/io') return 'some avg10=1.00 avg60=1.00 avg300=1.00 total=0\n'
+        return ''
+      },
+      loadAverage: () => [151, 148, 120],
+      cpuCount: 16,
+      nowMs: testNowMs,
+      lastCollectionMs: testNowMs - 49 * hourMs
+    }),
+    // swapless mac: not applicable is not unreadable
+    () => darwinProbe({ swapStdout: 'total = 0.00M  used = 0.00M  free = 0.00M' }).options
+  ]
+
+  for (const [index, build] of granted.entries()) {
+    const result = readResourcePressure(build())
+    assert.equal(result.starved, true, `fixture ${index} must be a granted waiver for this to mean anything`)
+    assert.equal(result.hardEvidenceMissing, undefined, `fixture ${index}: a waiver was granted on unverified evidence`)
+  }
+
+  // The complementary direction: same machine, swap unreadable, still stale - no waiver, and the
+  // refusal names the signal. Removing the missing-evidence guard from the waiver decision reddens
+  // this line, which is the point of keeping both halves in one test.
+  const refused = readResourcePressure(darwinProbe({ swapStdout: null }).options)
+  assert.equal(refused.starved, undefined, 'an unreadable floor must not buy the waiver')
+  assert.deepEqual(refused.hardEvidenceMissing, ['swap'])
+})

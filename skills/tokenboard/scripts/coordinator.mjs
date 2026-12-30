@@ -365,7 +365,12 @@ function runCoordinator(trigger, runtime, result) {
         waitedForLock: lock.waited,
         skippedSync: true,
         skippedReason: skipReasons.waiverUnavailable,
-        starvationAttemptError: runtime.starvationAttemptError
+        starvationAttemptError: runtime.starvationAttemptError,
+        // By construction a waiver is only ever *sought* when the hard signals all answered (the
+        // probe refuses it first, under `hard-signals-unreadable`), so this list is empty here today.
+        // Carried anyway: SKILL.md promises users that the signal name is reported on a refusal, and
+        // that should hold by construction rather than by a reach argument the next refactor voids.
+        ...(pressure?.hardEvidenceMissing?.length ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] } : {})
       }
     }
 
