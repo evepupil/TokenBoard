@@ -261,6 +261,14 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    it steps over the relative
    growth allowance — both are guesses about ordinary churn, not compatibility limits — and a refusal
    on this branch always reports `gate=shrink; forced=no`, since a forced run cannot reach it.
+   **What this gate removes is the worst case, not the class.** It refuses below 5,000 entries at a
+   healthy baseline, so it does stop the "500 out of 10,431, 50 days to climb back" shape above — but
+   the collapse it lets through is 5,000 entries, about a 52% removal, and recovery from *that* floor
+   is still bounded by item 2's day-aware allowance: from a 5,000-entry baseline the measured 10,436
+   needs **28 days** to pass the growth gate again, and 11,000 needs **30 days** (`5,000 + 200 × d`
+   crossing the target). So this gate turns a multi-month outage into a multi-week one for the worst
+   accepted collapse; it does not close the class, and a refused sync is still the operator-facing
+   signal, not a resolved problem.
 4. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
    string before `JSON.parse`, so this is the ceiling that actually bounds memory. It shares the
    fetch with a 20-second `AbortSignal.timeout` (`source.ts`) that covers the entire body stream, so
