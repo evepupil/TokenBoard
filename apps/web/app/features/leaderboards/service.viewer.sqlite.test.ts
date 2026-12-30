@@ -157,11 +157,90 @@ describe('leaderboard viewer highlight', () => {
     await getLeaderboard(db, { period: 'monthly' }, now, {}, 'UTC')
     expect(statements.slice(afterMiss + 1)).toHaveLength(0)
   })
+
+  // The one thing the shared entry costs that the per-viewer key did not: `slug` is user-editable,
+  // so inside an entry's lifetime a rename moves the highlight. These two cases pin that window and
+  // its bound rather than let it be a claim in a comment. They describe shipped behaviour, so they
+  // are here to catch anyone widening it (a longer TTL, or a body keyed so that a rename never
+  // refreshes), not this commit.
+  test('a rename loses the highlight for one entry lifetime and no longer', async () => {
+    const entries = installCache()
+    const { path, db } = createDb(tempDirs)
+
+    const before = await getLeaderboard(db, { period: 'monthly', viewerUserId: 'u_alice' }, now, {}, 'UTC')
+    expect(before.entries.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
+      ['alice', true],
+      ['bob', false]
+    ])
+
+    runSql(path, `UPDATE profiles SET slug = 'alice-renamed' WHERE user_id = 'u_alice';`)
+
+    // The shared body still labels that row `alice`, and the caller's live slug is now a different
+    // string, so nobody is flagged. Losing a personal marker is the whole damage: the totals on the
+    // row were public to every visitor already.
+    const stale = await getLeaderboard(db, { period: 'monthly', viewerUserId: 'u_alice' }, now, {}, 'UTC')
+    expect(stale.entries.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
+      ['alice', false],
+      ['bob', false]
+    ])
+
+    // Clearing the map stands in for the entry aging past `max-age=30`. The next request re-ranks
+    // from the live table, and the renamed row flags again — the loss cannot outlive the window.
+    entries.clear()
+    const fresh = await getLeaderboard(db, { period: 'monthly', viewerUserId: 'u_alice' }, now, {}, 'UTC')
+    expect(fresh.entries.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
+      ['alice-renamed', true],
+      ['bob', false]
+    ])
+  })
+
+  // The dual of the above, and the reason the window is worth spelling out: a released slug can be
+  // claimed inside it, and then the flag lands on a row that belongs to somebody else in the body.
+  test('a slug claimed inside the window takes the flag on the stale row', async () => {
+    const entries = installCache()
+    const { path, db } = createDb(tempDirs)
+
+    // Prime the shared body while alice still owns `alice`.
+    await getLeaderboard(db, { period: 'monthly' }, now, {}, 'UTC')
+
+    // `slug` is unique, so the claim only becomes possible once alice has moved off it — which is
+    // the same statement that makes the stale row's label a released handle.
+    runSql(path, `UPDATE profiles SET slug = 'alice-renamed' WHERE user_id = 'u_alice';`)
+    runSql(path, `UPDATE profiles SET slug = 'alice' WHERE user_id = 'u_bob';`)
+
+    const bob = await getLeaderboard(db, { period: 'monthly', viewerUserId: 'u_bob' }, now, {}, 'UTC')
+
+    // Bob's flag lands on the row the cached body still labels `alice` — Alice's totals under her
+    // old handle — and not on his own, which the same body labels `bob`. Accepted, bounded by the
+    // entry's age: it mislabels which row is "me", and exposes nothing the board does not already
+    // rank in public.
+    expect(bob.entries.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
+      ['alice', true],
+      ['bob', false]
+    ])
+
+    entries.clear()
+    // Once the body is rebuilt, the handles are the live ones: the 300-token profile now reads
+    // `alice-renamed` and Bob's reads `alice`, so his flag moves to his own row, ordered by totals.
+    const refreshed = await getLeaderboard(db, { period: 'monthly', viewerUserId: 'u_bob' }, now, {}, 'UTC')
+    expect(refreshed.entries.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
+      ['alice-renamed', false],
+      ['alice', true]
+    ])
+  })
 })
 
 // The oracle: which row the statement used to flag. Reads the fixture directly with the old
 // predicate — `profiles.user_id = viewer`, restricted to profiles the board is allowed to rank —
 // and returns that profile's slug, or `null` when the viewer is not a rankable profile.
+//
+// SYNC OBLIGATION: this is a hand-copy of the pre-change predicate, not a run of the old code. It
+// is only an oracle while its qualification clause matches the board's own in `queries.ts`
+// (`WHERE profiles.is_public = 1 AND profiles.participates_in_leaderboards = 1`). Add a condition
+// to that WHERE and change this one in the same commit, or the equivalence below silently stops
+// meaning anything. Splicing the oracle from an exported fragment would be better, but the
+// statement's privacy clause is not exported today and reshaping the module around a test would
+// widen its public surface for no production caller.
 function rankedViewerSlug(sqlite: DatabaseSync, viewerUserId: string | null): string | null {
   if (!viewerUserId) return null
   const rows = sqlite

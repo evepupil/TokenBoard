@@ -30,7 +30,9 @@ function installCache() {
 // Two counters, because a request now costs the ranked aggregate plus, for a signed-in viewer,
 // one profile lookup. What the cache exists to remove is the aggregate, so the tests that talk
 // about reuse count that one; the lookup is checked where its cost is the subject.
-function countingDb(rows: unknown[] = []) {
+// `lookup.fail` flips the profile read into an error partway through a test, which is how the
+// degradation cases reach a database that fails for the decoration only.
+function countingDb(rows: unknown[] = [], lookup: { fail?: boolean } = {}) {
   let aggregates = 0
   let profileReads = 0
   const db = {
@@ -47,6 +49,7 @@ function countingDb(rows: unknown[] = []) {
             // The profile lookup binds the viewer's user id. Answer it the way the table would,
             // so one test can hand two viewers two different slugs.
             async first() {
+              if (lookup.fail) throw new Error('profile lookup failed')
               return { slug: String(values[0] ?? '').replace(/^u_/, '') }
             }
           }
@@ -72,6 +75,11 @@ const leaderboardRow = {
   isCurrentViewer: 1,
   primaryModel: 'claude-sonnet-4-6',
   sourceTokens: JSON.stringify([{ source: 'claude-code', totalTokens: 123_456_789 }])
+}
+
+// Two ranked rows, so a test can tell "whose row is this" apart from "is the body shared".
+function boardRow(slug: string, totalTokens = 100) {
+  return { ...leaderboardRow, slug, displayName: slug, totalTokens }
 }
 
 const now = new Date('2026-05-01T10:00:00.000Z')
@@ -144,6 +152,47 @@ describe('leaderboard worker cache', () => {
       expect(key).not.toContain('viewer=')
     }
     expect(JSON.stringify(bob)).not.toContain('u_alice')
+  })
+
+  // The highlight is decoration — the panel draws one "我" marker on a row whose totals everybody
+  // already sees. So a profile lookup that fails has to cost that marker and nothing else: not the
+  // board, and not the cached copy of it. Both paths need their own case, because they fail
+  // differently. On a miss the lookup runs alongside the aggregate, so an uncaught rejection used to
+  // throw the whole request and `cache.put` never ran: the board that had already been aggregated
+  // was computed and then thrown away, and the next viewer re-aggregated it too.
+  test('a failed profile lookup still renders the board and stores it', async () => {
+    const { entries } = installCache()
+    const { db, aggregates } = countingDb([boardRow('alice'), boardRow('bob')], { fail: true })
+
+    const view = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
+
+    expect(aggregates()).toBe(1)
+    expect(view.entries.map((entry) => entry.slug)).toEqual(['alice', 'bob'])
+    expect(view.entries.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
+    expect(entries.size).toBe(1)
+    const stored = JSON.parse([...entries.values()][0])
+    expect(stored.entries.map((entry: { slug: string }) => entry.slug)).toEqual(['alice', 'bob'])
+  })
+
+  // On a hit the lookup runs inside the cache block, so a rejection used to be swallowed as a
+  // "cache fault" and fall through to the database — quietly turning a cached read back into the
+  // aggregate the cache exists to remove.
+  test('a failed profile lookup on a hit serves the cached board without re-aggregating', async () => {
+    const { entries } = installCache()
+    const lookup: { fail?: boolean } = {}
+    const { db, aggregates } = countingDb([boardRow('alice'), boardRow('bob')], lookup)
+
+    const first = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
+    expect(first.entries.map((entry) => entry.isCurrentViewer)).toEqual([true, false])
+
+    lookup.fail = true
+    const second = await getLeaderboard(db, { viewerUserId: 'u_alice' }, now, {}, 'Asia/Shanghai')
+
+    // Degraded to no highlight, and still a hit.
+    expect(aggregates()).toBe(1)
+    expect(second.entries.map((entry) => entry.slug)).toEqual(['alice', 'bob'])
+    expect(second.entries.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
+    expect(entries.size).toBe(1)
   })
 
   test('keys the entry by the whole ranked window and the summary mode', async () => {

@@ -165,11 +165,19 @@ function leaderboardCacheRequest(input: {
 /**
  * Flags the caller's own row, outside the cache.
  *
- * Matching on `slug` rather than `user_id` is exact, not approximate: `profiles.user_id` is the
- * primary key and `profiles.slug` is unique, so a slug belongs to one profile. Both are pinned
- * against the real schema in `service.viewer.sqlite.test.ts`, together with the old statement's
- * answer for every kind of viewer — including the ones it flagged nobody for, because a private or
- * opted-out profile has no row on a board that only ranks public participants.
+ * At any instant a slug names exactly one profile — `profiles.user_id` is the primary key and
+ * `profiles.slug` is unique, both pinned against the real schema in
+ * `service.viewer.sqlite.test.ts` — so this matches one row, never a set. It is not, however, the
+ * same identity the statement used to compare: `slug` is user-editable and the cached body can be
+ * a TTL old. Inside that window a rename moves the highlight — the viewer who renamed gets no flag,
+ * and whoever claims the released slug gets the flag on the row the body still labels with the old
+ * slug. Both are bounded by `leaderboardCacheTtlSeconds`, neither discloses anything the board does
+ * not already show publicly, and both are tested rather than assumed. Comparing `user_id` inside the
+ * statement was immune to renames; that immunity is the price of the shared entry, taken on purpose.
+ *
+ * The old statement's answer for every kind of viewer is pinned too, including the ones it flagged
+ * nobody for: a private or opted-out profile has no row on a board that only ranks public
+ * participants.
  *
  * Returns a copy. The caller hands the undecorated view to the cache, and a shared entry must not
  * be able to pick up the first reader's highlight.
@@ -189,14 +197,31 @@ function decorateForViewer(view: LeaderboardView, viewerSlug: string | null): Le
  * The caller's slug, which is all the highlight needs. `null` for an anonymous visitor, who is not
  * flagged and costs no read at all. A signed-in visitor with no profile row gets `null` too: only
  * the authenticated boundaries create one, and this page is public.
+ *
+ * A failed read is `null` as well, and that is the degradation contract: the flag is decoration, so
+ * losing it must not lose the board. Without the catch this one read could take `cache.put` down
+ * with it on a miss — the aggregated body was computed and thrown away, and the next viewer
+ * re-aggregated it — while on a hit its rejection was swallowed by the cache block, which reads as a
+ * cache fault and falls through to the very aggregate the cache exists to avoid.
+ *
+ * This is a second read of the viewer's own `profiles` row: the routes already read that row for
+ * their timezone, through `resolveViewerTimezone`. Folding the two into one `SELECT timezone, slug`
+ * would mean either reaching into `features/settings`' accessor from this feature or duplicating it
+ * here — including its `timezone_source` defaulting and its NOT_FOUND contract, which is what lets a
+ * signed-in visitor without a profile still render. One indexed single-row read is the cheaper price
+ * than a second owner for that query, so it stays separate on purpose.
  */
 async function readViewerSlug(db: D1Database, viewerUserId: string | null): Promise<string | null> {
   if (!viewerUserId) return null
-  const row = await db
-    .prepare('SELECT slug FROM profiles WHERE user_id = ? LIMIT 1')
-    .bind(viewerUserId)
-    .first<{ slug: string | null }>()
-  return row?.slug ?? null
+  try {
+    const row = await db
+      .prepare('SELECT slug FROM profiles WHERE user_id = ? LIMIT 1')
+      .bind(viewerUserId)
+      .first<{ slug: string | null }>()
+    return row?.slug ?? null
+  } catch {
+    return null
+  }
 }
 
 function leaderboardCacheResponse(view: LeaderboardView) {
