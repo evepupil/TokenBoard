@@ -126,3 +126,48 @@ func TestReadSessionRootsReportsACutSubtreeAndKeepsScanning(t *testing.T) {
 		t.Fatalf("diagnostic = %q, want the executable locating hint", lines[0])
 	}
 }
+
+// The helper the CLI asks before it warms a Codex hook cursor: it must answer with the
+// same roots and the same symlink policy the scoped collection uses, or the warm and the
+// collection disagree about what "covered" means.
+func TestCodexHomeHasPrunedSessionsAnswersForTheSameRootsTheScopeWalks(t *testing.T) {
+	home := t.TempDir()
+	sessions := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "rollout-visible.jsonl"),
+		[]byte(`{"type":"event_msg"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A home whose sessions all sit inside the cap is not pruned.
+	pruned, err := CodexHomeHasPrunedSessions(home, nil)
+	if err != nil {
+		t.Fatalf("clean home: %v", err)
+	}
+	if pruned {
+		t.Fatal("a tree the walk read completely must not report a cut")
+	}
+
+	hidden := filepath.Join(nestPastTheWalkDepth(t, sessions, 9), "rollout-hidden.jsonl")
+	if err := os.WriteFile(hidden, []byte(`{"type":"event_msg"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err = CodexHomeHasPrunedSessions(home, nil)
+	if err != nil {
+		t.Fatalf("pruned home: %v", err)
+	}
+	if !pruned {
+		t.Fatal("the subtree the walker cut must reach the caller that decides about warming")
+	}
+
+	// A home with no session directories at all is "no history", not "cut history".
+	empty, err := CodexHomeHasPrunedSessions(filepath.Join(home, "absent"), nil)
+	if err != nil {
+		t.Fatalf("absent home: %v", err)
+	}
+	if empty {
+		t.Fatal("a home nothing was skipped from must not report a cut")
+	}
+}

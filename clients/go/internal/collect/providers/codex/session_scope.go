@@ -1150,6 +1150,33 @@ func (runner *scopeRunner) prepareSessionScans() (*sessionScans, error) {
 	return &sessionScans{scans: scans, homeCount: len(codexHomes), limits: limits}, nil
 }
 
+// CodexHomeHasPrunedSessions reports whether the bounded walk over one home's
+// session roots cuts a subtree, using the same roots and the same symlink policy as
+// readSessionRoots. The CLI needs exactly this before it warms a Codex hook cursor:
+// the warm writes "everything up to here was covered", and a full Codex collection
+// that skipped a subtree has not earned that claim.
+//
+// A home whose roots do not exist is not pruned (nothing was skipped; the tool simply
+// has no history there), and a root the policy refuses is returned as an error for the
+// caller to decide about - the CLI treats any failure to prove coverage as a reason not
+// to claim it.
+func CodexHomeHasPrunedSessions(codexHome string, symlinkRoots []string) (bool, error) {
+	for _, name := range codexSessionRootNames {
+		files, ok, err := scopeResolveSessionFiles(filepath.Join(codexHome, name), sessionwalk.Options{
+			RejectRootSymlink:   true,
+			AllowedRootSymlinks: symlinkRoots,
+			RootBoundary:        codexHome,
+		})
+		if err != nil {
+			return false, err
+		}
+		if ok && files.Gap != nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // readSessionRoots ports readSessionRoots: resolve each session directory
 // through the symlink policy, then re-read its metadata so a directory rotated
 // away between resolution and the read is skipped rather than reported.

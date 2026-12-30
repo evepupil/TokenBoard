@@ -33,6 +33,12 @@ func warmHookCursors(
 	for _, source := range sources {
 		switch contract.Source(source) {
 		case contract.SourceClaudeCode:
+			// Claude Code's full collection walks adapters/claude, which is
+			// deliberately unbounded in depth (paths.go: collectJSONLFiles - "ccusage
+			// has no depth cap"), so a completed full scan really did see the whole
+			// tree and the claim holds even while the hook walk keeps pruning subtrees.
+			// The Codex branch below cannot say the same: its full collection goes
+			// through sessionwalk, which now cuts instead of failing.
 			if err := sessioncursor.WarmHookCursorHighWater(sessioncursor.WarmInput{
 				StateDir:    stateDir,
 				Source:      contract.SourceClaudeCode,
@@ -45,7 +51,7 @@ func warmHookCursors(
 			// decides whether that is the legacy cursor or a hashed profile
 			// cursor, and it must be the same plan the hook runs use, or the
 			// warm would advance a cursor nothing reads.
-			if err := warmCodexHookCursors(stateDir, startedAt, env); err != nil {
+			if err := warmCodexHookCursors(stateDir, startedAt, env, stderr); err != nil {
 				return fmt.Errorf("%s hook cursor warm failed: %w", source, err)
 			}
 		}
@@ -56,7 +62,17 @@ func warmHookCursors(
 // warmCodexHookCursors ports the Codex branch of warmHookCursors: resolve the
 // homes, resolve the cursor plan for this state directory, and advance each
 // home's cursor.
-func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env) error {
+//
+// Advancing is conditional. The Codex full collection reads the same two roots
+// through the same bounded walker the hooks use, and that walker now cuts a
+// subtree past its ceiling instead of failing the source. A warm that ran after
+// such a scan would write "everything up to here was covered" over ground nothing
+// read, and a session that only becomes reachable once the obstacle is gone would
+// then sit below the hook's scan window for good. So: ask the walker the same
+// question it asked itself, and where it cannot prove it read the whole tree, leave
+// the mark where it is. Skipping the warm is cheap - the next hook scan re-reads a
+// wider window - and wrong claiming is not.
+func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env, stderr io.Writer) error {
 	homes, err := codex.ResolveHomes(codex.ResolveHomesInput{
 		JSONValue:   env("TOKENBOARD_CODEX_HOMES_JSON"),
 		LegacyValue: env("CODEX_HOME"),
@@ -68,7 +84,32 @@ func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env) error {
 	if err != nil {
 		return err
 	}
+	configuredRoots := env("TOKENBOARD_CODEX_SYMLINK_ROOTS_JSON")
+	var symlinkRoots []string
+	// Same reading as the collection: an unset variable means "no allowed roots", not
+	// a malformed one (resolveSymlinkRootsFromOptions in the provider).
+	if strings.TrimSpace(configuredRoots) != "" {
+		var err error
+		symlinkRoots, err = codex.ParseSymlinkRootsJSON(configuredRoots)
+		if err != nil {
+			// The collection itself has already failed on a malformed value before this
+			// point; here it only costs the optimisation, so refuse the claim rather than
+			// fail the sync over it.
+			warnWarm(stderr, "codex hook cursor warm skipped: could not read the configured Codex symlink roots")
+			return nil
+		}
+	}
 	for index := range homes {
+		pruned, err := codex.CodexHomeHasPrunedSessions(homes[index], symlinkRoots)
+		if err != nil {
+			// Same rule: a root the walker refuses is a root nothing can claim about.
+			warnWarm(stderr, "codex hook cursor warm skipped: the session tree could not be read")
+			continue
+		}
+		if pruned {
+			warnWarm(stderr, "codex hook cursor warm skipped: the session scan cut subtrees past a scan ceiling")
+			continue
+		}
 		if err := sessioncursor.WarmHookCursorHighWater(sessioncursor.WarmInput{
 			StateDir:    stateDir,
 			Source:      contract.SourceCodex,
@@ -79,6 +120,15 @@ func warmCodexHookCursors(stateDir string, startedAt time.Time, env Env) error {
 		}
 	}
 	return nil
+}
+
+// warnWarm reports a skipped warm. The writer is the run's stderr, which the CLI has
+// already wrapped in the path redactor.
+func warnWarm(stderr io.Writer, message string) {
+	if stderr == nil {
+		return
+	}
+	fmt.Fprintln(stderr, message)
 }
 
 // isAllDateFilter ports iso-calendar-date.ts isAllDateFilter.

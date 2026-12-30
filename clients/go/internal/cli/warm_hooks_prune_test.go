@@ -1,0 +1,116 @@
+package cli
+
+// Wave G2 hand-off item 4: the Codex warm must not claim coverage the bounded walker
+// did not earn. A warm writes "everything up to here was covered" into the hook cursor,
+// and after a full collection that cut a subtree that sentence is false - a session that
+// only becomes reachable later would then sit below the hook's scan window for good.
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessioncursor"
+)
+
+// buildCodexHomeWithPrunedSessions lays out one Codex home: a session the walk reaches
+// and a second one filed under nine directories, which is past its depth ceiling.
+func buildCodexHomeWithPrunedSessions(t *testing.T, home string, deep bool) string {
+	t.Helper()
+	sessions := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "rollout-visible.jsonl"),
+		[]byte("{\"type\":\"session_meta\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !deep {
+		return sessions
+	}
+	current := sessions
+	for level := 1; level <= 9; level++ {
+		current = filepath.Join(current, "d"+string(rune('0'+level)))
+		if err := os.Mkdir(current, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(current, "rollout-hidden.jsonl"),
+		[]byte("{\"type\":\"session_meta\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return sessions
+}
+
+func codexWarmHighWater(t *testing.T, stateDir string) (float64, bool) {
+	t.Helper()
+	cursor, err := sessioncursor.Read(filepath.Join(stateDir, "codex-cursor.json"), "codex")
+	if err != nil {
+		t.Fatalf("read the warmed cursor: %v", err)
+	}
+	raw, ok := cursor.ExtraValue("lastScanHighWaterMs")
+	if !ok {
+		return 0, false
+	}
+	var value float64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("high-water is not a number: %s", raw)
+	}
+	return value, true
+}
+
+func TestWarmHookCursorsDoNotAdvanceTheCodexMarkOverAPrunedTree(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	home := filepath.Join(root, "codex")
+	buildCodexHomeWithPrunedSessions(t, home, true)
+	startedAt := time.Date(2026, 5, 22, 1, 0, 0, 0, time.UTC)
+	env := func(key string) string {
+		if key == "CODEX_HOME" {
+			return home
+		}
+		return ""
+	}
+
+	var stderr bytes.Buffer
+	if err := warmHookCursors([]string{"codex"}, stateDir, startedAt, Options{}, env, "all", "", &stderr); err != nil {
+		t.Fatalf("a pruned tree must not fail the sync: %v", err)
+	}
+	if _, ok := codexWarmHighWater(t, stateDir); ok {
+		t.Fatal("the warm advanced the mark over a tree the scan cut: the cursor now claims coverage nothing earned")
+	}
+	if stderr.Len() == 0 {
+		t.Fatal("skipping a warm has to be said, not swallowed")
+	}
+}
+
+// Control: without the cut subtree the same warm does advance. Without this half the
+// first assertion would pass on a warm that never writes anything.
+func TestWarmHookCursorsAdvanceTheCodexMarkForAWholeTree(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	home := filepath.Join(root, "codex")
+	buildCodexHomeWithPrunedSessions(t, home, false)
+	startedAt := time.Date(2026, 5, 22, 1, 0, 0, 0, time.UTC)
+	env := func(key string) string {
+		if key == "CODEX_HOME" {
+			return home
+		}
+		return ""
+	}
+
+	var stderr bytes.Buffer
+	if err := warmHookCursors([]string{"codex"}, stateDir, startedAt, Options{}, env, "all", "", &stderr); err != nil {
+		t.Fatal(err)
+	}
+	value, ok := codexWarmHighWater(t, stateDir)
+	if !ok {
+		t.Fatal("a whole tree must still warm; the guard is not a blanket refusal")
+	}
+	if value != float64(startedAt.UnixMilli()) {
+		t.Errorf("high-water = %v, want %v", value, float64(startedAt.UnixMilli()))
+	}
+}
