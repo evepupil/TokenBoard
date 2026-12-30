@@ -5,8 +5,7 @@ import { readRateLimitPolicies } from '../../../lib/rate-limit'
 import { GET } from './model-pricing'
 
 vi.mock('../../../features/model-pricing/service', () => ({
-  getModelPricing: vi.fn(),
-  maxModelPricingPageSize: 1_000
+  getModelPricing: vi.fn()
 }))
 
 // The route charges the per-IP ceiling on a cache miss, inside the cached-response builder.
