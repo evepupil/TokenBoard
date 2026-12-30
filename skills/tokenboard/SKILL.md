@@ -189,9 +189,17 @@ skipped trigger's signal stays queued for the next hook run to acknowledge.
 A hook trigger is also skipped while the host reports resource pressure: free memory under 10%,
 swap at or above 90% used, Linux I/O PSI at or above 60, or load average over two per CPU. The
 signal is queued the same way and the scheduled run, which is never gated, collects it. The
-probe fails open, so an unreadable metric never stops a sync. Thresholds are tunable with
-`TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT`, `TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT` and
-`TOKENBOARD_RESOURCE_IO_AVG10_MAX`; `TOKENBOARD_RESOURCE_GUARD=off` disables the guard.
+load rule uses the smaller of the 1- and 5-minute averages, so a single compile or install does
+not starve the hook for the evening while a genuinely saturated machine is still deferred.
+
+Memory, swap and I/O are hard signals and always defer. Load is a soft signal: it is not enough
+to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
+all counts as having reached that point), because on a permanently loaded host the soft signal
+alone means the hook never runs. The probe fails open, so an unreadable metric never stops a sync.
+Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT`,
+`TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT`, `TOKENBOARD_RESOURCE_IO_AVG10_MAX`,
+`TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (fractions allowed) and `TOKENBOARD_RESOURCE_STALE_AFTER_MS`
+(positive whole milliseconds); `TOKENBOARD_RESOURCE_GUARD=off` disables the guard.
 
 A hook run that fails for a reason a rerun would repeat (an unreachable endpoint a TLS
 handshake cannot complete, a broken provider) writes a private failure checkpoint, and further

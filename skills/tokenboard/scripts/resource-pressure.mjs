@@ -17,6 +17,32 @@ export const defaultIoAvg10Max = 60
 // CPU is the point where a scan competes with the machine instead of sharing it.
 export const defaultLoadPerCpuMax = 2
 
+// The four signals split by *what they protect*, because they do not protect against the same
+// accident. memory / swap / io are the 2026-11-24 shape: a scan that cannot get memory or disk
+// stops being a two-minute job and becomes a 26-minute one that dies before the upload is
+// acknowledged, and letting that happen again is worse than missing a collection. Load is a
+// contention reading with no such cliff — a scan on a busy machine is slow but finishes — so it
+// may be traded away, and `defaultStarvationStaleAfterMs` below is what it gets traded against.
+export const hardPressureReasons = ['memory', 'swap', 'io']
+export const softPressureReasons = ['load']
+
+// The two lists above are the whole classification: a breach is soft only if its reason is named
+// there. A reason added to the rules below without being listed reads as hard, which is the
+// fail-closed direction — a new signal starts by blocking and has to be argued down to soft.
+const severityByReason = new Map([
+  ...hardPressureReasons.map((reason) => [reason, 'hard']),
+  ...softPressureReasons.map((reason) => [reason, 'soft'])
+])
+
+// 48 hours with nothing collected. A machine that is permanently over the load threshold refuses
+// every hook and never collects anything at all: on the reporting machine the run log sits pinned at
+// its 1,024-entry cap (`defaultMaxRunLogs`), the entries inside it are 381 `resource-pressure`
+// skips against 31 successes over ten days, and `last-success.json` has not moved since
+// 2026-12-26 18:45. Two days is the point where "wait for a quieter moment" has demonstrably
+// stopped meaning "wait", and it is still long enough that a scheduled sync every few hours keeps
+// the soft gate fully armed.
+export const defaultStarvationStaleAfterMs = 48 * 60 * 60_000
+
 export function readResourcePressure({
   platform = process.platform,
   env = process.env,
@@ -25,7 +51,9 @@ export function readResourcePressure({
   loadAverage = () => os.loadavg(),
   cpuCount = os.cpus().length,
   freemem = () => os.freemem(),
-  totalmem = () => os.totalmem()
+  totalmem = () => os.totalmem(),
+  nowMs = Date.now(),
+  lastSuccessMs = undefined
 } = {}) {
   if (!isGuardEnabled(env)) {
     return { enabled: false, pressured: false, detail: 'resource guard disabled' }
@@ -33,6 +61,8 @@ export function readResourcePressure({
   const memoryFreeMin = readPercentEnv(env, 'TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT', defaultMemoryFreeMinPercent)
   const swapUsedMax = readPercentEnv(env, 'TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT', defaultSwapUsedMaxPercent)
   const ioAvg10Max = readPercentEnv(env, 'TOKENBOARD_RESOURCE_IO_AVG10_MAX', defaultIoAvg10Max)
+  const loadPerCpuMax = readLoadPerCpuEnv(env)
+  const staleAfterMs = readStaleAfterMsEnv(env)
 
   const metrics = { platform }
   try {
@@ -69,27 +99,63 @@ export function readResourcePressure({
   if (metrics.ioAvg10 !== undefined && metrics.ioAvg10 >= ioAvg10Max) {
     breaches.push({ reason: 'io', text: `io pressure ${formatPercent(metrics.ioAvg10)} >= ${ioAvg10Max}` })
   }
-  if (metrics.loadPerCpu !== undefined && metrics.loadPerCpu > defaultLoadPerCpuMax) {
+  if (metrics.loadPerCpu !== undefined && metrics.loadPerCpu > loadPerCpuMax) {
     breaches.push({
       reason: 'load',
-      text: `load ${formatPercent(metrics.load1m)} (${formatPercent(metrics.loadPerCpu)}/cpu, 1m) > ${defaultLoadPerCpuMax}/cpu`
+      text: `load ${formatPercent(metrics.loadForVerdict)} (${formatPercent(metrics.loadPerCpu)}/cpu, ${
+        metrics.loadBasis
+      }) > ${loadPerCpuMax}/cpu`
     })
   }
+  for (const breach of breaches) breach.severity = severityByReason.get(breach.reason) ?? 'hard'
+  if (breaches.length === 0) return { enabled: true, pressured: false, metrics }
+
+  const hard = breaches.filter((breach) => breach.severity === 'hard')
+  const softOnly = hard.length === 0
+  // A starved run is one that has not collected anything for the whole staleness window, or one
+  // with no usable record at all — never collected, a damaged checkpoint, or a checkpoint ahead of
+  // this clock. All four mean the same thing to this decision: waiting has not been paying off.
+  const starved = softOnly && isStarved({ lastSuccessMs, nowMs, staleAfterMs })
+  const pressured = !starved
 
   return {
     enabled: true,
-    pressured: breaches.length > 0,
-    ...(breaches.length > 0
-      ? { reason: breaches[0].reason, detail: breaches.map((breach) => breach.text).join('; ') }
-      : {}),
+    pressured,
+    severity: hard.length > 0 ? 'hard' : 'soft',
+    // The readings stay on the result even when the gate lets the run through, so a caller that
+    // wants to show *why* it almost did not has them; `reason` is only set on a real deferral so
+    // no reader can mistake a waiver for a skip cause.
+    detail: breaches.map((breach) => breach.text).join('; '),
+    ...(softOnly ? { softOnly: true, staleAfterMs } : {}),
+    ...(starved ? { starved: true } : {}),
+    ...(pressured ? { reason: breaches[0].reason } : {}),
     metrics
   }
 }
 
-// Production wiring: notify.mjs's main block builds this probe and hands it to the
-// coordinator, so every hook-triggered sync (including the trailing retries) is gated.
+// Production wiring: notify.mjs's main block builds this probe and hands it to the coordinator, so
+// every hook-triggered sync (including the trailing retries) is gated. The coordinator owns the
+// state directory, so it supplies `lastSuccessMs` and `nowMs` per call; callers that pass nothing
+// (a bare `createResourcePressureProbe()()` in a script or a test) get the no-record behaviour,
+// which is starvation for a soft-only breach and unchanged behaviour for a hard one.
 export function createResourcePressureProbe(options = {}) {
-  return () => readResourcePressure(options)
+  return (context) => readResourcePressure({ ...options, ...definedOnly(context) })
+}
+
+function definedOnly(value) {
+  if (!value || typeof value !== 'object') return {}
+  const kept = {}
+  for (const [key, entry] of Object.entries(value)) if (entry !== undefined) kept[key] = entry
+  return kept
+}
+
+// A timestamp that cannot be trusted is treated as no timestamp: `last-success.json` is rewritten
+// by the next collection, so this cannot strand the run the way refusing to start would.
+function isStarved({ lastSuccessMs, nowMs, staleAfterMs }) {
+  if (!Number.isFinite(lastSuccessMs) || !Number.isFinite(nowMs)) return true
+  const ageMs = nowMs - lastSuccessMs
+  if (ageMs < 0) return true
+  return ageMs >= staleAfterMs
 }
 
 function isGuardEnabled(env) {
@@ -108,6 +174,36 @@ function readPercentEnv(env, name, fallback) {
   if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`${name} must be an integer percentage between 1 and 99`)
   const value = Number(raw)
   if (value > 99) throw new Error(`${name} must be an integer percentage between 1 and 99`)
+  return value
+}
+
+// Load per CPU is not a percentage, so it does not go through `readPercentEnv`: 0.5 and 1.5 are
+// meaningful settings on a 2- or 4-core laptop, and a 16-core box may want a much larger number.
+// Only the "unset" convention is shared. Zero is rejected because it would make every measurable
+// load a breach — a stricter gate than the default, not an off switch, and `TOKENBOARD_RESOURCE_GUARD`
+// already owns switching the probe off.
+function readLoadPerCpuEnv(env) {
+  return readPositiveNumberEnv(env, 'TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX', defaultLoadPerCpuMax)
+}
+
+function readStaleAfterMsEnv(env) {
+  const raw = env?.TOKENBOARD_RESOURCE_STALE_AFTER_MS
+  if (raw === undefined || raw === '') return defaultStarvationStaleAfterMs
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    throw new Error('TOKENBOARD_RESOURCE_STALE_AFTER_MS must be a positive whole number of milliseconds')
+  }
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value)) {
+    throw new Error('TOKENBOARD_RESOURCE_STALE_AFTER_MS must be a positive whole number of milliseconds')
+  }
+  return value
+}
+
+function readPositiveNumberEnv(env, name, fallback) {
+  const raw = env?.[name]
+  if (raw === undefined || raw === '') return fallback
+  const value = typeof raw === 'string' ? Number(raw.trim()) : NaN
+  if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number`)
   return value
 }
 
@@ -157,7 +253,17 @@ function collectLoadMetrics(metrics, loadAverage, cpuCount) {
   if (!Array.isArray(load) || !Number.isFinite(load[0]) || load[0] <= 0) return
   if (!Number.isSafeInteger(cpuCount) || cpuCount <= 0) return
   metrics.load1m = load[0]
-  metrics.loadPerCpu = load[0] / cpuCount
+  // The 5-minute average is what separates a build or an `npm install` spike from a machine that
+  // is actually saturated, so the verdict uses the smaller of the two readings. A second field
+  // that is absent, not finite or still zero has not accumulated yet (a box that just booted, a
+  // container that reports only the first window): treating it as a real 0 would make every
+  // min() zero and switch the load rule off invisibly, so it is dropped and load1m decides alone.
+  const has5m = Number.isFinite(load[1]) && load[1] > 0
+  if (has5m) metrics.load5m = load[1]
+  const loadForVerdict = has5m ? Math.min(load[0], load[1]) : load[0]
+  metrics.loadForVerdict = loadForVerdict
+  metrics.loadBasis = has5m && load[1] <= load[0] ? '5m' : '1m'
+  metrics.loadPerCpu = loadForVerdict / cpuCount
   metrics.cpuCount = cpuCount
 }
 

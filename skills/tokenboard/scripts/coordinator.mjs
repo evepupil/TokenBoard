@@ -265,7 +265,13 @@ function runCoordinator(trigger, runtime, result) {
     // the scheduled sync — which never passes through here — is the backstop. No trailing
     // retry is scheduled: under sustained pressure it would only re-probe and re-skip, and the
     // next real trigger re-evaluates anyway.
-    const pressure = runtime.resourcePressure ? runtime.resourcePressure() : null
+    // The gate is told how long this machine has gone without collecting, from the same
+    // checkpoint the cooldown above uses, so a soft-only breach (load) cannot starve the hook
+    // forever the way it did on the reporting machine between 2026-12-26 and 12-30. The probe
+    // decides the trade; this side only supplies the state it cannot see.
+    const pressure = runtime.resourcePressure
+      ? runtime.resourcePressure({ lastSuccessMs: lastSuccessfulSyncMs(runtime), nowMs: runtime.now() })
+      : null
     if (pressure?.pressured) {
       keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
       return {
@@ -798,6 +804,24 @@ function cooldownRemainingMs(runtime) {
   const elapsedMs = runtime.now() - timestamp
   if (elapsedMs < 0) return 0
   return Math.max(0, runtime.cooldownMs - elapsedMs)
+}
+
+// The last time a hook-path sync actually collected, for the resource-pressure gate. Deliberately
+// never throws: `cooldownRemainingMs` may fail a run over a damaged checkpoint because that file is
+// what its own debounce reads, but here a bad value can only cost one extra scan or one extra
+// deferral, and the next successful run rewrites it. A future timestamp is passed through as-is and
+// judged unusable by the probe, which is the same shape `cooldownRemainingMs` uses for its own guard.
+function lastSuccessfulSyncMs(runtime) {
+  const path = join(runtime.stateDir, 'last-success.json')
+  if (!runtime.exists(path)) return undefined
+  let raw
+  try {
+    raw = readTimestamp(path, runtime)
+  } catch {
+    return undefined
+  }
+  const timestamp = new Date(raw).getTime()
+  return Number.isNaN(timestamp) ? undefined : timestamp
 }
 
 function isInsideScheduledWindow(runtime, now = runtime.now()) {
