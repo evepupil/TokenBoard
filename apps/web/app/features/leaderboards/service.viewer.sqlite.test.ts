@@ -234,41 +234,52 @@ describe('leaderboard viewer highlight', () => {
   // note: a comment can be left behind, this fails. Reading the file (instead of importing a fragment
   // of the statement) keeps `queries.ts`' public surface exactly as it is.
   //
-  // Two decisions the maintainer needs before editing this:
-  // - One caliber for condition order. Order carries no meaning in SQL, so both orders are accepted in
-  //   both places. They used to disagree (the outer pair accepted either order, the CTE pair only one),
-  //   which meant an equivalent swap inside the CTE failed while the same swap outside did not — a
-  //   guard that reds on a reformat is a guard someone deletes under pressure.
-  // - The right edge is deliberate. Without it a prefix match still succeeds when a third condition is
-  //   appended (`AND profiles.total_tokens > 0`), and that is exactly the edit which changes who may be
-  //   ranked. Requiring the block to end where the grouping begins also pins the count to two. The cost
-  //   is strictness toward harmless text inside the block, including an inserted SQL comment — the
-  //   messages below say what to do when that happens.
+  // Three decisions the maintainer needs before editing this:
+  // - One caliber for condition order, built once and applied to both places. Order carries no meaning
+  //   in SQL, and the two assertions used to disagree (the outer pair accepted either order, the CTE
+  //   pair only one), so an equivalent swap inside the CTE failed while the same swap outside did not.
+  //   A guard that reds on a reformat is a guard someone deletes under pressure.
+  // - Both copies get a right edge, and that edge is the point: it is what catches a *third* condition
+  //   being appended (`AND total_tokens > 0`) — the edit that changes who may be ranked while leaving
+  //   the pair intact. The outer block ends at `GROUP BY`, the CTE block at the `)` that closes it.
+  //   Without the edge a prefix match succeeds on the appended form, which is precisely the hole this
+  //   case was written to close; pinning the edge also pins the count to exactly two predicates.
+  // - SQL comments are stripped before matching, so the edge costs nothing in robustness: inserting
+  //   `-- both gates required` inside a block no longer trips the guard, while appending a condition
+  //   still does. (The repo's other text guard, the twin-schedule check in
+  //   `skills/tokenboard/scripts/device-link.test.mjs`, normalizes the same way; it also strips `//`,
+  //   which is deliberately *not* done here so a `https://` inside a string literal cannot be eaten.)
   test('the board still ranks only public, leaderboard-participating profiles', () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'queries.ts'), 'utf8')
-    const normalized = source.replace(/\s+/g, ' ')
+    const normalized = source
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/--[^\n]*/g, ' ')
+      .replace(/\s+/g, ' ')
 
-    const outerQualification =
-      /WHERE (?:profiles\.is_public = 1 AND profiles\.participates_in_leaderboards = 1|profiles\.participates_in_leaderboards = 1 AND profiles\.is_public = 1)(?= GROUP BY)/
+    // Built once so the two places cannot drift in tolerance again; `columns` is the table qualifier.
+    const pair = (columns: string) =>
+      `${columns}is_public = 1 AND ${columns}participates_in_leaderboards = 1|${columns}participates_in_leaderboards = 1 AND ${columns}is_public = 1`
+
+    const outerQualification = new RegExp(`WHERE (?:${pair('profiles\\.')})(?= GROUP BY)`)
     expect(
       outerQualification.test(normalized),
       'queries.ts: the outer qualification has to be exactly `profiles.is_public = 1` and ' +
-        '`profiles.participates_in_leaderboards = 1`, in either order, with nothing between them and ' +
-        '`GROUP BY`. If the board’s eligibility set really changed, update this case and the ' +
-        '`rankedViewerSlug` oracle above in the same commit. If the SQL is semantically unchanged and ' +
-        'this only trips on inserted text (a comment inside the block, a line-break artifact), move ' +
-        'that text above the WHERE rather than loosening the pattern — the edge is what catches an ' +
-        'appended condition.'
+        '`profiles.participates_in_leaderboards = 1`, in either order, with nothing between that pair ' +
+        'and `GROUP BY`. If the board’s eligibility set really changed, update this case and the ' +
+        '`rankedViewerSlug` oracle above in the same commit. If it did not, look at what now sits ' +
+        'between the pair and `GROUP BY` — an extra condition there is the failure this edge exists ' +
+        'for.'
     ).toBe(true)
 
-    const cteQualification =
-      /WHERE (?:is_public = 1 AND participates_in_leaderboards = 1|participates_in_leaderboards = 1 AND is_public = 1)/g
+    const cteQualification = new RegExp(`WHERE (?:${pair('')})(?= \\))`, 'g')
     expect(
       normalized.match(cteQualification)?.length,
       'queries.ts: the `public_leaderboard_usage` CTE that feeds the per-user detail aggregates has to ' +
-        'carry the same pair of conditions (unqualified column names) exactly once. Both copies are ' +
-        'load-bearing — the outer one ranks, this one scopes the aggregates — and the oracle assumes ' +
-        'they agree.'
+        'carry exactly `is_public = 1` and `participates_in_leaderboards = 1` (unqualified columns), in ' +
+        'either order, with nothing between that pair and the `)` closing the block, and it has to ' +
+        'appear once. Both copies are load-bearing — the outer one ranks, this one scopes the ' +
+        'aggregates — and the oracle assumes they agree. An appended condition inside this block ' +
+        'changes who is ranked, which is why the edge is required here too.'
     ).toBe(1)
   })
 })
@@ -284,12 +295,18 @@ describe('leaderboard viewer highlight', () => {
 // in the same commit, or the equivalence table silently stops meaning anything.
 //
 // That drift is not left to diligence. `the board still ranks only public, leaderboard-participating
-// profiles` reads the shipped statement and asserts both halves of the assumption: that the outer
-// qualification is exactly those two predicates with nothing appended before `GROUP BY`, and that the
-// CTE carries the same pair exactly once. Remove a condition, add one, or let the two copies diverge
-// and that case fails before any behaviour test can. What it cannot see is a rewrite that keeps the
-// text and changes semantics somewhere else, and it is deliberately strict about edits inside the
-// block (an added SQL comment fails it) — the assertions carry messages saying exactly that.
+// profiles` reads the shipped statement and asserts both halves of the assumption: the outer pair must
+// sit immediately before `GROUP BY` and the CTE pair immediately before the `)` that closes its block,
+// so neither can pick up a third condition unnoticed.
+//
+// What that edge buys is specifically the class of change no behaviour test can see: a condition
+// appended inside one of the blocks, or the pair relocated somewhere equivalent (into the join's `ON`),
+// leaves today's rows identical, so the behaviour cases stay green and only this case goes red.
+// Removing a condition is the other case and the claim should stay off it: three existing behaviour
+// tests (`only ranks public, leaderboard-participating profiles` for tokens, cost and
+// tokens-without-cache-read) fail along with it, so there this case is redundancy rather than the only
+// net. Both directions are covered; neither is covered only by this file. Text edits inside a block no
+// longer trip it, since SQL comments are stripped before matching.
 //
 // Splicing the oracle from an exported fragment would be tidier, but the statement's privacy clause is
 // not exported today and reshaping the module around a test would widen its public surface for no
