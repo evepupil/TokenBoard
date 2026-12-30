@@ -41,6 +41,16 @@ export const maxModelPricingEntries = 20_000
 // term is what keeps the gate from latching: see `allowedModelPricingEntries`.
 export const modelPricingGrowthFloorEntries = 5_000
 export const modelPricingGrowthEntriesPerDay = 200
+// Downward mirror of `modelPricingGrowthFloorEntries`. Same magnitude, derived the same way from
+// the measured ~55-64 new priced entries per day across 2026-12 (roughly the same order of
+// deprecation churn downward): a real day's churn is far below 5,000 entries in either direction,
+// so a shrink past that much of the catalogue is a structural change, not ordinary turnover. It
+// cannot go lower without letting "a day's churn many times over" become the collapse the guard
+// exists to stop, and cannot go higher without risking that a genuinely smaller catalogue -- one
+// approaching the floor itself -- becomes impossible to publish at all, since the floor is the
+// only term that binds once the baseline is within one allowance of it (see
+// `minimumModelPricingEntries` for how the two terms combine).
+export const modelPricingShrinkFloorEntries = 5_000
 export const maxModelPricingValueDepth = 32
 export const maxModelPricingValueNodes = 2_048
 
@@ -167,6 +177,38 @@ export function allowedModelPricingEntries(previousModelCount: number, staleDays
   return Math.min(maxModelPricingEntries, previousModelCount + headroom)
 }
 
+// The mirror of `allowedModelPricingEntries`, for the opposite direction. The growth gate bounds
+// how much a catalogue may gain over what this deployment last accepted; without a counterpart
+// below, a structurally-truncated (not merely byte-truncated -- those die in `JSON.parse`) upstream
+// response is accepted the moment it comes back small, and `markModelPricingSyncSuccess` then
+// rewrites `model_count` down to that collapsed size. Recovery afterwards is bounded by the *same*
+// day-aware allowance this function widens with, in reverse: climbing from a collapsed baseline
+// back to a healthy size takes `days` such that `collapsed + max(5,000, 200 * days)` reaches it
+// again, which at the numbers measured 2026-12-29 (500 collapsed vs 10,431 healthy) is roughly 50
+// days. That is why the only thing standing between a truncation and a long outage is this guard
+// refusing the truncation in the first place, so `model_count` keeps its true value.
+//
+// The floor is the tighter of `modelPricingShrinkFloorEntries` (an absolute number of entries worth
+// protecting, so a small legitimate catalogue is never refused for being small) and
+// `previousModelCount - allowance` (the baseline minus the *same* allowance the growth gate spends
+// on its way up). Reusing `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
+// rather than inventing new constants is the point: an ordinary day's churn is a handful of entries
+// either direction, so the tolerance for shrinking is the same tolerance granted for growing.
+// Clamped at zero: a baseline smaller than one allowance has no floor worth protecting, since
+// `models.length >= 1` already cleared the empty-catalogue check above.
+//
+// `staleDays` follows the exact same fallback rule as the growth gate -- a partial day counts as a
+// day, and an absent or future-dated timestamp gets the *smallest* allowance (widest tolerance),
+// never the largest. The asymmetry matters for a corrupt or clock-skewed row: an unreliable age
+// must never make this guard *stricter* than a healthy sync would be, or a bad timestamp alone
+// could lock out legitimate recovery the same way a collapsed baseline does.
+export function minimumModelPricingEntries(previousModelCount: number, staleDays: number): number {
+  if (!(previousModelCount > 0)) return 0
+  const days = Number.isFinite(staleDays) ? Math.max(1, Math.ceil(staleDays)) : 1
+  const allowance = Math.max(modelPricingGrowthFloorEntries, modelPricingGrowthEntriesPerDay * days)
+  return Math.max(0, Math.min(modelPricingShrinkFloorEntries, previousModelCount - allowance))
+}
+
 // Age of the accepted baseline in days, floored at one: an absent, unparsable or future-dated
 // timestamp says nothing about how long the catalogue has been frozen, so it gets the smallest
 // allowance instead of the widest.
@@ -254,6 +296,26 @@ export function normalizeModelsDevPayload(
         `the limit of ${allowedEntries} entries for this sync ` +
         `(gate=${relativeGate ? 'relative' : 'absolute'}; ` +
         `forced=${input.force ? 'yes' : 'no'}; ${detail})`
+    )
+  }
+
+  // The mirror guard, checked only when the ceiling did not already refuse this payload. Reachable
+  // only with a usable baseline and `!input.force` -- `force` steps over this floor exactly as it
+  // steps over the relative growth allowance, since both encode a guess about ordinary churn rather
+  // than a compatibility limit (unlike the absolute ceiling, which neither the entry gate's
+  // `force` nor this one steps over). `gate=shrink` therefore never coexists with `forced=yes`,
+  // which is what keeps the three discriminator values mutually exclusive.
+  const staleDays = previous ? baselineStaleDays(fetchedAt, previous.lastSuccessAt) : 1
+  const shrinkFloor = input.force || !previous ? 0 : minimumModelPricingEntries(previous.modelCount, staleDays)
+  if (models.length < shrinkFloor && previous) {
+    throw new Error(
+      `Model pricing source returned ${models.length} models; refusing the catalogue because it is a sudden ` +
+        `shrink from ${previous.modelCount} entries accepted on ${previous.lastSuccessAt ?? 'an unknown date'} ` +
+        `(gate=shrink; forced=no; the floor for this sync is ${shrinkFloor} entries -- the tighter of the ` +
+        `${modelPricingShrinkFloorEntries}-entry shrink floor and that baseline minus the same day-aware ` +
+        `allowance the growth gate spends, so the baseline never moves to a collapsed size; a forced sync ` +
+        `steps over this floor when a real deprecation genuinely needs it, but never the ` +
+        `${maxModelPricingEntries}-entry absolute ceiling)`
     )
   }
 

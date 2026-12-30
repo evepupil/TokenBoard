@@ -168,8 +168,8 @@ successful generation and records the failure for the next scheduled retry.
 
 ### Sync size guards
 
-Three ceilings bound what one sync may publish. Each exists for a different reason, so raising the
-wrong one "fixes" a failure while breaking something downstream.
+Three ceilings and one floor bound what one sync may publish. Each exists for a different reason,
+so raising the wrong one "fixes" a failure while breaking something downstream.
 
 1. **Entry-count gate — 20,000** (`maxModelPricingEntries`, `source.ts`). Counted in the entries the
    guard actually accepts: rows with numeric input *and* output prices, which is 10,431 of the 10,883
@@ -214,7 +214,25 @@ wrong one "fixes" a failure while breaking something downstream.
    is therefore procedural, not physical: anyone who raises `maxModelPricingSourceBytes` (or sees the
    average density pass 839 bytes) must re-derive `maxModelPricingEntries`, the floor and the per-day
    term in the same change, or the self-latching shape returns through that door.
-3. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
+3. **Shrink floor** (`minimumModelPricingEntries`, `source.ts`). The mirror of item 2, and the reason
+   the growth allowance's own recovery argument only holds: the entry-count gate and the growth
+   allowance above are both **upper** bounds, so a payload that comes back structurally truncated —
+   not byte-truncated, which dies in `JSON.parse` — is smaller than every number checked so far and
+   sails through. That is not hypothetical: upstream has reshaped its payload before (migrations
+   0025/0038), and a smaller-but-valid catalogue is exactly what a partial upstream regression looks
+   like from here. Accepting it would rewrite `model_count` down to the collapsed size, and recovery
+   would then be bounded by the *same* day-aware allowance in item 2, climbing back at roughly 200
+   entries per day — a collapse from 10,431 to 500 takes about 50 days to pass the growth gate again
+   (49 days: allowance still short; 50 days: just clears).
+   The scheduled path refuses a catalogue below `max(0, min(modelPricingShrinkFloorEntries, baseline
+   - allowance))`, reusing the same `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
+   constants as item 2 rather than inventing new ones: a real day's churn (measured ~55-64 entries/day
+   up in 2026-12, same order of magnitude for deprecations down) has to stay clear of the guard in
+   both directions, and only the tighter of the two terms binds depending on how large the baseline is
+   relative to the allowance. `force` steps over this floor, exactly as it steps over the relative
+   growth allowance — both are guesses about ordinary churn, not compatibility limits — and a refusal
+   on this branch always reports `gate=shrink; forced=no`, since a forced run cannot reach it.
+4. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
    string before `JSON.parse`, so this is the ceiling that actually bounds memory. It shares the
    fetch with a 20-second `AbortSignal.timeout` (`source.ts`) that covers the entire body stream, so
    16 MiB already needs a sustained ~840 KB/s from the origin; raising the byte ceiling without
@@ -332,24 +350,29 @@ The stored failure text is deliberately not exposed: the endpoint is anonymous a
 the upstream URL and a response excerpt. The consequence is that a refused catalogue and an upstream
 outage are indistinguishable here — both are `status: "failed"` over an old `lastSuccessAt`. To tell
 them apart, read `model_pricing_sync_state.last_error` or the Worker log. A refusal names the returned
-count, the accepted baseline and its date, and the allowance it exceeded, and carries two
-machine-readable discriminators: `gate=relative|absolute` for the ceiling that actually bound this
-sync, and `forced=yes|no` for whether the run had already stepped over the allowance. `gate` is
-classified by the effective bound, not by whether a baseline row exists: an allowance clamped to the
+count, the accepted baseline and its date, and the bound it exceeded, and carries two machine-readable
+discriminators: `gate=relative|absolute|shrink` for which guard actually refused this sync, and
+`forced=yes|no` for whether the run had already stepped over the growth allowance or shrink floor.
+`gate` is classified by the effective bound, not by whether a baseline row exists: an allowance clamped to the
 ceiling (a baseline at or above 15,000 entries) and the `model_count = 0` bootstrap row that
 `claimModelPricingSync` inserts before the first success are both refusals by the absolute ceiling —
 `force` steps over neither. For the clamped case the refusal says so in its detail and the lever is
 the ceiling itself, not the growth floor or per-day term; a zero count is reported as no accepted
 baseline, matching the absolute-ceiling fallback that `allowedModelPricingEntries` applies to a
-`model_count` of zero. The four refusal branches
-(relative, clamped-to-ceiling, forced absolute, no-baseline absolute) each have a payload-level test
-asserting its own markers — prose alone is not assertable, since the earlier wording "this is
-not a forced sync" contains the word `forced` and so passed on both branches.
+`model_count` of zero, and matching the shrink floor's own rule that no usable baseline never refuses
+a shrink (`minimumModelPricingEntries` returns 0 for a non-positive baseline, so the branch is
+unreachable there). `gate=shrink` is the third value and the only one that reports `forced=no` by
+construction — `force` steps over the shrink floor, so a forced run cannot reach that branch, which
+is what keeps the three `gate` values and the two `forced` values from ever colliding. The five
+refusal branches
+(relative, clamped-to-ceiling, forced absolute, no-baseline absolute, shrink) each have a
+payload-level test asserting its own markers — prose alone is not assertable, since the earlier
+wording "this is not a forced sync" contains the word `forced` and so passed on both branches.
 
-A forced sync (`POST /api/v1/model-pricing/sync`) steps over the *relative* allowance but never over
-the absolute ceiling: forcing is the operator's lever against a heuristic that is simply wrong, and it
-must not become a lever against collector compatibility. Without it the only way out of a wrong
-allowance was to ship a new constant, which is the shape of the outage being fixed here.
+A forced sync (`POST /api/v1/model-pricing/sync`) steps over the *relative* allowance and the *shrink*
+floor but never over the absolute ceiling: forcing is the operator's lever against a heuristic that is
+simply wrong, and it must not become a lever against collector compatibility. Without it the only way
+out of a wrong allowance was to ship a new constant, which is the shape of the outage being fixed here.
 
 ## Collector integration
 

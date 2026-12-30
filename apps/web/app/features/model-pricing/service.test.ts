@@ -190,6 +190,46 @@ describe('model pricing service', () => {
     expect(db.batch).toHaveBeenCalled()
   })
 
+  // The downward gate only helps if a refusal actually leaves the baseline where it was, exactly
+  // the property the growth gate depends on for its own recovery (see `feeds the stored baseline
+  // into the entry guard`). If the shrink refusal somehow still rewrote `model_count`, the next
+  // day's sync would compare against the collapsed size and the gate would have made recovery
+  // slower rather than preventing the collapse. `markModelPricingSyncFailure` is the only writer on
+  // this path and its statement never mentions `model_count` -- this pins that it stays that way.
+  //
+  // The stub's `syncState` is fixed for the whole test (it does not model persistence), so the
+  // second call below sees the same 9,909-entry baseline the first call started with -- which is
+  // precisely the state this test is asserting the refusal leaves behind.
+  test('a refused shrink leaves model_count untouched and the next day recovers', async () => {
+    const db = createDb({ claimChanges: 1, syncState: syncStateRow(9_909) })
+
+    const message = await runModelPricingSync({
+      env: { DB: db, TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: undefined },
+      now: new Date('2026-12-29T00:00:00.000Z'),
+      fetcher: async () => new Response(JSON.stringify(catalogueFixture(500)), { status: 200 })
+    }).then(
+      () => {
+        throw new Error('expected the sync to refuse the collapsed catalogue, but it succeeded')
+      },
+      (error: unknown) => (error instanceof Error ? error.message : String(error))
+    )
+    expect(message).toContain('Model pricing sync failed')
+    expect(message).toContain('gate=shrink')
+
+    const modelCountWrites = db.sql.filter(
+      (query) => query.includes('UPDATE model_pricing_sync_state') && query.includes('model_count =')
+    )
+    expect(modelCountWrites).toHaveLength(0)
+    expect(db.sql.join('\n')).toContain("status = 'failed'")
+
+    const recovered = await runModelPricingSync({
+      env: { DB: db, TOKENBOARD_MODEL_PRICING_SYNC_INTERVAL_HOURS: undefined },
+      now: new Date('2026-12-30T00:00:00.000Z'),
+      fetcher: async () => new Response(JSON.stringify(catalogueFixture(10_431)), { status: 200 })
+    })
+    expect(recovered).toMatchObject({ status: 'success', modelCount: 10_431 })
+  })
+
   test('validates deployment settings instead of silently accepting invalid values', () => {
     expect(modelPricingSyncEnabled({ TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: undefined })).toBe(false)
     expect(modelPricingSyncEnabled({ TOKENBOARD_MODEL_PRICING_SYNC_ENABLED: 'true' })).toBe(true)

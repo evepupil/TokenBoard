@@ -6,6 +6,7 @@ import {
   maxModelPricingSourceBytes,
   maxModelPricingValueDepth,
   maxModelPricingValueNodes,
+  minimumModelPricingEntries,
   normalizeModelsDevPayload
 } from './source'
 
@@ -300,6 +301,122 @@ describe('model pricing source', () => {
     expect(message).toContain('no accepted baseline')
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
+  })
+
+  // The defect this guards: the entry gate only bounds catalogue *growth*. A structurally
+  // truncated upstream response that still passes JSON parse (a reshaped payload, not a truncated
+  // byte stream -- migrations 0025/0038 are the precedent for real reshapes) shrinks the catalogue
+  // instead of overflowing it, so nothing above refuses it. The sync succeeds and rewrites
+  // `model_count` down to the collapsed size; the next day's healthy catalogue then has to outgrow
+  // that smaller baseline through the same day-aware allowance, which at the measured ~200 entries/
+  // day takes roughly 50 days to climb back to full size (49 days: allowance still short; 50 days:
+  // just clears). This is the shape the guard below exists to prevent.
+  test('refuses a sudden collapse and names the shrink gate', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(500), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain('500')
+    expect(message).toContain('9909')
+    expect(message).toContain('2026-12-28T00:00:00.000Z')
+    // The third discriminator, parallel to the entry gate's `gate=relative|absolute`: this refusal
+    // came from the shrink floor, not from either ceiling, and `force` steps over it (see below),
+    // so a run that reaches this branch is by construction unforced.
+    expect(message).toContain('gate=shrink')
+    expect(message).toContain('forced=no')
+    // Must not read as either entry-gate branch: a collapse and an overflow send the operator to
+    // different knobs (the shrink floor / allowance versus the ceiling / growth floor), and this
+    // refusal is neither.
+    expect(message).not.toContain('gate=relative')
+    expect(message).not.toContain('gate=absolute')
+  })
+
+  test('a forced sync steps over the shrink gate', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(500), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' },
+        force: true
+      }).models
+    ).toHaveLength(500)
+  })
+
+  // The floor is `min(modelPricingShrinkFloorEntries, baseline - allowance)`, not a flat number:
+  // ordinary deprecations (measured churn is a handful of entries per day, ~55-64/day upward and
+  // roughly the same order downward) must stay well clear of it, or the guard would refuse a
+  // healthy catalogue the way the old flat 10,000-entry ceiling refused a growing one.
+  test('accepts a shrink inside the allowance', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(8_000), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(8_000)
+  })
+
+  // No baseline means nothing to compare a shrink against: the first sync on a fresh database,
+  // the bootstrap `model_count = 0` row `claimModelPricingSync` seeds, and an omitted `previous`
+  // all have to pass a small-but-valid catalogue, or the guard would block recovery the same way
+  // it blocks collapse -- which is the failure this release exists to remove.
+  test('a shrink with no usable baseline is not refused', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(500), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 0, lastSuccessAt: null }
+      }).models
+    ).toHaveLength(500)
+
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(500), { fetchedAt: '2026-12-29T00:00:00.000Z' }).models
+    ).toHaveLength(500)
+  })
+
+  // The allowance is shared with the growth gate and widens the same way, so a long outage is not
+  // itself a reason to refuse a legitimately-slim catalogue: after enough days the floor drops
+  // below `baseline - allowance` and stops binding.
+  test('the shrink floor widens its tolerance with the outage the same way the growth allowance does', () => {
+    // 1 day stale: allowance = max(5,000 floor, 200 x 1) = 5,000; floor = min(5,000, 9,909 - 5,000)
+    // = 4,909, so 4,908 is refused and 4,909 is accepted.
+    expect(() =>
+      normalizeModelsDevPayload(pricedCatalogue(4_908), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    ).toThrow('gate=shrink')
+
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(4_909), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(4_909)
+  })
+
+  test('minimumModelPricingEntries floors at the shrink constant and drops with the allowance', () => {
+    expect(minimumModelPricingEntries(0, 1)).toBe(0)
+    expect(minimumModelPricingEntries(9_909, 1)).toBe(4_909)
+    // A baseline smaller than one allowance's floor has no floor to protect: losing all of it is
+    // not a collapse worth refusing, since `models.length >= 1` already passed the empty check.
+    expect(minimumModelPricingEntries(100, 1)).toBe(0)
+    // 40 days of outage buys exactly 40 x 200 = 8,000 of tolerance -- past the 25-day crossover
+    // where the per-day term, not the 5,000 growth floor, sizes the allowance. Which of the two
+    // terms binds depends on how large the baseline is relative to that allowance:
+    //   baseline - allowance <= 0            -> the allowance alone clears the whole catalogue.
+    //   0 < baseline - allowance < 5,000     -> the allowance term is the tighter one.
+    //   baseline - allowance >= 5,000        -> the shrink floor is the tighter one, and the
+    //                                           day-aware widening stops mattering.
+    expect(minimumModelPricingEntries(8_000, 40)).toBe(0)
+    expect(minimumModelPricingEntries(11_000, 40)).toBe(3_000)
+    expect(minimumModelPricingEntries(20_000, 40)).toBe(5_000)
+    // NaN and future-dated stale days get the smallest allowance (widest tolerance) -- the same
+    // fallback rule `allowedModelPricingEntries` applies, mirrored so a corrupt timestamp cannot
+    // silently make this guard *stricter* than the scheduled path intended.
+    expect(minimumModelPricingEntries(9_909, Number.NaN)).toBe(4_909)
+    expect(minimumModelPricingEntries(9_909, -5)).toBe(4_909)
   })
 
   test('a fresh baseline falls back to the absolute ceiling', () => {
