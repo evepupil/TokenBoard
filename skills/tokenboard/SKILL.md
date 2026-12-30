@@ -198,8 +198,11 @@ all counts as having reached that point), because on a permanently loaded host t
 alone means the hook never runs. The probe fails open, so an unreadable metric never stops a sync.
 Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT`,
 `TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT`, `TOKENBOARD_RESOURCE_IO_AVG10_MAX`,
-`TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (fractions allowed) and `TOKENBOARD_RESOURCE_STALE_AFTER_MS`
-(positive whole milliseconds); `TOKENBOARD_RESOURCE_GUARD=off` disables the guard.
+`TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (fractions allowed) and `TOKENBOARD_RESOURCE_WAIVER_GAP_MS` (positive whole
+milliseconds, default 30 minutes — the minimum spacing between two soft-signal waivers);
+`TOKENBOARD_RESOURCE_GUARD=off` disables the guard. Each granted waiver is recorded in
+`starvation-attempt.json` under the config directory, separately from `last-failure.json`,
+so losing a lock race never triggers the endpoint failure backoff.
 
 A hook run that fails for a reason a rerun would repeat (an unreachable endpoint a TLS
 handshake cannot complete, a broken provider) writes a private failure checkpoint, and further
