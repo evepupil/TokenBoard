@@ -216,6 +216,16 @@ func TestDefaultWalkBounds(t *testing.T) {
 	if MaxWalkEntries != 10_000 {
 		t.Errorf("MaxWalkEntries = %d, want 10000", MaxWalkEntries)
 	}
+	// The client has two session walkers, and they used to disagree on more than the
+	// numbers: same ceilings, opposite behaviour when one tripped. The ceilings and
+	// the reason strings agreeing is what makes one operator-facing vocabulary cover
+	// both packages, so a reader (and a log filter) need not know which walker spoke.
+	if MaxWalkDepth != sessionscan.MaxScanDepth {
+		t.Errorf("depth ceilings differ: sessionwalk %d, sessionscan %d", MaxWalkDepth, sessionscan.MaxScanDepth)
+	}
+	if MaxWalkEntries != sessionscan.MaxScanDirectoryEntries {
+		t.Errorf("entry ceilings differ: sessionwalk %d, sessionscan %d", MaxWalkEntries, sessionscan.MaxScanDirectoryEntries)
+	}
 }
 
 // The shared-reason claim, checked against the other walker's behaviour rather than
