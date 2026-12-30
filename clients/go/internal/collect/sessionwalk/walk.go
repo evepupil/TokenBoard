@@ -237,6 +237,66 @@ func (g *Gap) Diagnostic(source string) string {
 	return redact.LocalPaths(line)
 }
 
+// PruneCategories names which ceilings cut this tree, in the fixed order the skill parses.
+// Only the two reasons in record() can create a cut, so a gap with CutDirs > 0 always yields at
+// least one category; no path, count, or limit appears here.
+func (g *Gap) PruneCategories() []string {
+	if g == nil {
+		return nil
+	}
+	categories := make([]string, 0, 3)
+	if g.DepthCuts > 0 {
+		categories = append(categories, "depth")
+	}
+	if g.EntryCuts > 0 {
+		categories = append(categories, "entries")
+	}
+	if g.RootCut {
+		categories = append(categories, "rootcut")
+	}
+	return categories
+}
+
+// PartialDiagnostic is the machine-readable sibling of Diagnostic: one short line, no path, no
+// command template, safe to forward into a status report that gets pasted into an issue. Diagnostic
+// stays the human-facing one (it names the root and hands out the find/ls templates); the two are
+// deliberately different lengths because they have different readers.
+func (g *Gap) PartialDiagnostic(source string) string {
+	if g == nil {
+		return ""
+	}
+	return PartialDiagnostic(source, []*Gap{g})
+}
+
+// PartialDiagnostic is the shared renderer behind the per-root and per-source forms: one short line,
+// the sum of pruned directories, and the union of categories in a fixed order. Keeping the format in
+// one place matters because two callers emit it - the cursor scan (several roots per source) and the
+// Codex scoped collection - and the skill parses exactly this shape.
+func PartialDiagnostic(source string, gaps []*Gap) string {
+	cut := 0
+	seen := map[string]bool{}
+	for _, gap := range gaps {
+		if gap == nil {
+			continue
+		}
+		cut += gap.CutDirs
+		for _, category := range gap.PruneCategories() {
+			seen[category] = true
+		}
+	}
+	if len(seen) == 0 {
+		return ""
+	}
+	categories := make([]string, 0, 3)
+	for _, category := range []string{"depth", "entries", "rootcut"} {
+		if seen[category] {
+			categories = append(categories, category)
+		}
+	}
+	return fmt.Sprintf("Partial %s source: scan gap (%d subtree(s) pruned: %s)",
+		source, cut, strings.Join(categories, "|"))
+}
+
 // quotePath makes a root safe to paste into a shell when it holds spaces. A path holding a
 // single quote is returned bare: half-quoting it would emit a command that silently does the
 // wrong thing, and that is worse than an obvious one.

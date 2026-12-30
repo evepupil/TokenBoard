@@ -116,14 +116,35 @@ func TestReadSessionRootsReportsACutSubtreeAndKeepsScanning(t *testing.T) {
 	if len(listed) != 1 || listed[0] != "rollout-visible.jsonl" {
 		t.Fatalf("paths = %q, want only the reachable session", listed)
 	}
-	if len(lines) != 1 {
-		t.Fatalf("diagnostics = %q, want one scan-gap line", lines)
+	// G6 added a second line to this run: the compact per-source `Partial codex source:` form the
+	// skill parses, next to the long diagnostic that already lived here. The assertions below select
+	// each line by shape rather than by position, so neither form can silently replace the other.
+	long := []string{}
+	partial := []string{}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Partial ") {
+			partial = append(partial, line)
+			continue
+		}
+		long = append(long, line)
 	}
-	if !strings.Contains(lines[0], "codex:") || !strings.Contains(lines[0], "skipped") {
-		t.Fatalf("diagnostic = %q, want the gap reported on the run's stderr sink", lines[0])
+	if len(long) != 1 {
+		t.Fatalf("long diagnostics = %q, want one scan-gap line", long)
 	}
-	if !strings.Contains(lines[0], "-mindepth 9 -type d") {
-		t.Fatalf("diagnostic = %q, want the locating-hint template", lines[0])
+	if !strings.Contains(long[0], "codex:") || !strings.Contains(long[0], "skipped") {
+		t.Fatalf("diagnostic = %q, want the gap reported on the run's stderr sink", long[0])
+	}
+	if !strings.Contains(long[0], "-mindepth 9 -type d") {
+		t.Fatalf("diagnostic = %q, want the locating-hint template", long[0])
+	}
+	if len(partial) != 1 {
+		t.Fatalf("Partial lines = %q, want exactly one per source", partial)
+	}
+	if partial[0] != "Partial codex source: scan gap (1 subtree(s) pruned: depth)" {
+		t.Fatalf("Partial line = %q, want the compact path-free form", partial[0])
+	}
+	if strings.Contains(partial[0], home) || strings.Contains(partial[0], "rollout") {
+		t.Fatalf("Partial line leaked a path: %q", partial[0])
 	}
 }
 

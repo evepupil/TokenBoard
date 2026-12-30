@@ -289,6 +289,12 @@ func CollectChangedSessionFiles(input ScanInput) (*ScanResult, error) {
 	for path := range scanState.unreadChangedFiles {
 		result.unreadChangedFiles[path] = true
 	}
+	if result.HasScanGap && input.Stderr != nil {
+		// One line per source, at the point the scan is handed back. The per-root diagnostics have
+		// already been printed above; this is the form `sync.mjs` attributes to a source without
+		// parsing a path out of a sentence.
+		input.Stderr(result.PartialDiagnostic(input.Source))
+	}
 	return result, nil
 }
 
@@ -688,6 +694,17 @@ func mergeCursorSnapshots(snapshots []Snapshot) []Snapshot {
 		return collate.Less(merged[i].Model, merged[j].Model)
 	})
 	return merged
+}
+
+// PartialDiagnostic aggregates every root this scan cut into the single machine-readable line the
+// skill parses: one line per source (a source can have several session roots), no path in it, and the
+// category set from sessionwalk.Gap.PruneCategories. This is deliberately separate from
+// ScanGapDiagnostic, which is the long human-facing form with the root and its command templates.
+func (r *ScanResult) PartialDiagnostic(source contract.Source) string {
+	if r == nil {
+		return ""
+	}
+	return sessionwalk.PartialDiagnostic(string(source), r.Gaps)
 }
 
 // ScanGapDiagnostic renders the subtrees this scan cut as one operator-facing line,
