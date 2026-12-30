@@ -4,8 +4,7 @@ import { ModelPricingQueryError } from '../../../features/model-pricing/validati
 import { GET } from './model-pricing'
 
 vi.mock('../../../features/model-pricing/service', () => ({
-  getModelPricing: vi.fn(),
-  maxModelPricingPageSize: 1_000
+  getModelPricing: vi.fn()
 }))
 
 vi.mock('../../../lib/rate-limit', async (importOriginal) => ({

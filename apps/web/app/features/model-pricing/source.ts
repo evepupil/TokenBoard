@@ -5,17 +5,25 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 // An entry-count ceiling for the catalogue, chosen so this gate is the one that answers before the
 // byte gate does. The arithmetic has to use the same denominator the byte gate sees: the 16 MiB
 // limit is charged against the whole payload (provider metadata, JSON syntax, and the entries
-// `normalizeModel` rejects), while this counter only sees accepted entries. Measured 2026-12-29:
-// 7,524,100 bytes over 10,431 accepted entries = 721.3 bytes per accepted entry, so 16 MiB carries
-// about 23,259 accepted entries today. A ceiling of 20,000 therefore answers first for as long as
+// `normalizeModel` rejects), while this counter only sees accepted entries. Each density has to be
+// divided within one reading, so both dated readings are kept rather than a single "today" figure:
+//   - 2026-12-29: 7,524,100 bytes over 10,431 accepted entries = 721.3 B/entry -> 16 MiB carries
+//     about 23,259 entries;
+//   - 2026-12-30: 7,530,821 bytes over 10,436 accepted entries = 721.6 B/entry -> about 23,249.
+// The readings agree to 0.04% on density (721.32 vs 721.62) and to about 10 entries on capacity
+// (23,259.0 vs 23,249.4); re-derive from the command
+// in docs/model-pricing.md ("Sync size guards" item 1) before quoting either as current.
+// A ceiling of 20,000 therefore answers first for as long as
 // the average stays at or below 16 MiB / 20,000 -- about 839 bytes per accepted entry (exactly
-// 838.9; at a density of a flat 839 the byte gate would answer first, at roughly 19,997 entries),
-// which is 16% above the measured 721.3.
+// 838.86; at a density of a flat 839 the byte gate would answer first, at roughly 19,997 entries),
+// which is 16% above either density (16.3% over 721.3, 16.25% over 721.6).
 //
 // That is a conditional guarantee, not an absolute one, and the condition is stated so the next
 // reader can check it: once the average density passes about 839 bytes per accepted entry (bigger price
 // objects, more metadata per model), the byte gate answers first again and the refusal degrades to
-// "response exceeded 16 MiB". At that point the action is the same as raising the byte gate --
+// the size error this file throws -- `Model pricing source response exceeds <maxModelPricingSourceBytes>
+// bytes`, i.e. a byte count with no entry count in it (see `readBoundedBody`). At that point the
+// action is the same as raising the byte gate --
 // re-derive both ceilings together, since either one moved without the other is what makes a
 // constant unreachable.
 //
@@ -27,20 +35,42 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 //
 // Secondary bound, satisfied by a wide margin: the Go collector paginates the public endpoint with
 // `for page := 0; page < 100; page++` at `PageSize = 1_000`
-// (`clients/go/internal/pricing/catalogue.go`), so a catalogue past 100,000 makes every collector
-// fail with "exceeded the pagination limit" -- every user's upload path, not just this sync -- and
-// the diff walk `catalogueDiffMaxRows` in `repository.ts` throws past 200,000 active rows.
+// (`clients/go/internal/pricing/catalogue.go`), so a catalogue past 100,000 makes `FetchCatalogue`
+// fail with "exceeded the pagination limit" -- but that failure does not block the upload path:
+// its caller `LoadCatalogue` (catalogue.go:168) treats it like any other refresh failure, writing a
+// backoff marker, falling back to the last cached catalogue or the bundled static pricing, and
+// returning no error to its own caller (catalogue.go:236-260). What degrades is price accuracy, plus
+// a stderr diagnostic, not ingestion.
+// The diff walk `catalogueDiffMaxRows` in `repository.ts` still throws past 200,000 active rows.
 //
 // This is not a memory guard: the payload is read whole into a string and `JSON.parse`d, so memory
 // is bounded by `maxModelPricingSourceBytes`. See "Sync size guards" in docs/model-pricing.md,
 // which carries the same derivation and the crossover the day-aware allowance below depends on.
 export const maxModelPricingEntries = 20_000
 // Growth allowance over the last accepted baseline. The floor covers an ordinary day's churn
-// many times over (measured ~55-64 new priced entries per day across 2026-12; ~22/day over the
-// longer 2026-08-17..2026-12-29 series) so a healthy catalogue is never refused, and the per-day
+// many times over: the 2026-08-17 (6,198 accepted) to 2026-12-29 (10,431) endpoints reproduce as
+// ~32 entries/day (4,233 over 134 days; an earlier revision of this comment said ~22, which does not
+// follow from those endpoints), the single day-pair recorded in docs/model-pricing.md moved by 5, and
+// the ~55-64/day band quoted for 2026-12 comes off deployment history with no per-day artifact kept.
+// Treat all three as a lumpy window, not a rate. The floor keeps a healthy catalogue from ever being
+// refused, and the per-day
 // term is what keeps the gate from latching: see `allowedModelPricingEntries`.
 export const modelPricingGrowthFloorEntries = 5_000
 export const modelPricingGrowthEntriesPerDay = 200
+// Downward mirror of `modelPricingGrowthFloorEntries`. Same magnitude, and derived from the same
+// dated readings as the growth floor (the 2026-08-17..2026-12-29 endpoints give ~32 entries/day, and
+// the December band quoted in docs is ~55-64/day off deployment history). Note the asymmetry in what
+// is actually measured: those counts are *upward* additions, and equal downward churn is an inference
+// from that order of magnitude, not a measured deprecation series -- re-derive both directions from
+// the command in docs/model-pricing.md before moving this constant.
+// The point stands either way: a real day's churn is far below 5,000 entries in either direction,
+// so a shrink past that much of the catalogue is a structural change, not ordinary turnover. It
+// cannot go lower without letting "a day's churn many times over" become the collapse the guard
+// exists to stop, and cannot go higher without risking that a genuinely smaller catalogue -- one
+// approaching the floor itself -- becomes impossible to publish at all, since the floor is the
+// only term that binds once the baseline is within one allowance of it (see
+// `minimumModelPricingEntries` for how the two terms combine).
+export const modelPricingShrinkFloorEntries = 5_000
 export const maxModelPricingValueDepth = 32
 export const maxModelPricingValueNodes = 2_048
 
@@ -142,16 +172,19 @@ export async function fetchModelPricingSource(
 // The allowance is time-aware on purpose. A fixed allowance would reproduce the very bug this
 // gate is meant to stop: a refusal leaves `model_count` untouched, so the next sync compares
 // against the same stale baseline and refuses again, forever. Growing the allowance by
-// `modelPricingGrowthEntriesPerDay` per day of outage — against measured growth of ~55-64 entries
-// per day in December 2026 and ~22 per day over the longer 2026-08-17..2026-12-29 series — means
+// `modelPricingGrowthEntriesPerDay` per day of outage — against the dated readings in
+// docs/model-pricing.md (~32 entries/day from the 2026-08-17..2026-12-29 endpoints, ~55-64/day quoted
+// for December 2026 off deployment history) — means
 // the gap closes on its own, so recovery does not depend on someone noticing in time.
 //
 // That property is conditional, and the condition is the clamp below: once the baseline reaches
 // `maxModelPricingEntries - modelPricingGrowthFloorEntries` (today 15,000), the day-aware widening
 // is flattened by the absolute ceiling and the gate becomes a flat wall again, which can refuse
 // forever. Growing past this ceiling does not make refusals disappear -- it hands the refusal to
-// the byte gate at 23,259 accepted entries, so the same outage reappears as an opaque
-// "response exceeded 16 MiB" instead of a numbered refusal. That is why the ceiling needs a human
+// the byte gate at whatever capacity the current density gives (23,259 on the 2026-12-29 reading,
+// 23,249 on 2026-12-30), so the same outage reappears as the opaque byte-count error from
+// `readBoundedBody` (`Model pricing source response exceeds <bytes>`) instead of a numbered refusal.
+// That is why the ceiling needs a human
 // to re-derive it (with the byte gate, the floor and the per-day term) rather than being treated
 // as unreachable-in-practice: the failure shape moves, it is not removed.
 export function allowedModelPricingEntries(previousModelCount: number, staleDays: number): number {
@@ -165,6 +198,43 @@ export function allowedModelPricingEntries(previousModelCount: number, staleDays
   const days = Number.isFinite(staleDays) ? Math.max(1, Math.ceil(staleDays)) : 1
   const headroom = Math.max(modelPricingGrowthFloorEntries, modelPricingGrowthEntriesPerDay * days)
   return Math.min(maxModelPricingEntries, previousModelCount + headroom)
+}
+
+// The mirror of `allowedModelPricingEntries`, for the opposite direction. The growth gate bounds
+// how much a catalogue may gain over what this deployment last accepted; without a counterpart
+// below, a structurally-truncated (not merely byte-truncated -- those die in `JSON.parse`) upstream
+// response is accepted the moment it comes back small, and `markModelPricingSyncSuccess` then
+// rewrites `model_count` down to that collapsed size. Recovery afterwards is bounded by the *same*
+// day-aware allowance this function widens with, in reverse: climbing from a collapsed baseline
+// back to a healthy size takes `days` such that `collapsed + max(5,000, 200 * days)` reaches it
+// again, which at the numbers measured 2026-12-29 (500 collapsed vs 10,431 healthy) is roughly 50
+// days. That is why the only thing standing between a truncation and a long outage is this guard
+// refusing the truncation in the first place, so `model_count` keeps its true value.
+//
+// The floor is the LOWER of `modelPricingShrinkFloorEntries` (an absolute number of entries worth
+// protecting, so a small legitimate catalogue is never refused for being small) and
+// `previousModelCount - allowance` (the baseline minus the *same* allowance the growth gate spends
+// on its way up). Lower means wider tolerance for this guard, and it is deliberate: `Math.min`
+// keeps the refusal line at 5,000 entries for a healthy-size baseline (e.g. measured 10,436 minus
+// 5,000 allowance = 5,436, but the constant caps it at 5,000), so a legitimate large deprecation is
+// less likely to be refused; taking the max instead would raise the false-rejection line and buy
+// nothing for the collapse class this gate exists to stop. Reusing
+// `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
+// rather than inventing new constants is the point: an ordinary day's churn is tens of entries
+// either direction, so the tolerance for shrinking is the same tolerance granted for growing.
+// Clamped at zero: a baseline smaller than one allowance has no floor worth protecting, since
+// `models.length >= 1` already cleared the empty-catalogue check above.
+//
+// `staleDays` follows the exact same fallback rule as the growth gate -- a partial day counts as a
+// day, and an absent or future-dated timestamp gets the *smallest* allowance (widest tolerance),
+// never the largest. The asymmetry matters for a corrupt or clock-skewed row: an unreliable age
+// must never make this guard *stricter* than a healthy sync would be, or a bad timestamp alone
+// could lock out legitimate recovery the same way a collapsed baseline does.
+export function minimumModelPricingEntries(previousModelCount: number, staleDays: number): number {
+  if (!(previousModelCount > 0)) return 0
+  const days = Number.isFinite(staleDays) ? Math.max(1, Math.ceil(staleDays)) : 1
+  const allowance = Math.max(modelPricingGrowthFloorEntries, modelPricingGrowthEntriesPerDay * days)
+  return Math.max(0, Math.min(modelPricingShrinkFloorEntries, previousModelCount - allowance))
 }
 
 // Age of the accepted baseline in days, floored at one: an absent, unparsable or future-dated
@@ -257,6 +327,34 @@ export function normalizeModelsDevPayload(
     )
   }
 
+  // The mirror guard, checked only when the ceiling did not already refuse this payload. Reachable
+  // only with a usable baseline and `!input.force` -- `force` steps over this floor exactly as it
+  // steps over the relative growth allowance, since both encode a guess about ordinary churn rather
+  // than a compatibility limit (unlike the absolute ceiling, which neither the entry gate's
+  // `force` nor this one steps over). `gate=shrink` therefore never coexists with `forced=yes`,
+  // which is what keeps the three discriminator values mutually exclusive.
+  const staleDays = previous ? baselineStaleDays(fetchedAt, previous.lastSuccessAt) : 1
+  const shrinkFloor = input.force || !previous ? 0 : minimumModelPricingEntries(previous.modelCount, staleDays)
+  if (
+    models.length < shrinkFloor &&
+    // Not a behavior guard -- `!previous` already zeroed `shrinkFloor` above and `models.length >= 1`
+    // is guaranteed past the empty-catalogue check, so the numeric test can never be true without a
+    // baseline. The narrowing is here so the message may read `previous.modelCount` without a
+    // non-null assertion.
+    previous
+  ) {
+    throw new Error(
+      `Model pricing source returned ${models.length} models; refusing the catalogue because it is a sudden ` +
+        `shrink from ${previous.modelCount} entries accepted on ${previous.lastSuccessAt ?? 'an unknown date'} ` +
+        `(gate=shrink; forced=no; the floor for this sync is ${shrinkFloor} entries -- the lower, wider ` +
+        `of the ` +
+        `${modelPricingShrinkFloorEntries}-entry shrink floor and that baseline minus the same day-aware ` +
+        `allowance the growth gate spends, so the baseline never moves to a collapsed size; a forced sync ` +
+        `steps over this floor when a real deprecation genuinely needs it, but never the ` +
+        `${maxModelPricingEntries}-entry absolute ceiling)`
+    )
+  }
+
   const latestSourceUpdatedAt = latestDate(models.map((model) => model.sourceUpdatedAt))
   return {
     sourceUrl,
@@ -287,7 +385,26 @@ function normalizeModel(
   modelKey: string,
   model: JsonRecord
 ): NormalizedModelPricing | null {
-  if (modelKey.length === 0 || modelKey.length > 512 || hasUnsafeModelTextCharacters(modelKey)) {
+  // Mirrors the client's `isValidModelID` (clients/go/internal/pricing/catalogue.go:83-99), which
+  // ports the TS pattern /^(?![.]{1,2}$).{1,512}$/u. Two exclusions in that pattern are invisible to
+  // the checks this function already had:
+  //   - "." and ".." pass a plain length check (1 and 2) and carry no unsafe character;
+  //   - U+2028 / U+2029 are category Zl/Zp, so the control/format/surrogate class
+  //     `[\p{Cc}\p{Cf}\p{Cs}]` (the client's own `controlCharacters`, catalogue.go:75, checked at
+  //     :691) does not catch them either -- the client refuses them through a separate
+  //     `modelIDLineTerminators` regex (catalogue.go:78) because `.` in `u` mode excludes line
+  //     terminators.
+  // Either way the consequence is the same shape: the key is accepted here, stored, served, and then
+  // fails the client's validation on read, which does not just drop that row -- it makes the whole
+  // page it lands on undecodable for every collector walking pagination.
+  if (
+    modelKey.length === 0 ||
+    modelKey.length > 512 ||
+    modelKey === '.' ||
+    modelKey === '..' ||
+    hasModelIdLineTerminators(modelKey) ||
+    hasUnsafeModelTextCharacters(modelKey)
+  ) {
     throw new Error(`Model pricing source returned an invalid model id: ${definition.id}/${JSON.stringify(modelKey)}`)
   }
   if (typeof model.id === 'string' && model.id !== modelKey) {
@@ -343,6 +460,14 @@ function hasUnsafeModelTextCharacters(value: string) {
   // Reject control, format, and surrogate code points. This covers zero-width
   // characters and bidirectional overrides that can hide or reorder an ID.
   return /[\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+}
+
+// The client's `modelIDLineTerminators` (catalogue.go:78) as its own predicate, for the same
+// reason: U+2028 and U+2029 are Zl/Zp, outside `[\p{Cc}\p{Cf}\p{Cs}]`, and the client refuses them
+// separately. `\n` and `\r` are already caught by the control class; naming the set in full keeps
+// this the literal counterpart of the client's regex.
+function hasModelIdLineTerminators(value: string) {
+  return /[\n\r\u2028\u2029]/.test(value)
 }
 
 function normalizePricingObject(value: JsonRecord, path: string): JsonRecord {

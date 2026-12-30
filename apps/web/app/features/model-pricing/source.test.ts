@@ -6,6 +6,7 @@ import {
   maxModelPricingSourceBytes,
   maxModelPricingValueDepth,
   maxModelPricingValueNodes,
+  minimumModelPricingEntries,
   normalizeModelsDevPayload
 } from './source'
 
@@ -120,6 +121,12 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=relative')
     expect(message).toContain('forced=no')
     expect(message).not.toContain('forced=yes')
+    // The shrink gate must never claim a refusal it did not make: the entry-count branches and the
+    // shrink branch are mutually exclusive by construction (shrinkFloor <= 5,000 < allowedEntries),
+    // so this reverse assertion is a guard against a future message edit or reordering that would
+    // make an over-growth refusal read as a collapse -- the operator would then reach for the shrink
+    // floor, a knob that cannot change this outcome.
+    expect(message).not.toContain('gate=shrink')
     // The ceiling did not bind this sync (6,000 < 20,000), so the new by-effective-ceiling
     // criterion must still classify it as relative -- guarding that the fix did not rewrite this
     // branch along with the two lying ones.
@@ -143,6 +150,7 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
     expect(message).toContain('clamped')
+    expect(message).not.toContain('gate=shrink')
   })
 
   // `claimModelPricingSync`'s INSERT bootstraps `model_count = 0` with `last_success_at = NULL`
@@ -163,6 +171,9 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
     expect(message).toContain('no accepted baseline')
+    // A zero count is no baseline, so the shrink floor is 0 by construction -- this refusal cannot
+    // be that branch, and must not claim it is.
+    expect(message).not.toContain('gate=shrink')
   })
 
   test('refuses exactly one entry past the allowed boundary', () => {
@@ -284,6 +295,10 @@ describe('model pricing source', () => {
     expect(message).toContain('forced=yes')
     expect(message).not.toContain('forced=no')
     expect(message).not.toContain('this is not a forced sync')
+    // The `not.toContain('forced=no')` above already excludes the shrink message transitively (it
+    // always carries that spelling); this names the discriminator directly so a future edit that
+    // renames the forced bit cannot silently let a forced collapse refusal read as this branch.
+    expect(message).not.toContain('gate=shrink')
   })
 
   // The third refusal branch -- no baseline at all -- is the one a first sync on a fresh database
@@ -300,6 +315,131 @@ describe('model pricing source', () => {
     expect(message).toContain('no accepted baseline')
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
+    // An omitted `previous` zeroes the shrink floor too, so this branch is unreachable here.
+    expect(message).not.toContain('gate=shrink')
+  })
+
+  // The defect this guards: the entry gate only bounds catalogue *growth*. A structurally
+  // truncated upstream response that still passes JSON parse (a reshaped payload, not a truncated
+  // byte stream -- migrations 0025/0038 are the precedent for real reshapes) shrinks the catalogue
+  // instead of overflowing it, so nothing above refuses it. The sync succeeds and rewrites
+  // `model_count` down to the collapsed size; the next day's healthy catalogue then has to outgrow
+  // that smaller baseline through the same day-aware allowance, which at the measured ~200 entries/
+  // day takes roughly 50 days to climb back to full size (49 days: allowance still short; 50 days:
+  // just clears). This is the shape the guard below exists to prevent.
+  test('refuses a sudden collapse and names the shrink gate', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(500), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain('500')
+    expect(message).toContain('9909')
+    expect(message).toContain('2026-12-28T00:00:00.000Z')
+    // The third discriminator, parallel to the entry gate's `gate=relative|absolute`: this refusal
+    // came from the shrink floor, not from either ceiling, and `force` steps over it (see below),
+    // so a run that reaches this branch is by construction unforced.
+    expect(message).toContain('gate=shrink')
+    expect(message).toContain('forced=no')
+    // Must not read as either entry-gate branch: a collapse and an overflow send the operator to
+    // different knobs (the shrink floor / allowance versus the ceiling / growth floor), and this
+    // refusal is neither.
+    expect(message).not.toContain('gate=relative')
+    expect(message).not.toContain('gate=absolute')
+  })
+
+  test('a forced sync steps over the shrink gate', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(500), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' },
+        force: true
+      }).models
+    ).toHaveLength(500)
+  })
+
+  // The floor is `min(modelPricingShrinkFloorEntries, baseline - allowance)`, not a flat number:
+  // ordinary deprecations (~32 entries/day from the 2026-08-17..2026-12-29 endpoints, ~55-64/day
+  // quoted for 2026-12 off deployment history with no per-day artifact in the repo, and the same
+  // order downward only by inference) must stay well clear of it, or the guard would refuse a
+  // healthy catalogue the way the old flat 10,000-entry ceiling refused a growing one.
+  test('accepts a shrink inside the allowance', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(8_000), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(8_000)
+  })
+
+  // No baseline means nothing to compare a shrink against: the first sync on a fresh database,
+  // the bootstrap `model_count = 0` row `claimModelPricingSync` seeds, and an omitted `previous`
+  // all have to pass a small-but-valid catalogue, or the guard would block recovery the same way
+  // it blocks collapse -- which is the failure this release exists to remove.
+  test('a shrink with no usable baseline is not refused', () => {
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(500), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 0, lastSuccessAt: null }
+      }).models
+    ).toHaveLength(500)
+
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(500), { fetchedAt: '2026-12-29T00:00:00.000Z' }).models
+    ).toHaveLength(500)
+  })
+
+  // The allowance is shared with the growth gate and widens the same way, so a long outage is not
+  // itself a reason to refuse a legitimately-slim catalogue: after enough days `baseline - allowance`
+  // drops below the 5,000 constant and becomes the lower -- the wider -- term, until it reaches zero
+  // and the guard cannot bind at all.
+  test('the shrink floor widens its tolerance with the outage the same way the growth allowance does', () => {
+    // 1 day stale: allowance = max(5,000 floor, 200 x 1) = 5,000; floor = min(5,000, 9,909 - 5,000)
+    // = 4,909, so 4,908 is refused and 4,909 is accepted.
+    expect(() =>
+      normalizeModelsDevPayload(pricedCatalogue(4_908), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    ).toThrow('gate=shrink')
+
+    expect(
+      normalizeModelsDevPayload(pricedCatalogue(4_909), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 9_909, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      }).models
+    ).toHaveLength(4_909)
+  })
+
+  test('minimumModelPricingEntries floors at the shrink constant and drops with the allowance', () => {
+    expect(minimumModelPricingEntries(0, 1)).toBe(0)
+    expect(minimumModelPricingEntries(9_909, 1)).toBe(4_909)
+    // A baseline smaller than one allowance's floor has no floor to protect: losing all of it is
+    // not a collapse worth refusing, since `models.length >= 1` already passed the empty check.
+    expect(minimumModelPricingEntries(100, 1)).toBe(0)
+    // 40 days of outage buys exactly 40 x 200 = 8,000 of tolerance -- past the 25-day crossover
+    // where the per-day term, not the 5,000 growth floor, sizes the allowance. Which of the two
+    // terms is the lower -- and therefore the one `Math.min` picks -- depends on how large the
+    // baseline is relative to that allowance. For a floor, lower means the guard binds later, so the
+    // lower term is the wider one:
+    //   baseline - allowance <= 0        -> the allowance clears the whole catalogue; floor is 0.
+    //   0 < baseline - allowance < 5,000 -> the allowance term is the lower (wider) one.
+    //   baseline - allowance >= 5,000    -> the 5,000 constant is the lower (wider) one, and the
+    //                                       day-aware widening stops mattering.
+    // Deliberately `min`, not `max`: taking the higher term would raise the refusal line for a
+    // healthy-size baseline (measured 10,436 -> 5,436 instead of 5,000), making a legitimate large
+    // deprecation harder to publish, while adding no protection against the collapse class.
+    expect(minimumModelPricingEntries(8_000, 40)).toBe(0)
+    expect(minimumModelPricingEntries(11_000, 40)).toBe(3_000)
+    expect(minimumModelPricingEntries(20_000, 40)).toBe(5_000)
+    // NaN and future-dated stale days get the smallest allowance (widest tolerance) -- the same
+    // fallback rule `allowedModelPricingEntries` applies, mirrored so a corrupt timestamp cannot
+    // silently make this guard *stricter* than the scheduled path intended.
+    expect(minimumModelPricingEntries(9_909, Number.NaN)).toBe(4_909)
+    expect(minimumModelPricingEntries(9_909, -5)).toBe(4_909)
   })
 
   test('a fresh baseline falls back to the absolute ceiling', () => {
@@ -346,6 +486,43 @@ describe('model pricing source', () => {
       const modelId = `gpt-5.6-sol${suffix}`
       const models = payload.openai.models as Record<string, unknown>
       models[modelId] = models['gpt-5.6-sol']
+      delete models['gpt-5.6-sol']
+
+      expect(() => normalizeModelsDevPayload(payload)).toThrow('invalid model id')
+    }
+  })
+
+  // The client's `isValidModelID` (clients/go/internal/pricing/catalogue.go) rejects "." and ".."
+  // outright -- the TS pattern it ports is /^(?![.]{1,2}$).{1,512}$/u. The server has to reject them
+  // too: neither trips the length check (1 and 2) nor the control/format/surrogate check, so an
+  // upstream entry keyed that way would be accepted here, stored, and fail the client's own
+  // validation on read -- which makes the whole page it landed on undecodable, not just that one
+  // row, since a rejected page breaks `FetchCatalogue` for every caller walking pagination.
+  test('rejects dot and dot-dot model ids the client cannot read back', () => {
+    for (const modelId of ['.', '..']) {
+      const payload = fixturePayload()
+      const models = payload.openai.models as Record<string, unknown>
+      models[modelId] = { cost: { input: 1, output: 2 } }
+      delete models['gpt-5.6-sol']
+
+      expect(() => normalizeModelsDevPayload(payload)).toThrow('invalid model id')
+    }
+  })
+
+  // The other half of the client's model-id rule. clients/go/internal/pricing/catalogue.go checks
+  // line terminators separately from its control/format/surrogate class (`modelIDLineTerminators`,
+  // catalogue.go:78 -- `[\n\r\u2028\u2029]`) precisely because U+2028/U+2029 are category Zl/Zp: JS
+  // `\p{Cc}\p{Cf}\p{Cs}` does not match them (measured), and the TS pattern that rule ports
+  // (`/^(?![.]{1,2}$).{1,512}$/u`) refuses them because `.` in `u` mode excludes line terminators.
+  // Without this exclusion the server is still looser than the client on exactly the trigger shape
+  // the dot case above has: such a key is accepted here, stored, served, and then makes the whole
+  // page the client is reading undecodable, which keeps the collector degraded on backoff.
+  test('rejects line-terminator model ids the client refuses separately', () => {
+    for (const suffix of ['\u2028', '\u2029']) {
+      const payload = fixturePayload()
+      const modelId = `gpt-5.6-sol${suffix}`
+      const models = payload.openai.models as Record<string, unknown>
+      models[modelId] = { cost: { input: 1, output: 2 } }
       delete models['gpt-5.6-sol']
 
       expect(() => normalizeModelsDevPayload(payload)).toThrow('invalid model id')
