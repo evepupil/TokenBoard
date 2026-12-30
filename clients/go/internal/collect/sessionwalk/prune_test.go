@@ -149,9 +149,9 @@ func TestResolveCountsPruningBelowASymlinkedRoot(t *testing.T) {
 	if files.Gap.ResolvedRoot != files.RootDir {
 		t.Errorf("ResolvedRoot = %q, want the walked root (%q)", files.Gap.ResolvedRoot, files.RootDir)
 	}
-	if files.Gap.ResolvedRootLevels != strings.Count(files.RootDir, string(filepath.Separator)) {
-		t.Errorf("ResolvedRootLevels = %d, want the level count of the resolved root %q",
-			files.Gap.ResolvedRootLevels, files.RootDir)
+	if files.Gap.ResolvedRootDepth != strings.Count(files.RootDir, string(filepath.Separator)) {
+		t.Errorf("ResolvedRootDepth = %d, want the absolute separator count of %q",
+			files.Gap.ResolvedRootDepth, files.RootDir)
 	}
 
 	line := files.Gap.Diagnostic("claude-code")
@@ -352,4 +352,114 @@ func TestGapIsReportedWithoutASkipCallback(t *testing.T) {
 	if files.Gap == nil {
 		t.Fatal("a nil callback must not swallow the gap report")
 	}
+}
+
+// The leak the depth-only fixture missed: an entry cut can land at any depth from 1, and
+// at depth 2 or 3 the root-relative sample is only two or three segments long, so a
+// "truncate to the last three" rule keeps the leading project directory verbatim. For
+// Claude Code that directory is an encoded absolute path, and neither redactor rewrites
+// the dashed spelling (redact.homePattern needs a separator before Users).
+func TestDiagnosticNeverEchoesTheLeadingDirectoryOfAShallowCut(t *testing.T) {
+	for _, depth := range []int{1, 2, 3, 4} {
+		root := t.TempDir()
+		segments := make([]string, depth)
+		segments[0] = "-Users-Zoeslug-proj"
+		for level := 1; level < depth; level++ {
+			segments[level] = "mid"
+		}
+		cut := filepath.Join(append([]string{root}, segments...)...)
+		if err := os.MkdirAll(cut, 0o700); err != nil {
+			t.Fatalf("depth %d: create cut directory: %v", depth, err)
+		}
+		// Three entries against a cap of two: this is the directory that gets cut, and
+		// its root-relative path is exactly `depth` segments long.
+		for _, name := range []string{"a.jsonl", "b.jsonl", "c.jsonl"} {
+			writeFixtureFile(t, filepath.Join(cut, name))
+		}
+
+		files, _, err := Resolve(root, Options{MaxEntries: 2})
+		if err != nil {
+			t.Fatalf("depth %d: Resolve: %v", depth, err)
+		}
+		if files.Gap == nil || files.Gap.EntryCuts != 1 {
+			t.Fatalf("depth %d: Gap = %+v, want one entry cut", depth, files.Gap)
+		}
+		line := files.Gap.Diagnostic("claude-code")
+		if strings.Contains(line, "Zoeslug") {
+			t.Errorf("depth %d: diagnostic %q leaks the account name held in the leading directory", depth, line)
+		}
+		// Control: the cut still has to be findable in the text.
+		if !strings.Contains(line, "skipped 1 directory") {
+			t.Errorf("depth %d: diagnostic %q lost the count", depth, line)
+		}
+	}
+}
+
+// The hint has to match the ceiling that fired. A cut caused by a wide directory is
+// invisible to `-mindepth <DepthLimit+1> -type d`: the operator runs it, gets nothing, and
+// concludes nothing was skipped, while a directory of tens of thousands of entries was just
+// dropped whole - the half of "loud diagnostic" that this wave's trade rests on.
+func TestDiagnosticHintsMatchTheCeilingThatFired(t *testing.T) {
+	buildWide := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		wide := filepath.Join(root, "cache")
+		if err := os.MkdirAll(wide, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a.jsonl", "b.jsonl", "c.jsonl"} {
+			writeFixtureFile(t, filepath.Join(wide, name))
+		}
+		writeFixtureFile(t, filepath.Join(root, "shallow.jsonl"))
+		return root
+	}
+
+	t.Run("entries only", func(t *testing.T) {
+		root := buildWide(t)
+		files, _, err := Resolve(root, Options{MaxEntries: 2, MaxDepth: 8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if files.Gap.DepthCuts != 0 || files.Gap.EntryCuts != 1 {
+			t.Fatalf("Gap = %+v, want an entries-only cut", files.Gap)
+		}
+		line := files.Gap.Diagnostic("claude-code")
+		if strings.Contains(line, "-mindepth 9 -type d") {
+			t.Errorf("diagnostic = %q, want no depth hint for a tree with no depth cut", line)
+		}
+		if !strings.Contains(line, "2-entry") || !strings.Contains(line, "count") {
+			t.Errorf("diagnostic = %q, want a hint that actually finds a wide directory", line)
+		}
+	})
+
+	t.Run("both ceilings", func(t *testing.T) {
+		// Two siblings under a root that holds exactly the capped number of entries, so
+		// the root itself is not what gets cut.
+		root := t.TempDir()
+		wide := filepath.Join(root, "wide")
+		if err := os.MkdirAll(wide, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a.jsonl", "b.jsonl", "c.jsonl"} {
+			writeFixtureFile(t, filepath.Join(wide, name))
+		}
+		deep := filepath.Join(root, "deep")
+		for level := 1; level <= 8; level++ {
+			deep = filepath.Join(deep, fmt.Sprintf("d%d", level))
+			if err := os.MkdirAll(deep, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files, _, err := Resolve(root, Options{MaxEntries: 2, MaxDepth: 8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if files.Gap.DepthCuts == 0 || files.Gap.EntryCuts == 0 {
+			t.Fatalf("Gap = %+v, want both ceilings to fire", files.Gap)
+		}
+		line := files.Gap.Diagnostic("claude-code")
+		if !strings.Contains(line, "-mindepth 9 -type d") || !strings.Contains(line, "count") {
+			t.Errorf("diagnostic = %q, want a hint for each ceiling that fired", line)
+		}
+	})
 }

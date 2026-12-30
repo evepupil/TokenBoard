@@ -139,10 +139,12 @@ type Gap struct {
 	ConfiguredRoot string
 	// ResolvedRoot is the directory the walk actually descended.
 	ResolvedRoot string
-	// ResolvedRootLevels is how many path levels below the volume root that
-	// directory sits. It is reported so the cut depths below can be read against
-	// the real tree: the link hop is not one of them.
-	ResolvedRootLevels int
+	// ResolvedRootDepth is the absolute path depth of ResolvedRoot, counted as path
+	// separators. It is context for reading the cut depths (the walk starts at 0 below
+	// this directory, so a symlink hop never adds to a cut depth); it is deliberately
+	// not described as "levels below the volume root", which a `/Volumes/...` or
+	// symlinked-home layout would make untrue.
+	ResolvedRootDepth int
 	// DepthLimit and EntryLimit are the ceilings this walk ran with.
 	DepthLimit int
 	EntryLimit int
@@ -180,20 +182,50 @@ func (g *Gap) Diagnostic(source string) string {
 		line += fmt.Sprintf("; deepest cuts: %s", strings.Join(tails, ", "))
 	}
 	if g.ResolvedRoot != "" && g.ResolvedRoot != g.ConfiguredRoot {
-		// Naming both matters on a machine whose session home is a link onto
-		// another volume: the resolved path is what the walker saw, the
-		// configured one is what the operator can type.
-		line += fmt.Sprintf("; the configured root %s resolves to %s (%d levels below its volume root)",
-			g.ConfiguredRoot, g.ResolvedRoot, g.ResolvedRootLevels)
+		// Naming both matters on a machine whose session home is a link onto another
+		// volume: the resolved path is what the walker actually descended, the
+		// configured one is what the operator typed. The number is the absolute depth of
+		// the resolved path, not its distance below a volume root - on macOS `/Volumes/X`
+		// and the symlink hop make any "below the volume" phrasing wrong.
+		line += fmt.Sprintf("; the configured root %s resolves to %s (%d path levels deep)",
+			quotePath(g.ConfiguredRoot), g.ResolvedRoot, g.ResolvedRootDepth)
 	} else {
-		line += fmt.Sprintf("; under %s", g.ConfiguredRoot)
+		line += fmt.Sprintf("; under %s", quotePath(g.ConfiguredRoot))
 	}
-	// The depth hint is the one that found the field case: it lists everything
-	// past the cap, so the operator sees what was skipped without this walk
-	// naming a tree it was refused. Quote the path if it holds a space.
-	line += fmt.Sprintf("; locate them with: find %s -mindepth %d -type d",
-		g.ConfiguredRoot, g.DepthLimit+1)
+	// One hint per ceiling that fired. Handing out only the depth hint would be worse
+	// than saying nothing on an entries-only cut: the operator runs it, sees an empty
+	// result, and concludes nothing was skipped, while a directory of tens of thousands
+	// of entries was just dropped whole.
+	//
+	// These are templates, not guaranteed copy-paste: the sink may re-redact the path
+	// (redact.LocalPaths can rewrite the account segment), and a root holding a single
+	// quote is left unquoted on purpose rather than emitting a broken command.
+	if g.DepthCuts > 0 {
+		line += fmt.Sprintf("; list the deep ones with: find %s -mindepth %d -type d",
+			quotePath(g.ConfiguredRoot), g.DepthLimit+1)
+	}
+	if g.EntryCuts > 0 {
+		line += fmt.Sprintf("; count the wide ones with: find %s -mindepth 1 -type d | "+
+			"while read -r d; do n=$(ls -1A \"$d\" | wc -l); [ \"$n\" -gt %d ] && echo \"$n $d\"; done",
+			quotePath(g.ConfiguredRoot), g.EntryLimit)
+	}
 	return redact.LocalPaths(line)
+}
+
+// quotePath makes a root safe to paste into a shell when it holds spaces. A path holding a
+// single quote is returned bare: half-quoting it would emit a command that silently does the
+// wrong thing, and that is worse than an obvious one.
+func quotePath(path string) string {
+	if path == "" {
+		return "''"
+	}
+	if strings.ContainsAny(path, " \t") || strings.Contains(path, "'") {
+		if strings.Contains(path, "'") {
+			return path
+		}
+		return "'" + path + "'"
+	}
+	return path
 }
 
 func pluralDirs(count int) string {
@@ -203,15 +235,22 @@ func pluralDirs(count int) string {
 	return "directories"
 }
 
-// sampleTail keeps the trailing segments of a root-relative cut path and drops the
-// leading project directory, which for Claude Code is an encoded absolute path and
-// therefore carries the account name. ASCII only: this text lands in logs the operator
-// pastes into issues.
+// sampleTail renders a root-relative cut path without its leading directory. The drop is
+// unconditional, not a truncation rule: under a session root the first segment is the
+// project or profile directory, and Claude Code names that directory after the checkout it
+// belongs to (`-Users-alice-proj`), so echoing it writes the account name into a long-lived
+// log - and `redact.LocalPaths` cannot catch that spelling because its pattern needs a real
+// separator before `Users`. An entry cut can land at any depth from 1, so a
+// "keep the last three segments" rule alone still leaks the slug for a two- or three-segment
+// path; that shape is what the depth-2 fixture in the tests pins.
+//
+// ASCII only: this text lands in logs the operator pastes into issues.
 func sampleTail(relative string) string {
 	segments := strings.Split(relative, "/")
 	if len(segments) <= 1 {
 		return "(a directory directly under the scan root)"
 	}
+	segments = segments[1:]
 	if len(segments) > sampleTailSegments {
 		segments = segments[len(segments)-sampleTailSegments:]
 	}
@@ -289,7 +328,7 @@ func (t *cutTracker) report() *Gap {
 	return &Gap{
 		ConfiguredRoot: t.configuredRoot,
 		ResolvedRoot:   t.resolvedRoot,
-		ResolvedRootLevels: strings.Count(strings.TrimSuffix(t.resolvedRoot, string(filepath.Separator)),
+		ResolvedRootDepth: strings.Count(strings.TrimSuffix(t.resolvedRoot, string(filepath.Separator)),
 			string(filepath.Separator)),
 		DepthLimit:      t.depthLimit,
 		EntryLimit:      t.entryLimit,
