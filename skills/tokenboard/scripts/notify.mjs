@@ -21,6 +21,7 @@ import { parseScheduleTimes } from './schedule.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { coordinatedSync } from './coordinator.mjs'
 import { isWithinCreationWindow } from './coordinator-lock.mjs'
+import { readHookSyncTimeoutMs } from './sync.mjs'
 import { errorMessage } from './error-message.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
@@ -104,6 +105,13 @@ export function executeTokenBoardSync(source, options = {}) {
   }
   const scriptPath = options.syncScriptPath || fileURLToPath(new URL('./sync.mjs', import.meta.url))
   const spawn = options.spawn || spawnSync
+  // sync.mjs bounds its own hook run and kills its group, but this process
+  // still waits on the child, and the coordinator chain runs with maxFollowUps
+  // defaulting to 0: a child that wedges before or past its own timer would
+  // hold sync.lock with no watcher. The outer bound reclaims the wait locally —
+  // the child's budget (read from the same env it reads, so a malformed value
+  // fails here with the same message) plus a minute for its self-kill first.
+  const outerTimeoutMs = readHookSyncTimeoutMs(options.env || process.env) + 60_000
   const result = spawn(
     options.nodePath || process.execPath,
     [scriptPath, '--mode', 'sync', '--source', source, '--hook'],
@@ -112,6 +120,10 @@ export function executeTokenBoardSync(source, options = {}) {
       encoding: 'utf8',
       windowsHide: true,
       maxBuffer: childOutputMaxBuffer,
+      timeout: outerTimeoutMs,
+      // SIGKILL so a child that traps its termination signal still dies at the
+      // boundary; the bound is only real if it cannot be ignored.
+      killSignal: 'SIGKILL',
       env: {
         ...(options.env || process.env),
         TOKENBOARD_COORDINATOR_LOCK_HELD: '1',

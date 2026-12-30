@@ -1996,3 +1996,65 @@ test('the worker error log keeps whole lines after a multi-byte trim', async () 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+// K1b-5: the hook child bounds itself (sync.mjs hook timeout + bounded kill),
+// but a wedged child would still park this process forever while sync.lock is
+// held, and the notify coordinator runs with maxFollowUps 0 by default — no
+// second watcher. The outer wait takes back its own bound: the child's budget
+// plus a minute for the child to shut itself down first.
+test('executeTokenBoardSync caps the wait on its sync child from the outside', () => {
+  const calls = []
+  const spawn = (command, args, options) => {
+    calls.push(options)
+    return { status: 0, stdout: '' }
+  }
+  executeTokenBoardSync('codex', {
+    syncScriptPath: '/repo/sync.mjs',
+    env: {},
+    lockToken: 'coordinator-token',
+    spawn
+  })
+  assert.equal(calls[0].timeout, 30 * 60_000 + 60_000, 'the default bound is the hook budget plus one minute')
+  assert.equal(calls[0].killSignal, 'SIGKILL', 'a child that traps SIGTERM must still die at the boundary')
+
+  executeTokenBoardSync('codex', {
+    syncScriptPath: '/repo/sync.mjs',
+    env: { TOKENBOARD_HOOK_SYNC_TIMEOUT_MS: '1000' },
+    lockToken: 'coordinator-token',
+    spawn
+  })
+  assert.equal(calls[1].timeout, 1_000 + 60_000, 'a configured child budget gets the same plus-one-minute headroom')
+
+  // The same env is what the child reads; a malformed value must fail fast
+  // here with the child's error rather than after spawning it.
+  assert.throws(
+    () =>
+      executeTokenBoardSync('codex', {
+        syncScriptPath: '/repo/sync.mjs',
+        env: { TOKENBOARD_HOOK_SYNC_TIMEOUT_MS: 'abc' },
+        lockToken: 'coordinator-token',
+        spawn: () => {
+          throw new Error('should not spawn')
+        }
+      }),
+    /TOKENBOARD_HOOK_SYNC_TIMEOUT_MS must be a positive integer/
+  )
+
+  // A child killed at the boundary is a failure through the existing
+  // diagnostic channel, never a silent success.
+  assert.throws(
+    () =>
+      executeTokenBoardSync('codex', {
+        syncScriptPath: '/repo/sync.mjs',
+        env: {},
+        lockToken: 'coordinator-token',
+        spawn: () => ({
+          error: Object.assign(new Error('spawnSync node ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+          status: null,
+          stdout: '',
+          stderr: ''
+        })
+      }),
+    /ETIMEDOUT/
+  )
+})
