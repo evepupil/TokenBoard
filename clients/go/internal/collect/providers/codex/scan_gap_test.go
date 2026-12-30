@@ -123,7 +123,7 @@ func TestReadSessionRootsReportsACutSubtreeAndKeepsScanning(t *testing.T) {
 		t.Fatalf("diagnostic = %q, want the gap reported on the run's stderr sink", lines[0])
 	}
 	if !strings.Contains(lines[0], "-mindepth 9 -type d") {
-		t.Fatalf("diagnostic = %q, want the executable locating hint", lines[0])
+		t.Fatalf("diagnostic = %q, want the locating-hint template", lines[0])
 	}
 }
 
@@ -219,7 +219,37 @@ func TestWarmHomesAndTheCollectionResolveTheSameHomesFromTheEnvironment(t *testi
 	if len(preferringOptions) != 1 || preferringOptions[0] != explicit {
 		t.Fatalf("homes = %q, want the explicit list to win in the collection", preferringOptions)
 	}
-	if len(viaEnvironment) == len(preferringOptions) && viaEnvironment[0] == preferringOptions[0] {
-		t.Fatal("the environment-only reading agreed with an explicit override; the guard above is vacuous")
+	// The point of the previous lines: an explicit override is invisible to an
+	// environment-only read, which is exactly what the warm would then miss.
+	for _, entry := range viaEnvironment {
+		if entry == explicit {
+			t.Fatalf("environment-only resolution = %q, want the explicit home to be absent", viaEnvironment)
+		}
+	}
+}
+
+// The second axis with the same shape, and the more likely one to be tripped: the scoped
+// collection honours SessionScopeOptions.HomeDir, while the warm calls ResolveHomes with the
+// two environment variables and no HomeDir at all. With nothing configured, the two
+// therefore resolve different defaults for the same machine.
+func TestWarmCannotSeeTheHomeDirAxisTheCollectionHonours(t *testing.T) {
+	home := t.TempDir()
+	empty := func(string) string { return "" }
+
+	viaCollection, err := newScopeRunner(SessionScopeOptions{HomeDir: home, Env: empty}).resolveHomes()
+	if err != nil {
+		t.Fatalf("collection resolveHomes: %v", err)
+	}
+	if len(viaCollection) != 1 || !strings.HasPrefix(viaCollection[0], home) {
+		t.Fatalf("homes = %q, want the collection to resolve under the supplied HomeDir %q", viaCollection, home)
+	}
+
+	viaEnvironment, err := ResolveHomes(ResolveHomesInput{})
+	if err != nil {
+		t.Fatalf("environment-only ResolveHomes: %v", err)
+	}
+	if len(viaEnvironment) == len(viaCollection) && viaEnvironment[0] == viaCollection[0] {
+		t.Fatalf("homes = %q on both sides; either the warm gained the HomeDir axis (update this guard "+
+			"and cli/warm_hooks.go) or HomeDir is no longer honoured by the collection", viaEnvironment)
 	}
 }
