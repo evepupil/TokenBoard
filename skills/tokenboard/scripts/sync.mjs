@@ -252,6 +252,7 @@ export async function runSyncInvocation({
         // inherited the terminal) writes no marker at all rather than an empty one, because
         // `degradedSources: []` is the claim that nothing was skipped.
         ...(Array.isArray(runReport.degradedSources) ? { degradedSources: runReport.degradedSources } : {}),
+        ...(Array.isArray(runReport.partialSources) ? { partialSources: runReport.partialSources } : {}),
         ...(runReport.collection && typeof runReport.collection === 'object'
           ? { collection: runReport.collection }
           : {})
@@ -560,6 +561,7 @@ export async function runSync({ flags, invocation, logs, report = null, collectP
   const result = await collectProcess(invocation, logs, { hookTimeoutMs })
   if (report) {
     report.degradedSources = result.degradedSources
+    report.partialSources = result.partialSources
     report.collection = result.collection
   }
 
@@ -742,6 +744,14 @@ export async function runCollectorProcess(invocation, logs, options = {}) {
 // it embeds absolute session paths, and both values are printed by `status.mjs`, whose output is
 // pasted into issues.
 const skippedSourcePattern = /^Skipping (unavailable )?(\S+) source: (.*)$/
+// G6 step 2: the compact per-source line the client prints when a bounded walk cut subtrees out of a
+// scan (`sessionwalk.PartialDiagnostic`). It is a *second* list, never folded into `degradedSources`:
+// that column means "this source delivered nothing", while a pruned scan delivered most of the tree,
+// and conflating them would have `status.mjs` report a partial collection as a total one.
+// The category words are a closed set; a line naming anything else is dropped whole rather than
+// echoed, because the only thing this report may carry is a slug and one of these words.
+const partialSourcePattern = /^Partial (\S+) source: scan gap \(\d+ subtree\(s\) pruned: ([^)]*)\)$/
+const partialCategoryWords = ['depth', 'entries', 'rootcut']
 // The payload is `json.MarshalIndent(…, "", "  ")`, so its top-level numbers sit at exactly two
 // spaces. Only `upserted`/`skipped` are read; `timings` and the self-update payload are ignored.
 const collectorPayloadCountPattern = /^ {2}"(upserted|skipped)":\s*(\d+),?\s*$/
@@ -749,9 +759,29 @@ const degradedSourceNames = new Set(usageSources)
 
 export function createCollectorWatch() {
   const reasons = new Map()
+  const partials = new Map()
   let counts = null
   return {
     observeStderr(line) {
+      const partial = partialSourcePattern.exec(line)
+      if (partial) {
+        const source = partial[1]
+        if (!degradedSourceNames.has(source)) return
+        const seen = new Set(String(partial[2]).split('|'))
+        const known = [...seen].filter((word) => partialCategoryWords.includes(word))
+        if (known.length === 0 || known.length !== seen.size) return
+        // Same source pruned under two roots (a source has `sessions` and `archived_sessions`): the
+        // categories union, always re-emitted in canonical order so the stored value is stable and
+        // the state reader can hold it to a closed set of joins. Replacing instead of unioning here
+        // is what this comment exists to prevent - the second line's single category silently
+        // discarded the first, and only the two-root fixture caught it.
+        const merged = partials.get(source) || []
+        partials.set(
+          source,
+          partialCategoryWords.filter((word) => seen.has(word) || merged.includes(word))
+        )
+        return
+      }
       const match = skippedSourcePattern.exec(line)
       // Group 1 is the `unavailable ` marker: a source that is simply not installed here.
       if (!match || match[1] !== undefined) return
@@ -775,6 +805,9 @@ export function createCollectorWatch() {
     result() {
       return {
         degradedSources: [...reasons].map(([source, reason]) => ({ source, reason })),
+        // `[]` is the claim "the round was watched and nothing was pruned", mirroring
+        // `degradedSources`; a writer that never watched passes no key at all.
+        partialSources: [...partials].map(([source, words]) => ({ source, reason: words.join('|') })),
         ...(counts ? { collection: counts } : {})
       }
     }

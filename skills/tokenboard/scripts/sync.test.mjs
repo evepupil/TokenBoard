@@ -3075,3 +3075,87 @@ test('a skipped source travels from the collector stream into the state file on 
     rmSync(stateDir, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// G6 step 2: `Partial <source> source: scan gap (...)` is the client's compact pruned-scan line
+// (`sessionwalk.PartialDiagnostic`). It has to land in its own column: `degradedSources` means "this
+// source delivered nothing", and a pruned scan delivered most of the tree.
+// ---------------------------------------------------------------------------
+
+test('a pruned scan is recorded as a partial source and stays out of the degraded column', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial claude-code source: scan gap (14 subtree(s) pruned: depth)',
+      'Partial codex source: scan gap (1 subtree(s) pruned: entries|rootcut)',
+      'Skipping qwen source: qwen daily exited with code 2',
+      'Skipping unavailable amp source: not installed'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [
+    { source: 'claude-code', reason: 'depth' },
+    { source: 'codex', reason: 'entries|rootcut' }
+  ])
+  assert.deepEqual(
+    result.degradedSources,
+    [{ source: 'qwen', reason: 'source-error' }],
+    'partial and degraded stay separate lists'
+  )
+  assert.doesNotMatch(JSON.stringify(result), /Users|projects|under /)
+})
+
+test('the same source pruned under two roots unions its categories', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (3 subtree(s) pruned: entries)',
+      'Partial codex source: scan gap (1 subtree(s) pruned: depth)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(
+    result.partialSources,
+    [{ source: 'codex', reason: 'depth|entries' }],
+    'canonical order, not first-seen order'
+  )
+})
+
+test('a partial line that is not exactly the compact shape is dropped entirely', async () => {
+  // The client's own format ends at the closing parenthesis, so anything trailing means a different
+  // producer (an older client, or the long diagnostic misrouted). Dropping the line is the safe
+  // answer: keeping it could carry a path into a report that is pasted into issues.
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (1 subtree(s) pruned: depth) under /Users/dev/.codex/sessions'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+})
+
+test('a partial line with an unknown word or an unknown slug is dropped, not echoed', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (2 subtree(s) pruned: symlink)',
+      'Partial some-new-tool source: scan gap (1 subtree(s) pruned: depth)',
+      'Partial claude-code source: scan gap (0 subtree(s) pruned: )'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [], 'the closed set holds: nothing free-text reaches the state file')
+})
+
+test('a round nobody watched writes no partial marker at all', async () => {
+  // Same inherited-terminal shape the degraded column documents: no pipes means no witness, and an
+  // empty `partialSources: []` is a claim, so it must not be written here.
+  const { EventEmitter } = await import('node:events')
+  const child = new EventEmitter()
+  const result = await runCollectorProcess(
+    { command: 'collector', args: [], cwd: '/repo', env: {}, shell: false },
+    null,
+    {
+      spawn: () => {
+        queueMicrotask(() => child.emit('exit', 0, null))
+        return child
+      }
+    }
+  )
+  assert.equal(result.partialSources, undefined)
+})

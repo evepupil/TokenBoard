@@ -435,3 +435,116 @@ test('scheduled sync state refuses a degraded list longer than one entry per sou
 test('scheduled sync state path trims and cleans its directory like ResolveDir', () => {
   assert.equal(scheduledSyncStatePath(' /tmp/state/ '), join('/tmp/state', scheduledSyncStateFileName))
 })
+
+// ---------------------------------------------------------------------------
+// G6 step 2: the pruned-scan column. It round-trips like `degradedSources` and must not be merged
+// with it (a pruned source delivered most of the tree; a degraded one delivered nothing), and the
+// reason is a join over three fixed words rather than free text.
+// ---------------------------------------------------------------------------
+
+test('scheduled sync state round-trips partial source markers', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-partial-'))
+  try {
+    const partialSources = [
+      { source: 'claude-code', reason: 'depth' },
+      { source: 'codex', reason: 'entries|rootcut' }
+    ]
+    const written = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      completedAt: '2026-12-23T16:41:00.000Z',
+      exitCode: 0,
+      partialSources
+    })
+    assert.deepEqual(written.partialSources, partialSources)
+    const readBack = readScheduledSyncState(scheduledSyncStatePath(stateDir))
+    assert.deepEqual(readBack.partialSources, partialSources)
+
+    // Two entries for one source union rather than collide.
+    const unioned = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'success',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      partialSources: [
+        { source: 'codex', reason: 'entries' },
+        { source: 'codex', reason: 'depth' }
+      ]
+    })
+    assert.deepEqual(unioned.partialSources, [{ source: 'codex', reason: 'depth|entries' }])
+
+    // `[]` is the claim "watched, nothing pruned"; an unwitnessed round writes no key.
+    const clean = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'success',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      partialSources: []
+    })
+    assert.deepEqual(clean.partialSources, [])
+    const running = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'running',
+      updatedAt: '2026-12-23T16:41:00.000Z'
+    })
+    assert.equal('partialSources' in running, false)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('scheduled sync state refuses a malformed partial marker', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-partial-bad-'))
+  try {
+    const base = { stateDir, source: 'all', status: 'failed', updatedAt: '2026-12-23T16:41:00.000Z' }
+    for (const partialSources of [
+      'codex',
+      [{}],
+      [{ source: 'codex' }],
+      [{ source: 'codex', reason: 'symlink' }],
+      [{ source: 'codex', reason: 'entries|depth' }], // wrong order is not a canonical join
+      [{ source: 'codex', reason: '' }],
+      [{ source: '/Users/dev/.codex', reason: 'depth' }],
+      [{ source: 'not-a-source', reason: 'depth' }],
+    ]) {
+      assert.throws(
+        () => writeScheduledSyncState({ ...base, partialSources }),
+        /partial source/,
+        `expected a throw for ${JSON.stringify(partialSources)}`
+      )
+    }
+    // Unknown properties are dropped rather than rejected, exactly as the degraded column does it:
+    // what matters is that no free-text value survives into the file the report reads.
+    const stripped = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'failed',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      partialSources: [{ source: 'codex', reason: 'depth', message: '/Users/dev/.codex/sessions is huge' }]
+    })
+    assert.deepEqual(stripped.partialSources, [{ source: 'codex', reason: 'depth' }])
+    assert.doesNotMatch(JSON.stringify(stripped), /Users|huge/)
+
+    // A hand-edited file that passes JSON but not the contract reads back as invalid, so
+    // `status.mjs` can never echo an unbounded list.
+    const path = scheduledSyncStatePath(stateDir, 'all')
+    const forged = {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      completedAt: '2026-12-23T16:41:00.000Z',
+      exitCode: 0,
+      partialSources: Array.from({ length: 40 }, (unused, index) => ({ source: 'codex', reason: `x${index}` }))
+    }
+    writeFileSync(path, `${JSON.stringify(forged)}\n`)
+    assert.deepEqual(readScheduledSyncState(path), { status: 'invalid' })
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
