@@ -8,7 +8,12 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { buildNotifyHandler, notifyHandlerErrorLogMaxBytes, processIdentityCacheTtlMs } from './hooks.mjs'
-import { currentProcessStartIdentity } from './process-liveness.mjs'
+import {
+  currentProcessStartIdentity,
+  processIdentityTimeoutMs,
+  supportsReliableSignalZero,
+  tasklistTimeoutMs
+} from './process-liveness.mjs'
 
 // The handler holds the dispatch lock while it probes the recorded worker's
 // start identity, and that probe may retry once when the platform answer is
@@ -999,6 +1004,73 @@ async function readJsonFile(path) {
 // with counting injections and a deterministic fake clock — no timing
 // assertions: the fake clock is an input, the assertions are probe counts and
 // the dispatch-gate verdict.
+
+// P3-4 (round 1): the generated handler carries hand-mirrored copies of
+// process-liveness.mjs — the Windows signal-zero version gate (it cannot
+// import the module, it runs standalone next to the user's configs) and the
+// two probe timeouts. Nothing else pins them; changing a threshold on one
+// side used to keep the suite green while behavior silently forked. The
+// version table is the third opinion so both copies must be broken together
+// to pass. Sensitivity of this guard was mutation-proven before commit
+// (handler gate 16→15 and TASKLIST_TIMEOUT_MS 2000→3000 both turned it red).
+test('the handler Windows signal-zero gate and probe timeouts mirror process-liveness', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const block = sliceHandlerSource(
+    source,
+    'function supportsReliableSignalZero()',
+    'function normalizeNotifyPath(value)'
+  )
+
+  const evaluateMirror = (nodeVersion) => {
+    const context = {
+      process: { pid: 1, platform: 'win32', versions: { node: nodeVersion }, kill: () => true },
+      spawnSync: () => ({ status: 0, stdout: '', stderr: '' }),
+      TASKLIST_COMMAND: 'tasklist.exe',
+      TASKLIST_TIMEOUT_MS: 2000,
+      recordHandlerError: () => {},
+      result: undefined
+    }
+    runInNewContext(block + '\nresult = supportsReliableSignalZero();', context)
+    return context.result
+  }
+
+  for (const [nodeVersion, expected] of [
+    ['22.12.0', false],
+    ['22.15.9', false],
+    ['22.16.0', true],
+    ['23.9.0', false],
+    ['24.0.0', true],
+    ['26.0.0', true]
+  ]) {
+    assert.equal(
+      supportsReliableSignalZero('win32', nodeVersion),
+      expected,
+      `process-liveness module gate at node ${nodeVersion}`
+    )
+    assert.equal(
+      evaluateMirror(nodeVersion),
+      expected,
+      `handler-mirrored gate at node ${nodeVersion} must agree with process-liveness.mjs`
+    )
+  }
+
+  const tasklistMirror = Number(source.match(/const TASKLIST_TIMEOUT_MS = (\d+);/)?.[1])
+  const identityMirror = Number(source.match(/const PROCESS_IDENTITY_TIMEOUT_MS = (\d+);/)?.[1])
+  assert.equal(
+    tasklistMirror,
+    tasklistTimeoutMs,
+    'handler TASKLIST_TIMEOUT_MS must equal process-liveness tasklistTimeoutMs'
+  )
+  assert.equal(
+    identityMirror,
+    processIdentityTimeoutMs,
+    'handler PROCESS_IDENTITY_TIMEOUT_MS must equal process-liveness processIdentityTimeoutMs'
+  )
+})
 
 function sliceHandlerSource(source, startAnchor, endAnchor) {
   const start = source.indexOf(startAnchor)
