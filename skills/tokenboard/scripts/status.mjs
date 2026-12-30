@@ -21,6 +21,7 @@ import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './schedu
 import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { readClientVersionState } from './client-version-state.mjs'
 import { listServerDeferrals } from './upload-deferral.mjs'
+import { usageSources } from './usage-sources.mjs'
 
 // A recorded routing value normalizes to what the collector will see; an invalid one
 // reports the literal "invalid" so status never hides a stuck-off switch behind absence.
@@ -152,7 +153,7 @@ export function buildStatus({
     // The server's own retry floor (Retry-After) recorded by the collector, keyed by
     // source. A scheduled sync deferred for it is not a fault; this is what makes the
     // wait visible instead of looking like a stalled sync.
-    ...(uploadDeferral ? { uploadDeferral } : {}),
+    ...(uploadDeferral ? { uploadDeferral: publicServerDeferrals(uploadDeferral) } : {}),
     // Fatal diagnostics from the detached notify worker. The worker's stdio is
     // ignored, so without this the only sign that a hook stopped dispatching
     // is the absence of runs.
@@ -364,6 +365,45 @@ function starvationFrom(ordered, nowMs) {
         ? `最近七天从未采成：连续跳过 ${skips} 次（${pairs}）`
         : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次（${pairs}）`
   }
+}
+
+// Both state files below are keyed by usage source and are ordinary user-writable files, so a key
+// outside the closed set is counted but never echoed. `all` is the whole-collector pause the client
+// writes and is reportable too. Same shape as #116's `degradedSources` bound and the skip-reason
+// closed set — three openings of one proposition, now all three closed.
+const reportableSources = new Set([...usageSources, 'all'])
+
+function latestIso(values) {
+  let latest = null
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    if (!Number.isFinite(Date.parse(value))) continue
+    if (latest === null || Date.parse(value) > Date.parse(latest)) latest = value
+  }
+  return latest
+}
+
+// Folds unnamed sources into one `other` entry that keeps the count and the latest deadline, so
+// folding never makes the report claim a shorter pause than the machine actually has.
+function foldUnreportedSources(entries, otherEntry) {
+  const named = {}
+  const unnamed = []
+  for (const [source, value] of entries) {
+    if (!value || typeof value !== 'object') continue
+    if (reportableSources.has(source)) named[source] = value
+    else unnamed.push(value)
+  }
+  if (unnamed.length > 0) named.other = otherEntry(unnamed)
+  return { named, unnamed }
+}
+
+function publicServerDeferrals(value) {
+  if (!value || typeof value !== 'object') return null
+  const { named } = foldUnreportedSources(Object.entries(value), (list) => ({
+    resumeNotBefore: latestIso(list.map((entry) => entry.resumeNotBefore)),
+    count: list.length
+  }))
+  return Object.keys(named).length > 0 ? named : null
 }
 
 function publicScheduledSync(value) {
@@ -728,19 +768,30 @@ function readUploadBackoff(stateDir) {
     if (typeof parsed !== 'object' || parsed === null) return null
     const now = Date.now()
     const active = (value) => typeof value === 'string' && Date.parse(value) > now
-    const sources = {}
+    const allEntries = []
+    const pairs = []
     if (typeof parsed.sources === 'object' && parsed.sources !== null) {
       for (const [source, entry] of Object.entries(parsed.sources)) {
         if (typeof entry !== 'object' || entry === null) continue
         if (!active(entry.pausedUntil)) continue
-        sources[source] = {
+        const value = {
           pausedUntil: entry.pausedUntil,
           consecutiveFailures: Number.isSafeInteger(entry.consecutiveFailures) ? entry.consecutiveFailures : null
         }
+        allEntries.push(value)
+        pairs.push([source, value])
       }
     }
+    // The aggregate keeps every active pause, named or not, so folding a name away can never make
+    // the report claim a shorter pause than the machine has.
+    const { named } = foldUnreportedSources(pairs, (list) => ({
+      pausedUntil: latestIso(list.map((entry) => entry.pausedUntil)),
+      consecutiveFailures: null,
+      count: list.length
+    }))
+    const sources = named
     const legacyActive = active(parsed.pausedUntil)
-    const sourceEntries = Object.values(sources)
+    const sourceEntries = allEntries
     if (!legacyActive && sourceEntries.length === 0) return null
     // Order by the parsed instant: Go writes RFC3339Nano and would not sort
     // against the collector's toISOString spelling as strings.

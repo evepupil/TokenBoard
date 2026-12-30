@@ -1699,20 +1699,13 @@ test('an unknown skip reason is counted but never echoed', () => {
   assert.equal(summary.skippedSinceLastSuccess, 6)
   assert.deepEqual(summary.skippedSinceLastSuccessReasons, { 'resource-pressure': 5 })
   assert.equal('lastSkippedReason' in summary, false, 'the newest skip has no nameable reason')
-  // Scoped to the fields this wave added: the pre-existing `skippedReasons` map is *not* bounded
-  // this way and does echo the injected string, which is recorded as a separate finding rather
-  // than widened into this change.
-  const newFields = JSON.stringify({
-    skippedSinceLastSuccess: summary.skippedSinceLastSuccess,
-    skippedSinceLastSuccessReasons: summary.skippedSinceLastSuccessReasons,
-    lastSkippedAt: summary.lastSkippedAt,
-    lastSkippedReason: summary.lastSkippedReason,
-    starved: summary.starved,
-    notice: summary.notice
-  })
-  assert.equal(newFields.includes('mison'), false, 'no local path may reach the new fields')
-  assert.equal(newFields.includes('token@'), false, 'no credential may reach the new fields')
-  assert.equal(newFields.includes('session.jsonl'), false, 'no run-log text may reach the new fields')
+  // Every surface is bounded now: `skippedReasons` buckets unlisted names under `other` and the
+  // streak fields carry the same closed-set value, so the whole summary — not just the new keys —
+  // must be free of the injected text.
+  const serialized = JSON.stringify(summary)
+  assert.equal(serialized.includes('mison'), false, 'no local path may reach the report')
+  assert.equal(serialized.includes('tb_upload_SECRET'), false, 'no credential may reach the report')
+  assert.equal(serialized.includes('session.jsonl'), false, 'no run-log text may reach the report')
   assert.ok(summary.notice.length < 200, `notice grew to ${summary.notice.length} characters`)
 })
 
@@ -1895,18 +1888,63 @@ test('lastErrorAt is only ever a canonical ISO stamp read from the filename', ()
 
 const statusModule = await import('./status.mjs')
 
-function producerReasons(source) {
-  const literals = []
-  const unexpected = []
-  for (const match of source.matchAll(/skippedReason:\s*([^,\n}]+)/g)) {
-    const value = match[1].trim()
-    const literal = /^'([^']+)'$/.exec(value)
-    if (literal) literals.push(literal[1])
-    // The run-log entry copies whatever the result already carries; it is not a producer.
-    else if (value !== 'result.skippedReason') unexpected.push(value)
-  }
-  return { literals, unexpected }
+function withoutComments(source) {
+  return (
+    source
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      // A `//` preceded by ':' is a URL scheme inside a string, not a comment.
+      .split('\n')
+      .map((line) => line.replace(/(^|[^:])\/\/.*$/, '$1'))
+      .join('\n')
+  )
 }
+
+// Reads the reason names the coordinator actually produces. Comments are stripped first and the
+// result is deduplicated, because the guard compares *sets of names*: a note that merely mentions
+// the field, or the same literal written twice, is not a new reason and must not turn the suite red.
+function producerReasons(source) {
+  const literals = new Set()
+  const unexpected = new Set()
+  for (const line of withoutComments(source).split('\n')) {
+    for (const match of line.matchAll(/skippedReason:\s*([^,\n}]+)/g)) {
+      // An odd number of quotes before the match means this text sits inside a string literal
+      // (`'https://host/skippedReason: NotAReason'`), where it names nothing at all.
+      const before = line.slice(0, match.index)
+      if ((before.match(/'/g) || []).length % 2 === 1) continue
+      const value = match[1].trim()
+      const literal = /^'([^']+)'$/.exec(value)
+      if (literal) literals.add(literal[1])
+      // The run-log entry copies whatever the result already carries; it is not a producer.
+      else if (value !== 'result.skippedReason') unexpected.add(value)
+    }
+  }
+  return { literals: [...literals], unexpected: [...unexpected] }
+}
+
+test('the reason scan ignores prose that only mentions the field', () => {
+  // A comment or a doc line that quotes `skippedReason:` is not a new producer. Without the strip
+  // this reds a perfectly legal documentation edit, and the message blames a computed value.
+  const fixture = [
+    "// when the run is skipped we record skippedReason: 'not-a-producer' for the log",
+    "/* block comment mentioning skippedReason: 'also-not-a-producer' */",
+    '  // trailing note',
+    "  return { skippedSync: true, skippedReason: 'cooldown' } // inline skippedReason: 'inline-noise'",
+    "  const link = 'https://example.com/skippedReason: NotAReason'",
+    "  if (result.skippedReason === 'lock-timeout') return 'skipped'"
+  ].join('\n')
+  const { literals, unexpected } = producerReasons(fixture)
+  assert.deepEqual(literals, ['cooldown'])
+  assert.deepEqual(unexpected, [])
+})
+
+test('the same reason literal written twice is one name, not a mismatch', () => {
+  const fixture = [
+    "a({ skippedReason: 'cooldown' })",
+    "b({ skippedReason: 'cooldown' })",
+    "c({ skippedReason: 'lock-timeout' })"
+  ].join('\n')
+  assert.deepEqual(producerReasons(fixture).literals, ['cooldown', 'lock-timeout'])
+})
 
 test('every coordinator skippedReason is a literal this guard can see', () => {
   const source = readFileSync(fileURLToPath(new URL('./coordinator.mjs', import.meta.url)), 'utf8')
@@ -1929,4 +1967,95 @@ test('the status closed set names exactly the reasons the coordinator emits', ()
     'status.mjs knownSkipReasons must mirror every skippedReason in coordinator.mjs — a reason missing ' +
       'here is silently bucketed as other, so the report loses the name while still looking healthy'
   )
+})
+
+// ---------------------------------------------------------------------------
+// G5 follow-up, third opening of the same proposition: `upload-backoff.json` and
+// `upload-deferral.json` are ordinary user-writable files whose `sources` object
+// keys were copied straight into the report. #116 bounded `degradedSources`, the
+// previous commit bounded `skippedReasons`; these two are the same shape and are
+// bounded the same way — known source by name, anything else counted as `other`.
+// ---------------------------------------------------------------------------
+
+const futureUntil = new Date(Date.now() + 3_600_000).toISOString()
+const laterUntil = new Date(Date.now() + 7_200_000).toISOString()
+
+test('an unrecognized upload-backoff source is counted, not echoed as a key', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-backoff-keys-'))
+  try {
+    writeFileSync(
+      join(root, 'upload-backoff.json'),
+      JSON.stringify({
+        version: 2,
+        consecutiveFailures: 4,
+        sources: {
+          codex: { pausedUntil: futureUntil, consecutiveFailures: 4 },
+          '/Users/mison/.tokenboard/private': { pausedUntil: laterUntil, consecutiveFailures: 9 },
+          'https://user:tb_upload_SECRET@host': { pausedUntil: futureUntil, consecutiveFailures: 2 }
+        }
+      })
+    )
+    const result = readUploadBackoff(root)
+    assert.deepEqual(Object.keys(result.sources).sort(), ['codex', 'other'])
+    assert.deepEqual(result.sources.codex, { pausedUntil: futureUntil, consecutiveFailures: 4 })
+    assert.equal(result.sources.other.count, 2, 'the number of unnamed pauses is kept')
+    assert.equal(result.sources.other.pausedUntil, laterUntil, 'the latest unnamed deadline is kept')
+    assert.equal(result.sources.other.consecutiveFailures, null)
+    // The aggregate the reader uses for "am I paused" must not shrink because names were folded.
+    assert.equal(result.pausedUntil, laterUntil)
+    const serialized = JSON.stringify(result)
+    assert.equal(serialized.includes('mison'), false, 'no local path may reach the report')
+    assert.equal(serialized.includes('tb_upload_SECRET'), false, 'no credential may reach the report')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('recognized upload-backoff sources keep their names and add no other key', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-backoff-known-'))
+  try {
+    writeFileSync(
+      join(root, 'upload-backoff.json'),
+      JSON.stringify({
+        version: 2,
+        sources: {
+          codex: { pausedUntil: futureUntil, consecutiveFailures: 1 },
+          'claude-code': { pausedUntil: laterUntil, consecutiveFailures: 2 },
+          // 'all' is the whole-collector pause the client writes; it is a reportable name too.
+          all: { pausedUntil: futureUntil, consecutiveFailures: 3 }
+        }
+      })
+    )
+    const result = readUploadBackoff(root)
+    assert.deepEqual(Object.keys(result.sources).sort(), ['all', 'claude-code', 'codex'])
+    assert.equal('other' in result.sources, false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the report folds unrecognized server-deferral keys the same way', () => {
+  const base = { activeServer: 'https://tokenboard.example', timezone: 'Asia/Shanghai', source: 'all' }
+  const report = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: base,
+    uploadDeferral: {
+      codex: { resumeNotBefore: futureUntil },
+      '/Users/mison/.codex/sessions': { resumeNotBefore: laterUntil },
+      'https://user:tb_upload_SECRET@host': { resumeNotBefore: futureUntil }
+    }
+  })
+  assert.deepEqual(Object.keys(report.uploadDeferral).sort(), ['codex', 'other'])
+  assert.deepEqual(report.uploadDeferral.codex, { resumeNotBefore: futureUntil })
+  assert.equal(report.uploadDeferral.other.count, 2)
+  assert.equal(report.uploadDeferral.other.resumeNotBefore, laterUntil)
+  assert.equal(JSON.stringify(report).includes('mison'), false)
+  assert.equal(JSON.stringify(report).includes('tb_upload_SECRET'), false)
+
+  const clean = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: base,
+    uploadDeferral: { all: { resumeNotBefore: futureUntil } }
+  })
+  assert.deepEqual(clean.uploadDeferral, { all: { resumeNotBefore: futureUntil } }, 'a known map is untouched')
 })
