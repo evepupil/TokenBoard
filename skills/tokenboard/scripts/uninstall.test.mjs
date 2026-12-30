@@ -529,8 +529,22 @@ test('uninstall blocks while a lock-holding writer is in flight and still remove
     stderr += chunk
   })
   const exited = new Promise((resolve, reject) => {
-    child.on('error', reject)
-    child.on('close', (status) => resolve(status))
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // already gone
+      }
+      resolve('hung: the writer child did not exit within 30s')
+    }, 30000)
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (status) => {
+      clearTimeout(timer)
+      resolve(status === 0 ? null : `exit ${status}: ${stderr}`)
+    })
   })
   try {
     const held = join(configDir, 'writer-holding')
@@ -550,8 +564,8 @@ test('uninstall blocks while a lock-holding writer is in flight and still remove
       uninstallHooks: () => ({ hooks: [] }),
       uninstallSchedule: () => {}
     })
-    const status = await exited
-    assert.equal(status, 0, `writer child exited ${status}: ${stderr}`)
+    const writerFailure = await exited
+    assert.equal(writerFailure, null, `the lock-holding writer child failed: ${writerFailure ?? ''}`)
 
     // The old implementation deleted while the writer held the lock; the
     // writer's writeConfig then recreated the file behind the report.

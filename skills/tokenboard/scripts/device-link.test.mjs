@@ -459,14 +459,43 @@ test('updates the canonical config together with the compatibility mirror', asyn
   }
 })
 
-function collectExit(child) {
+// These are the only real-process mutual-exclusion cases in the repo: 12
+// child processes race on the live 6s credentials-lock budget. Without a
+// bound, one hung child would hang the whole file forever, so each gets a
+// total timeout well above the lock budget (node startup plus a fast lock
+// acquisition is sub-second even on a loaded host); on expiry the child is
+// killed and reported as a failure with whatever stderr it produced. The
+// kill cap does not change what the test proves — a child that still cannot
+// finish inside a generous wall clock is a genuine hang, not a flake.
+function collectExit(child, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // already gone
+      }
+      resolve(stderr ? `timed out after ${timeoutMs}ms: ${stderr}` : `timed out after ${timeoutMs}ms (no stderr)`)
+    }, timeoutMs)
     child.stderr.on('data', (chunk) => {
       stderr += chunk
     })
-    child.on('error', reject)
-    child.on('close', (status) => resolve(status === 0 ? '' : stderr || `exit ${status}`))
+    child.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (status) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(status === 0 ? '' : stderr || `exit ${status}`)
+    })
   })
 }
 

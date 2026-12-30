@@ -908,7 +908,7 @@ test('mergeConfig preserves concurrent server profile updates across processes',
         stdio: ['ignore', 'ignore', 'pipe']
       })
     )
-    const errors = await Promise.all(writers.map(collectChildExit))
+    const errors = await Promise.all(writers.map((writer) => collectChildExit(writer)))
     assert.deepEqual(errors, Array(12).fill(''))
 
     const config = readConfig()
@@ -935,14 +935,35 @@ test('mergeConfig creates a missing config directory before locking', () => {
   }
 })
 
-function collectChildExit(child) {
+function collectChildExit(child, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // already gone
+      }
+      resolve(stderr ? `timed out after ${timeoutMs}ms: ${stderr}` : `timed out after ${timeoutMs}ms (no stderr)`)
+    }, timeoutMs)
     child.stderr.on('data', (chunk) => {
       stderr += chunk
     })
-    child.on('error', reject)
-    child.on('close', (status) => resolve(status === 0 ? '' : stderr || `exit ${status}`))
+    child.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (status) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(status === 0 ? '' : stderr || `exit ${status}`)
+    })
   })
 }
 
