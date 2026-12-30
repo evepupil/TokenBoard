@@ -307,7 +307,9 @@ When the hook has been deferred repeatedly without any collection, `recentRuns` 
 `starvationWaiver`, and the signals that were not answering are aggregated as
 `hardEvidenceMissing` (names only, never paths or error text, with anything unrecognised counted as
 `hardEvidenceMissingOther`). Those keys appear only when there is something to
-report, so a normally throttled week keeps the shape it had before. The two waiver-safety causes
+report, so a normally throttled week keeps the shape it had before. A success record stamped ahead of
+this clock is not treated as a recent collection: the starvation notice still fires and says the
+record's time is later than the local clock. The two waiver-safety causes
 `hard-signals-unreadable` and `waiver-unavailable` are counted there by name, which is what makes a
 silently unreadable probe or a read-only state directory visible rather than a run-log field nobody reads.
 

@@ -13,6 +13,7 @@ import {
   readRoutingDiagnostics,
   readUploadBackoff,
   redactPath,
+  starvationNoticeAfterMs,
   tsCollectorDeprecation
 } from './status.mjs'
 import { clientVersionStatePath } from './client-version-state.mjs'
@@ -2019,6 +2020,27 @@ function runStamp(ms) {
   return new Date(ms).toISOString().replace(/:/g, '-')
 }
 
+test('a success record from the future does not silence the starvation notice', () => {
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {}
+  for (let hour = 1; hour <= 6; hour += 1) {
+    const name = `${runStamp(nowMs - hour * 3_600_000)}-skip${hour}.json`
+    files[name] = JSON.stringify({ status: 'skipped', coordination: { skippedReason: 'resource-pressure' } })
+  }
+  // A checkpoint written by a clock that was ahead at the time, or restored from a snapshot.
+  const futureName = `${runStamp(nowMs + 6 * 3_600_000)}-success.json`
+  files[futureName] = JSON.stringify({ status: 'success' })
+
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal(summary.starved, true, 'a timestamp ahead of this clock is not a recent collection')
+  assert.match(summary.notice, /时钟/)
+  assert.equal(summary.lastSuccessAt, new Date(nowMs + 6 * 3_600_000).toISOString(), 'the raw value is still shown')
+})
+
 test('status names which hard signals are not answering', () => {
   const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
   const files = {
@@ -2062,4 +2084,26 @@ test('a machine whose probes answer carries no blindness field at all', () => {
   })
   assert.equal('hardEvidenceMissing' in summary, false, 'a healthy week serialises as it did before')
   assert.equal('hardEvidenceMissingOther' in summary, false)
+})
+
+test('the starvation notice keeps its 24-hour floor, and a fresh success still clears it', () => {
+  // R4-3 forbids silencing the defect by dropping the floor to 0. Two assertions make that
+  // unfalsifiable-by-accident: the constant itself, and the fact that a recent success really does
+  // clear the notice — so removing the floor turns this red instead of merely adding noise.
+  assert.equal(starvationNoticeAfterMs, 24 * 60 * 60 * 1000)
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {}
+  for (let hour = 1; hour <= 6; hour += 1) {
+    files[`${runStamp(nowMs - hour * 3_600_000)}-skip${hour}.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'resource-pressure' }
+    })
+  }
+  files[`${runStamp(nowMs - 30 * 60 * 1000)}-fresh.json`] = JSON.stringify({ status: 'success' })
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal(summary.starved, undefined, 'a collection 30 minutes ago is not starvation')
 })

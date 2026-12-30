@@ -332,6 +332,12 @@ function runStartMs(name) {
 function starvationFrom(ordered, nowMs) {
   let skips = 0
   let lastSuccessAtMs = null
+  // R4-3. A success record stamped ahead of this clock (fast clock at write time, a snapshot
+  // restored backwards, a hand-edited log) is not evidence of a recent collection, and it must not
+  // end the walk either: it sorts to the top of the log, so treating it as the boundary meant one
+  // bad record silently cancelled the entire starvation notice. Walk past it, keep counting, and
+  // say what happened in its own words.
+  let futureSuccessAtMs = null
   let lastSkippedAtMs = null
   let lastSkippedReason
   const reasons = {}
@@ -340,6 +346,10 @@ function starvationFrom(ordered, nowMs) {
     // accusation into a report an operator pastes into an issue.
     if (record.kind === 'invalid') return {}
     if (record.kind === 'success') {
+      if (Number.isFinite(record.atMs) && record.atMs > nowMs) {
+        if (futureSuccessAtMs === null) futureSuccessAtMs = record.atMs
+        continue
+      }
       lastSuccessAtMs = record.atMs
       break
     }
@@ -354,6 +364,9 @@ function starvationFrom(ordered, nowMs) {
     if (record.reason) reasons[record.reason] = (reasons[record.reason] || 0) + 1
   }
   if (skips < starvationNoticeMinSkips) return {}
+  // Only non-future successes reach `ageMs`, so the age cannot go negative here; the floor itself
+  // is untouched — dropping `starvationNoticeAfterMs` to 0 would "fix" this by alarming on every
+  // ordinary cooldown streak.
   const starved = lastSuccessAtMs === null || nowMs - lastSuccessAtMs >= starvationNoticeAfterMs
   if (!starved) return {}
   const pairs = Object.entries(reasons)
@@ -364,15 +377,21 @@ function starvationFrom(ordered, nowMs) {
     skippedSinceLastSuccessReasons: reasons,
     ...(lastSkippedAtMs === null ? {} : { lastSkippedAt: new Date(lastSkippedAtMs).toISOString() }),
     ...(lastSkippedReason ? { lastSkippedReason } : {}),
-    ...(lastSuccessAtMs === null ? {} : { lastSuccessAt: new Date(lastSuccessAtMs).toISOString() }),
+    // The raw value is shown either way — including the future one — because the reader needs to see
+    // *which* record could not be trusted, not just that something was wrong with the clock.
+    ...(lastSuccessAtMs === null && futureSuccessAtMs === null
+      ? {}
+      : { lastSuccessAt: new Date(lastSuccessAtMs ?? futureSuccessAtMs).toISOString() }),
     starved: true,
     // `（${pairs}）` only when there is a group to show, and no promise about how many days the
     // window covers: the run log is pruned by entry count (`defaultMaxRunLogs`), not by date, so the
     // reachable span is however many runs fit in that cap — about 5.5 days on the reporting machine.
     notice:
-      lastSuccessAtMs === null
-        ? `可见运行记录内从未采成：连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
-        : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+      lastSuccessAtMs === null && futureSuccessAtMs !== null
+        ? `上次成功记录的时刻晚于本机时钟，不能当作近期采集：连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+        : lastSuccessAtMs === null
+          ? `可见运行记录内从未采成：连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+          : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
   }
 }
 
