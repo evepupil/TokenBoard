@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -348,3 +348,34 @@ test('a directory at the lock path fails with a clear error and leaves no quaran
     await rm(root, { recursive: true, force: true })
   }
 })
+
+// K1a-6: every acquire attempt writes `${lockPath}.pending-<pid>-<token>`
+// before linking it. A kill between write and link leaves the file forever —
+// nothing swept them. A successful acquire now cleans up the remnants named
+// for this pid (they can only come from this process's own interrupted
+// attempts); another pid's pending files and the `.stale-*` quarantines
+// (kept deliberately as forensic evidence of a displaced lock) stay put.
+test('a successful acquire sweeps pending remnants left by this pid only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const selfRemnant = `${lockPath}.pending-${process.pid}-crashed-attempt`
+    const otherRemnant = `${lockPath}.pending-${process.pid + 1_000_000}-someone-else`
+    const staleRemnant = `${lockPath}.stale-evidence`
+    writeFileSync(selfRemnant, '{}')
+    writeFileSync(otherRemnant, '{}')
+    writeFileSync(staleRemnant, '{}')
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    withCredentialsLock(root, () => {
+      ran = true
+    })
+    assert.equal(ran, true)
+    assert.equal(existsSync(selfRemnant), false, 'this pid\'s stale pending remnant must be swept after a successful acquire')
+    assert.equal(existsSync(otherRemnant), true, 'another pid\'s pending file must not be touched')
+    assert.equal(existsSync(staleRemnant), true, '.stale quarantines are forensic evidence and stay unclaimed')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+

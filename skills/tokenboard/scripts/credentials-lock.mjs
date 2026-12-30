@@ -1,6 +1,15 @@
 import { randomBytes } from 'node:crypto'
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
 
 const lockRetryDelayMs = 20
@@ -105,6 +114,7 @@ function acquireCredentialsLock(lockPath, runtime) {
         releaseCredentialsLock(lockPath, owner)
         throw new Error('TokenBoard credentials lock pending file could not be removed', { cause: error })
       }
+      sweepSelfPendingRemnants(lockPath, pid)
       return owner
     } catch (error) {
       rmSync(pendingPath, { force: true })
@@ -335,6 +345,37 @@ function readLockAgeMs(lockPath) {
     return Math.max(0, Date.now() - statSync(lockPath).mtimeMs)
   } catch {
     return 0
+  }
+}
+
+// State-directory hygiene: every acquire attempt writes the pending file just
+// before linking it, so a kill between the two leaves a
+// `${lockPath}.pending-<pid>-<token>` nobody otherwise removes. A successful
+// acquire sweeps the remnants named for its own pid — they can only come from
+// this process's interrupted attempts, and a lock is the `lockPath` file
+// itself, never a pending file, so sweeping cannot disturb any live holder.
+// `.stale-*` quarantines are deliberately not reclaimed here: they preserve
+// the displaced lock record for post-mortem inspection (a restore can fail
+// with the quarantine still on disk, and deleting that evidence would erase
+// the only trace of who held what), while a self-pid pending file has no
+// forensic value and grows the state directory on every crashed attempt.
+// Failures are best-effort by design: hygiene must never change the acquire
+// outcome of a lock we now hold.
+function sweepSelfPendingRemnants(lockPath, pid) {
+  const prefix = `${basename(lockPath)}.pending-${pid}-`
+  let names
+  try {
+    names = readdirSync(dirname(lockPath))
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue
+    try {
+      rmSync(join(dirname(lockPath), name), { force: true })
+    } catch {
+      // best-effort hygiene, see above
+    }
   }
 }
 
