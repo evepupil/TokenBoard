@@ -258,9 +258,12 @@ export function collectRecentRunSummary(
   }
   // Newest first, so the trailing run of refusals can be read without walking the whole log twice.
   const ordered = []
-  // Which hard signals stopped answering, aggregated across the window. Under the R4-2 split a blind
-  // probe no longer blocks an idle machine, so the skip-reason count alone would hide the case that
-  // matters most: a host whose floor is quietly not working. Signal names only — the same field on a
+  // Which hard signals stopped answering, aggregated across the **7-day window this function already
+  // scans** — a union, not a live status. A probe that failed once six days ago still appears here
+  // until that record ages out; narrowing this to the newest run would hide exactly the shape that
+  // matters (a probe flaking twice a day and self-healing before every read). README and SKILL.md
+  // both state the window, because "names only" without it reads like a current fault.
+  // Signal names only — the same field on a
   // run record sits next to probe detail that can carry paths, and this report gets pasted into
   // issues, so anything outside the signal vocabulary is counted and never echoed.
   const missingSignals = new Set()

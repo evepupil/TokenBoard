@@ -16,6 +16,9 @@ import {
   starvationNoticeAfterMs,
   tsCollectorDeprecation
 } from './status.mjs'
+import { coordinatedSync } from './coordinator.mjs'
+import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
+import { createResourcePressureProbe } from './resource-pressure.mjs'
 import { clientVersionStatePath } from './client-version-state.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
 import { scheduledSyncStatePath } from './scheduled-sync-state.mjs'
@@ -2106,4 +2109,102 @@ test('the starvation notice keeps its 24-hour floor, and a fresh success still c
     readFile: (path) => files[basename(path)]
   })
   assert.equal(summary.starved, undefined, 'a collection 30 minutes ago is not starvation')
+})
+
+// ---------------------------------------------------------------------------
+// R7 P3-2. Everything above feeds `collectRecentRunSummary` hand-written fixtures, so the run-log
+// field name is an agreement between `coordinator.mjs` (writer) and `status.mjs` (reader) that no
+// test used to cross from one side to the other: renaming the key the coordinator writes left this
+// file green, which is the same failure R4-4 described one layer up. This case drives the real
+// writer and then reads what landed.
+// ---------------------------------------------------------------------------
+
+test('the record the coordinator writes is the record status aggregates', () => {
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z')
+  const fs = memoryRuntime()
+  const runs = []
+  coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      now: () => nowMs,
+      process: fakeProcess(930),
+      // A real darwin probe with a dead swap reader: the coordinator decides the skip reason and
+      // the record shape itself, nothing here is spelled by hand.
+      resourcePressure: createResourcePressureProbe({
+        platform: 'darwin',
+        env: {},
+        runCommand: (command, args) => {
+          if (String(command).endsWith('/memory_pressure'))
+            return { stdout: 'System-wide memory free percentage: 62%\n' }
+          if (Array.isArray(args) && args.includes('vm.swapusage')) return { error: 'ENOENT', stdout: undefined }
+          return { stdout: '' }
+        },
+        loadAverage: () => [151, 148, 120],
+        cpuCount: 16
+      }),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    }
+  )
+  assert.deepEqual(runs, [], 'the gate has to have deferred this run')
+
+  // `.bounded-v1` is the run-log bound marker the writer maintains next to the records, so the
+  // count is over `.json` names only — my first version asserted one file and caught the marker.
+  const written = fs.readdir('/state/runs').filter((name) => name.endsWith('.json'))
+  assert.equal(written.length, 1, 'the coordinator wrote exactly one run record')
+  const record = JSON.parse(fs.readFile(`/state/runs/${written[0]}`, 'utf8'))
+  assert.equal(record.status, 'skipped')
+  assert.deepEqual(record.coordination.hardEvidenceMissing, ['swap'])
+
+  // Second record: what a hand-edited or older-client file looks like, produced by *editing* the
+  // coordinator's own output so the shape stays otherwise real. Anything off the signal vocabulary
+  // must be counted and never echoed.
+  record.coordination.hardEvidenceMissing = ['/usr/local/bin/sysctl']
+  // A distinct reason, so the second record cannot be mistaken for a second count of the first one.
+  record.coordination.skippedReason = 'resource-pressure'
+  fs.writeFile('/state/runs/2026-12-30T11-45-00.000Z-foreign.json', JSON.stringify(record), { mode: 0o600 })
+
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: (dir) => fs.readdir(dir),
+    readFile: (path) => fs.readFile(path, 'utf8')
+  })
+  assert.deepEqual(summary.hardEvidenceMissing, ['swap'], 'the written key has to be the read key')
+  assert.equal(summary.hardEvidenceMissingOther, 1)
+  assert.equal(summary.skippedReasons['hard-signals-unreadable'], 1)
+  assert.equal(summary.skippedReasons['resource-pressure'], 1)
+  const rendered = JSON.stringify(summary)
+  assert.equal(rendered.includes('sysctl'), false, 'no path may reach the report')
+  assert.equal(rendered.includes('/usr'), false)
+})
+
+test('hardEvidenceMissing is a window union, not a claim about right now', () => {
+  // R7 P3-1: the docs now state a 7-day window, so the window has to be falsifiable in both
+  // directions. Reviewer fixture A reproduced here: the probe failed six days ago, the last five
+  // days are clean, and the field still reports it — which is the intended semantics (narrowing to
+  // the newest run would make a twice-a-day flake that self-heals invisible).
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {
+    [`${runStamp(nowMs - 6 * 24 * 3_600_000)}-old.json`]: JSON.stringify({
+      status: 'success',
+      coordination: { hardEvidenceMissing: ['memory'] }
+    }),
+    [`${runStamp(nowMs - 3_600_000)}-clean.json`]: JSON.stringify({ status: 'success', coordination: {} }),
+    // outside the documented window, so it must not appear
+    [`${runStamp(nowMs - 8 * 24 * 3_600_000)}-ancient.json`]: JSON.stringify({
+      status: 'success',
+      coordination: { hardEvidenceMissing: ['io'] }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.hardEvidenceMissing, ['memory'], 'six days in, eight days out')
 })

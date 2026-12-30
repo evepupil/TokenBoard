@@ -204,7 +204,9 @@ probe tries `/usr/sbin/sysctl`, then `/usr/bin/sysctl`, `/sbin/sysctl` and the b
 residual is stated rather than hidden: a host whose hard probes stay broken *and* which really is busy
 still never collects from a hook (the scheduled run is the backstop), because starting a multi-GB scan
 on an unverified floor is the worse bet — and it is diagnosable rather than silent, since
-`recentRuns.hardEvidenceMissing` names the signals that stopped answering and `hard-signals-unreadable`
+`recentRuns.hardEvidenceMissing` names the signals that failed to answer **within the recent 7-day
+window** (a union over the window, not the current state: the field keeps appearing after the probe
+recovers, until that failure ages out of the window) and `hard-signals-unreadable`
 counts in `skippedReasons`. Windows has no soft signal at all, so a dead memory probe there surfaces
 only through those two fields. A waiver whose budget file cannot be written is not granted at all: `waiver-unavailable`. Load is a soft signal: it is not enough
 to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
@@ -305,7 +307,8 @@ When the hook has been deferred repeatedly without any collection, `recentRuns` 
 `skippedSinceLastSuccess`, `skippedSinceLastSuccessReasons`, `lastSkippedAt`, `lastSkippedReason`,
 `lastSuccessAt`, `starved` and a one-line `notice`; a round that bought a waiver records
 `starvationWaiver`, and the signals that were not answering are aggregated as
-`hardEvidenceMissing` (names only, never paths or error text, with anything unrecognised counted as
+`hardEvidenceMissing` (signal names seen inside the recent 7-day window — a union, so it does not
+claim the probe is broken right now; names only, never paths or error text, with anything unrecognised counted as
 `hardEvidenceMissingOther`). Those keys appear only when there is something to
 report, so a normally throttled week keeps the shape it had before. A success record stamped ahead of
 this clock is not treated as a recent collection: the starvation notice still fires and says the
