@@ -340,7 +340,8 @@ ceiling (a baseline at or above 15,000 entries) and the `model_count = 0` bootst
 `claimModelPricingSync` inserts before the first success are both refusals by the absolute ceiling —
 `force` steps over neither. For the clamped case the refusal says so in its detail and the lever is
 the ceiling itself, not the growth floor or per-day term; a zero count is reported as no accepted
-baseline, matching the fresh-baseline fallback the allowance applies to it. The four refusal branches
+baseline, matching the absolute-ceiling fallback that `allowedModelPricingEntries` applies to a
+`model_count` of zero. The four refusal branches
 (relative, clamped-to-ceiling, forced absolute, no-baseline absolute) each have a payload-level test
 asserting its own markers — prose alone is not assertable, since the earlier wording "this is
 not a forced sync" contains the word `forced` and so passed on both branches.
