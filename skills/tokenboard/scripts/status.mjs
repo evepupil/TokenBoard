@@ -448,6 +448,10 @@ function publicScheduledSync(value) {
   // the state file can be echoed. A file written before the field exists stays exactly as it
   // looked: absence means "this round recorded nothing about sources", not "nothing failed".
   const degradedSources = Array.isArray(value.degradedSources) ? publicDegradedSources(value.degradedSources) : null
+  // G6 step 3: the pruned-scan column. Same shape, so the same projector is reused - the state reader
+  // already refused anything off the closed set, and `partialSources` is deliberately kept out of
+  // `degradedSources` so a mostly-complete round is never reported as a missing one.
+  const partialSources = Array.isArray(value.partialSources) ? publicDegradedSources(value.partialSources) : null
   const collection =
     value.collection && typeof value.collection === 'object' ? publicCollection(value.collection) : null
   // `complete` is absent rather than `false` when the row carries no marker. It answers "was this
@@ -462,17 +466,41 @@ function publicScheduledSync(value) {
     updatedAt: value.updatedAt,
     ...(value.completedAt ? { completedAt: value.completedAt } : {}),
     ...(Number.isSafeInteger(value.exitCode) ? { exitCode: value.exitCode } : {}),
-    ...(degradedSources ? { degradedSources, complete: degradedSources.length === 0 } : {}),
+    ...(degradedSources ? { degradedSources } : {}),
+    ...(partialSources ? { partialSources } : {}),
+    // `complete` now asks both columns: a round that skipped a source outright and a round whose
+    // walk cut subtrees both failed to collect everything, and #117 made the second one exit 0 with
+    // an empty `degradedSources`. Absent stays absent when the row carries neither marker, and the
+    // `complete === false` (not `!complete`) rule below still holds: no marker means unknown, not
+    // incomplete.
+    ...(degradedSources || partialSources
+      ? { complete: (degradedSources?.length ?? 0) === 0 && (partialSources?.length ?? 0) === 0 }
+      : {}),
     ...(collection ? { collection } : {}),
-    ...(degradedSources && degradedSources.length > 0 ? { notice: degradedNotice(degradedSources) } : {})
+    ...(degradedSources && degradedSources.length > 0 ? { notice: degradedNotice(degradedSources, partialSources) } : {}),
+    // Pruning on its own still deserves a line, or the only trace of a half-read tree is a key
+    // nobody reads.
+    ...(!(degradedSources && degradedSources.length > 0) && partialSources && partialSources.length > 0
+      ? { notice: partialNotice(partialSources) }
+      : {})
   }
 }
 
 // One line for a human reading the report: `status: "success"` with a lost source is precisely the
 // claim this wave exists to stop, and the notice is what makes it visible without diffing fields.
-function degradedNotice(degradedSources) {
+function partialNotice(partialSources) {
+  const names = partialSources.map((entry) => entry.source).join('、')
+  return `定时采集中部分来源被剪枝（未读完的子树）：${names}`
+}
+
+function degradedNotice(degradedSources, partialSources) {
   const names = degradedSources.map((entry) => entry.source).join('、')
-  return `本轮 ${names} 未采完，数据偏低`
+  // When a round both lost a source outright and cut subtrees elsewhere, one line has to say both;
+  // the two lists are never merged, so a pruned source is not reported as a missing one.
+  const pruned = (partialSources || []).filter((entry) => !degradedSources.some((bad) => bad.source === entry.source))
+  const prunedText =
+    pruned.length > 0 ? `；另有 ${pruned.map((entry) => entry.source).join('、')} 被剪枝（子树未读完）` : ''
+  return `本轮 ${names} 未采完，数据偏低${prunedText}`
 }
 
 function publicDegradedSources(entries) {

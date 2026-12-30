@@ -2220,3 +2220,79 @@ test('hardEvidenceMissing is a window union, not a claim about right now', () =>
   })
   assert.deepEqual(summary.hardEvidenceMissing, ['memory'], 'six days in, eight days out')
 })
+
+// ---------------------------------------------------------------------------
+// G6 step 3: `complete` has to answer both columns. A round that exited 0 with an empty
+// `degradedSources` but a pruned subtree is the shape #117 created, and reporting it as complete is
+// the visibility regression this wave exists to close.
+// ---------------------------------------------------------------------------
+
+const partialRow = {
+  schemaVersion: 'tokenboard-scheduled-sync/v1',
+  source: 'all',
+  status: 'success',
+  startedAt: '2026-09-20T01:00:00.000Z',
+  updatedAt: '2026-09-20T01:40:00.000Z',
+  completedAt: '2026-09-20T01:40:00.000Z',
+  exitCode: 0,
+  partialSources: [{ source: 'claude-code', reason: 'depth|entries' }]
+}
+
+test('a round that only pruned a source is not complete', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: partialRow
+  })
+  assert.equal(status.scheduledSync.complete, false)
+  assert.deepEqual(status.scheduledSync.partialSources, [{ source: 'claude-code', reason: 'depth|entries' }])
+  assert.equal('degradedSources' in status.scheduledSync, false, 'the two columns stay separate')
+  assert.match(status.scheduledSync.notice, /剪枝/)
+})
+
+test('a round that lost one source and pruned another says both, without merging them', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      ...partialRow,
+      status: 'failed',
+      exitCode: 1,
+      degradedSources: [{ source: 'codex', reason: 'scan-timeout' }]
+    }
+  })
+  assert.equal(status.scheduledSync.complete, false)
+  assert.deepEqual(status.scheduledSync.degradedSources, [{ source: 'codex', reason: 'scan-timeout' }])
+  assert.deepEqual(status.scheduledSync.partialSources, [{ source: 'claude-code', reason: 'depth|entries' }])
+  assert.match(status.scheduledSync.notice, /codex 未采完/)
+  assert.match(status.scheduledSync.notice, /claude-code 被剪枝/)
+})
+
+test('a watched round with nothing skipped or pruned is complete and says nothing', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: { ...partialRow, partialSources: [], degradedSources: [] }
+  })
+  assert.equal(status.scheduledSync.complete, true)
+  assert.equal('notice' in status.scheduledSync, false)
+})
+
+test('an unwitnessed row still carries no complete key', () => {
+  const row = { ...partialRow }
+  delete row.partialSources
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: row
+  })
+  assert.equal('complete' in status.scheduledSync, false, 'absence is unknown, not false')
+})

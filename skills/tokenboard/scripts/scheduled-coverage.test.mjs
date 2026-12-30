@@ -281,3 +281,55 @@ test('the scheduled collector refuses to answer without its own age bound', () =
   // the discriminating pair: same row, same clock, only the bound differs
   assert.equal(ask(60_000), undefined, 'a two-hour row is outside a one-minute bound')
 })
+
+// ---------------------------------------------------------------------------
+// G6 step 3. A round that only *pruned* subtrees is the shape #117 created: exit 0, nothing in
+// `degradedSources`, and a subtree the machine has never read. Coverage must refuse it (that region
+// is exactly what the queued hook still has to collect), while the starvation clock must still credit
+// the round - otherwise a host pruned every day buys a multi-GB scan every waiver gap.
+// ---------------------------------------------------------------------------
+
+test('a run that pruned the requested source does not cover it', () => {
+  assert.equal(
+    covered(
+      stateFs({
+        partialSources: [{ source, reason: 'depth' }]
+      })
+    ),
+    false
+  )
+})
+
+test('a run that pruned another source still covers this one', () => {
+  assert.equal(
+    covered(
+      stateFs({
+        partialSources: [{ source: 'claude-code', reason: 'entries|rootcut' }]
+      })
+    ),
+    true,
+    'the marker is per-source, exactly as with degraded sources'
+  )
+})
+
+test('a pruned night is not coverage, but it still counts as a collection', () => {
+  // The asymmetry is the design, so it is pinned as one case: same state row, three consumers,
+  // two different answers. If someone "harmonises" them, this reddens.
+  const fs = stateFs({ partialSources: [{ source, reason: 'depth|entries' }] })
+  assert.equal(
+    sourceCoveredByScheduledRun({ stateDir, source, now, requestedAt: '2026-11-27T12:00:00.000Z', ...fs }),
+    false,
+    'coverage: a pruned region is still owed'
+  )
+  assert.equal(
+    lastVerifiedScheduledCollectMs({
+      stateDir,
+      source,
+      maxAgeMs: 24 * 3600_000,
+      now: () => Date.parse(now),
+      readFile: fs.readFile
+    }),
+    Date.parse(now),
+    'starvation: the round delivered, so the clock moves'
+  )
+})

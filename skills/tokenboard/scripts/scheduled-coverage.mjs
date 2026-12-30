@@ -57,7 +57,7 @@ export function sourceCoveredByScheduledRun({ stateDir, source, requestedAt, now
     }
     if (!state || state.status !== 'success') continue
     if (state.source !== candidate) continue
-    if (skippedRequestedSource(state, source)) continue
+    if (prunedOrSkippedRequestedSource(state, source)) continue
     if (!coversRequestedSignal(state, requestedMs, current)) continue
     return true
   }
@@ -100,7 +100,7 @@ export function lastVerifiedScheduledCollectMs({ stateDir, source, maxAgeMs, now
     }
     if (!state || state.status !== 'success') continue
     if (state.source !== candidate) continue
-    if (skippedRequestedSource(state, source)) continue
+    if (degradedRequestedSource(state, source)) continue
     if (typeof state.completedAt !== 'string') continue
     const startedMs = Date.parse(state.startedAt)
     const completedMs = Date.parse(state.completedAt)
@@ -131,11 +131,27 @@ export function lastVerifiedScheduledCollectMs({ stateDir, source, maxAgeMs, now
 // rejecting the whole row would turn one slow provider into a nightly re-scan of everything.
 // Refusing this source costs one duplicate scan, which is the direction this gate is written to
 // prefer; the opposite direction loses the hook's sync.
-function skippedRequestedSource(state, source) {
+function listsSource(entries, source) {
   return (
-    Array.isArray(state.degradedSources) &&
-    state.degradedSources.some((entry) => entry && typeof entry === 'object' && entry.source === source)
+    Array.isArray(entries) && entries.some((entry) => entry && typeof entry === 'object' && entry.source === source)
   )
+}
+
+// The starvation clock's question: did this round *not collect* the source at all? Only the
+// degraded column answers that. Ruling G6 step 3 keeps partials out of it deliberately - a host whose
+// walk is pruned every day still delivered most of the tree, and treating that as "no collection"
+// would make it buy a multi-GB scan every waiver gap (worst case ~48/day): one form of starvation
+// traded for a scan storm. Visibility is solved by reporting, not by raising the pass rate.
+function degradedRequestedSource(state, source) {
+  return listsSource(state.degradedSources, source)
+}
+
+// Coverage's question is wider: a round that skipped the source **or** cut subtrees of it still owes
+// those regions. Crediting a pruned row would drop the queued signal for a part of the tree this
+// machine has never read, which is permanent data loss wearing a green round; the accepted cost is
+// one extra retry scan. The marker stays per-source, so the other twenty sources are unaffected.
+function prunedOrSkippedRequestedSource(state, source) {
+  return degradedRequestedSource(state, source) || listsSource(state.partialSources, source)
 }
 
 function coversRequestedSignal(state, requestedMs, nowMs) {
