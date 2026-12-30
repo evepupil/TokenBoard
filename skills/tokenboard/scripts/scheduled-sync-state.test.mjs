@@ -10,6 +10,7 @@ import {
   scheduledSyncStatePath,
   writeScheduledSyncState
 } from './scheduled-sync-state.mjs'
+import { usageSources } from './usage-sources.mjs'
 
 test('scheduled sync state is written atomically with canonical timestamps', () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-state-'))
@@ -319,6 +320,110 @@ test('scheduled sync state still reads a file written without the degraded marke
     })
     assert.deepEqual(readScheduledSyncState(scheduledSyncStatePath(stateDir, 'codex')), written)
     assert.equal(readScheduledSyncState(scheduledSyncStatePath(stateDir)), null)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// The reader's closed sets are the only thing between a state file and what `status.mjs` prints,
+// and that output is pasted into issues: `publicScheduledSync` forwards the entries without
+// re-checking them because this reader has already refused anything else. The writer cannot produce
+// an unknown slug either, so without a test here the guard could be deleted and every existing
+// case would stay green — which is how a desensitisation claim stops being true in place.
+test('scheduled sync state refuses a degraded entry outside the usage source and reason sets', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-degraded-set-'))
+  try {
+    const base = {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z'
+    }
+    const path = scheduledSyncStatePath(stateDir)
+    // A name that is not a usage source, whatever it looks like: a path, a display name, or a
+    // plausible slug nobody collected.
+    for (const source of ['evil', '/Users/dev/.claude', 'Claude Code', 'claude code', 'antigravity cli']) {
+      writeFileSync(path, JSON.stringify({ ...base, degradedSources: [{ source, reason: 'scan-timeout' }] }))
+      assert.deepEqual(
+        readScheduledSyncState(path),
+        { status: 'invalid' },
+        `expected an invalid read for source ${JSON.stringify(source)}`
+      )
+    }
+    // A reason outside the two categories is free text by another name.
+    for (const reason of ['boom', 'scan timeout', 'Scan-Timeout', '/Users/dev/x timed out', '']) {
+      writeFileSync(path, JSON.stringify({ ...base, degradedSources: [{ source: 'claude-code', reason }] }))
+      assert.deepEqual(
+        readScheduledSyncState(path),
+        { status: 'invalid' },
+        `expected an invalid read for reason ${JSON.stringify(reason)}`
+      )
+    }
+    // Every legitimate source still reads, so the closed set is not accidentally narrower than the
+    // usage set the writer uses.
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...base,
+        degradedSources: usageSources.map((source, index) => ({
+          source,
+          reason: index % 2 === 0 ? 'scan-timeout' : 'source-error'
+        }))
+      })
+    )
+    assert.equal(readScheduledSyncState(path).degradedSources.length, usageSources.length)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// The writer dedupes through a Map, so one entry per usage source is the longest list it can emit.
+// The reader has to hold that bound too: `status.mjs` echoes the array and joins its names into a
+// one-line notice, so an accepted-but-unbounded list grows the report without limit — and the
+// report is the artifact an operator pastes into an issue. Fail-closed here matches what the module
+// already does for every other out-of-contract value.
+test('scheduled sync state refuses a degraded list longer than one entry per source', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-degraded-blowup-'))
+  try {
+    const base = {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z'
+    }
+    const path = scheduledSyncStatePath(stateDir)
+
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...base,
+        degradedSources: Array.from({ length: 5000 }, () => ({ source: 'claude-code', reason: 'scan-timeout' }))
+      })
+    )
+    assert.deepEqual(readScheduledSyncState(path), { status: 'invalid' })
+
+    // One duplicate in an otherwise valid list is still not something a round can produce.
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...base,
+        degradedSources: [
+          { source: 'claude-code', reason: 'scan-timeout' },
+          { source: 'codex', reason: 'source-error' },
+          { source: 'claude-code', reason: 'source-error' }
+        ]
+      })
+    )
+    assert.deepEqual(readScheduledSyncState(path), { status: 'invalid' })
+
+    // And the exact boundary stays readable: every source once.
+    writeFileSync(
+      path,
+      JSON.stringify({ ...base, degradedSources: usageSources.map((source) => ({ source, reason: 'scan-timeout' })) })
+    )
+    assert.equal(readScheduledSyncState(path).degradedSources.length, usageSources.length)
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
   }

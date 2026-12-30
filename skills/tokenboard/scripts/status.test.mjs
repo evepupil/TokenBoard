@@ -1507,3 +1507,76 @@ test('status CLI surfaces the degraded round and never the private error text', 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+// The report is the artifact that gets pasted into an issue, and its desensitisation rests on the
+// reader refusing anything the writer could not produce. Pin that through the CLI rather than only
+// at the module: a state file naming a source that is not in the usage set, or carrying a reason
+// that is free text, must come back as `invalid` with nothing echoed.
+test('status never echoes a degraded marker outside the closed sets', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-degraded-hostile-'))
+  try {
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ source: 'all' }))
+    const statePath = scheduledSyncStatePath(root)
+    const base = {
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: '2026-12-23T16:00:00.000Z',
+      updatedAt: '2026-12-23T16:41:00.000Z'
+    }
+    const run = () =>
+      spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+        env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: root },
+        encoding: 'utf8'
+      })
+
+    for (const degradedSources of [
+      [{ source: 'evil', reason: 'boom' }],
+      [{ source: '/Users/dev/.claude/projects/x.jsonl', reason: 'scan-timeout' }],
+      [{ source: 'claude-code', reason: 'scan timed out reading /Users/dev/x.jsonl' }]
+    ]) {
+      writeFileSync(statePath, JSON.stringify({ ...base, degradedSources }))
+      const result = run()
+      assert.equal(result.status, 0)
+      assert.deepEqual(JSON.parse(result.stdout).scheduledSync, { status: 'invalid' })
+      assert.equal(result.stdout.includes('evil'), false)
+      assert.equal(result.stdout.includes('.jsonl'), false)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// A list longer than one entry per usage source cannot come from the writer, and accepting it would
+// let a corrupted file size the report: the array is echoed and its names joined into the notice, so
+// an unbounded list grows both without limit.
+test('status keeps the degraded report bounded against a blown-up state file', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-degraded-blowup-'))
+  try {
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ source: 'all' }))
+    writeFileSync(
+      scheduledSyncStatePath(root),
+      JSON.stringify({
+        schemaVersion: 'tokenboard-scheduled-sync/v1',
+        source: 'all',
+        status: 'success',
+        startedAt: '2026-12-23T16:00:00.000Z',
+        updatedAt: '2026-12-23T16:41:00.000Z',
+        degradedSources: Array.from({ length: 5000 }, () => ({ source: 'claude-code', reason: 'scan-timeout' }))
+      })
+    )
+
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: root },
+      encoding: 'utf8'
+    })
+
+    assert.equal(result.status, 0)
+    assert.deepEqual(JSON.parse(result.stdout).scheduledSync, { status: 'invalid' })
+    // A well-formed report of this shape is around a kilobyte; the unbounded one measured
+    // ~246 kilobytes before the reader capped the list.
+    assert.ok(result.stdout.length < 20_000, `status output grew to ${result.stdout.length} characters`)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

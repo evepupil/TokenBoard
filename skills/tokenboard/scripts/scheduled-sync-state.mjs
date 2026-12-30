@@ -231,20 +231,24 @@ function canonicalCollectionSummary(value) {
 }
 
 function isDegradedSourceList(value) {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (entry) =>
-        Boolean(entry) &&
-        typeof entry === 'object' &&
-        !Array.isArray(entry) &&
-        Object.keys(entry).length === 2 &&
-        typeof entry.source === 'string' &&
-        degradedSourceNames.has(entry.source) &&
-        typeof entry.reason === 'string' &&
-        degradedSourceReasons.has(entry.reason)
-    )
-  )
+  // The writer dedupes through a Map, so one entry per usage source is the longest list a scheduled
+  // round can produce. Holding that bound on the read side is what keeps the report finite:
+  // `status.mjs` echoes this array and joins its names into a one-line notice, and its comment
+  // argues that nothing free-text can reach the output *because* this reader refused it — an
+  // argument that stops being true the moment the list is unbounded or duplicated.
+  // An empty list stays valid: it is the writer's claim that the round was watched and nothing was
+  // skipped, which is the distinction this field exists to carry.
+  if (!Array.isArray(value) || value.length > degradedSourceNames.size) return false
+  const seen = new Set()
+  return value.every((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+    if (Object.keys(entry).length !== 2) return false
+    if (typeof entry.source !== 'string' || !degradedSourceNames.has(entry.source)) return false
+    if (typeof entry.reason !== 'string' || !degradedSourceReasons.has(entry.reason)) return false
+    if (seen.has(entry.source)) return false
+    seen.add(entry.source)
+    return true
+  })
 }
 
 function isCollectionSummary(value) {
