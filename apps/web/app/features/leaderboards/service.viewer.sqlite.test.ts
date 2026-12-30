@@ -234,22 +234,42 @@ describe('leaderboard viewer highlight', () => {
   // note: a comment can be left behind, this fails. Reading the file (instead of importing a fragment
   // of the statement) keeps `queries.ts`' public surface exactly as it is.
   //
-  // The right boundary is the point of the lookahead. Without it a prefix match still succeeds when
-  // somebody appends a third condition (`AND profiles.total_tokens > 0`), which is precisely the
-  // change that alters who gets ranked and therefore the change this guard exists to catch. Requiring
-  // the block to end where the grouping begins also pins the predicate count to exactly two.
+  // Two decisions the maintainer needs before editing this:
+  // - One caliber for condition order. Order carries no meaning in SQL, so both orders are accepted in
+  //   both places. They used to disagree (the outer pair accepted either order, the CTE pair only one),
+  //   which meant an equivalent swap inside the CTE failed while the same swap outside did not — a
+  //   guard that reds on a reformat is a guard someone deletes under pressure.
+  // - The right edge is deliberate. Without it a prefix match still succeeds when a third condition is
+  //   appended (`AND profiles.total_tokens > 0`), and that is exactly the edit which changes who may be
+  //   ranked. Requiring the block to end where the grouping begins also pins the count to two. The cost
+  //   is strictness toward harmless text inside the block, including an inserted SQL comment — the
+  //   messages below say what to do when that happens.
   test('the board still ranks only public, leaderboard-participating profiles', () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'queries.ts'), 'utf8')
     const normalized = source.replace(/\s+/g, ' ')
 
-    const qualification =
+    const outerQualification =
       /WHERE (?:profiles\.is_public = 1 AND profiles\.participates_in_leaderboards = 1|profiles\.participates_in_leaderboards = 1 AND profiles\.is_public = 1)(?= GROUP BY)/
-    expect(qualification.test(normalized)).toBe(true)
+    expect(
+      outerQualification.test(normalized),
+      'queries.ts: the outer qualification has to be exactly `profiles.is_public = 1` and ' +
+        '`profiles.participates_in_leaderboards = 1`, in either order, with nothing between them and ' +
+        '`GROUP BY`. If the board’s eligibility set really changed, update this case and the ' +
+        '`rankedViewerSlug` oracle above in the same commit. If the SQL is semantically unchanged and ' +
+        'this only trips on inserted text (a comment inside the block, a line-break artifact), move ' +
+        'that text above the WHERE rather than loosening the pattern — the edge is what catches an ' +
+        'appended condition.'
+    ).toBe(true)
 
-    // The same set is applied twice in that statement — once to the outer query, once to the CTE the
-    // detail aggregates read — and the oracle assumes both. A copy drifting from the other would put a
-    // row on the board that the qualification clause says may not be there.
-    expect(normalized.match(/WHERE is_public = 1 AND participates_in_leaderboards = 1/g)?.length).toBe(1)
+    const cteQualification =
+      /WHERE (?:is_public = 1 AND participates_in_leaderboards = 1|participates_in_leaderboards = 1 AND is_public = 1)/g
+    expect(
+      normalized.match(cteQualification)?.length,
+      'queries.ts: the `public_leaderboard_usage` CTE that feeds the per-user detail aggregates has to ' +
+        'carry the same pair of conditions (unqualified column names) exactly once. Both copies are ' +
+        'load-bearing — the outer one ranks, this one scopes the aggregates — and the oracle assumes ' +
+        'they agree.'
+    ).toBe(1)
   })
 })
 
@@ -257,13 +277,23 @@ describe('leaderboard viewer highlight', () => {
 // predicate — `profiles.user_id = viewer`, restricted to profiles the board is allowed to rank —
 // and returns that profile's slug, or `null` when the viewer is not a rankable profile.
 //
-// SYNC OBLIGATION: this is a hand-copy of the pre-change predicate, not a run of the old code. It
-// is only an oracle while its qualification clause matches the board's own in `queries.ts`
-// (`WHERE profiles.is_public = 1 AND profiles.participates_in_leaderboards = 1`). Add a condition
-// to that WHERE and change this one in the same commit, or the equivalence below silently stops
-// meaning anything. Splicing the oracle from an exported fragment would be better, but the
-// statement's privacy clause is not exported today and reshaping the module around a test would
-// widen its public surface for no production caller.
+// SYNC OBLIGATION: this is a hand-copy of the pre-change predicate, not a run of the old code. It is
+// only an oracle while its qualification clause matches the board's own in `queries.ts` — the outer
+// `WHERE profiles.is_public = 1 AND profiles.participates_in_leaderboards = 1` and the same pair on the
+// CTE that feeds the detail aggregates. If that set gains, loses or moves a condition, change this copy
+// in the same commit, or the equivalence table silently stops meaning anything.
+//
+// That drift is not left to diligence. `the board still ranks only public, leaderboard-participating
+// profiles` reads the shipped statement and asserts both halves of the assumption: that the outer
+// qualification is exactly those two predicates with nothing appended before `GROUP BY`, and that the
+// CTE carries the same pair exactly once. Remove a condition, add one, or let the two copies diverge
+// and that case fails before any behaviour test can. What it cannot see is a rewrite that keeps the
+// text and changes semantics somewhere else, and it is deliberately strict about edits inside the
+// block (an added SQL comment fails it) — the assertions carry messages saying exactly that.
+//
+// Splicing the oracle from an exported fragment would be tidier, but the statement's privacy clause is
+// not exported today and reshaping the module around a test would widen its public surface for no
+// production caller.
 function rankedViewerSlug(sqlite: DatabaseSync, viewerUserId: string | null): string | null {
   if (!viewerUserId) return null
   const rows = sqlite
