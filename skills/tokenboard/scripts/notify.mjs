@@ -21,7 +21,7 @@ import { parseScheduleTimes } from './schedule.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { coordinatedSync } from './coordinator.mjs'
 import { isWithinCreationWindow } from './coordinator-lock.mjs'
-import { readHookSyncTimeoutMs } from './sync.mjs'
+import { maxHookSyncTimeoutMs, readHookSyncTimeoutMs } from './sync.mjs'
 import { errorMessage } from './error-message.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
@@ -110,8 +110,11 @@ export function executeTokenBoardSync(source, options = {}) {
   // defaulting to 0: a child that wedges before or past its own timer would
   // hold sync.lock with no watcher. The outer bound reclaims the wait locally —
   // the child's budget (read from the same env it reads, so a malformed value
-  // fails here with the same message) plus a minute for its self-kill first.
-  const outerTimeoutMs = readHookSyncTimeoutMs(options.env || process.env) + 60_000
+  // fails here with the same message) plus a minute for its self-kill first,
+  // saturating at the int32 ceiling the budget validator itself allows: past
+  // it spawnSync stops enforcing the timeout at all, and an unenforced bound
+  // is the silent-unbounded wait this wave removed.
+  const outerTimeoutMs = Math.min(readHookSyncTimeoutMs(options.env || process.env) + 60_000, maxHookSyncTimeoutMs)
   const result = spawn(
     options.nodePath || process.execPath,
     [scriptPath, '--mode', 'sync', '--source', source, '--hook'],

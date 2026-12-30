@@ -22,6 +22,7 @@ import {
   waitTrailingDelay
 } from './notify.mjs'
 import { memoryFileMap, memoryPathStartsWith, sameMemoryPath } from './coordinator-test-helpers.mjs'
+import { maxHookSyncTimeoutMs } from './sync.mjs'
 
 test('notify uses a fifteen-minute cooldown by default', () => {
   assert.equal(defaultNotifyCooldownMs, 900_000)
@@ -2057,4 +2058,39 @@ test('executeTokenBoardSync caps the wait on its sync child from the outside', (
       }),
     /ETIMEDOUT/
   )
+})
+
+// Round-1 P3-1: sync.mjs deliberately validates TOKENBOARD_HOOK_SYNC_TIMEOUT_MS
+// up to the int32 ceiling (setTimeout/spawnSync's own bound). Adding the
+// outer +60s headroom to that maximum overflows past it; spawnSync then stops
+// enforcing the bound at all (measured: no clamped kill), which is the exact
+// silent-unbounded failure this wave removed. The outer wait must saturate at
+// the shared ceiling instead.
+test('executeTokenBoardSync saturates the outer bound at the int32 ceiling', () => {
+  const calls = []
+  const spawn = (command, args, options) => {
+    calls.push(options)
+    return { status: 0, stdout: '' }
+  }
+  executeTokenBoardSync('codex', {
+    syncScriptPath: '/repo/sync.mjs',
+    env: { TOKENBOARD_HOOK_SYNC_TIMEOUT_MS: String(maxHookSyncTimeoutMs) },
+    lockToken: 'coordinator-token',
+    spawn
+  })
+  assert.equal(calls[0].timeout, maxHookSyncTimeoutMs, 'budget+headroom past the ceiling must saturate, not overflow')
+  assert.ok(
+    Number.isInteger(calls[0].timeout) && calls[0].timeout <= maxHookSyncTimeoutMs,
+    'the wait bound stays inside the range spawnSync enforces'
+  )
+
+  // A budget that still fits with its headroom keeps it unclamped: saturation
+  // only starts where budget+60s crosses the ceiling.
+  executeTokenBoardSync('codex', {
+    syncScriptPath: '/repo/sync.mjs',
+    env: { TOKENBOARD_HOOK_SYNC_TIMEOUT_MS: String(maxHookSyncTimeoutMs - 90_000) },
+    lockToken: 'coordinator-token',
+    spawn
+  })
+  assert.equal(calls[1].timeout, maxHookSyncTimeoutMs - 30_000, 'below the ceiling the full headroom applies')
 })

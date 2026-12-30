@@ -61,7 +61,9 @@ const defaultHookSyncTimeoutMs = 30 * 60 * 1000
 // larger to 1ms (with a TimeoutOverflowWarning). A configured bound past this ceiling would
 // therefore kill every hook run immediately instead of never — the opposite of what the
 // operator asked for. `coordinator.mjs` documents the same clamp for its continuation delay.
-const maxHookSyncTimeoutMs = 2_147_483_647
+// Exported for the notify wrapper's outer wait bound (K1b-5), which must
+// saturate there instead of overflowing past the range spawnSync enforces.
+export const maxHookSyncTimeoutMs = 2_147_483_647
 
 export function readHookSyncTimeoutMs(env = process.env) {
   const configured = env.TOKENBOARD_HOOK_SYNC_TIMEOUT_MS
