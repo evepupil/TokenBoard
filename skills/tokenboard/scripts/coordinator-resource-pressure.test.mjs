@@ -675,3 +675,55 @@ test('two hooks in the same minute do not both spend a waiver', () => {
   }
   assert.deepEqual(runs, ['codex', 'waived-844'], 'the second hook sees the budget already spent')
 })
+
+test('the waiver gap boundary is the gap itself, not a minute off it', () => {
+  // 29:59 the budget is still spent; 30:00 exactly it refills. The count assertions above are
+  // sampled a minute apart, so they stay green when `>=` is narrowed to `>`.
+  for (const [label, offsetMs, expectWaived] of [
+    ['29:59', 30 * 60 * 1000 - 60_000, false],
+    ['30:00', 30 * 60 * 1000, true]
+  ]) {
+    const fs = memoryRuntime({
+      '/state/starvation-attempt.json': new Date(pressureNowMs - offsetMs).toISOString()
+    })
+    const runs = []
+    const result = starvedHook({
+      fs,
+      pid: 860 + (expectWaived ? 1 : 0),
+      clock: () => pressureNowMs,
+      pressure: alwaysBusyLoad(),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    })
+    assert.equal(result.starvationWaiver === true, expectWaived, `a waiver recorded ${label} ago`)
+    assert.deepEqual(runs, expectWaived ? ['codex'] : [], `a waiver recorded ${label} ago`)
+  }
+})
+
+test('a damaged waiver record reads as no recent waiver, and never fails the hook', () => {
+  // Same shape as the cooldown's rule: refusing to run over a damaged checkpoint would strand the
+  // machine with no way out but deleting the file by hand, while the cost of the fail-open direction
+  // is one extra scan.
+  for (const [label, value] of [
+    ['not a timestamp', 'this is not a date\n'],
+    ['empty', ''],
+    ['a future instant', new Date(pressureNowMs + 24 * pressureHourMs).toISOString()]
+  ]) {
+    const fs = memoryRuntime({ '/state/starvation-attempt.json': value })
+    const runs = []
+    const result = starvedHook({
+      fs,
+      pid: 870,
+      clock: () => pressureNowMs,
+      pressure: alwaysBusyLoad(),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    })
+    assert.equal(result.error, undefined, `${label}: reading the budget is best-effort`)
+    assert.deepEqual(runs, ['codex'], `${label}: an unusable record must not block the waiver forever`)
+  }
+})

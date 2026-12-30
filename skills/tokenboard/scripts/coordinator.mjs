@@ -892,7 +892,13 @@ function lastStarvationAttemptMs(runtime) {
     return null
   }
   const timestamp = new Date(raw).getTime()
-  return Number.isNaN(timestamp) ? null : timestamp
+  if (Number.isNaN(timestamp)) return null
+  // A record in the future is unusable, exactly as in `cooldownRemainingMs` and
+  // `failureBackoffRemainingMs`: trusting it makes the remaining gap larger than the gap itself,
+  // with no upper bound but the clock skew, so a single bad write would starve the waiver path
+  // until time caught up. Treating it like a damaged record costs at most one extra scan.
+  if (timestamp > runtime.now()) return null
+  return timestamp
 }
 
 function recordStarvationAttempt(runtime) {
