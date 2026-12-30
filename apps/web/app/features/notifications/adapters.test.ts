@@ -48,6 +48,55 @@ describe('notification adapters', () => {
     )
   })
 
+  // One card, one meaning for "token". The header's 总消耗 is `totalTokens` (cache reads included)
+  // while the source and model rows printed `totalTokensWithoutCacheRead` under that same bare
+  // label, so the rows summed to the *other* header line and the card did not add up against its
+  // own total. Measured on a real daily card: the three source rows came to 103,921,095 against a
+  // 总消耗 of 1,154,886,325 — a reader comparing the card to a bill would conclude the data was
+  // off by ten times. Every template has to be self-consistent: the rows under a header add up to
+  // that header, and each row's headline figure is the same measure the header uses.
+  test('the rows under a token header add up to that header, on every template', () => {
+    const templates = [
+      { name: 'wecom', text: formatWeComDailyReport(report), header: /总消耗：[^0-9]*([\d,]+) token/ },
+      { name: 'dingtalk', text: formatDingTalkDailyReport(report), header: /\*\*总消耗\*\*：([\d,]+) token/ },
+      { name: 'feishu', text: formatFeishuDailyReport(report), header: /\*\*总消耗\*\*：([\d,]+) token/ },
+      { name: 'text', text: formatDailyReport(report), header: /共消耗 ([\d,]+) token/ }
+    ]
+
+    for (const template of templates) {
+      const headerTotal = Number(template.header.exec(template.text)?.[1]?.replace(/,/g, '') ?? Number.NaN)
+      expect(headerTotal, `${template.name} header total`).toBe(report.totalTokens)
+
+      // The source rows are the parts of the header total, so they have to add back up to it.
+      const sourceRows = rowTotals(template.text, '主要来源', '主要模型')
+      expect(sourceRows, template.name).toEqual(report.sourceSplit.map((item) => item.totalTokens))
+      expect(
+        sourceRows.reduce((total, value) => total + value, 0),
+        template.name
+      ).toBe(headerTotal)
+
+      // The model rows carry no total of their own, so they are pinned row by row against the
+      // same measure: the headline figure is the with-cache-read total.
+      const modelRows = rowTotals(template.text, '主要模型', null)
+      expect(modelRows, template.name).toEqual(report.topModels.map((item) => item.totalTokens))
+    }
+  })
+
+  test('names the without-cache-read figure as such on the secondary line', () => {
+    const templates = [
+      formatWeComDailyReport(report),
+      formatDingTalkDailyReport(report),
+      formatFeishuDailyReport(report),
+      formatDailyReport(report)
+    ]
+
+    for (const text of templates) {
+      // Both figures stay on the card; they just cannot both be called "token" without a label.
+      expect(text).toContain('去缓存读 620')
+      expect(text).toContain('去缓存读 280')
+    }
+  })
+
   test('formats the daily token report without raw usage content', () => {
     const text = formatDailyReport(report)
 
@@ -55,8 +104,8 @@ describe('notification adapters', () => {
     expect(text).toContain('Example 在 2026-04-29 共消耗 1,200 token')
     expect(text).toContain('去掉缓存读后为 900 token')
     expect(text).toContain('缓存率 25%')
-    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23%')
-    expect(text).toContain('gpt-5：620 token，缓存率 23%')
+    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23%')
+    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%')
     expect(text).toContain(
       '[查看本次日报](https://tokenboard.example.com/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)'
     )
@@ -105,21 +154,21 @@ describe('notification adapters', () => {
 
     const text = formatDailyReport(hitRateReport)
     expect(text).toContain('缓存率 25% / 命中率 30%。')
-    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23% / 命中率 45%')
-    expect(text).toContain('Claude Code：280 token，含缓存读 400 token，缓存率 30% / 命中率 20%')
-    expect(text).toContain('gpt-5：620 token，缓存率 23% / 命中率 45%，$0.80')
+    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23% / 命中率 45%')
+    expect(text).toContain('Claude Code：400 token，去缓存读 280 token，缓存率 30% / 命中率 20%')
+    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23% / 命中率 45%，$0.80')
 
     const wecomText = formatWeComDailyReport(hitRateReport)
     expect(wecomText).toContain('> 缓存率：<font color="comment">25% / 命中率 30%</font>')
-    expect(wecomText).toContain('含缓存读 800 / 缓存率 23% / 命中率 45%</font>')
+    expect(wecomText).toContain('去缓存读 620 / 缓存率 23% / 命中率 45%</font>')
 
     const dingtalkText = formatDingTalkDailyReport(hitRateReport)
     expect(dingtalkText).toContain('**缓存率**：25% / 命中率 30%')
-    expect(dingtalkText).toContain('含缓存读 800 token / 缓存率 23% / 命中率 45%')
+    expect(dingtalkText).toContain('去缓存读 620 token / 缓存率 23% / 命中率 45%')
 
     const feishuText = formatFeishuDailyReport(hitRateReport)
     expect(feishuText).toContain('> **缓存率**：25% / 命中率 30%')
-    expect(feishuText).toContain('含缓存读 800 token / 缓存率 23% / 命中率 45%')
+    expect(feishuText).toContain('去缓存读 620 token / 缓存率 23% / 命中率 45%')
   })
 
   test('derives the hit rate from stored input totals when only those exist', () => {
@@ -131,9 +180,9 @@ describe('notification adapters', () => {
       topModels: [{ model: 'gpt-5', totalTokens: 800, totalTokensWithoutCacheRead: 620, costUsd: 0.8 }]
     })
 
-    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23% / 命中率 45%')
+    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23% / 命中率 45%')
     // The model row has neither a rate nor input totals, so it stays bare.
-    expect(text).toContain('gpt-5：620 token，缓存率 23%，$0.80')
+    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80')
   })
 
   test('omits the hit rate when only one input-side total is stored', () => {
@@ -143,7 +192,7 @@ describe('notification adapters', () => {
       sourceSplit: [{ source: 'codex', totalTokens: 800, totalTokensWithoutCacheRead: 620, inputTokens: 220 }]
     })
 
-    expect(text).toContain('Codex：620 token，含缓存读 800 token，缓存率 23%')
+    expect(text).toContain('Codex：800 token，去缓存读 620 token，缓存率 23%')
     expect(text).not.toContain('命中率')
   })
 
@@ -167,10 +216,12 @@ describe('notification adapters', () => {
       ]
     })
 
-    expect(text).toContain('Antigravity CLI (agy)：260 token')
+    expect(text).toContain('Antigravity CLI (agy)：300 token')
     expect(text).toContain('Antigravity CLI 费用不可用')
     expect(text).toContain('预估费用 $0.80 (Antigravity CLI 费用不可用)')
-    expect(text).toContain('Gemini 3.5 Flash (Medium)：260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)')
+    expect(text).toContain(
+      'Gemini 3.5 Flash (Medium)：300 token，去缓存读 260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)'
+    )
   })
 
   test('keeps Antigravity cost-unavailable labels in webhook top model summaries', async () => {
@@ -230,11 +281,13 @@ describe('notification adapters', () => {
     const wecomText = formatWeComDailyReport(mixedReport)
     const dingtalkText = formatDingTalkDailyReport(mixedReport)
 
-    expect(text).toContain('gpt-5：620 token，缓存率 23%，$0.80')
-    expect(text).not.toContain('gpt-5：620 token，缓存率 23%，$0.80 (Antigravity')
-    expect(text).toContain('Gemini 3.5 Flash (Medium)：260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)')
-    expect(wecomText).toContain('**gpt-5**：620 token / <font color="warning">$0.80</font>')
-    expect(dingtalkText).toContain('**gpt\\-5**：620 token / $0.80')
+    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80')
+    expect(text).not.toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (Antigravity')
+    expect(text).toContain(
+      'Gemini 3.5 Flash (Medium)：300 token，去缓存读 260 token，缓存率 13%，$0.00 (Antigravity CLI 费用不可用)'
+    )
+    expect(wecomText).toContain('**gpt-5**：800 token / <font color="warning">$0.80</font>')
+    expect(dingtalkText).toContain('**gpt\\-5**：800 token / $0.80')
   })
 
   test('marks a model shared by billable and Antigravity sources as unavailable', async () => {
@@ -287,8 +340,8 @@ describe('notification adapters', () => {
       topModels: [{ ...report.topModels[0], sourceSplit: undefined }]
     })
 
-    expect(text).toContain('gpt-5：620 token，缓存率 23%，$0.80 (费用可用性未知)')
-    expect(text).not.toContain('gpt-5：620 token，缓存率 23%，$0.80 (Antigravity')
+    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (费用可用性未知)')
+    expect(text).not.toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (Antigravity')
   })
 
   test('treats an empty model source split as unavailable history metadata', () => {
@@ -301,7 +354,7 @@ describe('notification adapters', () => {
       topModels: [{ ...report.topModels[0], sourceSplit: [] }]
     })
 
-    expect(text).toContain('gpt-5：620 token，缓存率 23%，$0.80 (费用可用性未知)')
+    expect(text).toContain('gpt-5：800 token，去缓存读 620 token，缓存率 23%，$0.80 (费用可用性未知)')
   })
 
   test('falls back to the public leaderboards when no shared report URL exists', () => {
@@ -333,7 +386,7 @@ describe('notification adapters', () => {
     expect(content).toContain('<font color="info">1,200 token</font>')
     expect(content).toContain('<font color="warning">$1.23</font>')
     expect(content).toContain('**主要来源**')
-    expect(content).toContain('**Codex**：620 token')
+    expect(content).toContain('**Codex**：800 token')
     expect(content).toContain(
       '[打开日报详情](https://tokenboard.example.com/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)'
     )
@@ -380,9 +433,9 @@ describe('notification adapters', () => {
     expect(text).toContain('**去缓存读**：900 token')
     expect(text).toContain('**费用**：$1.23 / 会话：4')
     expect(text).toContain('**主要来源**')
-    expect(text).toContain('**Codex**：620 token')
-    expect(text).toContain('  - 含缓存读 800 token / 缓存率 23%')
-    expect(text).toContain('**gpt\\-5\\[preview\\]**：620 token / $0.80')
+    expect(text).toContain('**Codex**：800 token')
+    expect(text).toContain('  - 去缓存读 620 token / 缓存率 23%')
+    expect(text).toContain('**gpt\\-5\\[preview\\]**：800 token / $0.80')
     expect(text).not.toContain('<font')
     expect(text).toContain(
       '[打开日报详情](https://tokenboard.example.com/reports/daily/drr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)'
@@ -709,3 +762,15 @@ describe('notification adapters', () => {
     expect(text).not.toContain('gpt_5 *flash*')
   })
 })
+
+// The headline figure of every list item between two section markers. Each template writes a row as
+// `- [**]name[**]：<number> token`, and nothing on the detail line underneath matches (its figure
+// has no colon directly in front of it), so this reads exactly the primary numbers.
+function rowTotals(text: string, from: string, to: string | null) {
+  const start = text.indexOf(from)
+  if (start < 0) throw new Error(`missing section: ${from}`)
+  const end = to === null ? text.length : text.indexOf(to, start)
+  if (end < 0) throw new Error(`missing section: ${to}`)
+  const rows = [...text.slice(start, end).matchAll(/：([\d,]+) token/g)]
+  return rows.map((match) => Number(match[1].replace(/,/g, '')))
+}

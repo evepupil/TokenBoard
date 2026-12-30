@@ -259,8 +259,8 @@ function formatWeComSourceSplit(report: DailyTokenReport) {
   const items = report.sourceSplit
     .slice(0, wecomListLimit)
     .flatMap((item) => [
-      `- **${escapeWeComMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokensWithoutCacheRead)} token`,
-      `  <font color="comment">含缓存读 ${formatInteger(item.totalTokens)} / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}</font>`
+      `- **${escapeWeComMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokens)} token`,
+      `  <font color="comment">去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}</font>`
     ])
   return appendHiddenCount(items, report.sourceSplit.length)
 }
@@ -270,8 +270,8 @@ function formatWeComTopModels(report: DailyTokenReport) {
   const items = report.topModels
     .slice(0, wecomListLimit)
     .flatMap((item) => [
-      `- **${escapeWeComMarkdownText(item.model)}**：${formatInteger(item.totalTokensWithoutCacheRead)} token / <font color="warning">${escapeWeComMarkdownText(formatModelCost(item, report))}</font>`,
-      `  <font color="comment">缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}</font>`
+      `- **${escapeWeComMarkdownText(item.model)}**：${formatInteger(item.totalTokens)} token / <font color="warning">${escapeWeComMarkdownText(formatModelCost(item, report))}</font>`,
+      `  <font color="comment">去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}</font>`
     ])
   return appendHiddenCount(items, report.topModels.length)
 }
@@ -295,8 +295,8 @@ function formatDingTalkSourceSplit(report: DailyTokenReport) {
   const items = report.sourceSplit
     .slice(0, dingtalkListLimit)
     .flatMap((item) => [
-      `- **${escapeDingTalkMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokensWithoutCacheRead)} token`,
-      `  - 含缓存读 ${formatInteger(item.totalTokens)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
+      `- **${escapeDingTalkMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokens)} token`,
+      `  - 去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
     ])
   return appendDingTalkHiddenCount(items, report.sourceSplit.length)
 }
@@ -306,8 +306,8 @@ function formatDingTalkTopModels(report: DailyTokenReport) {
   const items = report.topModels
     .slice(0, dingtalkListLimit)
     .flatMap((item) => [
-      `- **${escapeDingTalkMarkdownText(item.model)}**：${formatInteger(item.totalTokensWithoutCacheRead)} token / ${formatModelCost(item, report)}`,
-      `  - 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}`
+      `- **${escapeDingTalkMarkdownText(item.model)}**：${formatInteger(item.totalTokens)} token / ${formatModelCost(item, report)}`,
+      `  - 去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}`
     ])
   return appendDingTalkHiddenCount(items, report.topModels.length)
 }
@@ -317,8 +317,8 @@ function formatFeishuSourceSplit(report: DailyTokenReport) {
   const items = report.sourceSplit
     .slice(0, wecomListLimit)
     .flatMap((item) => [
-      `- **${escapeFeishuMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokensWithoutCacheRead)} token`,
-      `  - 含缓存读 ${formatInteger(item.totalTokens)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
+      `- **${escapeFeishuMarkdownText(formatSource(item.source))}**：${formatInteger(item.totalTokens)} token`,
+      `  - 去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
     ])
   return appendFeishuHiddenCount(items, report.sourceSplit.length)
 }
@@ -328,8 +328,8 @@ function formatFeishuTopModels(report: DailyTokenReport) {
   const items = report.topModels
     .slice(0, wecomListLimit)
     .flatMap((item) => [
-      `- **${escapeFeishuMarkdownText(item.model)}**：${formatInteger(item.totalTokensWithoutCacheRead)} token / ${formatModelCost(item, report)}`,
-      `  - 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}`
+      `- **${escapeFeishuMarkdownText(item.model)}**：${formatInteger(item.totalTokens)} token / ${formatModelCost(item, report)}`,
+      `  - 去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} token / 缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}`
     ])
   return appendFeishuHiddenCount(items, report.topModels.length)
 }
@@ -343,7 +343,7 @@ function formatSourceSplit(report: DailyTokenReport) {
   if (report.sourceSplit.length === 0) return ['暂无数据']
   return report.sourceSplit.map(
     (item) =>
-      `- ${formatSource(item.source)}：${formatInteger(item.totalTokensWithoutCacheRead)} token，含缓存读 ${formatInteger(item.totalTokens)} token，缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
+      `- ${formatSource(item.source)}：${formatInteger(item.totalTokens)} token，去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}${formatSourceCostSuffix(item.source)}`
   )
 }
 
@@ -351,7 +351,7 @@ function formatTopModels(report: DailyTokenReport) {
   if (report.topModels.length === 0) return ['暂无数据']
   return report.topModels.map(
     (item) =>
-      `- ${item.model}：${formatInteger(item.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}，${formatModelCost(item, report)}`
+      `- ${item.model}：${formatInteger(item.totalTokens)} token，去缓存读 ${formatInteger(item.totalTokensWithoutCacheRead)} token，缓存率 ${formatReportCacheRate(item)}${formatCacheHitSuffix(item)}，${formatModelCost(item, report)}`
   )
 }
 
