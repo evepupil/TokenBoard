@@ -30,8 +30,10 @@ import {
   runPreCollectUpgrade,
   recordScheduledFailure,
   runSyncInvocation,
+  runSync,
   writeRedactedOutput
 } from './sync.mjs'
+import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
 import { clientBinaryPath, recoverOrphanedBinary } from './client-binary.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
@@ -2735,4 +2737,341 @@ test('sync invocation refuses an out-of-range ledger budget instead of clamping 
       }),
     /gatewayRoutingBudgetMs/
   )
+})
+
+// Wave G3-A: the collector can skip a source for the whole round and still exit 0 (a
+// claude-code/codex failure is recorded non-fatal, and `TOKENBOARD_FAIL_ON_SOURCE_ERROR` is
+// suppressed whenever the name is already inherited — even as an empty value). The exit code
+// alone therefore cannot tell a complete round from a partial one, so everything the state file
+// needs is read out of the captured child output here.
+function collectorChild({ stdout = [], stderr = [], code = 0 }) {
+  const written = []
+  const spawn = () => {
+    const child = new EventEmitter()
+    child.stdout = new Readable({ read() {} })
+    child.stderr = new Readable({ read() {} })
+    queueMicrotask(() => {
+      for (const line of stdout) child.stdout.push(Buffer.from(`${line}\n`))
+      for (const line of stderr) child.stderr.push(Buffer.from(`${line}\n`))
+      child.stdout.push(null)
+      child.stderr.push(null)
+      child.emit('exit', code, null)
+    })
+    return child
+  }
+  return { spawn, written, write: (fd, text) => written.push([fd, text]) }
+}
+
+async function captureCollector({ stdout = [], stderr = [], code = 0 }) {
+  const child = collectorChild({ stdout, stderr, code })
+  const result = await runCollectorProcess(
+    { command: 'collector', args: [], cwd: '/repo', env: {}, shell: false },
+    { stdoutFd: 11, stderrFd: 12 },
+    child
+  )
+  return { result, written: child.written }
+}
+
+// The two shapes the real log holds: the scan-budget message from the claude provider and the
+// generic command timeout. Both name a source, so both must mark it; the trailing text carries
+// absolute session paths and must not be kept.
+test('a skipped collector source is marked from its stderr line', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Skipping claude-code source: claude-code scan timed out after 1800000ms (2x TOKENBOARD_CCUSAGE_TIMEOUT_MS=900000); the run stopped before the whole history was read',
+      'Skipping codex source: Command timed out after 900000ms while reading /Users/dev/.codex/sessions/2026/12/23'
+    ],
+    code: 0
+  })
+
+  assert.equal(result.status, 0)
+  assert.deepEqual(result.degradedSources, [
+    { source: 'claude-code', reason: 'scan-timeout' },
+    { source: 'codex', reason: 'scan-timeout' }
+  ])
+  assert.doesNotMatch(JSON.stringify(result), /\.codex|sessions\/2026|the run stopped/)
+})
+
+test('a collector source failure that is not a timeout is marked as a source error', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Skipping qwen source: qwen daily exited with code 2']
+  })
+
+  assert.deepEqual(result.degradedSources, [{ source: 'qwen', reason: 'source-error' }])
+})
+
+// `Skipping unavailable <source> source:` is the collector's "this tool is not installed here"
+// line (cli.go unavailableDiagnostic), which the run does not count as a failure at all, and its
+// message embeds the searched directory. The other `Skipping …` warnings name a file, not a
+// source. Treating any of them as a lost round would make every machine with a missing optional
+// tool report degraded data.
+test('an unavailable source and unrelated Skipping warnings are not degraded markers', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Skipping unavailable pi source: No Pi sessions found: /Users/dev/.pi/agent/sessions',
+      'Skipping Codex session file that disappeared before copy: 0001.jsonl',
+      'Skipping an oversized line (4096 bytes) in codex session /Users/dev/.claude/projects/x.jsonl',
+      'TokenBoard routing: claude-code yielded, this run does not hold the collector lock',
+      'Skipping made-up-tool source: timed out after 1ms',
+      // Both lines below are from one real scheduled round that exited 0 and lost nothing: the
+      // warning names a path or a correction, never a source, so only the ` source:` anchor counts.
+      'Skipping Pi session path (vanished): /Users/dev/.pi/agent/sessions',
+      'Skipping Codex subagent usage correction for 2026-12-30/gpt-6.2-sol: child usage 5082422 exceeds session row 4936422'
+    ]
+  })
+
+  // An empty array, not a missing field: this round was watched and nothing was skipped.
+  assert.deepEqual(result.degradedSources, [])
+  // Nothing from those lines is retained, so nothing can be echoed later.
+  assert.doesNotMatch(JSON.stringify(result), /Users|\.pi|\.jsonl|vanished|gpt-6\.2-sol|unavailable/)
+})
+
+// One source can fail twice in a round (a daily and a session report). It is named once, and the
+// more actionable reason wins so a timeout is not hidden behind a generic error line.
+test('a source is marked once and a timeout outranks a plain error for it', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Skipping codex source: codex session exited with code 1', 'Skipping codex source: Command timed out']
+  })
+
+  assert.deepEqual(result.degradedSources, [{ source: 'codex', reason: 'scan-timeout' }])
+})
+
+// The sync payload the client prints to stdout (`upserted`/`skipped`) is the only per-round
+// collection surface the skill already has. Recording it is what makes "this source has delivered
+// nothing for a week" a checkable claim instead of a log-digging exercise.
+test('the collector payload is summarised into the round without the timings noise', async () => {
+  const { result } = await captureCollector({
+    stdout: [
+      '{',
+      '  "skipped": 231,',
+      '  "timings": {',
+      '    "collect": 1088398,',
+      '    "cursorAck": 5,',
+      '    "upload": 6018',
+      '  },',
+      '  "upserted": 4',
+      '}',
+      '{',
+      '  "updated": false,',
+      '  "version": "0.10.0"',
+      '}'
+    ]
+  })
+
+  assert.deepEqual(result.collection, { upserted: 4, skipped: 231 })
+})
+
+test('a round with no collector payload records no summary', async () => {
+  const { result } = await captureCollector({ stdout: ['TokenBoard skill check skipped'] })
+
+  assert.equal(result.collection, undefined)
+})
+
+// Without a scheduled log the child inherits the terminal, so nothing can be watched. Reporting
+// `[]` there would claim "no source was skipped" about a round nobody observed.
+test('an inherited-terminal collector run claims nothing about sources', async () => {
+  const { EventEmitter } = await import('node:events')
+  const child = new EventEmitter()
+  const result = await runCollectorProcess(
+    { command: 'collector', args: [], cwd: '/repo', env: {}, shell: false },
+    null,
+    {
+      spawn: () => {
+        queueMicrotask(() => child.emit('exit', 0, null))
+        return child
+      }
+    }
+  )
+
+  assert.equal(result.status, 0)
+  assert.equal(result.degradedSources, undefined)
+  assert.equal(result.collection, undefined)
+})
+
+// runSync must hand the markers upward without changing its return type: runScheduledRetry
+// refuses anything but an integer 0-255, and the scheduled retry chain calls the same closure
+// that records the state file.
+test('runSync keeps a plain number return and reports the round through the report object', async () => {
+  const report = {}
+  const status = await runSync({
+    flags: { scheduled: true },
+    invocation: { command: process.execPath, args: [], cwd: '/repo', env: {}, shell: false },
+    logs: { stdoutFd: 11, stderrFd: 12 },
+    report,
+    collectProcess: async () => ({
+      status: 0,
+      degradedSources: [{ source: 'claude-code', reason: 'scan-timeout' }],
+      collection: { upserted: 0, skipped: 12 }
+    })
+  })
+
+  assert.equal(typeof status, 'number')
+  assert.equal(status, 0)
+  assert.deepEqual(report.degradedSources, [{ source: 'claude-code', reason: 'scan-timeout' }])
+  assert.deepEqual(report.collection, { upserted: 0, skipped: 12 })
+
+  // A later attempt replaces the previous round's claims instead of accumulating them: the row
+  // describes the run that ended, and a source repaired on retry must not stay flagged.
+  const retryStatus = await runSync({
+    flags: { scheduled: true },
+    invocation: { command: process.execPath, args: [], cwd: '/repo', env: {}, shell: false },
+    logs: { stdoutFd: 11, stderrFd: 12 },
+    report,
+    collectProcess: async () => ({ status: 1 })
+  })
+  assert.equal(retryStatus, 1)
+  assert.equal(report.degradedSources, undefined)
+  assert.equal(report.collection, undefined)
+})
+
+test('a scheduled round that skipped a source still says so in the state file it writes', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-sync-degraded-'))
+  try {
+    const exitCode = await runSyncInvocation({
+      flags: { scheduled: true },
+      invocation: { source: 'all' },
+      stateDir,
+      now: () => Date.parse('2026-12-23T16:41:00.000Z'),
+      runWithLock: async ({ run }) => run(),
+      collect: async ({ report }) => {
+        report.degradedSources = [{ source: 'claude-code', reason: 'scan-timeout' }]
+        report.collection = { upserted: 4, skipped: 231 }
+        return 0
+      }
+    })
+
+    assert.equal(exitCode, 0)
+    const state = readScheduledSyncState(scheduledSyncStatePath(stateDir))
+    // The exit-code contract and the `status` vocabulary are untouched — old readers keep
+    // working — but the round is no longer claimed as complete.
+    assert.equal(state.status, 'success')
+    assert.equal(state.exitCode, 0)
+    assert.deepEqual(state.degradedSources, [{ source: 'claude-code', reason: 'scan-timeout' }])
+    assert.deepEqual(state.collection, { upserted: 4, skipped: 231 })
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('a failing scheduled round records its skipped sources too', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-sync-degraded-failed-'))
+  try {
+    const exitCode = await runSyncInvocation({
+      flags: { scheduled: true },
+      invocation: { source: 'codex' },
+      stateDir,
+      now: () => Date.parse('2026-12-24T16:41:00.000Z'),
+      runWithLock: async ({ run }) => run(),
+      collect: async ({ report }) => {
+        report.degradedSources = []
+        return 1
+      }
+    })
+
+    assert.equal(exitCode, 1)
+    const state = readScheduledSyncState(scheduledSyncStatePath(stateDir, 'codex'))
+    assert.equal(state.status, 'failed')
+    // A watched round that skipped nothing writes the empty array, so "no failures" stays
+    // distinguishable from "nobody looked".
+    assert.deepEqual(state.degradedSources, [])
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// The deferred path writes its final row from a different call site than the direct one, so the
+// markers have to be carried there as well or a retried round loses them.
+test('a round that handed off to the retry chain still records its skipped sources', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-sync-degraded-retry-'))
+  let calls = 0
+  try {
+    const exitCode = await runSyncInvocation({
+      flags: { scheduled: true },
+      invocation: { source: 'all' },
+      stateDir,
+      now: () => Date.parse('2026-12-25T16:41:00.000Z'),
+      runWithLock: async ({ run }) => run(),
+      runRetry: async ({ runAttempt }) => {
+        await runAttempt({ attempt: 2 })
+        return { exitCode: 0, attempts: 2 }
+      },
+      collect: async ({ report }) => {
+        calls += 1
+        report.degradedSources = [{ source: 'claude-code', reason: 'scan-timeout' }]
+        return calls === 1 ? transientSyncExitCode : 0
+      }
+    })
+
+    assert.equal(exitCode, 0)
+    const state = readScheduledSyncState(scheduledSyncStatePath(stateDir))
+    assert.equal(state.status, 'success')
+    assert.deepEqual(state.degradedSources, [{ source: 'claude-code', reason: 'scan-timeout' }])
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// Tests that inject a numeric `runWithLock` result never saw the collector output, which is the
+// right shape for a round nobody watched: the row must stay exactly as it was before the field
+// existed, so an old reader is not told "no source failed" about a run it cannot know about.
+test('a run result with no watched output writes no degraded marker', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-sync-degraded-absent-'))
+  try {
+    const exitCode = await runSyncInvocation({
+      flags: { scheduled: true },
+      invocation: { source: 'all' },
+      stateDir,
+      now: () => Date.parse('2026-12-26T16:41:00.000Z'),
+      runWithLock: () => 0
+    })
+
+    assert.equal(exitCode, 0)
+    const state = readScheduledSyncState(scheduledSyncStatePath(stateDir))
+    assert.equal(state.status, 'success')
+    assert.equal('degradedSources' in state, false)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// The layers above are each tested against a stub, which cannot catch one module naming the
+// marker something the next module does not read. This one drives the real stream watcher, the
+// real report hand-off and the real writer into a real temporary state directory: only the
+// child process is faked.
+test('a skipped source travels from the collector stream into the state file on disk', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-sync-degraded-e2e-'))
+  const child = collectorChild({
+    stderr: [
+      'Skipping claude-code source: claude-code scan timed out after 1800000ms (2x TOKENBOARD_CCUSAGE_TIMEOUT_MS=900000); the run stopped before the whole history was read',
+      'Skipping unavailable pi source: No Pi sessions found: /Users/dev/.pi/agent/sessions'
+    ],
+    stdout: ['{', '  "skipped": 232,', '  "upserted": 71', '}']
+  })
+  try {
+    const exitCode = await runSyncInvocation({
+      flags: { scheduled: true },
+      invocation: { source: 'all', command: process.execPath, args: [], cwd: '/repo', env: {}, shell: false },
+      stateDir,
+      logs: { stdoutFd: 11, stderrFd: 12 },
+      now: () => Date.parse('2026-12-27T16:41:00.000Z'),
+      runWithLock: async ({ run }) => run(),
+      collect: (params) =>
+        runSync({
+          ...params,
+          collectProcess: (invocation, logs, options) => runCollectorProcess(invocation, logs, { ...options, ...child })
+        })
+    })
+
+    assert.equal(exitCode, 0)
+    const state = readScheduledSyncState(scheduledSyncStatePath(stateDir))
+    assert.equal(state.status, 'success')
+    assert.equal(state.exitCode, 0)
+    assert.deepEqual(state.degradedSources, [{ source: 'claude-code', reason: 'scan-timeout' }])
+    assert.deepEqual(state.collection, { upserted: 71, skipped: 232 })
+    const onDisk = readFileSync(scheduledSyncStatePath(stateDir), 'utf8')
+    assert.equal(onDisk.includes('/Users/dev'), false)
+    assert.equal(onDisk.includes('the run stopped'), false)
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
 })
