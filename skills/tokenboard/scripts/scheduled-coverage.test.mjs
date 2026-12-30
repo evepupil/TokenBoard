@@ -245,45 +245,33 @@ test('a state file without the degraded marker keeps its old verdict', () => {
 // ---------------------------------------------------------------------------
 
 test('the scheduled collector refuses to answer without its own age bound', () => {
-  const fresh = new Date(Date.parse('2026-11-27T12:30:00.000Z') - 60_000).toISOString()
+  // Two hours old, not one minute: a sample that small is rejected by *any* fallback a maintainer
+  // might reintroduce (`maxAgeMs = 1`, `= 30_000`), which would make this assertion pass for the
+  // wrong reason. Hour-scale plus the explicit pair below is what separates "no bound supplied"
+  // from "bound happened to be tiny".
+  const completedMs = Date.parse('2026-11-27T10:00:00.000Z')
+  const current = Date.parse('2026-11-27T12:31:00.000Z')
   const files = {
     '/state/scheduled-sync-state.json': JSON.stringify({
       schemaVersion: 'tokenboard-scheduled-sync/v1',
       source: 'all',
       status: 'success',
-      startedAt: new Date(Date.parse(fresh) - 60_000).toISOString(),
-      updatedAt: fresh,
-      completedAt: fresh
+      startedAt: new Date(completedMs - 60_000).toISOString(),
+      updatedAt: new Date(completedMs).toISOString(),
+      completedAt: new Date(completedMs).toISOString()
     })
   }
-  const clock = () => Date.parse('2026-11-27T12:31:00.000Z')
   const readFile = (path) => {
     if (!(path in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
     return files[path]
   }
-  // A one-minute-old row is evidence under any sane bound, so answering here could only come from a
-  // fallback. That is the regression this pins: were the reader to borrow the coverage window, the
-  // documented 48h starvation window would behave as 24h again and every other case in this file
-  // would still pass, because they all sample inside both bounds.
-  assert.equal(
-    lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', now: clock, readFile }),
-    undefined,
-    'no maxAgeMs must yield no evidence, not the coverage default'
-  )
-  assert.equal(
-    lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', maxAgeMs: 0, now: clock, readFile }),
-    undefined,
-    'a non-positive bound is not a bound'
-  )
-  assert.equal(
-    lastVerifiedScheduledCollectMs({
-      stateDir: '/state',
-      source: 'codex',
-      maxAgeMs: 24 * 3_600_000,
-      now: clock,
-      readFile
-    }),
-    Date.parse(fresh),
-    'with a bound it does answer, so the silence above is about the parameter'
-  )
+  const clock = () => current
+  const ask = (maxAgeMs) =>
+    lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', maxAgeMs, now: clock, readFile })
+
+  assert.equal(ask(undefined), undefined, 'no maxAgeMs must yield no evidence, not the coverage default')
+  assert.equal(ask(0), undefined, 'a zero bound is not a bound')
+  // the discriminating pair: same row, same clock, only the bound differs
+  assert.equal(ask(60_000), undefined, 'a two-hour row is outside a one-minute bound')
+  assert.equal(ask(24 * 3_600_000), completedMs, 'and inside a 24-hour one')
 })

@@ -56,7 +56,15 @@ test('the reason names live in one module that both sides import', async () => {
 
 test('coordinator never spells a skip reason as a raw literal', async () => {
   const producers = scanProducers(readScript('coordinator.mjs'))
-  assert.ok(producers.length >= 7, `expected every producer site to be visible, found ${producers.length}`)
+  // Exact set, not a floor: a lower bound stays green while producers multiply beyond what the
+  // guard has actually looked at.
+  assert.deepEqual(
+    producers.filter((value) => value !== 'result.skippedReason').sort(),
+    Object.keys(skipReasons)
+      .map((key) => `skipReasons.${key}`)
+      .sort(),
+    'the producer sites and the declared names must be the same set, in each direction'
+  )
   const raw = producers.filter((value) => /^'[^']+'$/.test(value))
   assert.deepEqual(
     raw,
@@ -226,10 +234,19 @@ test('the reason names on disk are a declared contract', () => {
       'cooldown',
       'failure-backoff',
       'lock-timeout',
+      'hard-signals-unreadable',
       'no-pending-signal',
       'resource-pressure',
       'scheduled-covered',
-      'scheduled-window'
+      'scheduled-window',
+      'waiver-unavailable'
     ].sort()
   )
+})
+
+test('the two round-5 waiver-safety reasons are part of the contract', () => {
+  // Both were added because a failure that used to be invisible is now a distinct deferral the
+  // report can count: an unreadable hard signal, and a waiver budget that cannot be written.
+  assert.equal(skipReasons.hardSignalsUnreadable, 'hard-signals-unreadable')
+  assert.equal(skipReasons.waiverUnavailable, 'waiver-unavailable')
 })

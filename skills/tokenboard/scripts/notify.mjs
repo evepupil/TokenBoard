@@ -59,6 +59,9 @@ export function runNotify(options = {}) {
   const trigger = { kind: 'notify', source }
   return coordinatedSync(trigger, {
     stateDir,
+    // Every other knob below resolves from `env`; the resource gate has to read the same object or
+    // an embedder that passes its own env silently keeps getting `process.env` inside the coordinator.
+    env,
     cooldownMs: readNotifyCooldownMs(options.cooldownMs, env, options.configCooldownMs),
     failureBackoffMs: readNotifyFailureBackoffMs(options.failureBackoffMs, env, options.configFailureBackoffMs),
     scheduleWindow: readNotifyScheduleWindow(options.scheduleTimes, env, options.configScheduleTimes),
@@ -1255,6 +1258,6 @@ if (isMainModule(import.meta.url)) {
     // The real CLI entry is the only place the resource guard is wired. It is injected here
     // rather than defaulted inside `runNotify` so in-process callers (tests, embedders) keep
     // the pre-guard behaviour instead of shelling out to probe the host machine.
-    process.exitCode = await runNotifyCli({ resourcePressure: createResourcePressureProbe({ env: process.env }) })
+    process.exitCode = await runNotifyCli({ resourcePressure: createResourcePressureProbe() })
   }
 }
