@@ -6,6 +6,7 @@ package sessioncursor
 // the disk.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -212,5 +213,92 @@ func TestWarmDoesNotAdvanceACursorLeftIncompleteByAnEarlierScan(t *testing.T) {
 	}
 	if after := highWater(readCursorFile(t, cursorPath)); after != frozen {
 		t.Fatalf("warm moved the mark from %v to %v across the region this cursor never read", frozen, after)
+	}
+}
+
+// The guard must be a pause, not a lock: once the obstacle is gone, the next complete
+// scan clears the marker and a later warm is allowed to advance again. Without this half
+// the P1 fix would silently cost every gapped machine its watermark forever.
+func TestWarmResumesOnceACompleteScanClearsTheMarker(t *testing.T) {
+	root := t.TempDir()
+	sessionsDir := filepath.Join(root, "sessions")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cursorPath := filepath.Join(stateDir, FileName(contract.SourceClaudeCode, ""))
+	// Fixed mtimes below the warm times used below: WarmHookCursorHighWater never moves the
+	// mark backwards, so a wall-clock mtime of "today" would silently win the clamp and the
+	// assertions would be about the clock instead of about the guard.
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	shallow := writeSessionFile(t, sessionsDir, "shallow.jsonl", `{"type":"session"}`)
+	buried := writeSessionFile(t, sessionsDir, "buried.jsonl", `{"type":"session"}`)
+	for _, path := range []string{shallow, buried} {
+		if err := os.Chtimes(path, base, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buried = moveUnderTooDeepTree(t, sessionsDir, "buried.jsonl", 9)
+
+	input := ScanInput{Source: contract.SourceClaudeCode, SessionsDir: sessionsDir, CursorPath: cursorPath}
+	first, err := CollectChangedSessionFiles(input)
+	if err != nil {
+		t.Fatalf("pruned scan: %v", err)
+	}
+	drainScanFiles(t, first)
+	if err := first.Commit(contract.SourceClaudeCode); err != nil {
+		t.Fatal(err)
+	}
+	if !scanGapMarker(readCursorFile(t, cursorPath)) {
+		t.Fatal("fixture must open the gap")
+	}
+	startedAt := time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC)
+	if err := WarmHookCursorHighWater(WarmInput{
+		StateDir: stateDir, Source: contract.SourceClaudeCode, HighWaterMs: float64(startedAt.UnixMilli()),
+		Now: func() time.Time { return startedAt.Add(time.Hour) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readCursorFile(t, cursorPath).ExtraValue(highWaterKey); ok {
+		t.Fatal("warm advanced while the cursor still declared an unread region")
+	}
+
+	// Obstacle cleared by moving the file back into reach rather than rewriting it: a fresh
+	// write would stamp the wall clock and the scan would legitimately advance the mark,
+	// which is not what this case is about.
+	if err := os.Rename(buried, filepath.Join(sessionsDir, "buried.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(sessionsDir, "d1")); err != nil {
+		t.Fatal(err)
+	}
+	second, err := CollectChangedSessionFiles(input)
+	if err != nil {
+		t.Fatalf("complete scan: %v", err)
+	}
+	drainScanFiles(t, second)
+	if err := second.Commit(contract.SourceClaudeCode); err != nil {
+		t.Fatal(err)
+	}
+	if scanGapMarker(readCursorFile(t, cursorPath)) {
+		t.Fatal("a complete scan must close the record")
+	}
+	later := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
+	if err := WarmHookCursorHighWater(WarmInput{
+		StateDir: stateDir, Source: contract.SourceClaudeCode, HighWaterMs: float64(later.UnixMilli()),
+		Now: func() time.Time { return later.Add(time.Hour) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := readCursorFile(t, cursorPath).ExtraValue(highWaterKey)
+	if !ok {
+		t.Fatal("warm never resumed after the gap closed")
+	}
+	var value float64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	if value != float64(later.UnixMilli()) {
+		t.Errorf("high-water = %v, want %v", value, float64(later.UnixMilli()))
 	}
 }
