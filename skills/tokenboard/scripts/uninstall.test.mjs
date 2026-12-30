@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import test from 'node:test'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { uninstallClient } from './uninstall.mjs'
 
 test('uninstalls schedule only by default', () => {
@@ -168,7 +172,8 @@ for (const safe of [
     const removed = uninstallClient({
       ...harness.options,
       configDir: safe,
-      exists: (p) => p === safe,
+      // Removal-aware: the report is sampled after the delete.
+      exists: (p) => !harness.removedPaths.includes(p) && p === safe,
       argv: ['--remove-config-dir']
     })
 
@@ -261,7 +266,9 @@ test('treats case-variant Windows collector and config paths as the same path', 
     configPath: 'c:\\users\\tokenboard\\.TOKENBOARD\\config.json',
     deviceLinkPath: 'c:\\users\\tokenboard\\.TOKENBOARD\\device-link.json',
     argv: ['--all'],
-    exists: (path) => path.toLowerCase().includes('tokenboard')
+    // Removal-aware: the report is sampled after the delete, so the stub has
+    // to reflect what the fake `rm` already removed.
+    exists: (path) => !harness.removedPaths.includes(path) && path.toLowerCase().includes('tokenboard')
   })
 
   assert.equal(removed.collector, false)
@@ -285,7 +292,8 @@ test('does not change directory for a Windows cwd on another drive', () => {
       chdirCalls += 1
       throw new Error('fallback directory should not be used')
     },
-    exists: () => true,
+    // Removal-aware: the report is sampled after the delete.
+    exists: (path) => !harness.removedPaths.includes(path),
     argv: ['--all']
   })
 
@@ -430,6 +438,7 @@ function createHarness() {
     },
     removedPaths,
     changedDirectories,
+    existingPaths,
     recordHookCall() {
       calls.hook += 1
     },
@@ -446,10 +455,21 @@ function createHarness() {
       platform: 'linux',
       log: () => {},
       exists: (path) => existingPaths.has(path),
+      // A real `rmSync(dir, { recursive: true })` takes the whole subtree with
+      // it, and the uninstall report is now sampled from the post-delete state,
+      // so the fake has to model the recursion it replaces.
       rm: (path) => {
         removedPaths.push(path)
-        existingPaths.delete(path)
+        for (const tracked of [...existingPaths]) {
+          if (tracked === path || tracked.startsWith(`${path}/`)) existingPaths.delete(tracked)
+        }
       },
+      // The unit tests run on virtual paths that do not exist on disk, so the
+      // credentials lock arrives as an injected passthrough. The two
+      // K1a-1 tests that exercise real serialization either spawn child
+      // processes against a temp directory (default lock) or inject a
+      // resurrecting fake rm.
+      withCredentialsLock: (_root, callback) => callback(),
       uninstallSchedule: () => {
         calls.schedule += 1
       },
@@ -459,3 +479,116 @@ function createHarness() {
     }
   }
 }
+
+// K1a-1: `--remove-config` deleted the config file without ever taking the
+// credentials lock. A writer already inside `withCredentialsLock` (the same
+// lock every credential write takes, `config.mjs` `updateConfig`) continues
+// into `writeConfig` after the delete lands: `mkdirSync(recursive)` + tmp +
+// rename recreates config.json with the old uploadToken inside the supposedly
+// uninstalled directory, while `removed.*` — sampled before the delete —
+// still claims success. Uninstall must serialize with those writers.
+test('uninstall blocks while a lock-holding writer is in flight and still removes the resurrected config', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'tokenboard-uninstall-lock-'))
+  const configDir = join(parent, '.tokenboard')
+  mkdirSync(configDir)
+  const configPath = join(configDir, 'config.json')
+  writeFileSync(configPath, JSON.stringify({ uploadToken: 'token-before-uninstall' }))
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      [
+        "import { existsSync, writeFileSync } from 'node:fs'",
+        "import { join } from 'node:path'",
+        "import { withCredentialsLock } from './credentials-lock.mjs'",
+        "import { writeConfig } from './config.mjs'",
+        'const dir = process.env.TOKENBOARD_CONFIG_DIR',
+        'const sleepState = new Int32Array(new SharedArrayBuffer(4))',
+        'withCredentialsLock(dir, () => {',
+        "  writeFileSync(join(dir, 'writer-holding'), '1')",
+        '  const until = Date.now() + Number(process.env.TOKENBOARD_WRITER_HOLD_MS)',
+        '  while (Date.now() < until) Atomics.wait(sleepState, 0, 0, 25)',
+        '  writeConfig(JSON.parse(process.env.TOKENBOARD_WRITER_CONFIG))',
+        '})'
+      ].join('\n')
+    ],
+    {
+      cwd: new URL('.', import.meta.url),
+      env: {
+        ...process.env,
+        TOKENBOARD_CONFIG_DIR: configDir,
+        TOKENBOARD_WRITER_HOLD_MS: '800',
+        TOKENBOARD_WRITER_CONFIG: JSON.stringify({ uploadToken: 'token-before-uninstall' })
+      },
+      stdio: ['ignore', 'ignore', 'pipe']
+    }
+  )
+  let stderr = ''
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk
+  })
+  const exited = new Promise((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', (status) => resolve(status))
+  })
+  try {
+    const held = join(configDir, 'writer-holding')
+    const deadline = Date.now() + 5000
+    while (!existsSync(held)) {
+      if (Date.now() > deadline) assert.fail(`the lock-holding writer never started: ${stderr}`)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    const removed = uninstallClient({
+      configDir,
+      configPath,
+      deviceLinkPath: join(configDir, 'device-link.json'),
+      argv: ['--remove-config'],
+      // Hooks and schedule are the OS-facing half of the uninstall; this test
+      // is only about the credentials-directory interplay.
+      uninstallHooks: () => ({ hooks: [] }),
+      uninstallSchedule: () => {}
+    })
+    const status = await exited
+    assert.equal(status, 0, `writer child exited ${status}: ${stderr}`)
+
+    // The old implementation deleted while the writer held the lock; the
+    // writer's writeConfig then recreated the file behind the report.
+    assert.equal(
+      existsSync(configPath),
+      false,
+      'config.json must not exist after uninstall returns, even when a credential writer held the lock through it'
+    )
+    assert.equal(removed.config, true)
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
+test('the uninstall report is sampled after the delete, not before it', () => {
+  const harness = createHarness()
+  // A writer that recreates `device-link.json` the moment the directory
+  // removal lands must flip the report: the fields describe the final state.
+  let wroteBack = false
+  const resurrectingRm = (path, options) => {
+    harness.options.rm(path, options)
+    if (path === '/home/tokenboard/.tokenboard' && !wroteBack) {
+      wroteBack = true
+      harness.existingPaths.add('/home/tokenboard/.tokenboard/device-link.json')
+    }
+  }
+
+  const removed = uninstallClient({
+    ...harness.options,
+    rm: resurrectingRm,
+    argv: ['--remove-config-dir']
+  })
+
+  assert.equal(removed.configDir, true, 'the directory itself is gone, and the report may say so')
+  assert.equal(
+    removed.deviceLink,
+    false,
+    'the device link exists again after the delete; the report may not claim it is gone'
+  )
+})

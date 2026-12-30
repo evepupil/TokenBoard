@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { posix, win32 as windowsPath } from 'node:path'
 import { isMainModule } from './is-main.mjs'
 import { collectorDir, configDir, configPath, parseArgs } from './config.mjs'
+import { withCredentialsLock } from './credentials-lock.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { deviceLinkPath } from './device-link.mjs'
 import { errorMessage } from './error-message.mjs'
@@ -51,21 +52,51 @@ export function uninstallClient(options = {}) {
     deviceLink: false
   }
 
-  if (removeCollector) {
-    removePath(runtime, runtime.collectorDir)
-    removed.collector = true
+  // The credential writes (`config.mjs` `updateConfig`, `device-link.mjs`
+  // `writeDeviceLink`, and the callers that nest them) recreate the config
+  // directory and rename `config.json` in place while holding the shared
+  // credentials lock. An unlocked delete can land inside that window: the
+  // writer's rename then leaves `config.json` behind — carrying the
+  // still-valid upload token — in a directory the report will claim is
+  // cleaned. Holding the same lock over the removals serializes us with
+  // those writes, so the delete is the last word any writer in flight at the
+  // time we started gets to overwrite.
+  //
+  // The report itself is sampled after the delete (`!runtime.exists(...)`),
+  // not from the pre-delete state: a file that some writer recreated by the
+  // time our removal returns must not be reported as removed.
+  //
+  // The collector-only shape (config file and directory left alone) has no
+  // credentials to resurrect and does not need the lock; skipping it also
+  // avoids `withCredentialsLock`'s `mkdirSync` creating a state directory an
+  // uninstall was asked to clean up, not mint.
+  const performRemovals = () => {
+    if (removeCollector) {
+      removePath(runtime, runtime.collectorDir)
+      removed.collector = !runtime.exists(runtime.collectorDir)
+    }
+
+    if (removeConfigFile) {
+      removePath(runtime, runtime.configPath, { force: true })
+      removed.config = !runtime.exists(runtime.configPath)
+    }
+
+    if (removeConfigDir) {
+      const deviceLinkWasPresent = runtime.exists(runtime.deviceLinkPath)
+      removePath(runtime, runtime.configDir)
+      // `--remove-config-dir` deletes the lock file too (it lives inside the
+      // directory); releasing a lock whose file is gone is a no-op by design,
+      // and `assertCredentialsLockOwnership` still fences writes against a
+      // displaced lock before they happen.
+      removed.configDir = !runtime.exists(runtime.configDir)
+      removed.deviceLink = deviceLinkWasPresent && !runtime.exists(runtime.deviceLinkPath)
+    }
   }
 
-  if (removeConfigFile) {
-    removePath(runtime, runtime.configPath, { force: true })
-    removed.config = true
-  }
-
-  if (removeConfigDir) {
-    const deviceLinkWasPresent = runtime.exists(runtime.deviceLinkPath)
-    removePath(runtime, runtime.configDir)
-    removed.configDir = true
-    removed.deviceLink = deviceLinkWasPresent
+  if (removeConfigFile || removeConfigDir) {
+    runtime.withCredentialsLock(runtime.configDir, performRemovals)
+  } else {
+    performRemovals()
   }
 
   runtime.log('TokenBoard client uninstall completed.')
@@ -102,6 +133,7 @@ function createUninstallRuntime(options) {
     deviceLinkPath: options.deviceLinkPath || deviceLinkPath(options.configDir || configDir()),
     exists: options.exists || existsSync,
     rm: options.rm || rmSync,
+    withCredentialsLock: options.withCredentialsLock || withCredentialsLock,
     cwd: options.cwd || process.cwd,
     chdir: options.chdir || process.chdir,
     fallbackCwd: options.fallbackCwd || homedir(),

@@ -128,7 +128,19 @@ function acquireCredentialsLock(lockPath, runtime) {
 
 function releaseCredentialsLock(lockPath, owner) {
   const identity = readLockIdentity(lockPath)
-  if (!identity || !sameLockOwner(lockPath, owner)) {
+  if (!identity) {
+    // The lock file is gone entirely. Nothing of ours is left to remove, and
+    // there is no other-owner record to protect, so there is nothing to
+    // release — returning here cannot admit a second writer. This is the
+    // shape `uninstall.mjs` needs: `--remove-config-dir` deletes the whole
+    // config directory, lock file included, from inside its own critical
+    // section. A displaced lock that still exists (quarantined and
+    // re-created by another owner) keeps falling into the ownership check
+    // below, and any mid-flight takeover is fenced before writes by
+    // `assertCredentialsLockOwnership`, which reads the file or its absence.
+    return
+  }
+  if (!sameLockOwner(lockPath, owner)) {
     throw new Error('TokenBoard credentials lock ownership changed')
   }
   removeCredentialsLock(lockPath, identity, owner)

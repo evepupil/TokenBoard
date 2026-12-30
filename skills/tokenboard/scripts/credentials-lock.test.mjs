@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -379,3 +379,24 @@ test('a successful acquire sweeps pending remnants left by this pid only', async
   }
 })
 
+
+// K1a-1 support: `uninstall.mjs` deletes the whole config directory — the
+// lock file included — from inside its own critical section. Release must
+// then be a silent no-op, not an "ownership changed" failure that would
+// make a completed uninstall report an error. A displaced-but-present lock
+// (the theft case) keeps throwing, which the config write-fence test pins.
+test('releasing a lock whose file was removed by the callback is a no-op', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    const value = withCredentialsLock(root, () => {
+      rmSync(lockPath, { force: true })
+      return 'removed'
+    })
+    assert.equal(value, 'removed', 'the callback result must survive a lock file deleted inside the section')
+    assert.equal(existsSync(lockPath), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
