@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
+import { billableCostSql } from '../../lib/usage-cost'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
 import { getDailyTokenReport } from './report-queries'
 
@@ -166,7 +167,56 @@ describe('notification report queries', () => {
     expect(report.costUsd).toBe(0)
     expect(report.topModels).toMatchObject([{ model: 'glm_for_coding', costUsd: 0, unpriced: true }])
   })
+
+  // Which sources cannot report a cost is a repo-wide rule with one builder, `billableCostSql()`;
+  // every other reader of `daily_usage`/`daily_usage_summary` goes through it. A second hand-written
+  // `CASE` here is a place where a newly added cost-unavailable source gets forgotten, and the
+  // report would then total that source's self-reported cost as if it were real. This pins the
+  // statement to the builder's own rendering, so re-hand-writing the clause fails even when the
+  // two happen to agree today; the money itself stays pinned by the SQLite cases above.
+  test('sums the report cost through the shared billable-cost builder', async () => {
+    const sql = await capturedReportSql()
+    const billable = `COALESCE(SUM(${billableCostSql()}), 0) as cost_usd`
+
+    expect(sql).toContain(billable)
+    // Once is the whole point: the report has exactly one billable aggregation, and a copy
+    // of the clause elsewhere in the statement would not be covered by this guard.
+    expect(sql.split(billable).length - 1).toBe(1)
+  })
 })
+
+// Records the statement instead of running it, so the assertion is about the SQL the report
+// builds. A null row is enough: the parse falls back to empty splits and zero totals.
+async function capturedReportSql() {
+  const statements: string[] = []
+  const db = {
+    prepare(sql: string) {
+      statements.push(sql)
+      return {
+        bind() {
+          return {
+            async first() {
+              return null
+            }
+          }
+        }
+      }
+    }
+  } as unknown as D1Database
+
+  await getDailyTokenReport({
+    db,
+    userId: 'user_1',
+    displayName: 'Example',
+    reportDate: '2026-06-02',
+    timezone: 'UTC',
+    dashboardUrl: 'https://tokenboard.example/dashboard',
+    summaryStrict: true
+  })
+
+  expect(statements).toHaveLength(1)
+  return statements[0]
+}
 
 function createSummarySchema(dbPath: string) {
   runSql(

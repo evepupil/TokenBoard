@@ -1,5 +1,5 @@
 import { cacheHitRate, cacheReadRateFromTotals } from '../../lib/usage-metrics'
-import { costUnavailableSourcesSql } from '../../lib/usage-cost'
+import { billableCostSql } from '../../lib/usage-cost'
 import { effectiveDailyUsageSummaryWith, usageSummaryScopeSql, usageSummaryValue } from '../usage/deduped-daily-usage'
 import type { DailyTokenReport } from './adapters'
 
@@ -101,10 +101,7 @@ function readReportTotals(input: { db: D1Database; userId: string; reportDate: s
             COALESCE(SUM(total_tokens_without_cache_read), 0) as total_tokens_without_cache_read,
             COALESCE(SUM(input_tokens), 0) as input_tokens,
             COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
-            COALESCE(SUM(CASE
-              WHEN source IN (${costUnavailableSourcesSql}) THEN 0
-              ELSE cost_usd
-            END), 0) as cost_usd,
+            COALESCE(SUM(${billableCostSql()}), 0) as cost_usd,
             COALESCE(SUM(session_count), 0) as session_count,
             COALESCE(MAX(unpriced), 0) as unpriced
           FROM effective_daily_usage_summary
