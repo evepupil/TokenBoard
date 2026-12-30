@@ -1883,13 +1883,6 @@ test('lastErrorAt is only ever a canonical ISO stamp read from the filename', ()
   assert.equal(serialized.includes('99-99'), false, 'an unparseable run id must not become a timestamp')
 })
 
-// ---------------------------------------------------------------------------
-// `knownSkipReasons` is a hand-kept mirror of what `coordinator.mjs` actually
-// emits, exactly the shape AGENTS calls out for the usage-source enum: two
-// independent copies, and a miss is silent drift. The `other` bucket stops a leak
-// but not a lost name, so the mirror itself has to be checked against the source.
-// ---------------------------------------------------------------------------
-
 // The whitelist that names these reasons lives in `skip-reasons.mjs`, shared by the coordinator's
 // producers and this report. It used to be checked here by scanning `coordinator.mjs` for
 // `skippedReason: '<literal>'` — a scan that only saw one spelling, so a reason produced through a
