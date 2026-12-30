@@ -215,7 +215,11 @@ function publicClientStatus(client) {
 // user-writable files and this report gets pasted into issues, so an unlisted reason is counted but
 // never named — the same shape `publicScheduledSync` uses for `degradedSources`, which a review
 // turned into a bound after a hand-edited state file made the notice 60,011 characters long.
-const knownSkipReasons = new Set([
+//
+// Exported only so `status.test.mjs` can diff it against the literals in `coordinator.mjs`: this is
+// a hand-kept mirror of another file's values, the same two-copies hazard AGENTS records for the
+// usage-source enum. `other` stops a leak but not a lost name, so the mirror itself is checked.
+export const knownSkipReasons = new Set([
   'scheduled-covered',
   'scheduled-window',
   'cooldown',

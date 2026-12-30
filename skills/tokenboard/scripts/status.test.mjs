@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1884,4 +1884,49 @@ test('lastErrorAt is only ever a canonical ISO stamp read from the filename', ()
   const serialized = JSON.stringify(summary)
   assert.equal(serialized.includes('mison'), false)
   assert.equal(serialized.includes('99-99'), false, 'an unparseable run id must not become a timestamp')
+})
+
+// ---------------------------------------------------------------------------
+// `knownSkipReasons` is a hand-kept mirror of what `coordinator.mjs` actually
+// emits, exactly the shape AGENTS calls out for the usage-source enum: two
+// independent copies, and a miss is silent drift. The `other` bucket stops a leak
+// but not a lost name, so the mirror itself has to be checked against the source.
+// ---------------------------------------------------------------------------
+
+const statusModule = await import('./status.mjs')
+
+function producerReasons(source) {
+  const literals = []
+  const unexpected = []
+  for (const match of source.matchAll(/skippedReason:\s*([^,\n}]+)/g)) {
+    const value = match[1].trim()
+    const literal = /^'([^']+)'$/.exec(value)
+    if (literal) literals.push(literal[1])
+    // The run-log entry copies whatever the result already carries; it is not a producer.
+    else if (value !== 'result.skippedReason') unexpected.push(value)
+  }
+  return { literals, unexpected }
+}
+
+test('every coordinator skippedReason is a literal this guard can see', () => {
+  const source = readFileSync(fileURLToPath(new URL('./coordinator.mjs', import.meta.url)), 'utf8')
+  const { unexpected } = producerReasons(source)
+  assert.deepEqual(
+    unexpected,
+    [],
+    'a computed skippedReason would escape both this guard and the closed set; name it as a literal'
+  )
+})
+
+test('the status closed set names exactly the reasons the coordinator emits', () => {
+  const source = readFileSync(fileURLToPath(new URL('./coordinator.mjs', import.meta.url)), 'utf8')
+  const { literals } = producerReasons(source)
+  const known = statusModule.knownSkipReasons
+  assert.ok(known, 'status.mjs must export the closed set this guard checks')
+  assert.deepEqual(
+    [...literals].sort(),
+    [...known].sort(),
+    'status.mjs knownSkipReasons must mirror every skippedReason in coordinator.mjs — a reason missing ' +
+      'here is silently bucketed as other, so the report loses the name while still looking healthy'
+  )
 })
