@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { configDir, jsonErrorLocation } from './config.mjs'
 import { assertCredentialsLockOwnership, withCredentialsLock } from './credentials-lock.mjs'
 import { readCanonicalDeviceLink, syncDeviceLinkToConfig } from './device-link-config.mjs'
+import { renameWithRetry } from './rename-with-retry.mjs'
 
 const deviceLinkStoreVersion = 2
 const defaultFs = {
@@ -112,7 +113,10 @@ function writeDeviceLinkStore(path, store, fs, root) {
   try {
     fs.writeFileSync(tempPath, content, { mode: 0o600 })
     assertCredentialsLockOwnership(root)
-    fs.renameSync(tempPath, path)
+    // Same bounded busy-rename retry as the config write (K1a-3): the install
+    // claim in this store is the reconnect credential, and a scanner's
+    // transient EPERM must not lose a rotation the server already accepted.
+    renameWithRetry(tempPath, path, fs.renameSync)
     fs.chmodSync?.(path, 0o600)
   } catch (error) {
     fs.rmSync(tempPath, { force: true })

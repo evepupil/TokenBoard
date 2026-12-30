@@ -469,3 +469,109 @@ function collectExit(child) {
     child.on('close', (status) => resolve(status === 0 ? '' : stderr || `exit ${status}`))
   })
 }
+
+// K1a-3: the device-link store (install claim — the reconnect credential) is
+// written through one bare rename. A scanner briefly holding the temp file
+// makes rename answer EPERM and rotate-token's already-succeeded server-side
+// rotation is lost on disk. Same bounded retry as the config write.
+test('writeDeviceLink retries a busy rename of the store', () => {
+  const files = new Map()
+  const realRename = (from, to) => {
+    files.set(to, files.get(from))
+    files.delete(from)
+  }
+  let attempts = 0
+  const path = '/home/user/.tokenboard/device-link.json'
+  const fs = {
+    mkdirSync() {},
+    existsSync(p) {
+      return files.has(p)
+    },
+    readFileSync(p) {
+      return files.get(p)
+    },
+    writeFileSync(p, value) {
+      files.set(p, value)
+    },
+    chmodSync() {},
+    rmSync(p) {
+      files.delete(p)
+    },
+    renameSync(from, to) {
+      attempts += 1
+      if (attempts === 1) {
+        const error = new Error('EPERM')
+        error.code = 'EPERM'
+        throw error
+      }
+      realRename(from, to)
+    }
+  }
+
+  writeDeviceLink(
+    {
+      serverOrigin: 'https://tokenboard.example',
+      deviceId: 'dev_1',
+      installationId: 'inst_1',
+      installClaim: 'claim-1'
+    },
+    { configDir: '/home/user/.tokenboard', fs }
+  )
+
+  assert.equal(attempts, 2, 'a transient EPERM must be retried once, not fatal')
+  assert.ok(files.has(path), 'the store must land after the retried rename')
+  assert.deepEqual(
+    [...files.keys()].filter((name) => name.includes('.tmp-')),
+    [],
+    'no temp file may survive a successful write'
+  )
+})
+
+test('writeDeviceLink gives up after the bounded retries with the error visible', () => {
+  const files = new Map()
+  let attempts = 0
+  const fs = {
+    mkdirSync() {},
+    existsSync(p) {
+      return files.has(p)
+    },
+    readFileSync(p) {
+      return files.get(p)
+    },
+    writeFileSync(p, value) {
+      files.set(p, value)
+    },
+    chmodSync() {},
+    rmSync(p) {
+      files.delete(p)
+    },
+    renameSync() {
+      attempts += 1
+      const error = new Error('EPERM')
+      error.code = 'EPERM'
+      throw error
+    }
+  }
+
+  assert.throws(
+    () =>
+      writeDeviceLink(
+        {
+          serverOrigin: 'https://tokenboard.example',
+          deviceId: 'dev_1',
+          installationId: 'inst_1',
+          installClaim: 'claim-1'
+        },
+        { configDir: '/home/user/.tokenboard', fs }
+      ),
+    /EPERM/
+  )
+  assert.equal(attempts, 4, 'exactly one attempt plus the three backoff retries, then the error propagates')
+  assert.ok(!files.has('/home/user/.tokenboard/device-link.json'), 'a failed rename must not publish a store')
+  assert.ok(!files.has('/home/user/.tokenboard/config.json'), 'no config write belongs to this fs-seam path')
+  assert.deepEqual(
+    [...files.keys()].filter((name) => name.includes('.tmp-')),
+    [],
+    'the temp file must be cleaned up when the rename fails'
+  )
+})
