@@ -469,6 +469,23 @@ describe('model pricing source', () => {
     }
   })
 
+  // The client's `isValidModelID` (clients/go/internal/pricing/catalogue.go) rejects "." and ".."
+  // outright -- the TS pattern it ports is /^(?![.]{1,2}$).{1,512}$/u. The server has to reject them
+  // too: neither trips the length check (1 and 2) nor the control/format/surrogate check, so an
+  // upstream entry keyed that way would be accepted here, stored, and fail the client's own
+  // validation on read -- which makes the whole page it landed on undecodable, not just that one
+  // row, since a rejected page breaks `FetchCatalogue` for every caller walking pagination.
+  test('rejects dot and dot-dot model ids the client cannot read back', () => {
+    for (const modelId of ['.', '..']) {
+      const payload = fixturePayload()
+      const models = payload.openai.models as Record<string, unknown>
+      models[modelId] = { cost: { input: 1, output: 2 } }
+      delete models['gpt-5.6-sol']
+
+      expect(() => normalizeModelsDevPayload(payload)).toThrow('invalid model id')
+    }
+  })
+
   test('rejects invisible and bidirectional display name controls', () => {
     for (const displayName of ['Model\u200bName', 'Model\u202eName', 'Model\u2066Name']) {
       const payload = fixturePayload()

@@ -349,7 +349,18 @@ function normalizeModel(
   modelKey: string,
   model: JsonRecord
 ): NormalizedModelPricing | null {
-  if (modelKey.length === 0 || modelKey.length > 512 || hasUnsafeModelTextCharacters(modelKey)) {
+  // Mirrors the client's `isValidModelID` (clients/go/internal/pricing/catalogue.go), which ports
+  // the TS pattern /^(?![.]{1,2}$).{1,512}$/u: "." and ".." pass a plain length check (1 and 2) and
+  // carry no control/format/surrogate character, so without this exclusion they would be accepted
+  // here, stored, and then fail the client's own validation on read -- which does not just drop
+  // that one row, it breaks the whole page the row lands on and every collector walking that page.
+  if (
+    modelKey.length === 0 ||
+    modelKey.length > 512 ||
+    modelKey === '.' ||
+    modelKey === '..' ||
+    hasUnsafeModelTextCharacters(modelKey)
+  ) {
     throw new Error(`Model pricing source returned an invalid model id: ${definition.id}/${JSON.stringify(modelKey)}`)
   }
   if (typeof model.id === 'string' && model.id !== modelKey) {
