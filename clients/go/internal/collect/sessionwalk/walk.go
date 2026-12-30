@@ -162,6 +162,10 @@ type Gap struct {
 	CutDirs   int
 	DepthCuts int
 	EntryCuts int
+	// RootCut is set when the scan root's own listing was over the entry limit. It matters
+	// because "everything below the root" hints (`-mindepth 1`) cannot find the root, so a
+	// cut root needs its own command rather than an empty result set.
+	RootCut bool
 	// DeepestCutDepth is the deepest cut, in directories below ResolvedRoot.
 	DeepestCutDepth int
 	// Samples names up to maxGapSamples of the deepest cuts, as root-relative
@@ -181,8 +185,8 @@ func (g *Gap) Diagnostic(source string) string {
 		return ""
 	}
 	line := fmt.Sprintf(
-		"%s: the session scan skipped %d %s it was not allowed to read (%d past the %d-level depth limit, %d past the %d-entry limit; deepest cut %d levels below the scan root)",
-		source, g.CutDirs, pluralDirs(g.CutDirs), g.DepthCuts, g.DepthLimit, g.EntryCuts, g.EntryLimit, g.DeepestCutDepth)
+		"%s: the session scan skipped %d %s it was not allowed to read (%d past the %d-level depth limit, %d past the %d-entry limit; %s)",
+		source, g.CutDirs, pluralDirs(g.CutDirs), g.DepthCuts, g.DepthLimit, g.EntryCuts, g.EntryLimit, g.cutDepthText())
 	if len(g.Samples) > 0 {
 		tails := make([]string, 0, len(g.Samples))
 		for _, sample := range g.Samples {
@@ -206,17 +210,29 @@ func (g *Gap) Diagnostic(source string) string {
 	// result, and concludes nothing was skipped, while a directory of tens of thousands
 	// of entries was just dropped whole.
 	//
-	// These are templates, not guaranteed copy-paste: the sink may re-redact the path
-	// (redact.LocalPaths can rewrite the account segment), and a root holding a single
-	// quote is left unquoted on purpose rather than emitting a broken command.
+	// These are templates, not guaranteed copy-paste. A root under the account home is
+	// *always* rewritten by redact.LocalPaths before printing (its pattern matches
+	// `/Users|x` and `/home|x`), so that spelling is a shape to retype, not a command to
+	// paste; a root outside the home (a `/Volumes/...` mount, `C:\...`) prints untouched
+	// and runs as-is. A root holding a single quote is deliberately left unquoted rather
+	// than half-quoted into a command that silently targets the wrong path.
 	if g.DepthCuts > 0 {
-		line += fmt.Sprintf("; list the deep ones with: find %s -mindepth %d -type d",
+		line += fmt.Sprintf("; template for the deep ones: find %s -mindepth %d -type d",
 			quotePath(g.ConfiguredRoot), g.DepthLimit+1)
 	}
 	if g.EntryCuts > 0 {
-		line += fmt.Sprintf("; count the wide ones with: find %s -mindepth 1 -type d | "+
-			"while read -r d; do n=$(ls -1A \"$d\" | wc -l); [ \"$n\" -gt %d ] && echo \"$n $d\"; done",
-			quotePath(g.ConfiguredRoot), g.EntryLimit)
+		if g.RootCut {
+			// The scan root's own listing was the one that tripped the cap, and every
+			// "below the root" form (`-mindepth 1`) excludes it by construction - handing
+			// that out here would print an empty result and read as "nothing was skipped".
+			line += fmt.Sprintf("; template for the root listing (limit %d): ls -1A %s | wc -l",
+				g.EntryLimit, quotePath(g.ConfiguredRoot))
+		}
+		if g.DeepestCutDepth > 0 {
+			line += fmt.Sprintf("; template for the wide ones below it: find %s -mindepth 1 -type d | "+
+				"while read -r d; do n=$(ls -1A \"$d\" | wc -l); [ \"$n\" -gt %d ] && echo \"$n $d\"; done",
+				quotePath(g.ConfiguredRoot), g.EntryLimit)
+		}
 	}
 	return redact.LocalPaths(line)
 }
@@ -235,6 +251,16 @@ func quotePath(path string) string {
 		return "'" + path + "'"
 	}
 	return path
+}
+
+// cutDepthText describes how deep the deepest cut sits. A cut at depth 0 is the scan root
+// itself, and saying "0 levels below the scan root" sends an operator looking for a child
+// directory that does not exist.
+func (g *Gap) cutDepthText() string {
+	if g.DeepestCutDepth == 0 {
+		return "the scan root's own listing was over the limit"
+	}
+	return fmt.Sprintf("deepest cut %d levels below the scan root", g.DeepestCutDepth)
 }
 
 func pluralDirs(count int) string {
@@ -257,6 +283,10 @@ func pluralDirs(count int) string {
 func sampleTail(relative string) string {
 	segments := strings.Split(relative, "/")
 	if len(segments) <= 1 {
+		// Rel against the walk's own root is ".": that is the root, not a child of it.
+		if relative == "." {
+			return "(the scan root itself)"
+		}
 		return "(a directory directly under the scan root)"
 	}
 	segments = segments[1:]
@@ -277,6 +307,7 @@ type cutTracker struct {
 	cutDirs        int
 	depthCuts      int
 	entryCuts      int
+	rootCut        bool
 	deepest        int
 	worst          []cutSample
 }
@@ -300,6 +331,9 @@ func (t *cutTracker) record(rootDir, currentDir string, depth int, reason string
 		t.depthCuts++
 	case ReasonMaxEntries:
 		t.entryCuts++
+	}
+	if depth == 0 {
+		t.rootCut = true
 	}
 	if depth > t.deepest {
 		t.deepest = depth
@@ -344,6 +378,7 @@ func (t *cutTracker) report() *Gap {
 		CutDirs:         t.cutDirs,
 		DepthCuts:       t.depthCuts,
 		EntryCuts:       t.entryCuts,
+		RootCut:         t.rootCut,
 		DeepestCutDepth: t.deepest,
 		Samples:         samples,
 	}

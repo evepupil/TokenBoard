@@ -7,6 +7,7 @@ package sessionwalk
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
+	"github.com/MisonL/TokenBoard/clients/go/internal/redact"
 )
 
 // The ceilings guard against a runaway tree, not against a tree that merely
@@ -155,11 +157,14 @@ func TestResolveCountsPruningBelowASymlinkedRoot(t *testing.T) {
 	}
 
 	line := files.Gap.Diagnostic("claude-code")
-	if !strings.Contains(line, configured) {
-		t.Errorf("diagnostic %q must name the configured root the operator can run find on", line)
+	// The sink redacts the account segment of a home-directory root, so the assertion is
+	// against the redacted spelling: identical under a /var TMPDIR and still true when
+	// TMPDIR sits under /Users/<account>, which is how other runners configure it.
+	if !strings.Contains(line, redact.LocalPaths(configured)) {
+		t.Errorf("diagnostic %q must name the configured root, in the spelling the sink prints", line)
 	}
 	if !strings.Contains(line, "find ") || !strings.Contains(line, "-mindepth 9 -type d") {
-		t.Errorf("diagnostic %q must carry the executable locating hint", line)
+		t.Errorf("diagnostic %q must carry the locating-hint template", line)
 	}
 	// The slug directory encodes an absolute home path, and neither redactor
 	// rewrites that spelling, so the sample must not echo the leading project
@@ -427,7 +432,7 @@ func TestDiagnosticHintsMatchTheCeilingThatFired(t *testing.T) {
 		if strings.Contains(line, "-mindepth 9 -type d") {
 			t.Errorf("diagnostic = %q, want no depth hint for a tree with no depth cut", line)
 		}
-		if !strings.Contains(line, "2-entry") || !strings.Contains(line, "count") {
+		if !strings.Contains(line, "2-entry") || !strings.Contains(line, "template for the wide ones") {
 			t.Errorf("diagnostic = %q, want a hint that actually finds a wide directory", line)
 		}
 	})
@@ -458,8 +463,61 @@ func TestDiagnosticHintsMatchTheCeilingThatFired(t *testing.T) {
 			t.Fatalf("Gap = %+v, want both ceilings to fire", files.Gap)
 		}
 		line := files.Gap.Diagnostic("claude-code")
-		if !strings.Contains(line, "-mindepth 9 -type d") || !strings.Contains(line, "count") {
+		if !strings.Contains(line, "-mindepth 9 -type d") || !strings.Contains(line, "template for the wide ones") {
 			t.Errorf("diagnostic = %q, want a hint for each ceiling that fired", line)
 		}
 	})
+}
+
+// The root's own listing can be the thing that trips the entry cap (the walk starts at
+// depth 0), and every "below the root" form excludes it by construction. A hint that
+// prints an empty result on a real cut is the failure this wave is defined by.
+func TestDiagnosticHandlesACutScanRoot(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.jsonl", "b.jsonl", "c.jsonl", "d.jsonl"} {
+		writeFixtureFile(t, filepath.Join(root, name))
+	}
+
+	files, _, err := Resolve(root, Options{MaxEntries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := files.Gap
+	if gap == nil || gap.EntryCuts != 1 || !gap.RootCut {
+		t.Fatalf("Gap = %+v, want the root listing itself recorded as cut", gap)
+	}
+	if gap.DeepestCutDepth != 0 {
+		t.Errorf("DeepestCutDepth = %d, want 0", gap.DeepestCutDepth)
+	}
+	line := gap.Diagnostic("claude-code")
+	if !strings.Contains(line, "the scan root itself") {
+		t.Errorf("diagnostic = %q, want the sample to say the cut is the root", line)
+	}
+	if !strings.Contains(line, "the scan root's own listing was over the limit") {
+		t.Errorf("diagnostic = %q, want the depth phrase to describe a root cut", line)
+	}
+	if strings.Contains(line, "-mindepth 1 -type d") {
+		t.Errorf("diagnostic = %q, want no below-the-root listing form for a root-only cut", line)
+	}
+	if !strings.Contains(line, "): ls -1A") || !strings.Contains(line, "template for the root listing (limit 2)") {
+		t.Errorf("diagnostic = %q, want a command that can actually measure the root", line)
+	}
+
+	// Executable proof, not a text match: run the emitted command and require output.
+	// Skip on Windows, where there is no sh and the hint targets POSIX tooling anyway.
+	if runtime.GOOS == "windows" {
+		t.Skip("the hint is a POSIX shell template")
+	}
+	index := strings.Index(line, "ls -1A ")
+	if index < 0 {
+		t.Fatal("no root hint to run")
+	}
+	command := strings.TrimSpace(line[index:])
+	out, err := exec.Command("sh", "-c", command).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running the emitted hint %q: %v (%s)", command, err, out)
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		t.Fatalf("the emitted hint %q produced no output, which is the empty-result failure", command)
+	}
 }
