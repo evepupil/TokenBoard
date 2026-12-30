@@ -565,8 +565,10 @@ test('a swapping machine is caught by the darwin probe, not just documented', ()
 
 test('the darwin swap probe tries a path that exists on macOS', () => {
   // The old stub matched the literal `/usr/bin/sysctl`, so it confirmed the implementation's own
-  // wrong assumption. Matching by argument instead means a wrong path now shows up as an absent
-  // hard reading (the test above) rather than as silent success.
+  // wrong assumption. Matching by argument instead means the shared fixture answers whichever path
+  // the module tries, which in turn means nothing else in this file can see a wrong path at all:
+  // the reading still arrives, so the blocking tests stay green. This assertion is therefore the
+  // only defence for the candidate list, and it reads the attempted commands directly.
   const { calls, options } = darwinProbe({ swapStdout: 'total = 1000.00M  used = 10.00M  free = 990.00M' })
   readResourcePressure(options)
   const swapCalls = calls.filter((call) => Array.isArray(call.args) && call.args.includes('vm.swapusage'))
@@ -647,7 +649,14 @@ test('an absent-by-config signal and an absent-by-probe-failure signal read diff
   // starvation: only the reason for the missing reading differs, and that difference has to be in
   // the output, not in a comment.
   const load = [151, 148, 120]
-  const base = { platform: 'linux', env: {}, loadAverage: () => load, cpuCount: 16, nowMs: testNowMs, lastCollectionMs: testNowMs - 49 * hourMs }
+  const base = {
+    platform: 'linux',
+    env: {},
+    loadAverage: () => load,
+    cpuCount: 16,
+    nowMs: testNowMs,
+    lastCollectionMs: testNowMs - 49 * hourMs
+  }
   const noSwapConfig = readResourcePressure({
     ...base,
     readFile: (path) => {
