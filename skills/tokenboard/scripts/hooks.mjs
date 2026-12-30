@@ -1038,7 +1038,10 @@ function isProcessAlive(pid) {
     // means the signal-0 answer itself broke. The POSIX branch predates this
     // gate and its silent fail-open is left as is (noise surface unchanged).
     if (process.platform === "win32" && error && error.code !== "ESRCH" && error.code !== "EPERM") {
-      recordHandlerError("process-liveness", error, ["kill"]);
+      // The third parameter is the sensitiveValues redaction list, not a
+      // label: [] because nothing in "kill <code>" is sensitive and the call
+      // name is the one thing the operator needs from this record.
+      recordHandlerError("process-liveness", error, []);
     }
     return error && error.code !== "ESRCH";
   }

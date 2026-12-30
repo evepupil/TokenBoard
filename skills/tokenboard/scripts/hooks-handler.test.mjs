@@ -1210,9 +1210,13 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
       },
       TASKLIST_COMMAND: 'tasklist.exe',
       TASKLIST_TIMEOUT_MS: 2000,
-      // Array.from (not spread) so VM-realm arrays become host arrays before
-      // the strict deepEqual compares prototypes.
-      recordHandlerError: (stage, error, detail) => handlerErrors.push({ stage, detail: Array.from(detail ?? []) }),
+      // The third parameter of recordHandlerError is the sensitiveValues
+      // REDACTION list, not a detail tag (round 2 P2-a): the logged record
+      // is { stage, message, at } and any listed literal is replaced by
+      // <redacted>. Passing ["kill"] here would scrub the very word that
+      // names the failed call. Nothing in this message is sensitive: [].
+      recordHandlerError: (stage, error, sensitiveValues) =>
+        handlerErrors.push({ stage, sensitiveValues: [...(sensitiveValues ?? [])] }),
       result: undefined
     }
     runInNewContext(`${block}\nresult = isProcessAlive(4321);`, context)
@@ -1221,7 +1225,7 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
 
   const csvWithPid = '"node.exe","4321","Console","1","10,000 K"'
   const csvWithoutPid = '"node.exe","777","Console","1","10,000 K"'
-  const livenessRecord = [{ stage: 'process-liveness', detail: ['kill'] }]
+  const livenessRecord = [{ stage: 'process-liveness', sensitiveValues: [] }]
 
   // Reliable signal-zero runtimes answer from kill(pid, 0) and start no process.
   for (const nodeVersion of ['22.16.0', '24.4.1']) {
@@ -1272,6 +1276,85 @@ test('notify handler skips the tasklist probe on Windows runtimes with reliable 
   const legacyDead = run({ nodeVersion: '22.12.0', killBehavior: 'ESRCH', tasklistStdout: csvWithoutPid })
   assert.equal(legacyDead.alive, false)
   assert.equal(legacyDead.spawnCalls.length, 1)
+})
+
+test('notify handler logs the kill-0 failure so the record names the call and the errno', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/state',
+    notifyScriptPath: '/repo/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const gateBlock = sliceHandlerSource(
+    source,
+    'function supportsReliableSignalZero()',
+    'function normalizeNotifyPath(value)'
+  )
+  const logBlock = sliceHandlerSource(
+    source,
+    'function recordHandlerError(stage, error, sensitiveValues = [])',
+    'function writeQueuedSignal(payload, source)'
+  )
+
+  const lines = []
+  const context = {
+    process: {
+      pid: 1,
+      platform: 'win32',
+      versions: { node: '22.16.0' },
+      kill: () => {
+        const error = new Error('kill EINVAL')
+        error.code = 'EINVAL'
+        throw error
+      },
+      stderr: { write: (chunk) => lines.push(`stderr:${chunk}`) }
+    },
+    spawnSync: () => ({ status: 0, stdout: '', stderr: '' }),
+    STATE_DIR: '/state',
+    SIGNAL_DIR: '/state/notify.signal.d',
+    DISPATCH_LOCK_PATH: '/state/notify.dispatch.lock',
+    DISPATCH_WORKER_PATH: '/state/notify.dispatch.worker',
+    TASKLIST_COMMAND: 'C:\\Windows\\System32\\tasklist.exe',
+    NODE_PATH: 'C:\\Program Files\\nodejs\\node.exe',
+    NOTIFY_SCRIPT: '/repo/notify.mjs',
+    SELF_PATH: '/state/notify.cjs',
+    HOME_DIR: '/home/user',
+    HANDLER_ERROR_LOG_PATH: '/state/notify-handler-errors.log',
+    HANDLER_ERROR_LOG_MAX_BYTES: 65_536,
+    HANDLER_ERROR_MESSAGE_MAX_CHARS: 4_096,
+    Buffer,
+    Date: class {
+      toISOString() {
+        return '2026-01-01T00:00:00.000Z'
+      }
+      static now() {
+        return 1_767_225_600_000
+      }
+    },
+    mkdirSync: () => {},
+    appendFileSync: (path, line) => lines.push(String(line)),
+    openSync: () => 42,
+    fstatSync: () => ({ size: 128 }),
+    readSync: () => 0,
+    closeSync: () => {},
+    writeSync: () => {},
+    renameSync: () => {},
+    unlinkSync: () => {},
+    result: undefined
+  }
+  runInNewContext(`${gateBlock}${logBlock}\nresult = isProcessAlive(4321);`, context)
+  assert.equal(context.result, true)
+  assert.equal(lines.length, 1, 'the broken probe must leave exactly one handler-log record')
+  const record = JSON.parse(lines[0].trim())
+  assert.equal(record.stage, 'process-liveness')
+  // Round 1 made win32 kill-0 failures visible; round 2 caught that the call
+  // passed ["kill"] as the THIRD parameter, which is the sensitiveValues
+  // redaction list — the record on disk scrubbed the very word naming the
+  // failed syscall ("<redacted> EINVAL"). The whole point is that an operator
+  // can see which call broke and with what: both the call name and the errno
+  // must survive into the logged message.
+  assert.match(record.message, /kill/, `the record must name the failed call, got: ${record.message}`)
+  assert.match(record.message, /EINVAL/, `the record must show the errno, got: ${record.message}`)
+  assert.doesNotMatch(record.message, /<redacted>/, `nothing here is sensitive, got: ${record.message}`)
 })
 
 test('notify handler probes a worker identity once per cache window, not once per hook event', () => {
