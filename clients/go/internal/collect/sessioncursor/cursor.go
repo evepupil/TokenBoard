@@ -279,6 +279,17 @@ func validateTopLevel(key string, value json.RawMessage) error {
 		if err := decode(value, &s); err != nil || utf16Length(s) > 4096 {
 			return fmt.Errorf("%s must be a string of at most 4096 UTF-16 code units", key)
 		}
+	case "lastScanIncomplete":
+		// True-only marker, and it fails closed: a scan that cannot prove it read the
+		// whole tree must not be able to hand the next run a value that reads as
+		// "complete". Rejecting the cursor outright is the same shape the other
+		// true-only keys use, and it is stricter than defaulting a bad value to
+		// "no gap" — that default would let one corrupted field re-open cursor
+		// reclamation and watermark advance over ground nothing read.
+		var b bool
+		if err := decode(value, &b); err != nil || !b {
+			return fmt.Errorf("%s must be true when present", key)
+		}
 	case "antigravityHistoryReplayReady", "antigravityStatuslineReplayReady",
 		"antigravityHistoryReplayCompacted", "antigravityStatuslineReplayCompacted",
 		"antigravityCliHistoryComplete", "antigravityCliHistoryCompacted":

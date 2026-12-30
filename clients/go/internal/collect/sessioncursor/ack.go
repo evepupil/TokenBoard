@@ -142,6 +142,10 @@ type WarmInput struct {
 	Source      contract.Source
 	CursorScope string
 	HighWaterMs float64
+	// OnSkip reports why the warm declined to advance, when it declines. Optional: a
+	// caller that does not pass it still gets the protection, only without a line to
+	// the operator.
+	OnSkip func(reason string)
 	// Now is injectable for tests; zero uses the wall clock.
 	Now func() time.Time
 }
@@ -153,6 +157,22 @@ type WarmInput struct {
 // The value is clamped to the current clock for the same reason the per-file
 // mark is: a caller-supplied time ahead of the clock would hide files the next
 // scan has not read yet.
+//
+// What the marker does and does not say (Wave G2 re-review): it records only "the previous
+// scan of this cursor cut part of the tree". It does not assert that everything below the
+// stored mark was ever read. A file that was buried, then moved back to a shallow path with
+// an mtime below the watermark, is cleared by the next complete scan (`treeFullyRead` deletes
+// the marker) and still skipped by the window - that recovery belongs to a real
+// `--since all` collection, not to the hook cursor, and it is a property of the watermark
+// design that predates this wave (docs/specs/go-client-spec.md hard contract 9).
+//
+// A cursor that declares an unread region is left where it is. `lastScanIncomplete`
+// means the last scan of this very file cut part of the tree out, and the claim
+// "covered up to highWaterMs" cannot be made over a region nothing read - even when
+// the tree looks complete now, because the files that were buried behind the
+// obstacle have still never been read. The check lives here rather than at the call
+// site so it holds for every source and every future caller; the caller that asks the
+// walker about today's tree is a second, independent gate on top of it.
 func WarmHookCursorHighWater(input WarmInput) error {
 	now := time.Now
 	if input.Now != nil {
@@ -171,6 +191,12 @@ func WarmHookCursorHighWater(input WarmInput) error {
 	cursor, err := Read(cursorPath, string(input.Source))
 	if err != nil {
 		return err
+	}
+	if scanGapMarker(cursor) {
+		if input.OnSkip != nil {
+			input.OnSkip("the cursor records that its last scan did not read the whole session tree")
+		}
+		return nil
 	}
 	highWaterMs := float64(now().UnixMilli())
 	if input.HighWaterMs < highWaterMs {

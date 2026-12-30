@@ -140,6 +140,7 @@ func CollectHookIncremental(input HookInput) (HookIncrementalResult, error) {
 		AllowedRootSymlinks:      input.AllowedRootSymlinks,
 		ScanSinceMs:              input.ScanSinceMs,
 		ForcePendingUploadRescan: input.ForcePendingUploadRescan,
+		Stderr:                   input.Stderr,
 		Now:                      now,
 	})
 	if err != nil {

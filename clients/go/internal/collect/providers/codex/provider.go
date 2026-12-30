@@ -1087,7 +1087,21 @@ func (run *providerRun) collectUnboundedUsageAttempt(input unboundedRunInput) ([
 		if !needsPricing() {
 			return projected, nil
 		}
-		return nil, fmt.Errorf("Codex context pricing scan exceeds %d session files", MaxCodexContextPricingFiles)
+		// Coverage note (Wave G2 re-review P3-5, recorded in
+		// docs/specs/go-client-spec.md hard contract 9): this branch has no test of its own.
+		// Reaching it needs a whole providerRun fake (runner, runnerArgs, normalize, sessions),
+		// which would be scaffolding for a string rather than for behaviour. The reachable
+		// cause is covered upstream - TestDiscoverCodexContextPricingFilesReportsACutSubtreeAsOverflow
+		// pins that a cut subtree sets Overflow - and the degrade decision here (needsPricing)
+		// predates this wave.
+		//
+		// Overflow now means two things: the file budget was passed, or the bounded
+		// walk cut a subtree past its ceiling. Naming only the first one sent an
+		// operator hunting for an oversized tree when the real cause was a directory
+		// the walker refused to enter.
+		return nil, fmt.Errorf(
+			"Codex context pricing inventory is incomplete: the scan passed its %d-session-file budget or skipped subtrees past a session scan ceiling",
+			MaxCodexContextPricingFiles)
 	}
 	canonicalSessions := sessions
 	if hasDuplicateCodexInventoryPaths(input.codexHomes, inventory) {

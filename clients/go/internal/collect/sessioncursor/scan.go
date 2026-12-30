@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/collate"
@@ -28,6 +29,11 @@ const DefaultScanSafetyMs = 60_000
 const (
 	highWaterKey   = "lastScanHighWaterMs"
 	profileHashKey = "codexHookProfileHash"
+	// incompleteKey records that the scan which wrote this cursor did not read the
+	// whole tree. It is a true-only marker, the shape every other optional cursor
+	// flag uses: present means it happened, absent means it did not, so a cursor
+	// written before this field existed reads as complete.
+	incompleteKey = "lastScanIncomplete"
 )
 
 // ScanInput configures one incremental scan.
@@ -45,6 +51,10 @@ type ScanInput struct {
 	MaxLineBytes             int
 	AllowedRootSymlinks      []string
 	ForcePendingUploadRescan bool
+	// Stderr receives the scan-gap diagnostic (a bounded walk that cut subtrees out
+	// of this scan). Nil discards it; the caller keeps the gap on the result either
+	// way, so a sink is never the only record.
+	Stderr func(line string)
 	// Now is injectable for tests; nil uses the wall clock.
 	Now func() time.Time
 }
@@ -100,6 +110,13 @@ type ScanResult struct {
 	MissingPendingSnapshots       []PendingSnapshotGroup
 	MissingPendingSnapshotEntries []PendingSnapshotEntry
 	ReusablePendingFiles          []ReusablePendingFile
+	// HasScanGap is set when a bounded walk cut part of the tree out of this scan.
+	// The cursor then keeps every entry the walk did not reach and its stored
+	// high-water mark does not move: see preserveMissingCursorEntries.
+	HasScanGap bool
+	// Gaps holds one report per root that was cut, for the caller that wants to
+	// print or aggregate them. ScanGapDiagnostic is the rendered line.
+	Gaps []*sessionwalk.Gap
 
 	hasReadFailure     bool
 	unreadChangedFiles map[string]bool
@@ -189,9 +206,11 @@ func CollectChangedSessionFiles(input ScanInput) (*ScanResult, error) {
 	if len(sessionDirs) == 0 {
 		sessionDirs = []string{input.SessionsDir}
 	}
-	// A root that will not resolve leaves the tree unread rather than empty, so an entry
-	// missing from this scan proves nothing about whether its file still exists.
-	allRootsResolved := true
+	// Two things make an entry missing from this scan meaningless: a root that will
+	// not resolve leaves the tree unread rather than empty, and a root whose walk hit
+	// a ceiling leaves part of it unread on purpose. Either way the scan cannot say the
+	// file is gone, so nothing is reclaimed.
+	treeFullyRead := true
 	for _, sessionsDir := range sessionDirs {
 		options := sessionwalk.Options{}
 		if input.Source == contract.SourceCodex {
@@ -204,8 +223,16 @@ func CollectChangedSessionFiles(input ScanInput) (*ScanResult, error) {
 			return nil, err
 		}
 		if !ok {
-			allRootsResolved = false
+			treeFullyRead = false
 			continue
+		}
+		if files.Gap != nil {
+			treeFullyRead = false
+			result.HasScanGap = true
+			result.Gaps = append(result.Gaps, files.Gap)
+			if input.Stderr != nil {
+				input.Stderr(files.Gap.Diagnostic(string(input.Source)))
+			}
 		}
 		for _, file := range files.Paths {
 			logicalRelativePath := sessionwalk.NormalizeRelativePath(file)
@@ -217,12 +244,31 @@ func CollectChangedSessionFiles(input ScanInput) (*ScanResult, error) {
 			}
 		}
 	}
-	missing := preserveMissingCursorEntries(current, next, scanState.seen, allRootsResolved)
+	missing := preserveMissingCursorEntries(current, next, scanState.seen, treeFullyRead)
 	result.MissingPendingSnapshots = missing.missingPendingSnapshots
 	result.MissingPendingSnapshotEntries = missing.missingPendingSnapshotEntries
 	result.HasCursorCleanup = missing.hasCursorCleanup
-	if err := next.SetExtra(highWaterKey, scanState.highWaterMs); err != nil {
-		return nil, err
+	// The high-water mark is a claim about coverage: the next scan subtracts its
+	// safety window from it and stops looking below the result. A run that cut a
+	// subtree may not extend that claim over the part it skipped, because a file that
+	// only becomes reachable once the obstacle is gone would then sit below the window
+	// for good. `next` is rebuilt from empty rather than edited in place, so carrying
+	// the previous mark forward has to be written out here: leaving it unset would drop
+	// it from the file, and a first incomplete scan invents no mark at all.
+	if treeFullyRead {
+		if err := next.SetExtra(highWaterKey, scanState.highWaterMs); err != nil {
+			return nil, err
+		}
+		next.DeleteExtra(incompleteKey)
+	} else {
+		if existing, ok := numericExtra(current, highWaterKey); ok {
+			if err := next.SetExtra(highWaterKey, existing); err != nil {
+				return nil, err
+			}
+		}
+		if err := next.SetExtra(incompleteKey, true); err != nil {
+			return nil, err
+		}
 	}
 	result.HasCursorMetadataUpdate = scanState.hasCursorMetadataUpdate
 	result.HasCursorProfileUpdate = input.HasCursorProfileHash && profileHashOf(current) != input.CursorProfileHash
@@ -475,17 +521,18 @@ type missingEntries struct {
 
 // preserveMissingCursorEntries carries forward the entries this scan did not see.
 //
-// allRootsResolved is what makes reclaiming safe: when every configured root listed
-// successfully, an entry the walk did not produce belongs to a file that no longer
-// exists, and keeping it forever is how a cursor grows without bound — one machine
-// reached 15 MB with 31% of its entries pointing at deleted files, each copied back
-// verbatim on every run. When a root failed to resolve the tree was unread rather than
-// empty, so every entry is preserved: dropping them would make the next run re-read and
-// re-upload history the server already has.
+// treeFullyRead is what makes reclaiming safe: when every configured root resolved and
+// the walk read each of them to the bottom, an entry it did not produce belongs to a
+// file that no longer exists, and keeping it forever is how a cursor grows without
+// bound — one machine reached 15 MB with 31% of its entries pointing at deleted files,
+// each copied back verbatim on every run. When a root failed to resolve, or a bounded
+// walk cut a subtree past its depth or listing ceiling, that part of the tree was
+// unread rather than empty, so every entry is preserved: dropping them would make the
+// next run re-read and re-upload history the server already has.
 //
 // A pending entry is never reclaimed regardless: it carries snapshots that have not been
 // uploaded yet, and the file may be the only place they can be reconstructed from.
-func preserveMissingCursorEntries(current, next State, seen map[string]bool, allRootsResolved bool) missingEntries {
+func preserveMissingCursorEntries(current, next State, seen map[string]bool, treeFullyRead bool) missingEntries {
 	result := missingEntries{}
 	for _, relativePath := range sortedEntryKeys(current.Files) {
 		entry := current.Files[relativePath]
@@ -506,7 +553,7 @@ func preserveMissingCursorEntries(current, next State, seen map[string]bool, all
 				SHA256:       entry.SHA256,
 				Snapshots:    entry.Snapshots,
 			})
-		} else if allRootsResolved {
+		} else if treeFullyRead {
 			// The file is gone and nothing is waiting on it: let the entry go.
 			result.hasCursorCleanup = true
 			continue
@@ -643,6 +690,20 @@ func mergeCursorSnapshots(snapshots []Snapshot) []Snapshot {
 	return merged
 }
 
+// ScanGapDiagnostic renders the subtrees this scan cut as one operator-facing line,
+// or "" when the scan read the whole tree. Emitting it is the caller's choice; the
+// cursor records the gap either way.
+func (r *ScanResult) ScanGapDiagnostic(source contract.Source) string {
+	if r == nil || len(r.Gaps) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(r.Gaps))
+	for _, gap := range r.Gaps {
+		lines = append(lines, gap.Diagnostic(string(source)))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func readEffectiveScanSinceMs(current State, scanSinceMs *float64) *float64 {
 	safety := float64(DefaultScanSafetyMs)
 	highWaterMs, hasHighWater := numericExtra(current, highWaterKey)
@@ -724,6 +785,16 @@ func stringExtra(state State, key string) (string, bool) {
 	return value, true
 }
 
+// scanGapMarker reports whether a cursor records an incomplete last scan. Presence
+// alone is the answer, in the conservative direction: this writer only ever emits
+// `true`, validateTopLevel rejects any other shape on read, and if a value somehow
+// reaches here malformed it still says "the tree was cut" rather than quietly
+// re-opening reclamation and watermark advance.
+func scanGapMarker(state State) bool {
+	_, ok := state.ExtraValue(incompleteKey)
+	return ok
+}
+
 func highWater(state State) float64 {
 	value, _ := numericExtra(state, highWaterKey)
 	return value
@@ -759,6 +830,12 @@ func CursorStatesEqual(current, next State) bool {
 		return false
 	}
 	if profileHashOf(current) != profileHashOf(next) {
+		return false
+	}
+	// The scan-gap marker is a business value, not decoration: a run that only opens
+	// or closes a gap has to reach the disk, and a caller that compares states to
+	// decide whether to write must see it change.
+	if scanGapMarker(current) != scanGapMarker(next) {
 		return false
 	}
 	currentFiles, err := json.Marshal(current.Files)

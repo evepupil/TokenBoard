@@ -112,6 +112,7 @@ func CollectHookRoutingIncremental(input HookInput) (HookIncrementalHandle, erro
 		AllowedRootSymlinks:      input.AllowedRootSymlinks,
 		ScanSinceMs:              input.ScanSinceMs,
 		ForcePendingUploadRescan: input.ForcePendingUploadRescan,
+		Stderr:                   input.Stderr,
 		Now:                      now,
 	})
 	if err != nil {
