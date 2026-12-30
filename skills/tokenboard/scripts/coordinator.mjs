@@ -32,6 +32,7 @@ import {
 } from './scheduled-coverage.mjs'
 import { isWithinScheduleWindow, scheduleDayCandidate } from './schedule.mjs'
 import { skipReasons } from './skip-reasons.mjs'
+import { resolveStarvationWindowMs } from './resource-pressure.mjs'
 
 const defaultLockTimeoutMs = 60_000
 const defaultLockTimeoutRetryDelayMs = 60_000
@@ -273,8 +274,13 @@ function runCoordinator(trigger, runtime, result) {
     // checkpoint the cooldown above uses, so a soft-only breach (load) cannot starve the hook
     // forever the way it did on the reporting machine between 2026-12-26 and 12-30. The probe
     // decides the trade; this side only supplies the state it cannot see.
+    const staleAfterMs = resolveStarvationWindowMs(runtime.env)
     const pressure = runtime.resourcePressure
-      ? runtime.resourcePressure({ lastCollectionMs: lastCollectionMs(runtime, trigger.source), nowMs: runtime.now() })
+      ? runtime.resourcePressure({
+          lastCollectionMs: lastCollectionMs(runtime, trigger.source, staleAfterMs),
+          nowMs: runtime.now(),
+          staleAfterMs
+        })
       : null
     if (pressure?.pressured) {
       keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
@@ -622,6 +628,7 @@ function buildRuntime(options = {}) {
     throw new Error('coordinatedSync requires executeSync')
   }
   const processValue = options.process || process
+  const env = options.env || process.env
   const platform = options.platform || process.platform
   const nodeVersion = options.nodeVersion || process.versions.node
   const readProcessStartIdentity = options.readProcessStartIdentity
@@ -658,6 +665,7 @@ function buildRuntime(options = {}) {
   return {
     stateDir: readStateDir(options),
     executeSync: options.executeSync,
+    env,
     cooldownMs: numberOrDefault(options.cooldownMs, 300_000),
     // Zero disables it; `notify.mjs` resolves the env/config value and the validator there
     // allows an explicit 0 for exactly this.
@@ -850,13 +858,17 @@ function lastSuccessfulSyncMs(runtime) {
 // `last-success.json` and a finished, non-degraded scheduled run. Taking only the hook checkpoint
 // would call a machine starved while its nightly sync is working, which is precisely the state on
 // the reporting machine — and every one of those wrongly-waived runs costs a lock wait plus a scan.
-function lastCollectionMs(runtime, source) {
+function lastCollectionMs(runtime, source, staleAfterMs) {
   const hookMs = lastSuccessfulSyncMs(runtime)
   let scheduledMs
   try {
     scheduledMs = lastVerifiedScheduledCollectMs({
       stateDir: runtime.stateDir,
       source,
+      // Same number the gate will use, so widening the window widens how far back a collection is
+      // seen with it. It used to borrow the coverage gate's 24h bound, which pinned the effective
+      // window at 24h no matter what `TOKENBOARD_RESOURCE_STALE_AFTER_MS` said.
+      maxAgeMs: staleAfterMs,
       now: runtime.now,
       readFile: runtime.readFile
     })

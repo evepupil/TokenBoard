@@ -192,6 +192,12 @@ function readLoadPerCpuEnv(env) {
   return readPositiveNumberEnv(env, 'TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX', defaultLoadPerCpuMax)
 }
 
+// Single owner of "how long counts as starved", so a caller that has to age-match a collection
+// against it reads the same value the gate will, instead of keeping a second copy of the rule.
+export function resolveStarvationWindowMs(env = process.env) {
+  return readStaleAfterMsEnv(env)
+}
+
 function readStaleAfterMsEnv(env) {
   const raw = env?.TOKENBOARD_RESOURCE_STALE_AFTER_MS
   if (raw === undefined || raw === '') return defaultStarvationStaleAfterMs

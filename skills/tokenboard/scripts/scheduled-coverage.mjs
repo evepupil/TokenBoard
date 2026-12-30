@@ -71,16 +71,22 @@ export function sourceCoveredByScheduledRun({ stateDir, source, requestedAt, now
 // conditions: finished (`success`, not `running`/`deferred`/`failed`), naming itself consistently,
 // not skipping the source we care about, and recent enough to still be the newest word on it —
 // the state file is overwritten every run, so an old completion proves nothing (same bound as
-// `maximumCoverCompletionAgeMs`).
+// age bound the caller passes in.
 //
 // This exists so starvation is measured against *all* collection, not only the hook path's.
 // `last-success.json` is written by `coordinator.mjs` alone, and the scheduled sync never passes
 // through the coordinator: on an install where the nightly run works, a hook that judged staleness
 // from the hook checkpoint alone would consider itself starved forever and keep taking waived
 // scans that the schedule has already made redundant.
-export function lastVerifiedScheduledCollectMs({ stateDir, source, now = Date.now, readFile } = {}) {
+export function lastVerifiedScheduledCollectMs({ stateDir, source, maxAgeMs, now = Date.now, readFile } = {}) {
   if (typeof stateDir !== 'string' || !stateDir) return undefined
   if (typeof source !== 'string' || !source) return undefined
+  // The caller supplies how far back a completion still counts, and a missing bound yields no
+  // evidence rather than falling back to the coverage window. `maximumCoverCompletionAgeMs` answers
+  // "did this round already cover that queued signal", which is a different question from "is this
+  // collection recent enough to count against the starvation window": sharing one constant made the
+  // 48h window behave as 24h and left no knob that could raise it back.
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return undefined
   const current = typeof now === 'function' ? now() : now
   if (!Number.isFinite(current)) return undefined
   const runtime = typeof readFile === 'function' ? { readFile } : undefined
@@ -101,7 +107,7 @@ export function lastVerifiedScheduledCollectMs({ stateDir, source, now = Date.no
     if (!Number.isFinite(startedMs) || !Number.isFinite(completedMs)) continue
     if (completedMs < startedMs) continue
     if (completedMs > current) continue
-    if (current - completedMs > maximumCoverCompletionAgeMs) continue
+    if (current - completedMs > maxAgeMs) continue
     if (latest === undefined || completedMs > latest) latest = completedMs
   }
   return latest

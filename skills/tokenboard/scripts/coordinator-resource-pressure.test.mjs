@@ -371,7 +371,7 @@ test('a scheduled round that skipped the source does not count as collected', ()
 
 test('an expired or failed scheduled row does not count as collected', () => {
   for (const [label, row] of [
-    ['older than the evidence window', scheduledRow({ completedAtMs: pressureNowMs - 25 * pressureHourMs })],
+    ['older than the 48h starvation window', scheduledRow({ completedAtMs: pressureNowMs - 49 * pressureHourMs })],
     ['failed', scheduledRow({ completedAtMs: pressureNowMs - pressureHourMs, status: 'failed' })],
     ['still running', scheduledRow({ completedAtMs: pressureNowMs - pressureHourMs, status: 'running' })]
   ]) {
@@ -466,4 +466,72 @@ test('consecutive starved hooks cost one scan per backoff window, not one per ho
   assert.equal(waivers, 6, 'one waiver per ten-minute window, not one per hook')
   assert.equal(runs, 6, `sixty starved hooks must not buy sixty scans (got ${runs})`)
   assert.ok(heldLockSeconds <= 6 * 60, `held-lock budget exceeded: ${heldLockSeconds}s`)
+})
+
+// ---------------------------------------------------------------------------
+// N1-B: the scheduled witness reused the coverage gate's 24-hour evidence bound.
+// Two different questions were being answered with one constant: "did this round
+// cover that signal" (24h is right, the file is overwritten every run) and "is this
+// collection recent enough to count against a 48h starvation window" (24h is wrong —
+// it silently halves the documented window and no env knob can raise it back).
+// ---------------------------------------------------------------------------
+
+test('a scheduled collection inside the starvation window still counts past 24h', () => {
+  // 25 hours old: inside the 48h starvation window, outside the coverage gate's 24h.
+  const fs = memoryRuntime({
+    '/state/scheduled-sync-state.json': scheduledRow({ completedAtMs: pressureNowMs - 25 * pressureHourMs })
+  })
+  const runs = []
+  const result = runStarvedHook(fs, {
+    pid: 830,
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, [], 'a 25h-old collection is still a collection against a 48h window')
+  assert.equal(result.skippedReason, 'resource-pressure')
+})
+
+test('raising the starvation window also extends how far back a collection is seen', () => {
+  // The knob has to move both halves of the judgement. Under the shared 24h bound this
+  // was the inversion the review measured: 23h blocked and 25h waived, with 7d configured.
+  const fs = memoryRuntime({
+    '/state/scheduled-sync-state.json': scheduledRow({ completedAtMs: pressureNowMs - 6 * 24 * pressureHourMs })
+  })
+  const runs = []
+  const result = coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      failureBackoffMs: 10 * 60 * 1000,
+      env: { TOKENBOARD_RESOURCE_STALE_AFTER_MS: String(7 * 24 * 60 * 60 * 1000) },
+      now: () => pressureNowMs,
+      process: fakeProcess(831),
+      resourcePressure: saturatedRoute({ loadAverage: [151, 148, 120], cpuCount: 16, env: { TOKENBOARD_RESOURCE_STALE_AFTER_MS: String(7 * 24 * 60 * 60 * 1000) } }),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    }
+  )
+  assert.deepEqual(runs, [], 'a 6-day-old collection counts when the window is 7 days')
+  assert.equal(result.skippedReason, 'resource-pressure')
+})
+
+test('a collection older than the starvation window does not count', () => {
+  const fs = memoryRuntime({
+    '/state/scheduled-sync-state.json': scheduledRow({ completedAtMs: pressureNowMs - 49 * pressureHourMs })
+  })
+  const runs = []
+  runStarvedHook(fs, {
+    pid: 832,
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, ['codex'], 'past the window it is not evidence, and the hook is starved')
 })
