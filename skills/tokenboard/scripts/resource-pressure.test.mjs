@@ -477,3 +477,17 @@ test('a swapping machine still defers however long it has gone without collectin
   assert.equal(result.starved, undefined)
   assert.match(result.detail, /swap used 99\.5% >= 90%/)
 })
+
+test('an explicit staleAfterMs is honoured, not quietly discarded', () => {
+  // The coordinator resolves the window once and passes it to both halves of the judgement.
+  // Until this case existed the probe ignored the field: it read only its own env default, so a
+  // caller widening the window changed nothing while looking like it did.
+  const sixDays = 6 * 24 * hourMs
+  const base = { loadAverage: () => [151, 148, 120], cpuCount: 16, nowMs: testNowMs, lastCollectionMs: testNowMs - sixDays }
+  assert.equal(readResourcePressure(darwin(base)).pressured, false, '6 days is past the 48h default')
+
+  const widened = readResourcePressure(darwin({ ...base, staleAfterMs: 7 * 24 * hourMs }))
+  assert.equal(widened.pressured, true, 'under a 7-day window a 6-day-old collection is not starvation')
+  assert.equal(widened.reason, 'load')
+  assert.equal(widened.staleAfterMs, 7 * 24 * hourMs, 'the reported window is the one applied')
+})

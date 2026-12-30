@@ -1255,6 +1255,6 @@ if (isMainModule(import.meta.url)) {
     // The real CLI entry is the only place the resource guard is wired. It is injected here
     // rather than defaulted inside `runNotify` so in-process callers (tests, embedders) keep
     // the pre-guard behaviour instead of shelling out to probe the host machine.
-    process.exitCode = await runNotifyCli({ resourcePressure: createResourcePressureProbe() })
+    process.exitCode = await runNotifyCli({ resourcePressure: createResourcePressureProbe({ env: process.env }) })
   }
 }

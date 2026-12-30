@@ -68,6 +68,7 @@ export function readResourcePressure({
   totalmem = () => os.totalmem(),
   nowMs = Date.now(),
   lastCollectionMs = undefined,
+  staleAfterMs = undefined,
   waiverBudgetOpen = true
 } = {}) {
   if (!isGuardEnabled(env)) {
@@ -77,7 +78,10 @@ export function readResourcePressure({
   const swapUsedMax = readPercentEnv(env, 'TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT', defaultSwapUsedMaxPercent)
   const ioAvg10Max = readPercentEnv(env, 'TOKENBOARD_RESOURCE_IO_AVG10_MAX', defaultIoAvg10Max)
   const loadPerCpuMax = readLoadPerCpuEnv(env)
-  const staleAfterMs = readStaleAfterMsEnv(env)
+  // Explicit wins: the coordinator resolves the window once and hands the same number to this
+  // probe and to the scheduled-evidence reader, so raising the knob moves both halves together.
+  // Without it here, a caller that passed `staleAfterMs` was being ignored silently.
+  const staleWindowMs = Number.isFinite(staleAfterMs) && staleAfterMs > 0 ? staleAfterMs : readStaleAfterMsEnv(env)
 
   const metrics = { platform }
   try {
@@ -133,7 +137,7 @@ export function readResourcePressure({
   // `waiverBudgetOpen` is the coordinator's answer to "has the last waiver had its gap". A soft
   // breach with the budget closed blocks like any other, so one starved window buys a bounded number
   // of scans rather than one per hook event.
-  const starved = softOnly && waiverBudgetOpen && isStarved({ lastCollectionMs, nowMs, staleAfterMs })
+  const starved = softOnly && waiverBudgetOpen && isStarved({ lastCollectionMs, nowMs, staleAfterMs: staleWindowMs })
   const pressured = !starved
 
   return {
@@ -144,7 +148,7 @@ export function readResourcePressure({
     // wants to show *why* it almost did not has them; `reason` is only set on a real deferral so
     // no reader can mistake a waiver for a skip cause.
     detail: breaches.map((breach) => breach.text).join('; '),
-    ...(softOnly ? { softOnly: true, staleAfterMs } : {}),
+    ...(softOnly ? { softOnly: true, staleAfterMs: staleWindowMs } : {}),
     ...(starved ? { starved: true } : {}),
     ...(pressured ? { reason: breaches[0].reason } : {}),
     metrics
