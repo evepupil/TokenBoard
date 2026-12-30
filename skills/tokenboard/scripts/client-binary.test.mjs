@@ -332,28 +332,29 @@ test('extractBinary redacts credentials in the tar output it logs', (t) => {
   // configures. runExternal redacts before logging; this pins that wiring
   // for extraction, whose only other consumer is the extract plan above.
   // (Round-2 P3-b) see the sibling test: shared fixed tmp roots get wiped.
+  // Round-3 P3-e: cleanup belongs to t.after ONLY — the leftover finally
+  // deleted root before these assertions ran, which this fixture-existence
+  // check makes observable (it was red while the finally still owned the
+  // deletion; t.after is the shape the sibling cases use).
   const root = mkdtempSync(join(tmpdir(), 'tokenboard-extract-redact-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const extractDir = join(root, 'out')
   const logs = []
-  try {
-    extractBinary({
-      archivePath: join(root, 'tokenboard_darwin_arm64.tar.gz'),
-      extractDir,
-      name: 'tokenboard',
-      spawn: () => {
-        writeFileSync(join(extractDir, 'tokenboard'), 'stub')
-        return {
-          status: 0,
-          stdout: 'extracting https://user:sekrit-token@releases.example/tokenboard.tar.gz',
-          stderr: 'warning: redirect to https://user:sekrit-token@releases.example/'
-        }
-      },
-      log: (line) => logs.push(line)
-    })
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
+  extractBinary({
+    archivePath: join(root, 'tokenboard_darwin_arm64.tar.gz'),
+    extractDir,
+    name: 'tokenboard',
+    spawn: () => {
+      writeFileSync(join(extractDir, 'tokenboard'), 'stub')
+      return {
+        status: 0,
+        stdout: 'extracting https://user:sekrit-token@releases.example/tokenboard.tar.gz',
+        stderr: 'warning: redirect to https://user:sekrit-token@releases.example/'
+      }
+    },
+    log: (line) => logs.push(line)
+  })
+  assert.equal(existsSync(join(extractDir, 'tokenboard')), true, 'the fixture outlives the assertions')
   assert.equal(logs.length, 2, 'both streams flow to the log')
   for (const line of logs) {
     assert.doesNotMatch(line, /sekrit-token/, 'the URL userinfo must not reach the log')
