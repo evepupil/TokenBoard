@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -222,50 +223,106 @@ func TestPrepareMemoInvalidatesWhenTheCacheFileMoves(t *testing.T) {
 	}
 }
 
-// TestPrepareDoesNotMemoizeADegradedWriteFailure pins the review-round-1 P2-2:
-// when a state directory briefly refuses the config write, Prepare returns a
-// degraded success (no catalogue layer, error == nil). Serving that from the
-// memo would freeze one transient failure across the whole run — worse than the
-// pre-memo behaviour, where every later prepare retried the write and could
-// self-heal.
+// TestPrepareDoesNotMemoizeADegradedWriteFailure pins the review-round-1 P2-2
+// property on the platform-robust idiom the round-2 report asks for (P1-1):
+// the state directory's slot holds a plain FILE, so MkdirAll fails on every
+// OS, unlike POSIX mode bits which Windows ignores (and root bypasses) — a
+// chmod-based case would be a guaranteed red on the windows-latest CI leg.
+// When the config write fails Prepare returns a degraded success (empty
+// ConfigPath, error == nil); after the slot becomes a real directory the next
+// prepare must assemble and WRITE the config again — while the expensive pure
+// half (the fetch) is NOT redone.
 func TestPrepareDoesNotMemoizeADegradedWriteFailure(t *testing.T) {
-	stateDir := t.TempDir()
+	parent := t.TempDir()
+	statePath := filepath.Join(parent, "state-dir")
+	writeFile(t, statePath, "not a directory")
 	now := mustTime(t, "2026-09-10T00:00:00.000Z")
-	freshCacheFile(t, stateDir, "https://tokenboard.example", "2026-09-10T00:00:00.000Z",
-		[]map[string]any{modelRow("gpt-6-astra", nil)})
 	resetPrepareMemo(t)
+	fetches := 0
 	input := PrepareInput{
 		Endpoint: "https://tokenboard.example",
-		StateDir: stateDir,
+		StateDir: statePath,
 		Now:      now,
 		Fetcher: func(*http.Request) (*http.Response, error) {
-			t.Errorf("fresh cache: no network expected")
-			return nil, errors.New("unexpected network")
+			fetches++
+			return jsonResponse(t, cataloguePage([]map[string]any{modelRow("gpt-6-astra", nil)}, nil), nil), nil
 		},
 	}
-	// First prepare: the directory admits reads but not writes, so the
-	// dynamic config write fails and the fallback view comes back with
-	// error == nil.
-	if err := os.Chmod(stateDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
 	first := mustPrepare(t, input)
 	if first.ConfigPath != "" {
 		t.Fatalf("degraded prepare config path = %q, want the empty fallback", first.ConfigPath)
 	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
+	}
 
-	// The write recovers. The next prepare must REBUILD (and write the real
-	// config), not serve the degraded view from the memo.
-	if err := os.Chmod(stateDir, 0o700); err != nil {
+	// The slot becomes a real directory. The next prepare must write the
+	// config (view assembly is not memoized) and must NOT refetch (the core
+	// half is).
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	second := mustPrepare(t, input)
-	if want := filepath.Join(stateDir, DynamicConfigFileName); second.ConfigPath != want {
+	if want := filepath.Join(statePath, DynamicConfigFileName); second.ConfigPath != want {
 		t.Fatalf("config path after recovery = %q, want %s (a degraded result must not be memoized)", second.ConfigPath, want)
 	}
 	if _, err := os.Stat(second.ConfigPath); err != nil {
 		t.Fatalf("recovered config file missing: %v", err)
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1: only the file materialization may rerun", fetches)
+	}
+}
+
+// TestPrepareServesReadonlyStateWithoutRefetching pins the round-2 P2-1
+// property: on a machine where EVERY prepare write is refused (the state
+// directory's slot is a file — the cross-platform read-only shape), fifteen
+// identical prepares must cost ONE catalogue fetch and ONE cache read, not
+// one full refetch per source. That regression (round 1's "keep degraded
+// results out of the memo" taken literally) would re-import exactly the worst
+// case F4 exists to remove: ~15 × 11 requests into the endpoint's IP limit.
+// The write itself must still be retried per prepare — self-heal stays.
+func TestPrepareServesReadonlyStateWithoutRefetching(t *testing.T) {
+	parent := t.TempDir()
+	statePath := filepath.Join(parent, "state-dir")
+	writeFile(t, statePath, "not a directory")
+	now := mustTime(t, "2026-09-10T00:00:00.000Z")
+	reads := countingCacheReads(t)
+	fetches := 0
+	logs := &diagnosticLog{}
+	input := PrepareInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: statePath,
+		Now:      now,
+		Fetcher: func(*http.Request) (*http.Response, error) {
+			fetches++
+			return jsonResponse(t, cataloguePage([]map[string]any{modelRow("gpt-6-astra", nil)}, nil), nil), nil
+		},
+		Stderr: logs.write,
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		prepared := mustPrepare(t, input)
+		if prepared.ConfigPath != "" {
+			t.Fatalf("prepare %d: config path = %q, want the empty fallback on an unwritable directory", attempt, prepared.ConfigPath)
+		}
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1: a permanently unwritable state directory must not refetch per source", fetches)
+	}
+	if *reads != 1 {
+		t.Fatalf("cache reads = %d, want 1 (the pure half must hit the memo)", *reads)
+	}
+	attempts := 0
+	for _, line := range logs.lines {
+		if strings.Contains(line, "dynamic ccusage config write failed") {
+			attempts++
+		}
+	}
+	if attempts != 3 {
+		t.Fatalf("write attempts = %d, want 3: each prepare must still try to materialize the config", attempts)
 	}
 }
 

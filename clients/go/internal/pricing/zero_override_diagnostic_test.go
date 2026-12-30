@@ -49,11 +49,18 @@ func flipLines(lines []string) []string {
 }
 
 // armZeroFlipReport clears the once-per-process guard before the test and on
-// cleanup, so these tests do not depend on run order.
+// cleanup, so these tests do not depend on run order. The setter lives in the
+// test file (round-2 P3-5): production only ever claims.
 func armZeroFlipReport(t *testing.T) {
 	t.Helper()
 	setZeroFlipReported(false)
 	t.Cleanup(func() { setZeroFlipReported(false) })
+}
+
+func setZeroFlipReported(value bool) {
+	zeroFlipReportMu.Lock()
+	defer zeroFlipReportMu.Unlock()
+	zeroFlipReported = value
 }
 
 func TestWarnsWhenTheCatalogueZeroesACorpusPricedModel(t *testing.T) {

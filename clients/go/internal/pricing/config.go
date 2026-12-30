@@ -105,52 +105,62 @@ type PreparedConfig struct {
 // One `--source all` run prepares the same config from every provider (claude,
 // codex, DSH and the twelve ccusage tools), and each prepare read the multi-MB
 // catalogue cache, re-normalized ~9,909 rows and re-merged every layer. The
-// result is a pure function of the inputs below, so identical calls inside one
-// process are served from a small in-process memo; the on-disk cache file, its
-// mtime and size remain the shared cross-process state and are untouched here.
+// MEMO therefore covers only the side-effect-free half — LoadCatalogue's
+// result and computePreparedCore (preparedCore is exactly that, by its own
+// contract): identical calls inside one process reuse it without touching the
+// cache file or the network. The file materialization and the view assembly run
+// PER CALL on top of the memoized core, which is what keeps both failure modes
+// survivable (review round 2, P2-1):
 //
-// Degraded results are never memoized. A config write that fails (a busy file,
-// a Windows rename EPERM) returns a SUCCESS-shaped fallback view — no
-// catalogue layer, empty or explicit-only config path — and before the memo the
-// next prepare in the same run simply retried the write and could self-heal.
-// Caching that view would turn one transient hiccup into the whole round's
-// pricing basis; retrying a write is cheap, mispricing fifteen prepares is not.
+//   - a config write that fails (busy file, Windows rename EPERM) returns a
+//     SUCCESS-shaped fallback view; the next prepare in the same run retries
+//     the write and can self-heal, because nothing about the write outcome is
+//     memoized.
+//   - a state directory that is permanently unwritable costs ONE catalogue
+//     fetch and ONE build per run, not one per provider: the expensive pure
+//     half still hits, and only the cheap MkdirAll+write is retried each
+//     prepare. Keeping the whole PreparedConfig out of the memo on failure
+//     (the round-1 fix) would re-fetch the whole catalogue per source on such
+//     machines — fifteen full pages, against the endpoint's IP rate limit.
 func Prepare(input PrepareInput) (PreparedConfig, error) {
 	key := newPrepareMemoKey(input)
-	prepareMemoMu.Lock()
-	cached, hit := prepareMemo[key]
-	prepareMemoMu.Unlock()
-	if hit {
-		return cached, nil
+	core, hit := lookupPrepareMemo(key)
+	if !hit {
+		var err error
+		core, err = computePrepared(input)
+		if err != nil {
+			return PreparedConfig{}, err
+		}
+		storePrepareMemo(key, core)
+		// A prepare that refreshed rewrote the cache file, moving its
+		// mtime/size past the key the next call will compute. Record the same
+		// core under the post-write key too — reading the file it just wrote
+		// yields this very core, and when the file did not move the two keys
+		// are identical.
+		if post := newPrepareMemoKey(input); post != key {
+			storePrepareMemo(post, core)
+		}
 	}
-	prepared, degraded, err := prepareUncached(input)
-	if err != nil {
-		return PreparedConfig{}, err
-	}
-	if degraded {
-		return prepared, nil
-	}
-	storePrepareMemo(key, prepared)
-	// A prepare that refreshed rewrote the cache file, moving its mtime/size
-	// past the key the next call will compute. Record the same result under the
-	// post-write key too — the refresh's output is exactly what reading the
-	// file it just wrote would yield, and when the file did not move the two
-	// keys are identical.
-	if post := newPrepareMemoKey(input); post != key {
-		storePrepareMemo(post, prepared)
-	}
-	return prepared, nil
+	return assemblePrepared(input, core)
 }
 
-// prepareMemoKey names everything prepareUncached reads: the resolved endpoint
+func lookupPrepareMemo(key prepareMemoKey) (preparedCore, bool) {
+	prepareMemoMu.Lock()
+	defer prepareMemoMu.Unlock()
+	core, ok := prepareMemo[key]
+	return core, ok
+}
+
+// prepareMemoKey names everything computePrepared reads: the resolved endpoint
 // origin, the resolved state directory (the cache file and the written configs
 // live in it), the explicit config path, the offline flag, the caller's clock
 // value, the injected-fetcher shape, and the cache file's mtime/size. Known
 // boundaries, accepted deliberately (the CLI round is short-lived and the
 // memo's whole point is to reuse work within it):
 //   - the refresh marker (model-pricing-refresh.json) is not part of the key.
-//     A failure result is not memoized at all, and a success clears the marker
-//     inside the very call that produced the memoized result.
+//     A catalogue load that errored is never stored (computePrepared surfaces
+//     it as an error), and a success clears the marker inside the very call
+//     that produced the memoized core.
 //   - an explicit config whose CONTENTS change under an unchanged path is not
 //     detected until the next process; a run never rewrites its own config
 //     mid-flight, and the disk cache's 24h freshness window already tolerates
@@ -177,14 +187,23 @@ const prepareMemoLimit = 16
 
 var (
 	prepareMemoMu sync.Mutex
-	prepareMemo   = make(map[prepareMemoKey]PreparedConfig, prepareMemoLimit)
+	prepareMemo   = make(map[prepareMemoKey]preparedCore, prepareMemoLimit)
 )
 
-func newPrepareMemoKey(input PrepareInput) prepareMemoKey {
+// resolvedPrepareStateDir is the state directory Prepare reads and writes:
+// the trimmed input, else the pricing default. Both the memo key and the
+// materialization resolve it through this one function so the key can never
+// name a different directory than the one the files land in.
+func resolvedPrepareStateDir(input PrepareInput) string {
 	stateDir := strings.TrimSpace(input.StateDir)
 	if stateDir == "" {
 		stateDir = defaultStateDir()
 	}
+	return stateDir
+}
+
+func newPrepareMemoKey(input PrepareInput) prepareMemoKey {
+	stateDir := resolvedPrepareStateDir(input)
 	key := prepareMemoKey{
 		endpointOrigin: EndpointOriginFromEndpoint(input.Endpoint),
 		stateDir:       stateDir,
@@ -203,7 +222,7 @@ func newPrepareMemoKey(input PrepareInput) prepareMemoKey {
 	return key
 }
 
-func storePrepareMemo(key prepareMemoKey, prepared PreparedConfig) {
+func storePrepareMemo(key prepareMemoKey, core preparedCore) {
 	prepareMemoMu.Lock()
 	defer prepareMemoMu.Unlock()
 	if len(prepareMemo) >= prepareMemoLimit {
@@ -211,14 +230,13 @@ func storePrepareMemo(key prepareMemoKey, prepared PreparedConfig) {
 		// process with varying inputs. Drop the memo rather than track an LRU.
 		clear(prepareMemo)
 	}
-	prepareMemo[key] = prepared
+	prepareMemo[key] = core
 }
 
-// prepareUncached is the original prepare: resolve the catalogue, compute the
-// merged layers and materialize the config file ccusage reads. The bool result
-// reports a DEGRADED success — a config write failed and the caller got a
-// fallback view — which Prepare keeps out of the memo.
-func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
+// computePrepared is the side-effect-free half of the prepare (modulo the
+// catalogue cache write that records what was fetched): LoadCatalogue +
+// computePreparedCore. Prepare memoizes exactly this value.
+func computePrepared(input PrepareInput) (preparedCore, error) {
 	stderr := input.Stderr
 	if stderr == nil {
 		stderr = func(string) {}
@@ -232,17 +250,23 @@ func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
 		Stderr:   stderr,
 	})
 	if err != nil {
-		return PreparedConfig{}, false, err
+		return preparedCore{}, err
 	}
-	core, err := computePreparedCore(catalogue, input.ExplicitConfig)
-	if err != nil {
-		return PreparedConfig{}, false, err
-	}
+	return computePreparedCore(catalogue, input.ExplicitConfig)
+}
 
-	stateDir := strings.TrimSpace(input.StateDir)
-	if stateDir == "" {
-		stateDir = defaultStateDir()
+// assemblePrepared materializes the config files and builds the provider-facing
+// view from a (possibly memoized) core. Everything here is side-effectful or
+// cheap, so it runs on EVERY Prepare call: a transient write failure retries on
+// the next source and can self-heal within the round, and a permanently
+// unwritable state directory costs one fetch and one build for the round
+// instead of one per provider.
+func assemblePrepared(input PrepareInput, core preparedCore) (PreparedConfig, error) {
+	stderr := input.Stderr
+	if stderr == nil {
+		stderr = func(string) {}
 	}
+	stateDir := resolvedPrepareStateDir(input)
 	// Static fallback already is the bundled file. Materialize the embedded
 	// copy once so ccusage gets a real path without a second generated config.
 	if core.catalogue.Source == "static" && core.explicitConfig == nil {
@@ -272,7 +296,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
 				// Nothing was written and there is no explicit file here, so
 				// ccusage reads no config at all.
 				ccusageConfig: nil,
-			}, true, nil
+			}, nil
 		}
 		return PreparedConfig{
 			ConfigPath: bundledPath,
@@ -287,7 +311,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
 			// ccusage reads the materialized bundled file, which is the parsed
 			// static config.
 			ccusageConfig: core.staticConfig,
-		}, false, nil
+		}, nil
 	}
 
 	configPath := filepath.Join(stateDir, DynamicConfigFileName)
@@ -318,7 +342,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
 			ContextPricingModels:     nil,
 			// ccusage was pointed at the explicit file, or at nothing.
 			ccusageConfig: core.explicitConfig,
-		}, true, nil
+		}, nil
 	}
 	// An all-$0 catalogue group still emits its free override key, which wins
 	// over the built-in corpus's rate for that id. The controller's ruling is to
@@ -337,7 +361,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
 		ContextPricingModels:       core.catalogue.Models,
 		CatalogueExactOnlyModelIDs: core.catalogueExactOnlyModelIDs,
 		ccusageConfig:              core.merged,
-	}, false, nil
+	}, nil
 }
 
 // preparedCore is the side-effect-free half of Prepare: the catalogue, the two
@@ -763,16 +787,12 @@ func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRul
 // zeroFlipReport is the once-per-process guard for the catalogue-zero
 // diagnostic: the "at most one line per run" promise must not depend on every
 // prepare sharing one memo key (diverging keys would re-log the same line).
+// Production only claims; the tests reset the flag themselves (see
+// zero_override_diagnostic_test.go).
 var (
 	zeroFlipReportMu sync.Mutex
 	zeroFlipReported bool
 )
-
-func setZeroFlipReported(value bool) {
-	zeroFlipReportMu.Lock()
-	defer zeroFlipReportMu.Unlock()
-	zeroFlipReported = value
-}
 
 // claimZeroFlipReport lets exactly one caller per process print the line.
 func claimZeroFlipReport() bool {
