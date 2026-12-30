@@ -246,7 +246,7 @@ test('the credentials wait budget can afford two identity probes', async () => {
 // Without an identity on the record, the plain liveness probe answers `alive`
 // forever for our own pid, and every credential write times out on the full
 // budget until the pid changes — the permanent-wedge shape. The coordinator
-// locks refuse this (`coordinator-lock.mjs:396`): a self-pid record that is
+// locks refuse this (the bare-own-pid rule in `isLockOwnerActive`): a self-pid record that is
 // not one of this process's live leases is stale.
 test('reclaims a lock recorded for this pid with no identity and no active lease', async () => {
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))

@@ -274,7 +274,7 @@ function readLockOwner(lockPath) {
 // back to the plain liveness probe.
 //
 // This mirrors the coordinator lock's same-pid shortcut
-// (`coordinator-lock.mjs:407-411`), and the shortcut is both safe and free: our
+// (`isLockOwnerActive` in `coordinator-lock.mjs`), and the shortcut is both safe and free: our
 // own start identity is already cached under `pid:platform:nodeVersion`
 // (`process-liveness.mjs`), and `acquireCredentialsLock` resolves it before
 // starting the wait clock because that is what it writes into its own record —
