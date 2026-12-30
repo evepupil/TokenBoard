@@ -380,8 +380,10 @@ func fetchCataloguePass(
 			return Catalogue{}, false, err
 		}
 		request.Header.Set("accept", "application/json")
+		sentConditional := false
 		if page == 0 && hasETag {
 			request.Header.Set("if-none-match", etag)
+			sentConditional = true
 		}
 		response, err := doRequest(fetcher, request)
 		if err != nil {
@@ -389,6 +391,12 @@ func fetchCataloguePass(
 		}
 		body, status, responseETag, readErr := readResponse(response)
 		if status == http.StatusNotModified {
+			if !sentConditional {
+				// A 304 that was never asked for — an intermediating box on the
+				// restart pass — is not a conditional answer. Accepting it
+				// would re-stamp the stale cache as freshly fetched.
+				return Catalogue{}, false, errors.New("Model pricing source returned 304 without a conditional request")
+			}
 			if !hasCached {
 				return Catalogue{}, false, errors.New("Model pricing source returned 304 without a cache")
 			}
@@ -608,7 +616,11 @@ func normalizeCachedCatalogue(value any, endpointOrigin string) (Catalogue, erro
 
 // readPricingCache is the disk seam for the catalogue cache. It is a var so the
 // memoization tests can count the cache reads a prepare performs; production
-// code never replaces it.
+// code never replaces it. Swapping a process-global (the tests' wrapping) and
+// the prepare memo together assume the pricing package's tests stay
+// sequential — the package uses no t.Parallel today; enabling it must first
+// give each test isolated seam and memo state (resetPrepareMemo exists, but a
+// parallel test would still race on the seam swap itself).
 var readPricingCache = readPricingCacheFromDisk
 
 func readPricingCacheFromDisk(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {

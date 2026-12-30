@@ -108,6 +108,13 @@ type PreparedConfig struct {
 // result is a pure function of the inputs below, so identical calls inside one
 // process are served from a small in-process memo; the on-disk cache file, its
 // mtime and size remain the shared cross-process state and are untouched here.
+//
+// Degraded results are never memoized. A config write that fails (a busy file,
+// a Windows rename EPERM) returns a SUCCESS-shaped fallback view — no
+// catalogue layer, empty or explicit-only config path — and before the memo the
+// next prepare in the same run simply retried the write and could self-heal.
+// Caching that view would turn one transient hiccup into the whole round's
+// pricing basis; retrying a write is cheap, mispricing fifteen prepares is not.
 func Prepare(input PrepareInput) (PreparedConfig, error) {
 	key := newPrepareMemoKey(input)
 	prepareMemoMu.Lock()
@@ -116,9 +123,12 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 	if hit {
 		return cached, nil
 	}
-	prepared, err := prepareUncached(input)
+	prepared, degraded, err := prepareUncached(input)
 	if err != nil {
 		return PreparedConfig{}, err
+	}
+	if degraded {
+		return prepared, nil
 	}
 	storePrepareMemo(key, prepared)
 	// A prepare that refreshed rewrote the cache file, moving its mtime/size
@@ -135,10 +145,19 @@ func Prepare(input PrepareInput) (PreparedConfig, error) {
 // prepareMemoKey names everything prepareUncached reads: the resolved endpoint
 // origin, the resolved state directory (the cache file and the written configs
 // live in it), the explicit config path, the offline flag, the caller's clock
-// value, the injected-fetcher shape, and the cache file's mtime/size. An
-// explicit config whose CONTENTS change under an unchanged path is not detected
-// until the next process; a run never rewrites its own config mid-flight, and
-// the disk cache's 24h freshness window already tolerates far longer staleness.
+// value, the injected-fetcher shape, and the cache file's mtime/size. Known
+// boundaries, accepted deliberately (the CLI round is short-lived and the
+// memo's whole point is to reuse work within it):
+//   - the refresh marker (model-pricing-refresh.json) is not part of the key.
+//     A failure result is not memoized at all, and a success clears the marker
+//     inside the very call that produced the memoized result.
+//   - an explicit config whose CONTENTS change under an unchanged path is not
+//     detected until the next process; a run never rewrites its own config
+//     mid-flight, and the disk cache's 24h freshness window already tolerates
+//     far longer staleness.
+//   - the key costs one os.Stat per Prepare — negligible next to the build it
+//     replaces, and it covers only CacheFileName by design.
+//
 // The fetcher itself cannot be a map key, so only its presence is: a caller
 // injecting a different fetcher under an otherwise identical key gets the
 // first caller's result inside one process.
@@ -196,8 +215,10 @@ func storePrepareMemo(key prepareMemoKey, prepared PreparedConfig) {
 }
 
 // prepareUncached is the original prepare: resolve the catalogue, compute the
-// merged layers and materialize the config file ccusage reads.
-func prepareUncached(input PrepareInput) (PreparedConfig, error) {
+// merged layers and materialize the config file ccusage reads. The bool result
+// reports a DEGRADED success — a config write failed and the caller got a
+// fallback view — which Prepare keeps out of the memo.
+func prepareUncached(input PrepareInput) (PreparedConfig, bool, error) {
 	stderr := input.Stderr
 	if stderr == nil {
 		stderr = func(string) {}
@@ -211,11 +232,11 @@ func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 		Stderr:   stderr,
 	})
 	if err != nil {
-		return PreparedConfig{}, err
+		return PreparedConfig{}, false, err
 	}
 	core, err := computePreparedCore(catalogue, input.ExplicitConfig)
 	if err != nil {
-		return PreparedConfig{}, err
+		return PreparedConfig{}, false, err
 	}
 
 	stateDir := strings.TrimSpace(input.StateDir)
@@ -251,7 +272,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 				// Nothing was written and there is no explicit file here, so
 				// ccusage reads no config at all.
 				ccusageConfig: nil,
-			}, nil
+			}, true, nil
 		}
 		return PreparedConfig{
 			ConfigPath: bundledPath,
@@ -266,7 +287,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 			// ccusage reads the materialized bundled file, which is the parsed
 			// static config.
 			ccusageConfig: core.staticConfig,
-		}, nil
+		}, false, nil
 	}
 
 	configPath := filepath.Join(stateDir, DynamicConfigFileName)
@@ -297,7 +318,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 			ContextPricingModels:     nil,
 			// ccusage was pointed at the explicit file, or at nothing.
 			ccusageConfig: core.explicitConfig,
-		}, nil
+		}, true, nil
 	}
 	// An all-$0 catalogue group still emits its free override key, which wins
 	// over the built-in corpus's rate for that id. The controller's ruling is to
@@ -316,7 +337,7 @@ func prepareUncached(input PrepareInput) (PreparedConfig, error) {
 		ContextPricingModels:       core.catalogue.Models,
 		CatalogueExactOnlyModelIDs: core.catalogueExactOnlyModelIDs,
 		ccusageConfig:              core.merged,
-	}, nil
+	}, false, nil
 }
 
 // preparedCore is the side-effect-free half of Prepare: the catalogue, the two
@@ -739,6 +760,31 @@ func buildCcusagePricingOverrides(models []Model, rules nativepricing.CatalogRul
 	}
 }
 
+// zeroFlipReport is the once-per-process guard for the catalogue-zero
+// diagnostic: the "at most one line per run" promise must not depend on every
+// prepare sharing one memo key (diverging keys would re-log the same line).
+var (
+	zeroFlipReportMu sync.Mutex
+	zeroFlipReported bool
+)
+
+func setZeroFlipReported(value bool) {
+	zeroFlipReportMu.Lock()
+	defer zeroFlipReportMu.Unlock()
+	zeroFlipReported = value
+}
+
+// claimZeroFlipReport lets exactly one caller per process print the line.
+func claimZeroFlipReport() bool {
+	zeroFlipReportMu.Lock()
+	defer zeroFlipReportMu.Unlock()
+	if zeroFlipReported {
+		return false
+	}
+	zeroFlipReported = true
+	return true
+}
+
 // reportCatalogueZeroOverrides prints the one-line diagnostic for ids whose
 // $0-by-catalogue override replaces a positive built-in corpus price — the
 // client mirror of the server's zero-flip sync warning (model-pricing sync in
@@ -776,6 +822,13 @@ func reportCatalogueZeroOverrides(core preparedCore, stderr func(string)) {
 		flipped = append(flipped, modelID)
 	}
 	if len(flipped) == 0 {
+		return
+	}
+	// Once per process, not once per memo key: a diverging key (hook vs sync,
+	// an explicit config appearing on one prepare) must not re-log this line.
+	// The claim is taken before printing — a lost race or a mid-line failure
+	// errs toward silence, which is the right trade for a diagnostic.
+	if !claimZeroFlipReport() {
 		return
 	}
 	slices.Sort(flipped)

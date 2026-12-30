@@ -17,9 +17,13 @@ import (
 // by everything the result depends on; these tests pin the memo and, just as
 // importantly, its invalidation.
 
-// countingCacheReads wraps the readPricingCache seam and restores it on cleanup.
+// countingCacheReads wraps the readPricingCache seam and restores it on
+// cleanup. The pricing package runs its tests without t.Parallel — the seam and
+// the prepare memo are process-global — so every seam helper also resets the
+// memo (review round 1, P3-3).
 func countingCacheReads(t *testing.T) *int {
 	t.Helper()
+	resetPrepareMemo(t)
 	reads := 0
 	original := readPricingCache
 	readPricingCache = func(path, endpointOrigin string, stderr func(string)) (Catalogue, bool) {
@@ -28,6 +32,21 @@ func countingCacheReads(t *testing.T) *int {
 	}
 	t.Cleanup(func() { readPricingCache = original })
 	return &reads
+}
+
+// resetPrepareMemo clears the process-scoped prepare memo before the test and
+// again on cleanup, so a test never observes (or leaves behind) entries built
+// under an earlier test's seam.
+func resetPrepareMemo(t *testing.T) {
+	t.Helper()
+	clearPrepareMemo()
+	t.Cleanup(clearPrepareMemo)
+}
+
+func clearPrepareMemo() {
+	prepareMemoMu.Lock()
+	defer prepareMemoMu.Unlock()
+	clear(prepareMemo)
 }
 
 // freshCacheFile writes a valid cache whose fetchedAt equals now.
@@ -123,6 +142,7 @@ func TestPrepareMemoServesTheRefreshItPerformedInProcess(t *testing.T) {
 // prepare (offline, static when there is no cache) must not be served to the
 // sync prepare that has to consult the network.
 func TestHookModeAndSyncModeNeverShareAMemoEntry(t *testing.T) {
+	resetPrepareMemo(t)
 	stateDir := t.TempDir()
 	now := mustTime(t, "2026-09-10T00:00:00.000Z")
 	fetches := 0
@@ -202,10 +222,86 @@ func TestPrepareMemoInvalidatesWhenTheCacheFileMoves(t *testing.T) {
 	}
 }
 
+// TestPrepareDoesNotMemoizeADegradedWriteFailure pins the review-round-1 P2-2:
+// when a state directory briefly refuses the config write, Prepare returns a
+// degraded success (no catalogue layer, error == nil). Serving that from the
+// memo would freeze one transient failure across the whole run — worse than the
+// pre-memo behaviour, where every later prepare retried the write and could
+// self-heal.
+func TestPrepareDoesNotMemoizeADegradedWriteFailure(t *testing.T) {
+	stateDir := t.TempDir()
+	now := mustTime(t, "2026-09-10T00:00:00.000Z")
+	freshCacheFile(t, stateDir, "https://tokenboard.example", "2026-09-10T00:00:00.000Z",
+		[]map[string]any{modelRow("gpt-6-astra", nil)})
+	resetPrepareMemo(t)
+	input := PrepareInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Now:      now,
+		Fetcher: func(*http.Request) (*http.Response, error) {
+			t.Errorf("fresh cache: no network expected")
+			return nil, errors.New("unexpected network")
+		},
+	}
+	// First prepare: the directory admits reads but not writes, so the
+	// dynamic config write fails and the fallback view comes back with
+	// error == nil.
+	if err := os.Chmod(stateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+	first := mustPrepare(t, input)
+	if first.ConfigPath != "" {
+		t.Fatalf("degraded prepare config path = %q, want the empty fallback", first.ConfigPath)
+	}
+
+	// The write recovers. The next prepare must REBUILD (and write the real
+	// config), not serve the degraded view from the memo.
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	second := mustPrepare(t, input)
+	if want := filepath.Join(stateDir, DynamicConfigFileName); second.ConfigPath != want {
+		t.Fatalf("config path after recovery = %q, want %s (a degraded result must not be memoized)", second.ConfigPath, want)
+	}
+	if _, err := os.Stat(second.ConfigPath); err != nil {
+		t.Fatalf("recovered config file missing: %v", err)
+	}
+}
+
+// TestPrepareMemoHitsWithoutAnInjectedNow pins the production shape (review
+// round 1, P3-2): the providers call Prepare with Now left zero, so the memo
+// must hit on that — a key that silently splits on zero-time noise would
+// regress F4 to per-source rebuilds while every Now-passing test stayed green.
+func TestPrepareMemoHitsWithoutAnInjectedNow(t *testing.T) {
+	stateDir := t.TempDir()
+	// No injected Now: freshness is measured against the real clock, so the
+	// cache must carry a current fetchedAt.
+	freshCacheFile(t, stateDir, "https://tokenboard.example",
+		time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		[]map[string]any{modelRow("gpt-6-astra", nil)})
+	reads := countingCacheReads(t)
+	fetcher := func(*http.Request) (*http.Response, error) {
+		t.Errorf("fresh cache: no network expected")
+		return nil, errors.New("unexpected network")
+	}
+	input := PrepareInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Fetcher:  fetcher,
+	}
+	mustPrepare(t, input)
+	mustPrepare(t, input)
+	if *reads != 1 {
+		t.Fatalf("cache reads = %d, want 1 for two prepares without an injected Now", *reads)
+	}
+}
+
 // TestPrepareMemoKeysTheExplicitConfig pins key dimension: a prepare with the
 // user's explicit ccusage config must not be served an entry built without it
 // (and vice versa).
 func TestPrepareMemoKeysTheExplicitConfig(t *testing.T) {
+	resetPrepareMemo(t)
 	stateDir := t.TempDir()
 	now := mustTime(t, "2026-09-10T00:00:00.000Z")
 	freshCacheFile(t, stateDir, "https://tokenboard.example", "2026-09-10T00:00:00.000Z",

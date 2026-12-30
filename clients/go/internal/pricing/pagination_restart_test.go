@@ -140,6 +140,48 @@ func TestRecordsMarkerWhenTheRestartAlsoFails(t *testing.T) {
 	}
 }
 
+// TestUnpromptedNotModifiedFailsTheRestartPass pins round-1 P3-7: the restart
+// pass never sends If-None-Match, so a 304 there is not a conditional answer.
+// Accepting it would let LoadCatalogue stamp the STALE cache with a fresh
+// fetchedAt (success is then trusted for the next 24h), laundering exactly the
+// staleness F3 exists to recover from.
+func TestUnpromptedNotModifiedFailsTheRestartPass(t *testing.T) {
+	stateDir := t.TempDir()
+	writeStaleCacheWithETag(t, stateDir)
+	fetcher := func(request *http.Request) (*http.Response, error) {
+		cursor := request.URL.Query().Get("cursor")
+		switch cursor {
+		case "":
+			if request.Header.Get("if-none-match") != "" {
+				// First pass page 0: a normal first page under the old etag.
+				return jsonResponse(t, cataloguePage([]map[string]any{modelRow("page1-a", nil)}, "c1"), nil), nil
+			}
+			// Restart pass page 0: no conditional request went out, yet the
+			// intermediary answers 304.
+			return rawResponse(nil, http.StatusNotModified, nil), nil
+		default:
+			// First pass page 1: generation changed under the cursor.
+			return expiredCursorResponse(), nil
+		}
+	}
+	log := &diagnosticLog{}
+	result := mustLoadCatalogue(t, LoadInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Now:      mustTime(t, "2026-09-10T00:00:00.000Z"),
+		Fetcher:  fetcher,
+		Stderr:   log.write,
+	})
+	if result.Source != "cache" {
+		t.Fatalf("source = %q, want the cache fallback", result.Source)
+	}
+	requireContains(t, log.text(), "refresh failed")
+	cache := readJSONFile(t, filepath.Join(stateDir, CacheFileName))
+	if cache["fetchedAt"] != "2026-09-01T00:00:00.000Z" {
+		t.Fatalf("stale cache was re-stamped with fetchedAt = %v; an unprompted 304 must not count as a refresh", cache["fetchedAt"])
+	}
+}
+
 func TestPageZeroFailureDoesNotTriggerARestart(t *testing.T) {
 	calls := 0
 	fetcher := func(*http.Request) (*http.Response, error) {

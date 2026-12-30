@@ -23,7 +23,42 @@ func zeroRow(modelID string) map[string]any {
 	})
 }
 
+// zeroFlipFixture serves a catalogue with a corpus-masked $0 id (gpt-5.6-luna),
+// a genuinely new free id, and one normally-priced control.
+func zeroFlipFixture(t *testing.T) func(*http.Request) (*http.Response, error) {
+	t.Helper()
+	page := cataloguePage([]map[string]any{
+		zeroRow("gpt-5.6-luna"),      // corpus says positive -> must be reported
+		zeroRow("brand-new-free-9"),  // genuinely new free model -> silent
+		modelRow("gpt-6-astra", nil), // priced normally -> unrelated control
+	}, nil)
+	return func(*http.Request) (*http.Response, error) {
+		return jsonResponse(t, page, nil), nil
+	}
+}
+
+// flipLines returns the zero-flip diagnostic lines in a captured log.
+func flipLines(lines []string) []string {
+	found := []string{}
+	for _, line := range lines {
+		if strings.Contains(line, "priced above $0 in the built-in corpus") {
+			found = append(found, line)
+		}
+	}
+	return found
+}
+
+// armZeroFlipReport clears the once-per-process guard before the test and on
+// cleanup, so these tests do not depend on run order.
+func armZeroFlipReport(t *testing.T) {
+	t.Helper()
+	setZeroFlipReported(false)
+	t.Cleanup(func() { setZeroFlipReported(false) })
+}
+
 func TestWarnsWhenTheCatalogueZeroesACorpusPricedModel(t *testing.T) {
+	resetPrepareMemo(t)
+	armZeroFlipReport(t)
 	// Guard the fixture itself: the corpus must price this id above zero.
 	corpus, err := nativepricing.LoadEmbeddedCorpus()
 	if err != nil {
@@ -33,36 +68,19 @@ func TestWarnsWhenTheCatalogueZeroesACorpusPricedModel(t *testing.T) {
 		t.Fatalf("corpus gpt-5.6-luna = %+v, %v; the fixture needs a positively-priced primary id", entry, ok)
 	}
 
-	stateDir := t.TempDir()
-	page := cataloguePage([]map[string]any{
-		zeroRow("gpt-5.6-luna"),      // corpus says positive -> must be reported
-		zeroRow("brand-new-free-9"),  // genuinely new free model -> silent
-		modelRow("gpt-6-astra", nil), // priced normally -> unrelated control
-	}, nil)
-	fetcher := func(*http.Request) (*http.Response, error) {
-		return jsonResponse(t, page, nil), nil
-	}
 	log := &diagnosticLog{}
 	prepared := mustPrepare(t, PrepareInput{
 		Endpoint: "https://tokenboard.example",
-		StateDir: stateDir,
+		StateDir: t.TempDir(),
 		Now:      mustTime(t, "2026-09-10T00:00:00.000Z"),
-		Fetcher:  fetcher,
+		Fetcher:  zeroFlipFixture(t),
 		Stderr:   log.write,
 	})
-
-	line := ""
-	for _, entry := range log.lines {
-		if strings.Contains(entry, "priced above $0 in the built-in corpus") {
-			if line != "" {
-				t.Fatalf("more than one zero-flip line in one prepare:\n%s", log.text())
-			}
-			line = entry
-		}
+	lines := flipLines(log.lines)
+	if len(lines) != 1 {
+		t.Fatalf("zero-flip lines = %v, want exactly one in stderr = %q", lines, log.text())
 	}
-	if line == "" {
-		t.Fatalf("stderr = %q, want the zero-override warning line", log.text())
-	}
+	line := lines[0]
 	if !strings.Contains(line, "gpt-5.6-luna") {
 		t.Fatalf("warning = %q, want gpt-5.6-luna listed", line)
 	}
@@ -80,6 +98,8 @@ func TestWarnsWhenTheCatalogueZeroesACorpusPricedModel(t *testing.T) {
 }
 
 func TestStaysSilentWhenZeroIsANewFreeModel(t *testing.T) {
+	resetPrepareMemo(t)
+	armZeroFlipReport(t)
 	stateDir := t.TempDir()
 	page := cataloguePage([]map[string]any{
 		zeroRow("brand-new-free-9"),
@@ -97,4 +117,36 @@ func TestStaysSilentWhenZeroIsANewFreeModel(t *testing.T) {
 		Stderr:   log.write,
 	})
 	requireNotContains(t, log.text(), "priced above $0 in the built-in corpus")
+}
+
+// TestZeroFlipWarningIsPrintedOncePerProcess pins the review round-1 P3-5: the
+// "at most one line per run" property must NOT lean on the prepare memo. Two
+// prepares under different keys (two state directories — hook vs sync, or a
+// diverging explicit config) must still yield a single line across the process.
+func TestZeroFlipWarningIsPrintedOncePerProcess(t *testing.T) {
+	resetPrepareMemo(t)
+	armZeroFlipReport(t)
+	first := &diagnosticLog{}
+	mustPrepare(t, PrepareInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: t.TempDir(),
+		Now:      mustTime(t, "2026-09-10T00:00:00.000Z"),
+		Fetcher:  zeroFlipFixture(t),
+		Stderr:   first.write,
+	})
+	if len(flipLines(first.lines)) != 1 {
+		t.Fatalf("first prepare lines = %v, want one", flipLines(first.lines))
+	}
+	// A different key: separate state dir forces a fresh build.
+	second := &diagnosticLog{}
+	mustPrepare(t, PrepareInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: t.TempDir(),
+		Now:      mustTime(t, "2026-09-10T00:00:00.000Z"),
+		Fetcher:  zeroFlipFixture(t),
+		Stderr:   second.write,
+	})
+	if lines := flipLines(second.lines); len(lines) != 0 {
+		t.Fatalf("second divergent-key prepare lines = %v, want none (once per process)", lines)
+	}
 }
