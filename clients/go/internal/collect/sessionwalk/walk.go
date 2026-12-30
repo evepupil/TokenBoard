@@ -31,9 +31,44 @@ import (
 )
 
 // MaxWalkDepth caps recursion below the root (the root itself is depth 0).
+//
+// Where the number comes from. The two trees this walker reads have a fixed,
+// shallow shape: Claude Code keeps `projects/<project directory>/<session>.jsonl`,
+// one directory deep, and Codex keeps `sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl`,
+// three directories deep (the archived_sessions root matches). Eight levels is the
+// deepest real layout plus five spare levels, which is enough room for another
+// nesting decision (a profile directory, a per-machine split) without admitting a
+// checkout, a build output, or a cache tree — those nest without bound, which is the
+// shape the field report actually hit: 104 directories past the cap, all of them
+// inside one repository copy somebody had dropped under a project directory, and
+// none of them outside it.
+//
+// sessionscan.MaxScanDepth is the same 8 for the same reason, and the two ceilings
+// are now asserted to agree (TestDefaultWalkBounds): a session tree should not be
+// walkable by one scanner and refused by the other because the numbers drifted apart.
+// Raise this only with a measurement of a real layout that needs it, not to make a
+// diagnostic go away.
 const MaxWalkDepth = 8
 
 // MaxWalkEntries caps one directory listing.
+//
+// The cap bounds the listing before it is sorted, so the cost it prevents is one
+// abnormal directory exhausting memory just by existing — which is why it is a
+// per-directory ceiling and not a total one, and why it matches
+// sessionscan.MaxScanDirectoryEntries at 10,000 (TestDefaultWalkBounds pins the
+// agreement). A project directory with that many session files in it is not a shape
+// anyone has measured; the callers that need a bigger number ask for it explicitly
+// (DiscoverCodexContextPricingFiles passes MaxCodexContextPricingFiles = 100,000 as
+// its own total budget, which is a different quantity and is why it overrides the
+// per-directory cap rather than sharing it).
+//
+// What the change to pruning costs: a legitimate session that nests past the cap, or
+// sits in a directory wider than the cap, is now cut out of the scan instead of
+// failing it, so its usage goes missing quietly unless someone reads the report. That
+// is the trade this makes, and Files.Gap plus its Diagnostic line are what keep it
+// visible: the counts, the deepest cut, and a find command naming the offenders are
+// printed on every run that cut something, and the cursor records that the run was
+// short (see sessioncursor) so the gap cannot also be mistaken for deleted files.
 const MaxWalkEntries = 10_000
 
 // maxGapSamples bounds how many cut directories a report names. The count
