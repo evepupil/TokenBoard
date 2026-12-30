@@ -42,7 +42,16 @@ import {
 export const notifyHandlerErrorLogMaxBytes = 64 * 1024
 export const notifyHandlerErrorMessageMaxChars = 4 * 1024
 export const dispatchWorkerIdentityProbeGraceMs = 30 * 1000
-export const processIdentityCacheTtlMs = 1000
+// 15 seconds, not 1. The disk cache keys the pid and a read only counts when
+// the entry matches the recorded start identity, so a hit can never fabricate
+// a dead verdict for a live worker — extending the window only delays the
+// discovery of a dead worker whose pid was already reused. That is the
+// direction this handler consistently chooses: fewer dispatches, never a
+// double dispatch. The old 1000ms TTL guaranteed a miss for any two hook
+// events more than a second apart, so while one worker ran (a sync can take
+// 30 minutes) every event re-spawned the platform identity probe — up to
+// 2-4 PowerShell probes on Windows, blocking the user-visible hook path.
+export const processIdentityCacheTtlMs = 15_000
 export const trailingWorkerIdentityProbeGraceMs = 30 * 1000
 
 export function hookPaths({ homeDir = homedir(), stateDir = configDir(), env = process.env } = {}) {
@@ -986,9 +995,22 @@ function readWindowsProcessStartIdentity(pid) {
   return /^\\d+$/.test(ticks) ? { status: "known", value: "windows:" + ticks } : { status: "unknown" };
 }
 
+// Mirrors supportsReliableSignalZero in ./process-liveness.mjs (the standalone
+// module cannot be imported here because this handler runs from a generated
+// file next to the user's configs). Windows Node before 22.16 can report a
+// dead pid as live (or fail the kill outright) for signal-0, so those
+// runtimes keep the bounded tasklist probe below; 22.16+ and the 24+ line
+// answer from kill(pid, 0) instead. Without this gate every hook event paid
+// 1-2 tasklist spawns (each up to 2s) on the user-visible path.
+function supportsReliableSignalZero() {
+  if (process.platform !== "win32") return true;
+  const [major, minor] = String(process.versions.node || "0.0.0").split(".").map(Number);
+  return major > 23 || (major === 22 && minor >= 16);
+}
+
 function isProcessAlive(pid) {
   if (pid === process.pid) return true;
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && !supportsReliableSignalZero()) {
     const result = spawnSync(TASKLIST_COMMAND, ["/FI", "PID eq " + pid, "/FO", "CSV", "/NH"], {
       encoding: "utf8",
       windowsHide: true,
@@ -1008,6 +1030,19 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
+    // Fail open, but never invisibly on the runtimes this gate switched to
+    // signal-zero: the tasklist branch it replaced logged every probe
+    // failure, so a Windows host whose kill(pid, 0) permanently misbehaves
+    // would suppress dispatch on every event with zero trace in the handler
+    // log — indistinguishable from a healthy machine. Neither ESRCH nor EPERM
+    // means the signal-0 answer itself broke. The POSIX branch predates this
+    // gate and its silent fail-open is left as is (noise surface unchanged).
+    if (process.platform === "win32" && error && error.code !== "ESRCH" && error.code !== "EPERM") {
+      // The third parameter is the sensitiveValues redaction list, not a
+      // label: [] because nothing in "kill <code>" is sensitive and the call
+      // name is the one thing the operator needs from this record.
+      recordHandlerError("process-liveness", error, []);
+    }
     return error && error.code !== "ESRCH";
   }
 }

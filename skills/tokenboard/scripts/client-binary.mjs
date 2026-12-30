@@ -116,6 +116,22 @@ const childOutputMaxBuffer = 64 * 1024 * 1024
 // inside the sync lock, so an unbounded wait there holds sync.lock until the process dies.
 // Go's selfupdate uses the same 10s bound; this is the git-side counterpart.
 const versionProbeTimeoutMs = 10_000
+// A timeout is only a bound if the kill behind it cannot be ignored: every
+// probe here targets a binary the skill does not trust yet (a just-downloaded
+// or half-swapped artifact) or a third-party helper, and an ignored SIGTERM
+// turns the bound back into an unbounded wait that holds self-update.lock.
+// Same rule process-liveness.mjs states for the identity probes.
+const uncatchableKillSignal = 'SIGKILL'
+// The upgrade chain (download, checksum, extract, swap) runs under sync.lock
+// and the notify coordinator has no follow-up watcher by default, so the wait
+// on the installed binary must be bounded by this side, not by the promise
+// that the Go self-update is step-bounded. 20 minutes covers the real chain
+// with room on a slow disk, while a wedged older binary still releases.
+const selfUpdateTimeoutMs = 20 * 60_000
+// tar parses an archive the release feed supplied; 30s is far above any
+// honest extraction of a release tarball and keeps a wedged helper from
+// running unbounded.
+const externalToolTimeoutMs = 30_000
 
 export function binaryFileName(platform = process.platform) {
   return platform === 'win32' ? 'tokenboard.exe' : 'tokenboard'
@@ -522,6 +538,8 @@ function runExternal(command, args, { spawn, platform = process.platform, log = 
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
+    timeout: externalToolTimeoutMs,
+    killSignal: uncatchableKillSignal,
     // tar is a system tool, but it parses an archive the release feed supplied
     // and runs with whatever the caller's environment holds. The credential
     // keys have no use for it (or for any child), so they are stripped here
@@ -535,6 +553,9 @@ function runExternal(command, args, { spawn, platform = process.platform, log = 
   if (stderr) log(redactUrlCredentials(stderr))
   if (result.error?.code === 'ENOBUFS') {
     throw new Error(`${command} produced more than 64 MiB of output and was stopped`)
+  }
+  if (result.error?.code === 'ETIMEDOUT') {
+    throw new Error(`${command} timed out after ${externalToolTimeoutMs} ms and was killed`)
   }
   if (result.error) throw new Error(`${command} failed to start: ${errorMessage(result.error)}`)
   if (result.signal) throw new Error(`${command} was terminated by ${result.signal}`)
@@ -614,6 +635,9 @@ export function verifyExecutable(path, version, { spawn = spawnSync } = {}) {
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
     timeout: versionProbeTimeoutMs,
+    // The probed artifact is just downloaded and not yet trusted; the bound
+    // only holds if the kill it delivers cannot be caught.
+    killSignal: uncatchableKillSignal,
     // The staged binary is probed before it is trusted, and this is the one
     // spawn in the upgrade path that used to inherit the full environment.
     // A substituted or half-written download must not get the upload token.
@@ -1198,6 +1222,9 @@ function runsVersion(path, spawn, withOutput = false) {
       encoding: 'utf8',
       maxBuffer: childOutputMaxBuffer,
       timeout: versionProbeTimeoutMs,
+      // The recovery candidates are downloaded artifacts; an ignored SIGTERM
+      // here would park the whole recovery (and the lock above it) forever.
+      killSignal: uncatchableKillSignal,
       // The staged binary is a downloaded release artifact; it is probed before it is trusted,
       // so it must not see the upload token either.
       env: scrubbedChildEnv()
@@ -1226,6 +1253,9 @@ export function readVersion(path, spawn = spawnSync, args = ['--version']) {
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
       timeout: 5000,
+      // The probed binary is third-party; the 5s bound only holds when the
+      // kill at its edge cannot be ignored.
+      killSignal: uncatchableKillSignal,
       env: scrubbedChildEnv()
     })
   } catch {
@@ -1277,12 +1307,20 @@ export function runSelfUpdate({
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     maxBuffer: childOutputMaxBuffer,
+    // The Go client bounds each self-update step, but this wait must not
+    // depend on that promise across versions: a wedged or mid-swap binary
+    // would otherwise hold sync.lock forever (maxFollowUps is 0 by default).
+    timeout: selfUpdateTimeoutMs,
+    killSignal: uncatchableKillSignal,
     env
   })
   const stdout = String(result.stdout ?? '')
   const stderr = String(result.stderr ?? '')
   if (stdout.trim()) log(redactUrlCredentials(stdout.trim()))
   if (stderr.trim()) log(redactUrlCredentials(stderr.trim()))
+  if (result.error?.code === 'ETIMEDOUT') {
+    throw new Error(`TokenBoard self-update timed out after ${selfUpdateTimeoutMs} ms and was killed`)
+  }
   if (result.error) throw new Error(`TokenBoard self-update failed to start: ${errorMessage(result.error)}`)
   if (result.status !== 0) {
     throw new Error(`TokenBoard self-update failed with exit code ${result.status ?? 1}`)

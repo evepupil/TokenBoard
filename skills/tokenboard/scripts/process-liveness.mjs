@@ -8,9 +8,12 @@ export const tasklistTimeoutMs = 2_000
 // Exported so the credentials lock's wait budget can be pinned against it
 // (`credentials-lock.test.mjs`); the probe timeout itself is unchanged.
 export const processIdentityTimeoutMs = 2_000
-const darwinProcessInfoSize = 136
-const darwinStartSecondsOffset = 120
-const darwinStartMicrosecondsOffset = 128
+// Exported so the generated notify handler's hand-mirrored copies of these
+// three offsets can be pinned against the module (hooks-handler.test.mjs,
+// drift guard); the values themselves are unchanged.
+export const darwinProcessInfoSize = 136
+export const darwinStartSecondsOffset = 120
+export const darwinStartMicrosecondsOffset = 128
 const currentProcessIdentityCache = new Map()
 
 export function isProcessAlive(pid, options = {}) {
@@ -30,7 +33,13 @@ export function probeProcessLiveness(pid, options = {}) {
     return 'alive'
   } catch (error) {
     if (error?.code === 'EPERM') return 'alive'
-    return 'dead'
+    // ESRCH is the only code that proves the process is gone. Classifying
+    // any other throw (EINVAL, a TypeError from a broken binding, platform
+    // quirks) as dead is a classifier that fails toward clearing someone
+    // else's live lock; a failed probe is 'unknown', matching the tasklist
+    // and identity-failure paths above.
+    if (error?.code === 'ESRCH') return 'dead'
+    return 'unknown'
   }
 }
 

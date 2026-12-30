@@ -20,6 +20,8 @@ import { configDir, parseArgs, readConfig } from './config.mjs'
 import { parseScheduleTimes } from './schedule.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { coordinatedSync } from './coordinator.mjs'
+import { isWithinCreationWindow } from './coordinator-lock.mjs'
+import { maxHookSyncTimeoutMs, readHookSyncTimeoutMs } from './sync.mjs'
 import { errorMessage } from './error-message.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
@@ -103,6 +105,19 @@ export function executeTokenBoardSync(source, options = {}) {
   }
   const scriptPath = options.syncScriptPath || fileURLToPath(new URL('./sync.mjs', import.meta.url))
   const spawn = options.spawn || spawnSync
+  // sync.mjs bounds its own hook run and kills its group, but this process
+  // still waits on the child, and the coordinator chain runs with maxFollowUps
+  // defaulting to 0: a child that wedges before or past its own timer would
+  // hold sync.lock with no watcher. The outer bound reclaims the wait locally —
+  // the child's budget (read from the same env it reads, so a malformed value
+  // fails here with the same message) plus a minute for its self-kill first,
+  // saturating at the int32 ceiling the budget validator itself allows: past
+  // it spawnSync stops enforcing the timeout at all, and an unenforced bound
+  // is the silent-unbounded wait this wave removed. At the ceiling itself the
+  // outer bound saturates to the child's own budget, so the promised one
+  // minute of self-kill headroom collapses to zero there — still strictly
+  // better than the unenforced overflow, never worse than the child's timer.
+  const outerTimeoutMs = Math.min(readHookSyncTimeoutMs(options.env || process.env) + 60_000, maxHookSyncTimeoutMs)
   const result = spawn(
     options.nodePath || process.execPath,
     [scriptPath, '--mode', 'sync', '--source', source, '--hook'],
@@ -111,6 +126,10 @@ export function executeTokenBoardSync(source, options = {}) {
       encoding: 'utf8',
       windowsHide: true,
       maxBuffer: childOutputMaxBuffer,
+      timeout: outerTimeoutMs,
+      // SIGKILL so a child that traps its termination signal still dies at the
+      // boundary; the bound is only real if it cannot be ignored.
+      killSignal: 'SIGKILL',
       env: {
         ...(options.env || process.env),
         TOKENBOARD_COORDINATOR_LOCK_HELD: '1',
@@ -733,7 +752,11 @@ function trailingRuntime(options = {}) {
     writeFile: options.writeFile || writeFileSync,
     rename: options.rename || (hasCustomFileOps ? undefined : renameSync),
     link: options.link || (hasCustomFileOps ? undefined : linkSync),
-    unlink: options.unlink || unlinkSync
+    unlink: options.unlink || unlinkSync,
+    // Same wiring as coordinator.mjs: the creation-window fence needs the
+    // lock's mtime, and a test double that replaced the file operations must
+    // opt in explicitly rather than have the real statSync consult the disk.
+    stat: options.stat || (hasCustomFileOps ? undefined : statSync)
   }
 }
 
@@ -761,10 +784,10 @@ function acquireTrailingLock(lockPath, runtime) {
       if (isTrailingLockOwnedByCurrentProcess(record, runtime)) {
         return { acquired: false, ownedByCurrentProcess: true }
       }
-      if (!isTrailingLockStale(record, runtime)) return { acquired: false }
+      if (!isTrailingLockStale(lockPath, record, runtime)) return { acquired: false }
       if (!releaseTrailingLock(lockPath, runtime, { force: true, record })) {
         const current = readTrailingLockRecord(lockPath, runtime)
-        if (!current || isTrailingLockStale(current, runtime)) continue
+        if (!current || isTrailingLockStale(lockPath, current, runtime)) continue
         return { acquired: false }
       }
       continue
@@ -797,6 +820,43 @@ function publishTrailingLock(lockPath, record, runtime) {
 
   const tempPath = trailingPublishPath(lockPath, runtime)
   try {
+    // Rename is unconditional; the quarantine paths in coordinator-lock.mjs
+    // and credentials-lock.mjs all verify the record they are touching is
+    // still theirs before removing or replacing it. Publication is the same
+    // hazard: a contender that reclaimed this lock while our identity probe
+    // ran must not be renamed over.
+    //
+    // This is a read-back, NOT a compare-and-swap. SQLite-style CAS or an
+    // inode check would need a quarantine-rename of our own per publish and
+    // that reopens the create-gap this wave just fenced, so the residual
+    // windows stay — both directions:
+    // - missed takeover: if a contender reclaims and recreates the lock
+    //   AFTER this read-back but before runtime.rename below, the rename
+    //   still overwrites them.
+    // - false refusal (inferred, not reproduced): a reclaimer's quarantine
+    //   cycle makes lockPath momentarily absent — removeTrailingLockRecord
+    //   renames lockPath away and restores it when the raw it reads back no
+    //   longer matches what it verified (its raw-mismatch restore branch). A read-back landing in
+    //   that gap sees no record and refuses our OWN publish even though the
+    //   lock returns to ours right after; at the child-pid call site the
+    //   spawn already happened, so the published identity never lands and
+    //   the record keeps the (soon-exiting) parent pid. Second landing of
+    //   that same ordering: if the reclaimer's restore completes BEFORE the
+    //   catch-path releaseTrailingLock, the release reads our own restored
+    //   record and deletes it successfully — the spawned child then runs
+    //   with NO trailing record and a later event may dispatch a second
+    //   worker. That case points the DOUBLE-dispatch direction (the one
+    //   these fences exist to prevent), not the fail-open one; it stays
+    //   bounded only downstream, by sync.lock / collector-run.lock
+    //   serializing real worker runs.
+    // Bounded, but asymmetrically: the false refusal degrades to
+    // re-acquisition on the next event (fewer dispatches), while the
+    // record-deleted-after-spawn case is covered by downstream locks plus the
+    // token-checked release (an absent or replaced record is left alone).
+    const current = readTrailingLockRecord(lockPath, runtime)
+    if (!current || current.token !== record.token) {
+      throw new Error('TokenBoard trailing lock publication refused: the lock is no longer ours')
+    }
     runtime.writeFile(
       tempPath,
       JSON.stringify({
@@ -844,9 +904,19 @@ function releaseTrailingLock(lockPath, runtime, options = {}) {
   return removeTrailingLockRecord(lockPath, record.raw, runtime)
 }
 
-function isTrailingLockStale(record, runtime) {
+function isTrailingLockStale(lockPath, record, runtime) {
   const pid = record?.pid ?? null
-  if (pid === null) return true
+  if (pid === null) {
+    // An empty or half-written record is not proof of a dead holder:
+    // acquireTrailingLock creates the file with wx and only then has its
+    // payload on disk, so a concurrent reader can land inside that window.
+    // Reclaiming there lets two trailing workers start side by side — the
+    // same invariant coordinator-lock.mjs fences with its 30s creation
+    // window (and Go with lockStaleWindow), so the trailing lock reuses
+    // exactly that. Past the window the record is confirmed abandoned and
+    // still reclaimed: a dead holder must not pin the lock forever.
+    return !isWithinCreationWindow(lockPath, runtime)
+  }
   if (pid === runtime.process.pid && record.token) {
     return record.token !== runtime.ownerToken
   }

@@ -28,6 +28,7 @@ import {
   releaseFeedOrigin,
   namesVersion,
   readChecksums,
+  readVersion,
   recoverOrphanedBinary,
   releasePlatform,
   resolveRelease,
@@ -290,66 +291,70 @@ test('verifyChecksum refuses a missing entry and a mismatch', () => {
   assert.throws(() => verifyChecksum(data, 'absent.tar.gz', manifest), /no entry/)
 })
 
-test('extractBinary never hands tar an absolute path', () => {
+test('extractBinary never hands tar an absolute path', (t) => {
   // An absolute `C:\...` argument reads as a remote host to GNU tar (first on
   // PATH with Git for Windows): every Windows binary install failed with
   // "Cannot connect to C: resolve failed". The archive must be named
   // relatively from its own directory; the destination must be forward-slash.
+  // (Round-2 P3-b) Unique mkdtemp root instead of the shared fixed path:
+  // the finally-block rmSync used to wipe whatever else lived under
+  // tmpdir()/tokenboard-extract-shape — proven by a foreign-marker probe.
   const calls = []
-  const extractDir = join(tmpdir(), 'tokenboard-extract-shape', 'out')
-  const archivePath = join(tmpdir(), 'tokenboard-extract-shape', 'tokenboard_windows_amd64.tar.gz')
-  try {
-    extractBinary({
-      archivePath,
-      extractDir,
-      name: binaryFileName('win32'),
-      platform: 'win32',
-      spawn: (command, args, options) => {
-        calls.push({ command, args, options })
-        writeFileSync(join(extractDir, binaryFileName('win32')), 'stub')
-        return { status: 0, stdout: '', stderr: '' }
-      }
-    })
-  } finally {
-    rmSync(join(tmpdir(), 'tokenboard-extract-shape'), { recursive: true, force: true })
-  }
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-extract-shape-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const extractDir = join(root, 'out')
+  const archivePath = join(root, 'tokenboard_windows_amd64.tar.gz')
+  extractBinary({
+    archivePath,
+    extractDir,
+    name: binaryFileName('win32'),
+    platform: 'win32',
+    spawn: (command, args, options) => {
+      calls.push({ command, args, options })
+      writeFileSync(join(extractDir, binaryFileName('win32')), 'stub')
+      return { status: 0, stdout: '', stderr: '' }
+    }
+  })
   assert.equal(calls.length, 1)
   const { command, args, options } = calls[0]
   assert.equal(command, 'tar')
   assert.equal(args[0], '-xzf')
   assert.equal(args[1], 'tokenboard_windows_amd64.tar.gz', 'the archive must be a bare file name')
-  assert.equal(options.cwd, join(tmpdir(), 'tokenboard-extract-shape'), 'tar must run from the archive directory')
+  assert.equal(options.cwd, root, 'tar must run from the archive directory')
   const destination = args[args.indexOf('-C') + 1]
   assert.doesNotMatch(destination, /\\/, 'the -C destination must not contain backslashes')
   assert.doesNotMatch(args[1], /^[A-Za-z]:|^\//, 'no tar argument may be an absolute path')
 })
 
-test('extractBinary redacts credentials in the tar output it logs', () => {
+test('extractBinary redacts credentials in the tar output it logs', (t) => {
   // tar's stderr echoes whatever the caller put on its command line — a
   // release base URL carrying userinfo is exactly the shape an operator
   // configures. runExternal redacts before logging; this pins that wiring
   // for extraction, whose only other consumer is the extract plan above.
-  const root = join(tmpdir(), 'tokenboard-extract-redact')
+  // (Round-2 P3-b) see the sibling test: shared fixed tmp roots get wiped.
+  // Round-3 P3-e: cleanup belongs to t.after ONLY — the leftover finally
+  // deleted root before these assertions ran, which this fixture-existence
+  // check makes observable (it was red while the finally still owned the
+  // deletion; t.after is the shape the sibling cases use).
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-extract-redact-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
   const extractDir = join(root, 'out')
   const logs = []
-  try {
-    extractBinary({
-      archivePath: join(root, 'tokenboard_darwin_arm64.tar.gz'),
-      extractDir,
-      name: 'tokenboard',
-      spawn: () => {
-        writeFileSync(join(extractDir, 'tokenboard'), 'stub')
-        return {
-          status: 0,
-          stdout: 'extracting https://user:sekrit-token@releases.example/tokenboard.tar.gz',
-          stderr: 'warning: redirect to https://user:sekrit-token@releases.example/'
-        }
-      },
-      log: (line) => logs.push(line)
-    })
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
+  extractBinary({
+    archivePath: join(root, 'tokenboard_darwin_arm64.tar.gz'),
+    extractDir,
+    name: 'tokenboard',
+    spawn: () => {
+      writeFileSync(join(extractDir, 'tokenboard'), 'stub')
+      return {
+        status: 0,
+        stdout: 'extracting https://user:sekrit-token@releases.example/tokenboard.tar.gz',
+        stderr: 'warning: redirect to https://user:sekrit-token@releases.example/'
+      }
+    },
+    log: (line) => logs.push(line)
+  })
+  assert.equal(existsSync(join(extractDir, 'tokenboard')), true, 'the fixture outlives the assertions')
   assert.equal(logs.length, 2, 'both streams flow to the log')
   for (const line of logs) {
     assert.doesNotMatch(line, /sekrit-token/, 'the URL userinfo must not reach the log')
@@ -1934,4 +1939,150 @@ test('recovery skips a truncated backup and restores the older runnable one', as
   assert.equal(recovered, good)
   assert.equal(readFileSync(binaryPath, 'utf8'), stubBinary('1.2.3'))
   assert.equal(existsSync(truncated), true, 'the unusable backup is left for inspection')
+})
+
+// K1b-2/K1b-3/K1b-6: every spawn in the upgrade chain is the skill's own
+// bound, not the child's promise. A wedged helper that is waited on without a
+// timeout parks sync.lock (the notify coordinator has no follow-up watcher by
+// default), and a bound that relies on the DEFAULT kill signal is only as
+// bounded as the child's signal handlers: verifyExecutable probes the just
+// downloaded, not yet trusted artifact, and tar parses release-supplied bytes.
+// The probes are pinned through the injected spawn: the options contract is
+// what makes the real spawnSync bounded, and the wedged answers below are the
+// exact shape real spawnSync returns when the kill lands (error.code
+// ETIMEDOUT), so "bounded" is asserted without hanging the suite on a truly
+// unkillable fixture.
+test('runSelfUpdate bounds the client it hands the upgrade to', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-selfupdate-bound-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  writeFileSync(binaryPath, stubBinary('1.2.3'), { mode: 0o755 })
+
+  const calls = []
+  const record = (command, args, options) => {
+    calls.push({ command, args, options })
+    return { status: 0, stdout: 'already up to date\n', stderr: '' }
+  }
+  runSelfUpdate({ binaryPath, spawn: record, log: () => {} })
+  assert.equal(calls.length, 1)
+  assert.equal(
+    calls[0].options.timeout,
+    20 * 60_000,
+    'a wedged older binary must not hold sync.lock with an unbounded wait'
+  )
+  assert.equal(calls[0].options.killSignal, 'SIGKILL', 'the kill must be uncatchable')
+
+  const wedged = () => ({
+    error: Object.assign(new Error('spawnSync tokenboard ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+    status: null,
+    signal: 'SIGKILL',
+    stdout: '',
+    stderr: ''
+  })
+  assert.throws(
+    () => runSelfUpdate({ binaryPath, spawn: wedged, log: () => {} }),
+    /timed out/,
+    'a killed self-update must surface as a failed run, never a silent success'
+  )
+})
+
+test('version probes kill an unresponsive binary with an uncatchable signal', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tokenboard-probe-kill-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binaryPath = join(dir, 'tokenboard')
+  writeFileSync(`${binaryPath}.new`, 'staged', { mode: 0o755 })
+
+  const seen = []
+  const record = (path, args, options) => {
+    seen.push({ path, options })
+    return { status: 0, stdout: 'tokenboard (go) 1.2.3\n', stderr: '' }
+  }
+  verifyExecutable('/staged/tokenboard', '1.2.3', { spawn: record })
+  readVersion('/bin/ccusage', record, ['--version'])
+  recoverOrphanedBinary({ binaryPath, readDir: () => [], rename: () => {}, remove: () => {}, spawn: record })
+
+  assert.ok(seen.length >= 3, 'verifyExecutable, readVersion and the recovery runsVersion probe must all run')
+  for (const call of seen) {
+    assert.ok(Number.isFinite(call.options.timeout) && call.options.timeout > 0, `${call.path}: probes stay bounded`)
+    assert.equal(
+      call.options.killSignal,
+      'SIGKILL',
+      `${call.path}: a helper that ignores SIGTERM must still be killed at the boundary`
+    )
+  }
+
+  // A probe killed at the boundary is a failure, not a pass or a null crash.
+  const wedged = () => ({
+    error: Object.assign(new Error('spawnSync /staged/tokenboard ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+    status: null,
+    signal: 'SIGKILL',
+    stdout: '',
+    stderr: ''
+  })
+  assert.throws(() => verifyExecutable('/staged/tokenboard', '1.2.3', { spawn: wedged }), /does not run/)
+  assert.equal(readVersion('/staged/tokenboard', wedged, ['version']), null)
+  const renames = []
+  assert.equal(
+    recoverOrphanedBinary({
+      binaryPath,
+      readDir: () => [],
+      rename: (from, to) => renames.push([from, to]),
+      remove: () => {},
+      spawn: wedged
+    }),
+    null,
+    'a wedged staged binary must not be promoted'
+  )
+  assert.deepEqual(renames, [], 'the wedged staged binary must not even be renamed toward the target')
+})
+
+test('extractBinary bounds the tar helper it runs over release bytes', (t) => {
+  // Unique mkdtemp root, cleaned through t.after: a fixed shared tmp path
+  // means concurrent runs (and an interrupted leftover) make this fixture
+  // rmSync(recursive) files it does not own — round 1 proved it by planting
+  // a foreign marker under the old fixed path and watching this test delete
+  // it. The Windows real-machine gate runs these suites next.
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-extract-bound-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const extractDir = join(root, 'out')
+  const archivePath = join(root, 'tokenboard_windows_amd64.tar.gz')
+  const name = binaryFileName('win32')
+  mkdirSync(extractDir)
+
+  const calls = []
+  extractBinary({
+    archivePath,
+    extractDir,
+    name,
+    platform: 'win32',
+    log: () => {},
+    spawn: (command, args, options) => {
+      calls.push({ command, options })
+      writeFileSync(join(extractDir, name), 'stub')
+      return { status: 0, stdout: '', stderr: '' }
+    }
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].command, 'tar')
+  assert.equal(calls[0].options.timeout, 30_000, 'tar parses release-supplied bytes and must not run unbounded')
+  assert.equal(calls[0].options.killSignal, 'SIGKILL', 'the kill must be uncatchable')
+
+  // A wedged tar must fail with the timeout diagnosis, not a hang and not the
+  // generic "does not contain" fallback the missing-member path uses.
+  const wedged = () => ({
+    error: Object.assign(new Error('spawnSync tar ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true }),
+    status: null,
+    signal: 'SIGKILL',
+    stdout: '',
+    stderr: ''
+  })
+  const secondDir = join(root, 'out2')
+  mkdirSync(secondDir)
+  // A leftover member from an earlier partial run keeps extractBinary
+  // reporting the original error instead of the missing-member wording.
+  writeFileSync(join(secondDir, name), 'leftover')
+  assert.throws(
+    () => extractBinary({ archivePath, extractDir: secondDir, name, platform: 'win32', log: () => {}, spawn: wedged }),
+    /tar timed out after 30000 ms and was killed/
+  )
 })

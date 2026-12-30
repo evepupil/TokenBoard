@@ -7,8 +7,16 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { buildNotifyHandler, notifyHandlerErrorLogMaxBytes } from './hooks.mjs'
-import { currentProcessStartIdentity } from './process-liveness.mjs'
+import { buildNotifyHandler, notifyHandlerErrorLogMaxBytes, processIdentityCacheTtlMs } from './hooks.mjs'
+import {
+  currentProcessStartIdentity,
+  darwinProcessInfoSize,
+  darwinStartMicrosecondsOffset,
+  darwinStartSecondsOffset,
+  processIdentityTimeoutMs,
+  supportsReliableSignalZero,
+  tasklistTimeoutMs
+} from './process-liveness.mjs'
 
 // The handler holds the dispatch lock while it probes the recorded worker's
 // start identity, and that probe may retry once when the platform answer is
@@ -990,6 +998,522 @@ async function readJsonFile(path) {
   }
   throw lastError
 }
+
+// K1b-1: while the dispatched worker lived (a sync can run 30 minutes), every
+// hook event re-spawned the identity probe storm: the persistent disk cache
+// TTL was 1000ms, so any two events more than a second apart always missed,
+// and the win32 liveness branch spawned tasklist even on Node runtimes whose
+// kill(pid, 0) is reliable. These tests bound the processes started per event
+// with counting injections and a deterministic fake clock — no timing
+// assertions: the fake clock is an input, the assertions are probe counts and
+// the dispatch-gate verdict.
+
+// P3-4 (round 1) + P3-a (round 2): the generated handler carries
+// hand-mirrored copies of process-liveness.mjs — the Windows signal-zero
+// version gate, both probe timeouts (TASKLIST_TIMEOUT_MS,
+// PROCESS_IDENTITY_TIMEOUT_MS) and the three Darwin process-info offsets
+// (DARWIN_PROCESS_INFO_SIZE, DARWIN_START_SECONDS_OFFSET,
+// DARWIN_START_MICROSECONDS_OFFSET). Nothing else pinned them; changing a
+// threshold on one side kept the suite green while behavior silently forked.
+// The version table is the third opinion so both copies must be broken
+// together to pass. Sensitivity was mutation-proven before and after
+// extension (gate 16→15, TASKLIST_TIMEOUT_MS 2000→3000, module-side
+// tasklistTimeoutMs and Darwin size 136→137 all turn this red).
+test('the handler mirrors of process-liveness gate and constants stay pinned', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const block = sliceHandlerSource(
+    source,
+    'function supportsReliableSignalZero()',
+    'function normalizeNotifyPath(value)'
+  )
+
+  const evaluateMirror = (nodeVersion) => {
+    const context = {
+      process: { pid: 1, platform: 'win32', versions: { node: nodeVersion }, kill: () => true },
+      spawnSync: () => ({ status: 0, stdout: '', stderr: '' }),
+      TASKLIST_COMMAND: 'tasklist.exe',
+      TASKLIST_TIMEOUT_MS: 2000,
+      recordHandlerError: () => {},
+      result: undefined
+    }
+    runInNewContext(block + '\nresult = supportsReliableSignalZero();', context)
+    return context.result
+  }
+
+  for (const [nodeVersion, expected] of [
+    ['22.12.0', false],
+    ['22.15.9', false],
+    ['22.16.0', true],
+    ['23.9.0', false],
+    ['24.0.0', true],
+    ['26.0.0', true]
+  ]) {
+    assert.equal(
+      supportsReliableSignalZero('win32', nodeVersion),
+      expected,
+      `process-liveness module gate at node ${nodeVersion}`
+    )
+    assert.equal(
+      evaluateMirror(nodeVersion),
+      expected,
+      `handler-mirrored gate at node ${nodeVersion} must agree with process-liveness.mjs`
+    )
+  }
+
+  const tasklistMirror = Number(source.match(/const TASKLIST_TIMEOUT_MS = (\d+);/)?.[1])
+  const identityMirror = Number(source.match(/const PROCESS_IDENTITY_TIMEOUT_MS = (\d+);/)?.[1])
+  assert.equal(
+    tasklistMirror,
+    tasklistTimeoutMs,
+    'handler TASKLIST_TIMEOUT_MS must equal process-liveness tasklistTimeoutMs'
+  )
+  assert.equal(
+    identityMirror,
+    processIdentityTimeoutMs,
+    'handler PROCESS_IDENTITY_TIMEOUT_MS must equal process-liveness processIdentityTimeoutMs'
+  )
+
+  for (const [name, moduleValue] of [
+    ['DARWIN_PROCESS_INFO_SIZE', darwinProcessInfoSize],
+    ['DARWIN_START_SECONDS_OFFSET', darwinStartSecondsOffset],
+    ['DARWIN_START_MICROSECONDS_OFFSET', darwinStartMicrosecondsOffset]
+  ]) {
+    const mirror = Number(source.match(new RegExp(`const ${name} = (\\d+);`))?.[1])
+    assert.equal(mirror, moduleValue, `handler ${name} must equal the process-liveness.mjs constant it mirrors`)
+  }
+})
+
+function sliceHandlerSource(source, startAnchor, endAnchor) {
+  const start = source.indexOf(startAnchor)
+  const end = source.indexOf(endAnchor, start)
+  assert.ok(start >= 0, `generated handler is missing ${startAnchor}`)
+  assert.ok(end > start, `generated handler slice ${startAnchor}..${endAnchor} is malformed`)
+  return source.slice(start, end)
+}
+
+function identityCacheDeclarations(source) {
+  const ttl = source.match(/const PROCESS_IDENTITY_CACHE_TTL_MS = (\d+);/)?.[1]
+  const grace = source.match(/const TRAILING_WORKER_IDENTITY_PROBE_GRACE_MS = (\d+);/)?.[1]
+  assert.ok(ttl, 'generated handler must declare PROCESS_IDENTITY_CACHE_TTL_MS')
+  assert.ok(grace, 'generated handler must declare TRAILING_WORKER_IDENTITY_PROBE_GRACE_MS')
+  return [
+    'const PROCESS_START_IDENTITY_CACHE = new Map();',
+    `const TRAILING_WORKER_IDENTITY_PROBE_GRACE_MS = ${grace};`,
+    `const PROCESS_IDENTITY_CACHE_TTL_MS = ${ttl};`,
+    ''
+  ].join('\n')
+}
+
+function memoryFs(entries = []) {
+  const files = new Map(entries)
+  return {
+    files,
+    mkdirSync: () => {},
+    readFileSync: (path) => {
+      const value = files.get(path)
+      if (value === undefined) {
+        const error = new Error(`ENOENT: ${path}`)
+        error.code = 'ENOENT'
+        throw error
+      }
+      return value
+    },
+    writeFileSync: (path, value) => {
+      files.set(path, String(value))
+    },
+    renameSync: (from, to) => {
+      files.set(to, files.get(from))
+      files.delete(from)
+    },
+    unlinkSync: (path) => {
+      files.delete(path)
+    }
+  }
+}
+
+function baseProbeContext(overrides = {}) {
+  const clock = { t: 1_700_000_000_000 }
+  const identity = { answer: 'windows:42', probes: 0 }
+  const fs = memoryFs()
+  // Each hook event is a fresh handler process: every event re-evaluates the
+  // sliced helpers in a NEW context (the in-memory map resets), while the fake
+  // fs, the clock and the probe counter close over shared state — exactly the
+  // split between the per-process cache and the persistent disk cache.
+  const makeContext = () => ({
+    process: { pid: 1, platform: 'win32' },
+    Date: { now: () => clock.t },
+    readFileSync: fs.readFileSync,
+    writeFileSync: fs.writeFileSync,
+    renameSync: fs.renameSync,
+    unlinkSync: fs.unlinkSync,
+    mkdirSync: fs.mkdirSync,
+    STATE_DIR: '/state',
+    PROCESS_IDENTITY_CACHE_PATH: '/state/notify-process-identity-cache.json',
+    join: (...parts) => parts.join('/'),
+    recordHandlerError: () => {},
+    readLinuxProcessStartIdentity: () => ({ status: 'unknown' }),
+    readDarwinProcessStartIdentity: () => ({ status: 'unknown' }),
+    readWindowsProcessStartIdentity: () => {
+      identity.probes += 1
+      return { status: 'known', value: identity.answer }
+    },
+    result: undefined,
+    ...overrides
+  })
+  const run = (block, expr) => {
+    const context = makeContext()
+    runInNewContext(`${block}\nresult = ${expr};`, context)
+    return context.result
+  }
+  return { clock, identity, fs, run }
+}
+
+test('notify handler caches probed process identities across hook events, not just one second', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+
+  // A one-second TTL guaranteed a cross-event miss: the identity probe storm
+  // this guards against was the normal case, never the exception. The window
+  // must sit between 10 and 30 seconds so a burst of hook events over one
+  // live worker pays for the probe once.
+  assert.ok(
+    processIdentityCacheTtlMs >= 10_000 && processIdentityCacheTtlMs <= 30_000,
+    `processIdentityCacheTtlMs must be within 10-30s, got ${processIdentityCacheTtlMs}`
+  )
+  assert.match(source, new RegExp(`const PROCESS_IDENTITY_CACHE_TTL_MS = ${processIdentityCacheTtlMs};`))
+  // The win32 tasklist probe is only for runtimes without reliable signal-zero.
+  assert.match(source, /if \(process\.platform === "win32" && !supportsReliableSignalZero\(\)\) \{/)
+})
+
+test('notify handler skips the tasklist probe on Windows runtimes with reliable signal-zero', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const block = sliceHandlerSource(
+    source,
+    'function supportsReliableSignalZero()',
+    'function normalizeNotifyPath(value)'
+  )
+
+  const run = ({ nodeVersion, killBehavior, tasklistStdout = '', platform = 'win32' }) => {
+    const spawnCalls = []
+    const handlerErrors = []
+    const context = {
+      process: {
+        pid: 1,
+        platform,
+        versions: { node: nodeVersion },
+        kill: () => {
+          if (killBehavior === 'ok') return true
+          const error = new Error(`kill failed: ${killBehavior}`)
+          error.code = killBehavior
+          throw error
+        }
+      },
+      spawnSync: (command, args, options) => {
+        spawnCalls.push({ command, args, options })
+        return { status: 0, stdout: tasklistStdout, stderr: '' }
+      },
+      TASKLIST_COMMAND: 'tasklist.exe',
+      TASKLIST_TIMEOUT_MS: 2000,
+      // The third parameter of recordHandlerError is the sensitiveValues
+      // REDACTION list, not a detail tag (round 2 P2-a): the logged record
+      // is { stage, message, at } and any listed literal is replaced by
+      // <redacted>. Passing ["kill"] here would scrub the very word that
+      // names the failed call. Nothing in this message is sensitive: [].
+      recordHandlerError: (stage, error, sensitiveValues) =>
+        handlerErrors.push({ stage, sensitiveValues: [...(sensitiveValues ?? [])] }),
+      result: undefined
+    }
+    runInNewContext(`${block}\nresult = isProcessAlive(4321);`, context)
+    return { alive: context.result, spawnCalls, handlerErrors }
+  }
+
+  const csvWithPid = '"node.exe","4321","Console","1","10,000 K"'
+  const csvWithoutPid = '"node.exe","777","Console","1","10,000 K"'
+  const livenessRecord = [{ stage: 'process-liveness', sensitiveValues: [] }]
+
+  // Reliable signal-zero runtimes answer from kill(pid, 0) and start no process.
+  for (const nodeVersion of ['22.16.0', '24.4.1']) {
+    assert.deepEqual(
+      run({ nodeVersion, killBehavior: 'ok' }),
+      { alive: true, spawnCalls: [], handlerErrors: [] },
+      `${nodeVersion}: a live pid must be alive without spawning tasklist`
+    )
+    assert.deepEqual(
+      run({ nodeVersion, killBehavior: 'ESRCH' }),
+      { alive: false, spawnCalls: [], handlerErrors: [] },
+      `${nodeVersion}: ESRCH must read as dead without spawning tasklist`
+    )
+    assert.deepEqual(
+      run({ nodeVersion, killBehavior: 'EPERM' }),
+      { alive: true, spawnCalls: [], handlerErrors: [] },
+      `${nodeVersion}: EPERM proves existence, not death, and must not fall through to tasklist`
+    )
+    // Any other error leaves the answer unknown; like the POSIX branch the
+    // handler keeps the lock fail-open rather than paying for a spawn. But
+    // fail-open must not be INVISIBLE: the tasklist branch this replaced
+    // logged every probe failure, so a permanently broken kill-0 host would
+    // suppress dispatch on every event with zero trace in the log — exactly
+    // the "no new record == healthy" acceptance the Windows check reads.
+    // Neither ESRCH nor EPERM means the signal-0 answer itself broke.
+    assert.deepEqual(
+      run({ nodeVersion, killBehavior: 'ERR_UNKNOWN' }),
+      { alive: true, spawnCalls: [], handlerErrors: livenessRecord },
+      `${nodeVersion}: an unclassified kill error must stay fail-open without spawning tasklist, and must leave a process-liveness record`
+    )
+  }
+
+  // The POSIX branch predates this gate and its noise surface stays as is:
+  // fail-open verdict, no log record for the same class of error.
+  assert.deepEqual(
+    run({ nodeVersion: '24.4.1', killBehavior: 'EINVAL', platform: 'linux' }),
+    { alive: true, spawnCalls: [], handlerErrors: [] },
+    'linux must keep the pre-existing silent fail-open'
+  )
+
+  // Legacy Windows runtimes (Node < 22.16, and the 23.x line process-liveness
+  // refuses to trust) keep the bounded tasklist probe exactly as before.
+  const legacyAlive = run({ nodeVersion: '22.12.0', killBehavior: 'ok', tasklistStdout: csvWithPid })
+  assert.equal(legacyAlive.alive, true)
+  assert.equal(legacyAlive.spawnCalls.length, 1)
+  assert.equal(legacyAlive.spawnCalls[0].command, 'tasklist.exe')
+  assert.equal(legacyAlive.spawnCalls[0].options.timeout, 2000)
+  const legacyDead = run({ nodeVersion: '22.12.0', killBehavior: 'ESRCH', tasklistStdout: csvWithoutPid })
+  assert.equal(legacyDead.alive, false)
+  assert.equal(legacyDead.spawnCalls.length, 1)
+})
+
+test('notify handler logs the kill-0 failure so the record names the call and the errno', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/state',
+    notifyScriptPath: '/repo/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const gateBlock = sliceHandlerSource(
+    source,
+    'function supportsReliableSignalZero()',
+    'function normalizeNotifyPath(value)'
+  )
+  const logBlock = sliceHandlerSource(
+    source,
+    'function recordHandlerError(stage, error, sensitiveValues = [])',
+    'function writeQueuedSignal(payload, source)'
+  )
+
+  const lines = []
+  const context = {
+    process: {
+      pid: 1,
+      platform: 'win32',
+      versions: { node: '22.16.0' },
+      kill: () => {
+        const error = new Error('kill EINVAL')
+        error.code = 'EINVAL'
+        throw error
+      },
+      stderr: { write: (chunk) => lines.push(`stderr:${chunk}`) }
+    },
+    spawnSync: () => ({ status: 0, stdout: '', stderr: '' }),
+    STATE_DIR: '/state',
+    SIGNAL_DIR: '/state/notify.signal.d',
+    DISPATCH_LOCK_PATH: '/state/notify.dispatch.lock',
+    DISPATCH_WORKER_PATH: '/state/notify.dispatch.worker',
+    TASKLIST_COMMAND: 'C:\\Windows\\System32\\tasklist.exe',
+    NODE_PATH: 'C:\\Program Files\\nodejs\\node.exe',
+    NOTIFY_SCRIPT: '/repo/notify.mjs',
+    SELF_PATH: '/state/notify.cjs',
+    HOME_DIR: '/home/user',
+    HANDLER_ERROR_LOG_PATH: '/state/notify-handler-errors.log',
+    HANDLER_ERROR_LOG_MAX_BYTES: 65_536,
+    HANDLER_ERROR_MESSAGE_MAX_CHARS: 4_096,
+    Buffer,
+    Date: class {
+      toISOString() {
+        return '2026-01-01T00:00:00.000Z'
+      }
+      static now() {
+        return 1_767_225_600_000
+      }
+    },
+    mkdirSync: () => {},
+    appendFileSync: (path, line) => lines.push(String(line)),
+    openSync: () => 42,
+    fstatSync: () => ({ size: 128 }),
+    readSync: () => 0,
+    closeSync: () => {},
+    writeSync: () => {},
+    renameSync: () => {},
+    unlinkSync: () => {},
+    result: undefined
+  }
+  runInNewContext(`${gateBlock}${logBlock}\nresult = isProcessAlive(4321);`, context)
+  assert.equal(context.result, true)
+  assert.equal(lines.length, 1, 'the broken probe must leave exactly one handler-log record')
+  const record = JSON.parse(lines[0].trim())
+  assert.equal(record.stage, 'process-liveness')
+  // Round 1 made win32 kill-0 failures visible; round 2 caught that the call
+  // passed ["kill"] as the THIRD parameter, which is the sensitiveValues
+  // redaction list — the record on disk scrubbed the very word naming the
+  // failed syscall ("<redacted> EINVAL"). The whole point is that an operator
+  // can see which call broke and with what: both the call name and the errno
+  // must survive into the logged message.
+  assert.match(record.message, /kill/, `the record must name the failed call, got: ${record.message}`)
+  assert.match(record.message, /EINVAL/, `the record must show the errno, got: ${record.message}`)
+  assert.doesNotMatch(record.message, /<redacted>/, `nothing here is sensitive, got: ${record.message}`)
+})
+
+test('notify handler probes a worker identity once per cache window, not once per hook event', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const block =
+    identityCacheDeclarations(source) +
+    sliceHandlerSource(source, 'function probeProcessStartIdentity', 'function readLinuxProcessStartIdentity')
+
+  // Each "event" re-evaluates the sliced helpers in a fresh context: that is
+  // the real handler shape — a new process per hook event whose only
+  // cross-event state is the persistent disk cache.
+  const harness = baseProbeContext()
+  const probe = () => JSON.parse(harness.run(block, 'JSON.stringify(probeProcessStartIdentity(4321, "windows:42"))'))
+
+  // Two probes inside one event (trailing + dispatch-lock paths) already coalesce.
+  const firstEvent = JSON.parse(
+    harness.run(
+      block,
+      'JSON.stringify([probeProcessStartIdentity(4321, "windows:42"), probeProcessStartIdentity(4321, "windows:42")])'
+    )
+  )
+  assert.deepEqual(firstEvent, [
+    { status: 'known', value: 'windows:42' },
+    { status: 'known', value: 'windows:42' }
+  ])
+  assert.equal(harness.identity.probes, 1, 'one probe per event, the second call must hit the cache')
+
+  // The next hook event five seconds later (within the new window, far beyond
+  // the old 1000ms TTL) must not spawn the probe again.
+  harness.clock.t += 5_000
+  assert.deepEqual(probe(), { status: 'known', value: 'windows:42' })
+  assert.equal(
+    harness.identity.probes,
+    1,
+    'a cross-event probe within the identity cache window must be served from the disk cache'
+  )
+
+  // The delay is bounded: past the window the probe runs again and the changed
+  // identity is observed, so a stale worker is found late, never never.
+  harness.identity.answer = 'windows:99'
+  harness.clock.t += processIdentityCacheTtlMs
+  assert.deepEqual(probe(), { status: 'known', value: 'windows:99' })
+  assert.equal(harness.identity.probes, 2, 'the re-probe after the window must not be lost')
+})
+
+test('notify handler defers stale trailing discovery inside the cache window but never double-dispatches', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const block =
+    identityCacheDeclarations(source) +
+    sliceHandlerSource(source, 'function hasLiveTrailingWorker()', 'function setDispatchWorkerPid') +
+    sliceHandlerSource(source, 'function probeProcessStartIdentity', 'function readLinuxProcessStartIdentity')
+
+  let livenessCalls = 0
+  const harness = baseProbeContext({
+    isProcessAlive: () => {
+      livenessCalls += 1
+      return true
+    }
+  })
+  harness.fs.files.set(
+    '/state/trailing.lock',
+    JSON.stringify({
+      pid: 4321,
+      startedAt: new Date(harness.clock.t).toISOString(),
+      processStartIdentity: 'windows:42'
+    })
+  )
+  const run = () => {
+    const keeps = harness.run(block, 'hasLiveTrailingWorker()')
+    return { keeps, probes: harness.identity.probes, livenessCalls }
+  }
+
+  // Event A: the trailing worker is alive and its identity is verified once.
+  const first = run()
+  assert.equal(first.keeps, true)
+  assert.equal(first.probes, 1)
+
+  // The worker dies and its pid is immediately reused. The next event inside
+  // the cache window sees the cached match: the stale worker is discovered
+  // LATE. That is the accepted trade — it suppresses a dispatch, and a
+  // suppressed dispatch can never start a second worker next to a live one.
+  harness.identity.answer = 'windows:99'
+  harness.clock.t += 5_000
+  const second = run()
+  assert.deepEqual(
+    { keeps: second.keeps, probes: second.probes },
+    { keeps: true, probes: 1 },
+    'within the identity cache window the gate must stay closed (skip dispatch), not re-probe'
+  )
+
+  // Past the window the gate re-opens exactly once: late discovery, not lost
+  // discovery, so the queued signal is eventually dispatched.
+  harness.clock.t += processIdentityCacheTtlMs
+  const third = run()
+  assert.deepEqual(
+    { keeps: third.keeps, probes: third.probes },
+    { keeps: false, probes: 2 },
+    'after the cache window a reused pid must be detected as stale so exactly one dispatch can proceed'
+  )
+})
+
+test('notify handler never opens the dispatch gate on a cache hit for a live worker', () => {
+  const source = buildNotifyHandler({
+    stateDir: '/home/user/.tokenboard',
+    notifyScriptPath: '/repo/scripts/notify.mjs',
+    nodePath: '/usr/bin/node'
+  })
+  const block =
+    identityCacheDeclarations(source) +
+    sliceHandlerSource(source, 'function hasLiveTrailingWorker()', 'function setDispatchWorkerPid') +
+    sliceHandlerSource(source, 'function probeProcessStartIdentity', 'function readLinuxProcessStartIdentity')
+
+  const harness = baseProbeContext({ isProcessAlive: () => true })
+  harness.fs.files.set(
+    '/state/trailing.lock',
+    JSON.stringify({
+      pid: 4321,
+      startedAt: new Date(harness.clock.t).toISOString(),
+      processStartIdentity: 'windows:42'
+    })
+  )
+
+  // A live worker's identity never changes, so a cache hit can only ever
+  // confirm it: across the whole cache window the gate stays closed and the
+  // probe is paid once. This is the direction the TTL increase must preserve —
+  // fewer dispatches, never a second worker beside a live one.
+  for (let event = 0; event < 3; event += 1) {
+    harness.clock.t += 4_000
+    assert.equal(
+      harness.run(block, 'hasLiveTrailingWorker()'),
+      true,
+      `event ${event + 1}: a live worker must never be judged stale`
+    )
+    assert.equal(harness.identity.probes, 1, `event ${event + 1}: the cached identity must be reused`)
+  }
+})
 
 // Waiting for the file to merely exist is a TOCTOU race: the writer creates it with open()
 // and only then writes, so under load a poll can observe an empty file and a single read

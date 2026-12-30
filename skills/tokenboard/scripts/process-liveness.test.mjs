@@ -3,7 +3,9 @@ import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import {
   currentProcessStartIdentity,
+  isProcessAlive,
   powershellCommand,
+  probeProcessLiveness,
   probeProcessStartIdentity,
   tasklistCommand
 } from './process-liveness.mjs'
@@ -203,3 +205,24 @@ test(
     assert.ok(Date.now() - startedAt < 3_500)
   }
 )
+
+test('a broken liveness probe is unknown, not dead', () => {
+  // Only ESRCH proves the process is gone. Classifying ANY other throw as
+  // dead (a TypeError from a broken binding, EINVAL, a platform quirk) is a
+  // classifier that fails in the direction of clearing someone else's live
+  // lock: the caller reads 'dead' and reclaims a lock whose owner is running.
+  const thrower = (code) => () => {
+    const error = code === 'TypeError' ? new TypeError('binding exploded') : Object.assign(new Error(code), { code })
+    throw error
+  }
+  const probe = (kill) => probeProcessLiveness(4321, { platform: 'linux', kill })
+
+  assert.equal(probe(thrower('ESRCH')), 'dead', 'ESRCH is the one code that proves death')
+  assert.equal(probe(thrower('EPERM')), 'alive', 'a permission error still proves existence')
+  assert.equal(probe(thrower('EINVAL')), 'unknown', 'an unrecognized error code is a failed probe, not a dead process')
+  assert.equal(probe(thrower('TypeError')), 'unknown', 'even a non-errno throw must not be read as death')
+
+  // isProcessAlive is the lock-family wrapper: unknown keeps the lock alive.
+  assert.equal(isProcessAlive(4321, { platform: 'linux', kill: thrower('EINVAL') }), true)
+  assert.equal(isProcessAlive(4321, { platform: 'linux', kill: thrower('ESRCH') }), false)
+})
