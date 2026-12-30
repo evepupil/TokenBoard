@@ -252,8 +252,13 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    - allowance))`, reusing the same `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
    constants as item 2 rather than inventing new ones: a real day's churn (measured ~55-64 entries/day
    up in 2026-12, same order of magnitude for deprecations down) has to stay clear of the guard in
-   both directions, and only the tighter of the two terms binds depending on how large the baseline is
-   relative to the allowance. `force` steps over this floor, exactly as it steps over the relative
+   both directions, and only the lower of the two terms binds depending on how large the baseline is
+   relative to the allowance — and for a floor, "lower" means "wider": at the measured healthy size
+   (10,436 entries, one day stale) the 5,000 constant is the lower term, so that is the line, not
+   `10,436 - 5,000 = 5,436`. Deliberately `min`, not `max`: taking the higher term would raise the
+   refusal line for exactly the large-catalogue case and make a legitimate mass deprecation harder to
+   publish, while adding nothing against the collapse class. `force` steps over this floor, exactly as
+   it steps over the relative
    growth allowance — both are guesses about ordinary churn, not compatibility limits — and a refusal
    on this branch always reports `gate=shrink; forced=no`, since a forced run cannot reach it.
 4. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a

@@ -392,8 +392,9 @@ describe('model pricing source', () => {
   })
 
   // The allowance is shared with the growth gate and widens the same way, so a long outage is not
-  // itself a reason to refuse a legitimately-slim catalogue: after enough days the floor drops
-  // below `baseline - allowance` and stops binding.
+  // itself a reason to refuse a legitimately-slim catalogue: after enough days `baseline - allowance`
+  // drops below the 5,000 constant and becomes the lower -- the wider -- term, until it reaches zero
+  // and the guard cannot bind at all.
   test('the shrink floor widens its tolerance with the outage the same way the growth allowance does', () => {
     // 1 day stale: allowance = max(5,000 floor, 200 x 1) = 5,000; floor = min(5,000, 9,909 - 5,000)
     // = 4,909, so 4,908 is refused and 4,909 is accepted.
@@ -420,11 +421,16 @@ describe('model pricing source', () => {
     expect(minimumModelPricingEntries(100, 1)).toBe(0)
     // 40 days of outage buys exactly 40 x 200 = 8,000 of tolerance -- past the 25-day crossover
     // where the per-day term, not the 5,000 growth floor, sizes the allowance. Which of the two
-    // terms binds depends on how large the baseline is relative to that allowance:
-    //   baseline - allowance <= 0            -> the allowance alone clears the whole catalogue.
-    //   0 < baseline - allowance < 5,000     -> the allowance term is the tighter one.
-    //   baseline - allowance >= 5,000        -> the shrink floor is the tighter one, and the
-    //                                           day-aware widening stops mattering.
+    // terms is the lower -- and therefore the one `Math.min` picks -- depends on how large the
+    // baseline is relative to that allowance. For a floor, lower means the guard binds later, so the
+    // lower term is the wider one:
+    //   baseline - allowance <= 0        -> the allowance clears the whole catalogue; floor is 0.
+    //   0 < baseline - allowance < 5,000 -> the allowance term is the lower (wider) one.
+    //   baseline - allowance >= 5,000    -> the 5,000 constant is the lower (wider) one, and the
+    //                                       day-aware widening stops mattering.
+    // Deliberately `min`, not `max`: taking the higher term would raise the refusal line for a
+    // healthy-size baseline (measured 10,436 -> 5,436 instead of 5,000), making a legitimate large
+    // deprecation harder to publish, while adding no protection against the collapse class.
     expect(minimumModelPricingEntries(8_000, 40)).toBe(0)
     expect(minimumModelPricingEntries(11_000, 40)).toBe(3_000)
     expect(minimumModelPricingEntries(20_000, 40)).toBe(5_000)
