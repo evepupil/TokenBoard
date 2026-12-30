@@ -58,6 +58,14 @@ const RefreshMarkerFileName = "model-pricing-refresh.json"
 // enough that a run's second provider prepare and back-to-back runs do not re-hit it.
 const RefreshFailureBackoff = 10 * time.Minute
 
+// TimeoutBackoff is the window recorded when a refresh failed because the
+// pagination WALL budget fired (round-3 P2-1). A wall timeout is not evidence
+// of a broken endpoint — a merely slow link trips it while the endpoint is
+// fine — so the client must not freeze that endpoint for ten minutes on top
+// of the 90s the attempt already cost. The short window still stops the
+// same-round retry storm; the next scheduled attempt is allowed again quickly.
+const TimeoutBackoff = 60 * time.Second
+
 // DynamicConfigFileName is the generated ccusage config inside the state
 // directory.
 const DynamicConfigFileName = "ccusage.dynamic.json"
@@ -247,7 +255,8 @@ func LoadCatalogue(input LoadInput) (Catalogue, error) {
 		if !input.Now.IsZero() {
 			failureTime = input.Now
 		}
-		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin, failureTime); markerErr != nil {
+		if markerErr := writeRefreshFailure(filepath.Join(stateDir, RefreshMarkerFileName), endpointOrigin,
+			failureTime, refreshFailureWindow(err)); markerErr != nil {
 			stderr(fmt.Sprintf(
 				"TokenBoard model pricing: refresh backoff could not be recorded (%s)", markerErr.Error()))
 		}
@@ -284,6 +293,12 @@ type refreshMarker struct {
 	Version        int    `json:"version"`
 	EndpointOrigin string `json:"endpointOrigin"`
 	FailedAt       string `json:"failedAt"`
+	// BackoffSeconds overrides the default RefreshFailureBackoff for this
+	// failure (a wall timeout records TimeoutBackoff). Optional and capped on
+	// read: a marker written by an older client has no field and keeps the
+	// ten-minute window, and a field larger than the default is clamped to it
+	// (the marker is a suppression, never a license to extend one).
+	BackoffSeconds int `json:"backoffSeconds,omitempty"`
 }
 
 // recentRefreshFailure reports the remaining backoff window when the marker records a
@@ -306,20 +321,44 @@ func recentRefreshFailure(path, endpointOrigin string, now time.Time) (time.Dura
 	if err != nil {
 		return 0, false
 	}
+	window := RefreshFailureBackoff
+	// A recorded shorter window (wall timeout) is honored; a longer or absent
+	// value keeps the standard failure window.
+	if marker.BackoffSeconds > 0 {
+		if short := time.Duration(marker.BackoffSeconds) * time.Second; short < window {
+			window = short
+		}
+	}
 	elapsed := now.Sub(failedAt)
-	if elapsed < 0 || elapsed >= RefreshFailureBackoff {
+	if elapsed < 0 || elapsed >= window {
 		return 0, false
 	}
-	return RefreshFailureBackoff - elapsed, true
+	return window - elapsed, true
 }
 
-func writeRefreshFailure(path, endpointOrigin string, now time.Time) error {
+func writeRefreshFailure(path, endpointOrigin string, now time.Time, window time.Duration) error {
 	marker := refreshMarker{
 		Version:        CacheSchemaVersion,
 		EndpointOrigin: endpointOrigin,
 		FailedAt:       now.UTC().Format(time.RFC3339Nano),
 	}
+	if window > 0 {
+		marker.BackoffSeconds = int(window / time.Second)
+	}
 	return writeJSONAtomically(path, marker, 0o600)
+}
+
+// refreshFailureWindow picks the suppression window from the failure cause:
+// the pagination wall budget firing is a slowness signal, not an
+// endpoint-failure evidence (round-3 P2-1) — it suppresses for TimeoutBackoff
+// instead of the ten-minute RefreshFailureBackoff, so a merely slow link keeps
+// retrying on later rounds instead of freezing the catalogue the way F1 set
+// out to unfreeze.
+func refreshFailureWindow(err error) time.Duration {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return TimeoutBackoff
+	}
+	return RefreshFailureBackoff
 }
 
 func isCacheFresh(catalogue Catalogue, now time.Time) bool {
@@ -362,14 +401,31 @@ func FetchCatalogue(
 	return restarted, err
 }
 
-// PaginationBudget bounds ONE catalogue pagination pass end to end. The
-// collector's run lock waits only 35s (cli.go withRunLock) before a hook
-// times out or yields, and a degraded endpoint can stall each page up to the
-// 20s RequestTimeout: a ~10-page catalogue would then hold the round open for
-// ~200s per pass (F3's restart doubles it). 90s is ~4x a healthy refresh at
-// observed page latencies, comfortably above normal slow-server paging, and
-// keeps the doubled worst case under the CLI's own 15-minute per-source
-// budget. A test may shrink it; production never does.
+// PaginationBudget bounds ONE catalogue pagination pass end to end.
+//
+// Sizing, measured (round-3 review, 2026-12-30, against the real production
+// endpoint over the exact ModelPricingURL shape the client uses): the live
+// catalogue is 11 pages / 10,436 rows / 7.09 MB; a full pass took 24.17s and
+// 25.05s on two runs, 1.17–3.83s per page. 90s is therefore ~3.6x a healthy
+// pass. The implied per-page tolerance is 90s / 11 pages ≈ 8.2s: a link three
+// to four times slower than healthy trips the budget — which is why such a
+// trip backs off for only TimeoutBackoff (P2-1) instead of the ten-minute
+// failure window.
+//
+// What this budget does NOT claim: respect for the collector run lock. That
+// lock (cli.go withRunLock) waits only 35s before a hook times out or yields,
+// and even the HEALTHY ~25s pass already spends ~71% of that window, with
+// F3's restart putting ~50s on the table for a merely unlucky first pass. The
+// fix is not to shrink this budget below a healthy refresh (that would turn
+// normal syncs into mass timeouts — worse than the original problem); it is to
+// move catalogue pagination OUT of the withRunLock critical section entirely,
+// a structural change scheduled as its own wave (round-3 P2-2). Until then,
+// treat 35s as an amplification risk this bound limits (200s+ unbounded → 90s)
+// but does not eliminate.
+//
+// The doubled worst case (two passes plus fresh budgets, 180s) still sits
+// under the CLI's own 15-minute per-source collection budget. A test may
+// shrink it; production never does.
 var PaginationBudget = 90 * time.Second
 
 // fetchCataloguePass runs one bounded pagination pass under its own

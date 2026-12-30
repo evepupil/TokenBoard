@@ -18,6 +18,23 @@ import (
 // only record the backoff marker if that restart also fails. Without the restart
 // the entire run's other prepares fall back to the stale cache for ~24h.
 
+// assertFetchBounded (round-3 P3-5) guards the documented obligation that
+// every catalogue request carries the pass deadline: if fetchCataloguePass
+// ever stopped attaching PaginationBudget to its requests, fetchers that
+// observe request.Context() would wait forever and the budget would be a
+// silent no-op. Test fetchers call this on every request.
+func assertFetchBounded(t *testing.T, request *http.Request) {
+	t.Helper()
+	deadline, ok := request.Context().Deadline()
+	if !ok {
+		t.Errorf("catalogue request for %q arrived without a deadline", request.URL.Query().Get("cursor"))
+		return
+	}
+	if remaining := time.Until(deadline); remaining > PaginationBudget+time.Second {
+		t.Errorf("request deadline leaves %s, want at most PaginationBudget (%s) + slack", remaining, PaginationBudget)
+	}
+}
+
 func expiredCursorResponse() *http.Response {
 	return rawResponse(
 		[]byte(`{"error":{"code":"BAD_REQUEST","message":"Model pricing cursor has expired; restart pagination"}}`),
@@ -57,6 +74,7 @@ func TestRestartsPaginationOnceWhenALaterPageExpires(t *testing.T) {
 	}
 	var calls []call
 	fetcher := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
 		cursor := request.URL.Query().Get("cursor")
 		calls = append(calls, call{cursor: cursor, ifNoneMatch: request.Header.Get("if-none-match")})
 		switch len(calls) {
@@ -111,6 +129,7 @@ func TestRecordsMarkerWhenTheRestartAlsoFails(t *testing.T) {
 
 	calls := 0
 	fetcher := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
 		calls++
 		switch calls {
 		case 1:
@@ -152,6 +171,7 @@ func TestUnpromptedNotModifiedFailsTheRestartPass(t *testing.T) {
 	stateDir := t.TempDir()
 	writeStaleCacheWithETag(t, stateDir)
 	fetcher := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
 		cursor := request.URL.Query().Get("cursor")
 		switch cursor {
 		case "":
@@ -196,6 +216,7 @@ func TestPaginationPassStopsAtTheWallBudget(t *testing.T) {
 
 	pages := 0
 	fetcher := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
 		pages++
 		if request.URL.Query().Get("cursor") == "c3" {
 			return jsonResponse(t, cataloguePage([]map[string]any{modelRow("late-model", nil)}, nil), nil), nil
@@ -224,9 +245,114 @@ func TestPaginationPassStopsAtTheWallBudget(t *testing.T) {
 	}
 }
 
+// TestWallTimeoutRecordsAShortBackoffNotTheFailureWindow pins round-3 P2-1:
+// the wall budget firing is NOT evidence of a broken endpoint — a merely slow
+// link (or a growing catalogue) trips it while the endpoint is fine. Recording
+// the standard 10-minute marker would burn 90s of traffic per attempt and
+// then block retries for ten minutes, freezing the catalogue on exactly the
+// tool-source-only machines F1 set out to un-freeze. A timeout records a
+// short window instead, and the next prepare after it retries. A real failure
+// (503) keeps the long window.
+func TestWallTimeoutRecordsAShortBackoffNotTheFailureWindow(t *testing.T) {
+	original := PaginationBudget
+	PaginationBudget = 50 * time.Millisecond
+	t.Cleanup(func() { PaginationBudget = original })
+
+	stateDir := t.TempDir()
+	writeStaleCacheWithETag(t, stateDir)
+	fetches := 0
+	slow := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
+		fetches++
+		select {
+		case <-time.After(300 * time.Millisecond):
+			return jsonResponse(t, cataloguePage([]map[string]any{modelRow("gpt-6-astra", nil)}, nil), nil), nil
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+	}
+	log := &diagnosticLog{}
+	first := mustLoadCatalogue(t, LoadInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Now:      mustTime(t, "2026-09-10T00:00:00.000Z"),
+		Fetcher:  slow,
+		Stderr:   log.write,
+	})
+	if first.Source != "cache" {
+		t.Fatalf("source = %q, want the cache fallback after the timeout", first.Source)
+	}
+	requireContains(t, log.text(), "refresh failed (context deadline exceeded)")
+	marker := readJSONFile(t, filepath.Join(stateDir, RefreshMarkerFileName))
+	window := testNumber(t, marker["backoffSeconds"])
+	if window != 60 {
+		t.Fatalf("marker backoffSeconds = %v, want 60: a wall timeout must not claim the 10-minute endpoint-failure window", window)
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
+	}
+
+	// Two minutes later (past the short window, deep inside the ten-minute
+	// one) the next prepare must hit the network again.
+	second := mustLoadCatalogue(t, LoadInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Now:      mustTime(t, "2026-09-10T00:02:00.000Z"),
+		Fetcher:  slow,
+		Stderr:   log.write,
+	})
+	if second.Source != "cache" {
+		t.Fatalf("source = %q, want the cache fallback again", second.Source)
+	}
+	if fetches != 2 {
+		t.Fatalf("fetches = %d, want 2: the short timeout window must expire and allow a retry", fetches)
+	}
+}
+
+// TestEndpointFailureKeepsTheLongBackoffWindow pins the other side: a real
+// failure response keeps the standard 10-minute suppression so the
+// run-level backoff stays intact.
+func TestEndpointFailureKeepsTheLongBackoffWindow(t *testing.T) {
+	stateDir := t.TempDir()
+	writeStaleCacheWithETag(t, stateDir)
+	fetches := 0
+	failing := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
+		fetches++
+		return unavailableResponse(), nil
+	}
+	mustLoadCatalogue(t, LoadInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Now:      mustTime(t, "2026-09-10T00:00:00.000Z"),
+		Fetcher:  failing,
+	})
+	marker := readJSONFile(t, filepath.Join(stateDir, RefreshMarkerFileName))
+	if window := testNumber(t, marker["backoffSeconds"]); window != 600 {
+		t.Fatalf("marker backoffSeconds = %v, want 600 for an endpoint failure", window)
+	}
+	// +2 minutes: still suppressed (well inside the long window).
+	log := &diagnosticLog{}
+	result := mustLoadCatalogue(t, LoadInput{
+		Endpoint: "https://tokenboard.example",
+		StateDir: stateDir,
+		Now:      mustTime(t, "2026-09-10T00:02:00.000Z"),
+		Fetcher:  failing,
+		Stderr:   log.write,
+	})
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1: a genuine failure keeps the ten-minute suppression", fetches)
+	}
+	requireContains(t, log.text(), "not retrying for another")
+	if result.Source != "cache" {
+		t.Fatalf("source = %q, want cache", result.Source)
+	}
+}
+
 func TestPageZeroFailureDoesNotTriggerARestart(t *testing.T) {
 	calls := 0
-	fetcher := func(*http.Request) (*http.Response, error) {
+	fetcher := func(request *http.Request) (*http.Response, error) {
+		assertFetchBounded(t, request)
 		calls++
 		return expiredCursorResponse(), nil
 	}
@@ -251,6 +377,7 @@ func TestPaginationLimitReturnsErrorWithoutRestarting(t *testing.T) {
 	newLimitFetcher := func(calls *int) func(*http.Request) (*http.Response, error) {
 		seen := map[string]bool{}
 		return func(request *http.Request) (*http.Response, error) {
+			assertFetchBounded(t, request)
 			*calls++
 			cursor := request.URL.Query().Get("cursor")
 			if seen[cursor] {
