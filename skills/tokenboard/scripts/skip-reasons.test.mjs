@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { coordinatedSync } from './coordinator.mjs'
 import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
 import { buildStatus } from './status.mjs'
+import { skipReasons } from './skip-reasons.mjs'
 
 // The skip-reason names used to exist twice: as literals at each `coordinator.mjs` producer and as
 // a hand-copied `Set` in `status.mjs`, with a text scan standing in for the link between them. A
@@ -121,20 +122,56 @@ test('the report still names each shared reason and buckets the rest', async () 
   for (const reason of known) assert.equal(summary.skippedReasons[reason], 1, `${reason} keeps its name`)
 })
 
-test('the waited-and-empty skip path carries a reason', () => {
-  // This path is reached only by waiting out another holder with an empty queue afterwards, and
-  // none of the injectable seams (memory fs, process.kill, sleep) let a test sit between the acquire
-  // and the signal read, so it is asserted where it is decided: the one return in `runCoordinator`
-  // that reports `waitedForLock` without running must name itself. The user-visible half — a notice
-  // that used to render `（）` — is covered behaviourally by the next test.
-  const source = withoutComments(readScript('coordinator.mjs'))
-  const waited = source
-    .split('\n')
-    .filter((line) => line.includes('waitedForLock: true') && line.includes('skippedSync: true'))
-  assert.equal(waited.length, 1, `expected exactly one waited-and-skipped return, found ${waited.length}`)
-  assert.ok(
-    /skippedReason:\s*skipReasons\.[A-Za-z]+/.test(waited[0]),
-    `that return must name its reason: ${waited[0].trim()}`
+test('the waited-and-empty skip records its reason in the run log', () => {
+  // Driven through the same two seams `coordinator.test.mjs` already uses for a busy lock:
+  // `process.kill` clears the holder on the second probe so the wait ends in an acquire, and
+  // `readdir: () => []` covers the state-directory scan the signal read performs. With both the
+  // branch is reached on the first attempt; the assertion goes all the way to the file on disk,
+  // because a name that exists only in memory is not the contract the report reads.
+  const fs = memoryRuntime({
+    '/state/sync.lock': JSON.stringify({ pid: 200, startedAt: '2026-05-22T10:00:00.000Z' })
+  })
+  let lockChecks = 0
+  const process = {
+    pid: 201,
+    kill: (pid) => {
+      if (pid !== 200) return true
+      lockChecks += 1
+      if (lockChecks >= 2) {
+        fs.unlink('/state/sync.lock')
+        const error = new Error('ESRCH')
+        error.code = 'ESRCH'
+        throw error
+      }
+      return true
+    }
+  }
+  let runs = 0
+  const result = coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      process,
+      sleep: () => {},
+      readdir: () => [],
+      executeSync: (trigger) => {
+        runs += 1
+        return { source: trigger.source }
+      }
+    }
+  )
+  assert.equal(result.waitedForLock, true)
+  assert.equal(result.skippedSync, true)
+  assert.equal(runs, 0, 'the waited-and-empty path must not start a scan')
+  assert.equal(result.skippedReason, skipReasons.noPendingSignal)
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.equal(lastRun.status, 'skipped')
+  assert.equal(
+    lastRun.coordination.skippedReason,
+    skipReasons.noPendingSignal,
+    'the reason has to survive into the on-disk record the status report reads'
   )
 })
 
