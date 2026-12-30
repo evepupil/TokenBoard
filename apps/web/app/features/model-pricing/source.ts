@@ -192,10 +192,15 @@ export function allowedModelPricingEntries(previousModelCount: number, staleDays
 // days. That is why the only thing standing between a truncation and a long outage is this guard
 // refusing the truncation in the first place, so `model_count` keeps its true value.
 //
-// The floor is the tighter of `modelPricingShrinkFloorEntries` (an absolute number of entries worth
+// The floor is the LOWER of `modelPricingShrinkFloorEntries` (an absolute number of entries worth
 // protecting, so a small legitimate catalogue is never refused for being small) and
 // `previousModelCount - allowance` (the baseline minus the *same* allowance the growth gate spends
-// on its way up). Reusing `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
+// on its way up). Lower means wider tolerance for this guard, and it is deliberate: `Math.min`
+// keeps the refusal line at 5,000 entries for a healthy-size baseline (e.g. measured 10,436 minus
+// 5,000 allowance = 5,436, but the constant caps it at 5,000), so a legitimate large deprecation is
+// less likely to be refused; taking the max instead would raise the false-rejection line and buy
+// nothing for the collapse class this gate exists to stop. Reusing
+// `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
 // rather than inventing new constants is the point: an ordinary day's churn is a handful of entries
 // either direction, so the tolerance for shrinking is the same tolerance granted for growing.
 // Clamped at zero: a baseline smaller than one allowance has no floor worth protecting, since
@@ -311,11 +316,19 @@ export function normalizeModelsDevPayload(
   // which is what keeps the three discriminator values mutually exclusive.
   const staleDays = previous ? baselineStaleDays(fetchedAt, previous.lastSuccessAt) : 1
   const shrinkFloor = input.force || !previous ? 0 : minimumModelPricingEntries(previous.modelCount, staleDays)
-  if (models.length < shrinkFloor && previous) {
+  if (
+    models.length < shrinkFloor &&
+    // Not a behavior guard -- `!previous` already zeroed `shrinkFloor` above and `models.length >= 1`
+    // is guaranteed past the empty-catalogue check, so the numeric test can never be true without a
+    // baseline. The narrowing is here so the message may read `previous.modelCount` without a
+    // non-null assertion.
+    previous
+  ) {
     throw new Error(
       `Model pricing source returned ${models.length} models; refusing the catalogue because it is a sudden ` +
         `shrink from ${previous.modelCount} entries accepted on ${previous.lastSuccessAt ?? 'an unknown date'} ` +
-        `(gate=shrink; forced=no; the floor for this sync is ${shrinkFloor} entries -- the tighter of the ` +
+        `(gate=shrink; forced=no; the floor for this sync is ${shrinkFloor} entries -- the lower, wider ` +
+        `of the ` +
         `${modelPricingShrinkFloorEntries}-entry shrink floor and that baseline minus the same day-aware ` +
         `allowance the growth gate spends, so the baseline never moves to a collapsed size; a forced sync ` +
         `steps over this floor when a real deprecation genuinely needs it, but never the ` +
