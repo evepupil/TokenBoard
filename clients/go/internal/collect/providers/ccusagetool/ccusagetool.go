@@ -29,6 +29,7 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionusage"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
+	"github.com/MisonL/TokenBoard/clients/go/internal/state"
 )
 
 // DefaultCcusageTimeoutMs matches the claude-code budget: ccusage walks the
@@ -86,20 +87,35 @@ func Collect(ctx context.Context, source contract.Source, options Options) ([]co
 	// Same consumption rule as the claude-code and codex providers: the
 	// endpoint comes from the environment, hook mode stays offline, and the
 	// pricing narration only belongs in the log when a server is configured.
+	// The state directory resolves through the provider's own env and home the
+	// same way the other three do — letting pricing fall back to its
+	// process-environment default would write prepare artifacts into the
+	// developer's home even when the caller injected TOKENBOARD_STATE_DIR,
+	// and the prepare memo keys on the resolved directory.
 	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	stateDir := strings.TrimSpace(options.StateDir)
+	if stateDir == "" {
+		stateDir = state.ResolveDir(env, homeDir(options))
+	}
 	var pricingStderr func(string)
 	if endpoint != "" {
 		pricingStderr = stderr
 	}
 	prepared, err := pricing.Prepare(pricing.PrepareInput{
 		Endpoint:       endpoint,
-		StateDir:       options.StateDir,
+		StateDir:       stateDir,
 		HookMode:       env("TOKENBOARD_HOOK_MODE") == "1",
 		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
 		Fetcher:        options.PricingFetcher,
 		Stderr:         pricingStderr,
 	})
 	if err != nil {
+		// Same as the claude-code and DeepSeek Harness providers: the parse
+		// error alone ("unexpected EOF") names no file; the operator has to
+		// know which config broke collection.
+		if explicit := strings.TrimSpace(env("TOKENBOARD_CCUSAGE_CONFIG")); explicit != "" {
+			return nil, fmt.Errorf("ccusagetool: model pricing config %s: %w", explicit, err)
+		}
 		return nil, err
 	}
 	runner := options.Runner
@@ -177,6 +193,20 @@ func readCcusageTimeoutMs(env func(string) string) int {
 		return value
 	}
 	return DefaultCcusageTimeoutMs
+}
+
+// homeDir mirrors the other providers' helper: an explicit option home wins,
+// otherwise the process home, otherwise empty (state.ResolveDir then yields a
+// relative .tokenboard, exactly like the claude-code and codex paths).
+func homeDir(options Options) string {
+	if options.HomeDir != "" {
+		return options.HomeDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
 }
 
 func init() {

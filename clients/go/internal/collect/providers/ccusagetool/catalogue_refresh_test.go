@@ -14,10 +14,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
+	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
 )
 
 // responseWithBody wraps a status + body as one catalogue HTTP answer.
@@ -138,6 +141,73 @@ func TestStaysSilentOnPricingWithoutAnEndpoint(t *testing.T) {
 	joined := strings.Join(lines, "\n")
 	if strings.Contains(joined, "TokenBoard model pricing") {
 		t.Fatalf("stderr = %q, want no pricing diagnostics without an endpoint", joined)
+	}
+}
+
+// TestStateDirResolvesThroughTheInjectedEnvironment pins the provider half of
+// the P2-1 fix: an empty Options.StateDir must resolve via the injected env
+// and HomeDir like the claude-code/codex/DSH providers do, never fall through
+// to pricing.defaultStateDir()'s process-environment lookup — which wrote the
+// prepare artifacts into the developer's real home state directory even when
+// the test supplied everything through fakes.
+func TestStateDirResolvesThroughTheInjectedEnvironment(t *testing.T) {
+	isolatedHome := t.TempDir()
+	t.Setenv("HOME", isolatedHome)
+	t.Setenv("TOKENBOARD_STATE_DIR", "")
+	t.Setenv("TOKENBOARD_CONFIG_DIR", "")
+	stateDir := t.TempDir()
+	envValues := map[string]string{
+		"TOKENBOARD_STATE_DIR": stateDir,
+		"TOKENBOARD_ENDPOINT":  "https://tokenboard.example",
+	}
+	fetcher := func(*http.Request) (*http.Response, error) {
+		return responseWithBody(cataloguePageJSON(t), http.StatusOK), nil
+	}
+	runner := &testRunner{t: t, responses: map[string]any{
+		"goose daily --json --timezone Asia/Shanghai": ordered(t, `{"daily": []}`),
+	}}
+	_, err := Collect(context.Background(), contract.SourceGoose, Options{
+		Timezone:       testTimezone,
+		CollectedAt:    testCollectedAt,
+		Env:            envFunc(envValues),
+		Runner:         runner.run,
+		HomeDir:        t.TempDir(),
+		PricingFetcher: fetcher,
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(isolatedHome, ".tokenboard")); !os.IsNotExist(err) {
+		t.Fatalf("isolated HOME gained a .tokenboard directory (stat err = %v): the prepare used the process-default state dir", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, pricing.CacheFileName)); err != nil {
+		t.Fatalf("injected TOKENBOARD_STATE_DIR must receive the refresh: %v", err)
+	}
+}
+
+// TestNamesTheExplicitConfigWhenThePrepareFails mirrors the claude-code and
+// DeepSeek Harness providers: a broken user ccusage config must be named in
+// the error, not left as a bare JSON parse message.
+func TestNamesTheExplicitConfigWhenThePrepareFails(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "broken-ccusage.json")
+	if err := os.WriteFile(broken, []byte(`{"defaults": `), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envValues := map[string]string{"TOKENBOARD_CCUSAGE_CONFIG": broken}
+	runner := &testRunner{t: t, responses: map[string]any{}}
+	_, err := Collect(context.Background(), contract.SourceAmp, Options{
+		Timezone:    testTimezone,
+		CollectedAt: testCollectedAt,
+		StateDir:    t.TempDir(),
+		Env:         envFunc(envValues),
+		Runner:      runner.run,
+		HomeDir:     t.TempDir(),
+	})
+	if err == nil {
+		t.Fatal("Collect: want the prepare failure")
+	}
+	if !strings.Contains(err.Error(), broken) {
+		t.Fatalf("error = %v, want it to name %s", err, broken)
 	}
 }
 
