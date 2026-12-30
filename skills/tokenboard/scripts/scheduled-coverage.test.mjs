@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { sourceCoveredByScheduledRun } from './scheduled-coverage.mjs'
+import { lastVerifiedScheduledCollectMs, sourceCoveredByScheduledRun } from './scheduled-coverage.mjs'
 import { writeScheduledSyncState } from './scheduled-sync-state.mjs'
 import { memoryRuntime } from './coordinator-test-helpers.mjs'
 
@@ -234,4 +234,56 @@ test('a run that skipped another source still covers this one', () => {
 // not change on the day the skill upgrades.
 test('a state file without the degraded marker keeps its old verdict', () => {
   assert.equal(covered(stateFs()), true)
+})
+
+// ---------------------------------------------------------------------------
+// N1-B regression gate. `lastVerifiedScheduledCollectMs` refusing to answer without an
+// explicit `maxAgeMs` is the only thing keeping the starvation window and the coverage
+// window from collapsing back onto one constant: if it defaulted, the documented 48h
+// would silently behave as 24h again, and every existing case would still pass because
+// they all sample inside both bounds.
+// ---------------------------------------------------------------------------
+
+test('the scheduled collector refuses to answer without its own age bound', () => {
+  const fresh = new Date(Date.parse('2026-11-27T12:30:00.000Z') - 60_000).toISOString()
+  const files = {
+    '/state/scheduled-sync-state.json': JSON.stringify({
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: new Date(Date.parse(fresh) - 60_000).toISOString(),
+      updatedAt: fresh,
+      completedAt: fresh
+    })
+  }
+  const clock = () => Date.parse('2026-11-27T12:31:00.000Z')
+  const readFile = (path) => {
+    if (!(path in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    return files[path]
+  }
+  // A one-minute-old row is evidence under any sane bound, so answering here could only come from a
+  // fallback. That is the regression this pins: were the reader to borrow the coverage window, the
+  // documented 48h starvation window would behave as 24h again and every other case in this file
+  // would still pass, because they all sample inside both bounds.
+  assert.equal(
+    lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', now: clock, readFile }),
+    undefined,
+    'no maxAgeMs must yield no evidence, not the coverage default'
+  )
+  assert.equal(
+    lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', maxAgeMs: 0, now: clock, readFile }),
+    undefined,
+    'a non-positive bound is not a bound'
+  )
+  assert.equal(
+    lastVerifiedScheduledCollectMs({
+      stateDir: '/state',
+      source: 'codex',
+      maxAgeMs: 24 * 3_600_000,
+      now: clock,
+      readFile
+    }),
+    Date.parse(fresh),
+    'with a bound it does answer, so the silence above is about the parameter'
+  )
 })
