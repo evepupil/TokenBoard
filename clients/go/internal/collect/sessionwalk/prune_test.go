@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -503,21 +504,46 @@ func TestDiagnosticHandlesACutScanRoot(t *testing.T) {
 		t.Errorf("diagnostic = %q, want a command that can actually measure the root", line)
 	}
 
-	// Executable proof, not a text match: run the emitted command and require output.
-	// Skip on Windows, where there is no sh and the hint targets POSIX tooling anyway.
+	// Run the emitted command, and require it to actually measure the root. Two earlier
+	// versions of this assertion were weak in ways the re-review caught: "output is
+	// non-empty" can never fail (`wc -l` always prints a number, including 0 when the path
+	// does not resolve), and the emitted path is itself rewritten by redact.LocalPaths when
+	// TMPDIR sits under an account home - so the command as printed would count a
+	// nonexistent path and still look green. Both are fixed: the redacted spelling is
+	// restored to the real root (that is exactly what an operator retypes), stderr must be
+	// clean, and the number must equal the entries that are really there.
 	if runtime.GOOS == "windows" {
 		t.Skip("the hint is a POSIX shell template")
 	}
-	index := strings.Index(line, "ls -1A ")
+	index := strings.Index(line, "): ls -1A ")
 	if index < 0 {
-		t.Fatal("no root hint to run")
+		t.Fatalf("no runnable root hint in %q", line)
 	}
-	command := strings.TrimSpace(line[index:])
-	out, err := exec.Command("sh", "-c", command).CombinedOutput()
+	command := strings.TrimSpace(line[index+3:])
+	printed := redact.LocalPaths(root)
+	if printed != root {
+		if !strings.Contains(command, printed) {
+			t.Fatalf("command %q lost the redacted root %q", command, printed)
+		}
+		command = strings.ReplaceAll(command, printed, root)
+	}
+	cmd := exec.Command("sh", "-c", command)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("running the emitted hint %q: %v (stderr=%q)", command, err, stderr.String())
+	}
+	if strings.TrimSpace(stderr.String()) != "" {
+		t.Fatalf("hint %q wrote to stderr: %q", command, stderr.String())
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(stdout.String()))
 	if err != nil {
-		t.Fatalf("running the emitted hint %q: %v (%s)", command, err, out)
+		t.Fatalf("hint %q output %q is not a count", command, stdout.String())
 	}
-	if strings.TrimSpace(string(out)) == "" {
-		t.Fatalf("the emitted hint %q produced no output, which is the empty-result failure", command)
+	// Four .jsonl children against a cap of two: a hint that cannot see the root yields 0.
+	if count != 4 {
+		t.Fatalf("hint %q counted %d entries, want the 4 that are really in the root - a below-the-root form returns 0 here",
+			command, count)
 	}
 }

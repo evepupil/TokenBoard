@@ -219,13 +219,11 @@ func TestWarmHomesAndTheCollectionResolveTheSameHomesFromTheEnvironment(t *testi
 	if len(preferringOptions) != 1 || preferringOptions[0] != explicit {
 		t.Fatalf("homes = %q, want the explicit list to win in the collection", preferringOptions)
 	}
-	// The point of the previous lines: an explicit override is invisible to an
-	// environment-only read, which is exactly what the warm would then miss.
-	for _, entry := range viaEnvironment {
-		if entry == explicit {
-			t.Fatalf("environment-only resolution = %q, want the explicit home to be absent", viaEnvironment)
-		}
-	}
+	// Deliberately no extra assertion that the explicit home is "absent from viaEnvironment":
+	// with a fresh TempDir that condition can never be violated, so it would be a test that
+	// cannot fail. The discriminating guard for that seam is
+	// TestWarmCannotSeeTheHomeDirAxisTheCollectionHonours below, which does go red when the
+	// HomeDir axis is dropped (verified by mutation).
 }
 
 // The second axis with the same shape, and the more likely one to be tripped: the scoped
