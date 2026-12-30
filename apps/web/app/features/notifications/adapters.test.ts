@@ -106,19 +106,33 @@ describe('notification adapters', () => {
     }
   })
 
-  // One metric, one name across every surface. The web dashboard, the leaderboard, the public card's
-  // own label table and the report page all call this column 不含缓存读; the chat templates had
-  // invented 去缓存读 for it, and the public card caption abbreviated to 不含缓存 next to a label that
-  // reads 今日不含缓存读. Either way a reader comparing surfaces sees two names for one number and
-  // reasonably asks whether they are two measures — the same failure class as printing two measures
+  // One Chinese name for one metric across every surface. The web dashboard, the leaderboard, the
+  // public card's own label table and the report page all call this column 不含缓存读; the chat
+  // templates had invented 去缓存读 for it, and the public card caption abbreviated it to 不含缓存 next to
+  // a label reading 今日不含缓存读. Either way a reader comparing surfaces sees two names for one number
+  // and reasonably asks whether they are two measures — the same failure class as printing two measures
   // under the word "token".
   //
+  // Scope is the Chinese text only, deliberately. The English side of the same card still has two
+  // spellings for this metric — the label table says `No Cache Read` / `Today No Cache Read`
+  // (`svg.ts:593/597/601`) while the sub-caption says `Fresh <number>` (`:652/701`) — and unifying that
+  // is a separate ticket with a render check, not something this guard claims. The reason is mechanical:
+  // `metricSubCaption` output is painted at a fixed `font-size` (`svg.ts:185`) inside columns of
+  // `totalWidth / count` (`:168`), and the only sizing logic in the card is `fitBigNumberSize` (`:566`),
+  // which applies to the big value (`:177`) and never to a caption. Nothing adapts or clips a caption,
+  // so turning `Fresh 9,850` (12 chars) into `No cache read 9,850` (19 chars) can run into the
+  // neighbouring column unless someone measures the rendered card. An earlier version of this note
+  // justified keeping `Fresh` by calling it the card's English idiom family and citing `Fresh Input 42%`
+  // at `:342` — that label is the cache matrix's *percentage* of fresh input (`新增输入`), a different
+  // measure, so it was not the argument it was made out to be. The decision stands on the width facts
+  // above; the English rename waits for a ticket that can verify it.
+  //
   // Scanned the same way `lib/security-headers.test.ts` scans for inline `style=`: walk the source
-  // tree, collect offenders, no file list to keep in sync. The truncated form is caught by a
-  // lookahead, so the canonical term itself (and 总量不含缓存读, which ends in it) stays untouched.
-  // Test files are out of scope because they assert against rendered output — a stale expectation
-  // there fails on its own; this guard is for the name surviving in shipped text and comments.
-  test('the app never names this measure anything but 不含缓存读', async () => {
+  // tree, collect offenders, no file list to keep in sync. The truncated form is caught by a lookahead,
+  // so the canonical term itself (and 总量不含缓存读, which ends in it) stays untouched. Test files are out
+  // of scope because they assert against rendered output — a stale expectation there fails on its own;
+  // this guard is for the name surviving in shipped text and comments.
+  test('the app never gives this measure a second Chinese name', async () => {
     const { readdir, readFile } = await import('node:fs/promises')
     const { join } = await import('node:path')
     // `fileURLToPath`, not `URL#pathname`: on win32 the pathname of `file:///C:/...` is `/C:/...`,
