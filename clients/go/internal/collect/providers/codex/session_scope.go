@@ -1169,6 +1169,16 @@ func (runner *scopeRunner) readSessionRoots(codexHome string, homeIndex int) ([]
 		if !ok {
 			continue
 		}
+		if files.Gap != nil {
+			// Sessions past a scan ceiling are skipped and said so, not refused:
+			// the same default the bounded session scanner uses for the other
+			// sources, and the providerRun wires this sink to its stderr. The
+			// scoped collection then reports what it could read instead of failing
+			// the whole source over one over-deep subtree.
+			if runner.options.OnProjectionDiagnostic != nil {
+				runner.options.OnProjectionDiagnostic(files.Gap.Diagnostic("codex"))
+			}
+		}
 		details, err := scopeRootLstat(rootPath)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {

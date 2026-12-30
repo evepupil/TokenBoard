@@ -1044,6 +1044,18 @@ func (r *Rules) DiscoverCodexContextPricingFiles(input DiscoverInput) (CodexCont
 			if !ok {
 				continue
 			}
+			if root.Gap != nil {
+				// The walk cut a subtree, so this inventory is short by whatever
+				// lived below it. Overflow is the inventory's existing "I did not
+				// see everything" signal and the caller's degrade hinge: with no
+				// model needing context pricing the partial set is harmless, and
+				// with one it refuses to correct costs against a truncated file
+				// list instead of silently under-pricing. (The error the caller
+				// raises names the file-count ceiling; a depth cut reaches the
+				// same gate, and distinguishing the two texts belongs to that
+				// call site.)
+				overflow = true
+			}
 			for _, relativePath := range root.Paths {
 				physicalPath := filepath.Join(root.RootDir, relativePath)
 				identityPath := resolvePath(filepath.Join(rootPath, relativePath))

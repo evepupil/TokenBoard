@@ -1,0 +1,345 @@
+package sessionwalk
+
+// Wave G2, part 2: the pruning report itself. A bounded walk that cuts a subtree
+// has to say so, in numbers and in paths an operator can act on, because the
+// caller decides what a gap means for cursor state.
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
+)
+
+// The ceilings guard against a runaway tree, not against a tree that merely
+// nests past the cap while staying small. Cutting a subtree has to be visible to
+// the caller, or "skipped" turns into silent data loss.
+func TestResolveReportsThePrunedSubtrees(t *testing.T) {
+	root := t.TempDir()
+	deep := root
+	for level := 1; level <= 11; level++ {
+		deep = filepath.Join(deep, fmt.Sprintf("d%d", level))
+		if err := os.Mkdir(deep, 0o700); err != nil {
+			t.Fatalf("create depth fixture: %v", err)
+		}
+	}
+	writeFixtureFile(t, filepath.Join(deep, "deep.jsonl"))
+	writeFixtureFile(t, filepath.Join(root, "shallow.jsonl"))
+
+	files, _, err := Resolve(root, Options{MaxDepth: 8})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if files.Gap == nil {
+		t.Fatal("a walk that cut a subtree must report it; the zero value means nothing was cut")
+	}
+	if files.Gap.DepthCuts != 1 {
+		t.Errorf("DepthCuts = %d, want 1", files.Gap.DepthCuts)
+	}
+	if files.Gap.CutDirs != 1 {
+		t.Errorf("CutDirs = %d, want 1", files.Gap.CutDirs)
+	}
+	if files.Gap.DeepestCutDepth != 9 {
+		t.Errorf("DeepestCutDepth = %d, want 9 (the ninth directory below the root is the first cut one)", files.Gap.DeepestCutDepth)
+	}
+	if files.Gap.DepthLimit != 8 || files.Gap.EntryLimit != MaxWalkEntries {
+		t.Errorf("limits = %+v, want the ones the walk ran with", files.Gap)
+	}
+	if len(files.Gap.Samples) != 1 || files.Gap.Samples[0] != "d1/d2/d3/d4/d5/d6/d7/d8/d9" {
+		t.Errorf("Samples = %q, want the root-relative path of the cut directory", files.Gap.Samples)
+	}
+}
+
+func TestResolveReportsEntryCapCuts(t *testing.T) {
+	root := t.TempDir()
+	writeFixtureFile(t, filepath.Join(root, "a.jsonl"))
+	for _, name := range []string{"b1.jsonl", "b2.jsonl", "b3.jsonl"} {
+		writeFixtureFile(t, filepath.Join(root, "big", name))
+	}
+
+	files, _, err := Resolve(root, Options{MaxEntries: 2})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if files.Gap == nil {
+		t.Fatal("a truncated listing must be reported as a gap")
+	}
+	if files.Gap.EntryCuts != 1 || files.Gap.CutDirs != 1 {
+		t.Errorf("cuts = %+v, want one entry cut", files.Gap)
+	}
+	if files.Gap.DeepestCutDepth != 1 {
+		t.Errorf("DeepestCutDepth = %d, want 1", files.Gap.DeepestCutDepth)
+	}
+	if len(files.Gap.Samples) != 1 || files.Gap.Samples[0] != "big" {
+		t.Errorf("Samples = %q, want the cut directory itself", files.Gap.Samples)
+	}
+}
+
+// A clean tree must not fabricate a gap: the zero value of the report is what
+// keeps every caller that does not look at it behaving exactly as before.
+func TestResolveReportsNoPruningForAWholeTree(t *testing.T) {
+	root := t.TempDir()
+	writeFixtureFile(t, filepath.Join(root, "a", "nested.jsonl"))
+
+	files, _, err := Resolve(root, Options{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if files.Gap != nil {
+		t.Fatalf("Pruned = %+v, want none for a tree the walk read completely", files.Gap)
+	}
+}
+
+// The field shape: the scan root is reached through a symlink, so the path the
+// walker names is on another volume and carries no account segment for the
+// redactor to strip. The report has to keep both spellings — the configured one
+// is the path the operator can actually run `find` on — and the cut depth must
+// count the tree that was walked, not the link layers that reached it.
+func TestResolveCountsPruningBelowASymlinkedRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating a symlink on Windows needs developer mode or an elevated process")
+	}
+	outer := t.TempDir()
+	configured := filepath.Join(outer, ".claude", "projects")
+	realRoot := filepath.Join(outer, "volume", "projects")
+	if err := os.MkdirAll(realRoot, 0o700); err != nil {
+		t.Fatalf("create the linked volume tree: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(configured), 0o700); err != nil {
+		t.Fatalf("create configured parent: %v", err)
+	}
+	if err := os.Symlink(realRoot, configured); err != nil {
+		t.Fatalf("link the configured root: %v", err)
+	}
+
+	// 14 levels under the volume root, matching the tree that tripped the field
+	// report: projects/<slug>/evidence/<repo>/frontend/src/i18n/locales/en-US.
+	deep := realRoot
+	for _, segment := range []string{
+		"-Users-Zoeslug--somewhere-TokenBoard", "evidence", "repo", "frontend", "src",
+		"i18n", "locales", "en-US", "extra1", "extra2", "extra3", "extra4", "extra5", "extra6",
+	} {
+		deep = filepath.Join(deep, segment)
+		if err := os.Mkdir(deep, 0o700); err != nil {
+			t.Fatalf("create deep fixture: %v", err)
+		}
+	}
+
+	files, _, err := Resolve(configured, Options{MaxDepth: 8})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if files.Gap == nil {
+		t.Fatal("the cut subtrees must be reported")
+	}
+	// Depth is counted from the resolved root: the slug directory is level 1, so
+	// the ninth directory below it is the first cut one — the link hop adds
+	// nothing to the traversal depth.
+	if files.Gap.DeepestCutDepth != 9 {
+		t.Errorf("DeepestCutDepth = %d, want 9", files.Gap.DeepestCutDepth)
+	}
+	if files.Gap.ConfiguredRoot != configured {
+		t.Errorf("ConfiguredRoot = %q, want the path the caller named (%q)", files.Gap.ConfiguredRoot, configured)
+	}
+	if files.Gap.ResolvedRoot != files.RootDir {
+		t.Errorf("ResolvedRoot = %q, want the walked root (%q)", files.Gap.ResolvedRoot, files.RootDir)
+	}
+	if files.Gap.ResolvedRootLevels != strings.Count(files.RootDir, string(filepath.Separator)) {
+		t.Errorf("ResolvedRootLevels = %d, want the level count of the resolved root %q",
+			files.Gap.ResolvedRootLevels, files.RootDir)
+	}
+
+	line := files.Gap.Diagnostic("claude-code")
+	if !strings.Contains(line, configured) {
+		t.Errorf("diagnostic %q must name the configured root the operator can run find on", line)
+	}
+	if !strings.Contains(line, "find ") || !strings.Contains(line, "-mindepth 9 -type d") {
+		t.Errorf("diagnostic %q must carry the executable locating hint", line)
+	}
+	// The slug directory encodes an absolute home path, and neither redactor
+	// rewrites that spelling, so the sample must not echo the leading project
+	// directory.
+	if strings.Contains(line, "Zoeslug") {
+		t.Errorf("diagnostic %q must not carry the account name held in the project directory", line)
+	}
+	if !strings.Contains(line, "en-US") {
+		t.Errorf("diagnostic %q must still name the deepest cut so the operator can spot it", line)
+	}
+}
+
+// Budget overruns are what gets pruned. Everything else about the environment
+// still has to fail loudly, and a cut subtree must not swallow a refusal that
+// comes after it.
+func TestResolveStillFailsLoudlyOnEnvironmentProblems(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating a symlink on Windows needs developer mode or an elevated process")
+	}
+	root := t.TempDir()
+	deep := filepath.Join(root, "a")
+	if err := os.Mkdir(deep, 0o700); err != nil {
+		t.Fatalf("create the deep chain's first directory: %v", err)
+	}
+	for level := 1; level <= 9; level++ {
+		deep = filepath.Join(deep, fmt.Sprintf("d%d", level))
+		if err := os.Mkdir(deep, 0o700); err != nil {
+			t.Fatalf("create depth fixture: %v", err)
+		}
+	}
+	escape := filepath.Join(root, "elsewhere")
+	if err := os.Mkdir(escape, 0o700); err != nil {
+		t.Fatalf("create escape directory: %v", err)
+	}
+	if err := os.Symlink(escape, filepath.Join(root, "linked.jsonl")); err != nil {
+		t.Fatalf("link out of the tree: %v", err)
+	}
+
+	_, _, err := Resolve(root, Options{MaxDepth: 8})
+	if err == nil {
+		t.Fatal("a symlinked entry below the root must still be refused")
+	}
+	if !strings.Contains(err.Error(), "symbolic links are not supported") {
+		t.Fatalf("error = %q, want the symlink refusal", err.Error())
+	}
+}
+
+// The default ceilings are what protect a real session tree; the options above
+// are only a test seam, so the signed-off values are asserted directly.
+func TestDefaultWalkBounds(t *testing.T) {
+	if MaxWalkDepth != 8 {
+		t.Errorf("MaxWalkDepth = %d, want 8", MaxWalkDepth)
+	}
+	if MaxWalkEntries != 10_000 {
+		t.Errorf("MaxWalkEntries = %d, want 10000", MaxWalkEntries)
+	}
+}
+
+// The shared-reason claim, checked against the other walker's behaviour rather than
+// against a constant it would have to export first: feed both scanners the same two
+// offending shapes and require the same two words out of each.
+func TestSkipReasonsMatchTheOtherSessionWalker(t *testing.T) {
+	root := t.TempDir()
+	deep := root
+	for level := 1; level <= 9; level++ {
+		deep = filepath.Join(deep, fmt.Sprintf("d%d", level))
+		if err := os.Mkdir(deep, 0o700); err != nil {
+			t.Fatalf("create depth fixture: %v", err)
+		}
+	}
+	writeFixtureFile(t, filepath.Join(deep, "deep.jsonl"))
+	for _, name := range []string{"b1.jsonl", "b2.jsonl", "b3.jsonl"} {
+		writeFixtureFile(t, filepath.Join(root, "wide", name))
+	}
+
+	var walkReasons []string
+	if _, _, err := Resolve(root, Options{
+		MaxDepth:   8,
+		MaxEntries: 2,
+		OnSkipped:  func(_ string, reason string) { walkReasons = append(walkReasons, reason) },
+	}); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	var scanReasons []string
+	if err := sessionscan.Scan(root, sessionscan.Options{
+		MaxDepth:            8,
+		MaxDirectoryEntries: 2,
+		Matches:             func(name string) bool { return strings.HasSuffix(name, ".jsonl") },
+		OnSkipped:           func(_ string, reason string) { scanReasons = append(scanReasons, reason) },
+	}, func(sessionscan.ScannedSessionFile) error { return nil }); err != nil {
+		t.Fatalf("sessionscan.Scan: %v", err)
+	}
+
+	if len(walkReasons) != len(scanReasons) || len(walkReasons) == 0 {
+		t.Fatalf("reasons = %q vs %q, want both walkers to report the same skips", walkReasons, scanReasons)
+	}
+	sort.Strings(walkReasons)
+	sort.Strings(scanReasons)
+	for index := range walkReasons {
+		if walkReasons[index] != scanReasons[index] {
+			t.Fatalf("reasons = %q vs %q, want identical vocabulary", walkReasons, scanReasons)
+		}
+	}
+	// And the words are the two ceilings, not something incidental.
+	if walkReasons[0] != ReasonMaxDepth || walkReasons[1] != ReasonMaxEntries {
+		t.Fatalf("reasons = %q, want [%s %s]", walkReasons, ReasonMaxDepth, ReasonMaxEntries)
+	}
+}
+
+// The contract this walk now shares with sessionscan: the same reason strings and
+// an absolute path per cut subtree, so one filter works across both session
+// scanners in the client. sessionscan calls its callback unconditionally; this one
+// has to tolerate nil because its callers were written before the hook existed.
+func TestOnSkippedReportsTheSameReasonsSessionscanUses(t *testing.T) {
+	type skip struct {
+		path   string
+		reason string
+	}
+	root := t.TempDir()
+	deep := root
+	for level := 1; level <= 9; level++ {
+		deep = filepath.Join(deep, fmt.Sprintf("d%d", level))
+		if err := os.Mkdir(deep, 0o700); err != nil {
+			t.Fatalf("create depth fixture: %v", err)
+		}
+	}
+	writeFixtureFile(t, filepath.Join(deep, "deep.jsonl"))
+	writeFixtureFile(t, filepath.Join(root, "wide", "a.jsonl"))
+	writeFixtureFile(t, filepath.Join(root, "wide", "b.jsonl"))
+	writeFixtureFile(t, filepath.Join(root, "wide", "c.jsonl"))
+
+	var skips []skip
+	files, _, err := Resolve(root, Options{
+		MaxDepth:   8,
+		MaxEntries: 2,
+		OnSkipped: func(path, reason string) {
+			skips = append(skips, skip{path: path, reason: reason})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	reasons := map[string]int{}
+	for _, entry := range skips {
+		reasons[entry.reason]++
+		if !filepath.IsAbs(entry.path) {
+			t.Fatalf("skip path = %q, want the absolute directory sessionscan reports", entry.path)
+		}
+	}
+	// The root listing holds two entries (deep, wide) and passes; `wide` holds
+	// three and is cut, and the ninth directory under `deep` is cut too.
+	if reasons[ReasonMaxEntries] != 1 || reasons[ReasonMaxDepth] != 1 || len(skips) != 2 {
+		t.Fatalf("skips = %+v, want one %q and one %q", skips, ReasonMaxDepth, ReasonMaxEntries)
+	}
+	if files.Gap == nil || files.Gap.DepthCuts != 1 || files.Gap.EntryCuts != 1 {
+		t.Fatalf("Gap = %+v, want the callback and the report to agree", files.Gap)
+	}
+	if files.Gap.CutDirs != len(skips) {
+		t.Errorf("CutDirs = %d, want the number of callbacks (%d)", files.Gap.CutDirs, len(skips))
+	}
+}
+
+// A caller that never asks for the callback still cannot miss the gap: the report
+// on Files is what the cursor keys its reclamation off, and it must be there even
+// when nothing was listening.
+func TestGapIsReportedWithoutASkipCallback(t *testing.T) {
+	root := t.TempDir()
+	deep := root
+	for level := 1; level <= 9; level++ {
+		deep = filepath.Join(deep, fmt.Sprintf("d%d", level))
+		if err := os.Mkdir(deep, 0o700); err != nil {
+			t.Fatalf("create depth fixture: %v", err)
+		}
+	}
+	files, _, err := Resolve(root, Options{OnSkipped: nil})
+	if err != nil {
+		t.Fatalf("Resolve with no callback: %v", err)
+	}
+	if files.Gap == nil {
+		t.Fatal("a nil callback must not swallow the gap report")
+	}
+}

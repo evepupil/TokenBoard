@@ -1,0 +1,128 @@
+package codex
+
+// Wave G2: the two Codex call sites of the session walker. A tree that trips a scan
+// ceiling is now cut and reported instead of failing the source, so each caller has
+// to keep its own completeness promise with the signal it already has.
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func nestPastTheWalkDepth(t *testing.T, root string, levels int) string {
+	t.Helper()
+	current := root
+	for level := 1; level <= levels; level++ {
+		current = filepath.Join(current, "deep"+string(rune('a'+level)))
+		if err := os.Mkdir(current, 0o700); err != nil {
+			t.Fatalf("create cut chain: %v", err)
+		}
+	}
+	return current
+}
+
+// The context-pricing inventory carries one completeness signal, Overflow, and the
+// provider turns it into "do not correct costs against a file list you did not
+// finish". A cut subtree is exactly that state: the discovery must not hand back a
+// short list that reads as complete.
+func TestDiscoverCodexContextPricingFilesReportsACutSubtreeAsOverflow(t *testing.T) {
+	home := t.TempDir()
+	sessions := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	visible := filepath.Join(sessions, "rollout-visible.jsonl")
+	if err := os.WriteFile(visible, []byte(`{"type":"event_msg"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hidden := filepath.Join(nestPastTheWalkDepth(t, sessions, 9), "rollout-hidden.jsonl")
+	if err := os.WriteFile(hidden, []byte(`{"type":"event_msg"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	inventory, err := DiscoverCodexContextPricingFiles(DiscoverInput{
+		CodexHomes:          []string{home},
+		CaptureFingerprints: true,
+		AllowFileOverflow:   true,
+	})
+	if err != nil {
+		t.Fatalf("a cut subtree must not fail the collect outright: %v", err)
+	}
+	if !inventory.Overflow {
+		t.Fatalf("overflow = false with %d files discovered, want the short list marked incomplete",
+			len(inventory.FilePaths))
+	}
+	if len(inventory.FilePaths) != 1 {
+		t.Fatalf("file paths = %v, want the reachable session still listed", inventory.FilePaths)
+	}
+
+	// Control: the same discovery with the offending subtree removed is complete, so
+	// the flag above is answering the gap and not something else in the fixture.
+	if err := os.RemoveAll(filepath.Join(sessions, "deepb")); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := DiscoverCodexContextPricingFiles(DiscoverInput{
+		CodexHomes:          []string{home},
+		CaptureFingerprints: true,
+		AllowFileOverflow:   true,
+	})
+	if err != nil {
+		t.Fatalf("clean discovery: %v", err)
+	}
+	if clean.Overflow {
+		t.Fatalf("overflow = true for a tree the walk read completely: %+v", clean.FilePaths)
+	}
+	if len(clean.FilePaths) != 1 {
+		t.Fatalf("file paths = %v, want the same one session", clean.FilePaths)
+	}
+}
+
+// The scoped collection reads whole session roots. Cutting a subtree shortens the
+// candidate set, so it has to surface on the run's diagnostics rather than turning
+// into a quietly smaller Codex report.
+func TestReadSessionRootsReportsACutSubtreeAndKeepsScanning(t *testing.T) {
+	home := t.TempDir()
+	sessions := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "rollout-visible.jsonl"),
+		[]byte(`{"type":"event_msg"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestPastTheWalkDepth(t, sessions, 9), "rollout-hidden.jsonl"),
+		[]byte(`{"type":"event_msg"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var lines []string
+	runner := newScopeRunner(SessionScopeOptions{
+		CodexHome:              &home,
+		OnProjectionDiagnostic: func(message string) { lines = append(lines, message) },
+	})
+	roots, pathsByRoot, err := runner.readSessionRoots(home, 0)
+	if err != nil {
+		t.Fatalf("a cut subtree must not fail the scope: %v", err)
+	}
+	if len(roots) == 0 {
+		t.Fatal("the sessions root must still be usable")
+	}
+	var listed []string
+	for _, paths := range pathsByRoot {
+		listed = append(listed, paths...)
+	}
+	if len(listed) != 1 || listed[0] != "rollout-visible.jsonl" {
+		t.Fatalf("paths = %q, want only the reachable session", listed)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("diagnostics = %q, want one scan-gap line", lines)
+	}
+	if !strings.Contains(lines[0], "codex:") || !strings.Contains(lines[0], "skipped") {
+		t.Fatalf("diagnostic = %q, want the gap reported on the run's stderr sink", lines[0])
+	}
+	if !strings.Contains(lines[0], "-mindepth 9 -type d") {
+		t.Fatalf("diagnostic = %q, want the executable locating hint", lines[0])
+	}
+}
