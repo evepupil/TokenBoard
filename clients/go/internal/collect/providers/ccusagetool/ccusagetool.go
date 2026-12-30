@@ -7,16 +7,19 @@
 // that is not installed, so an empty report ends the collection without the
 // second spawn: most machines have none of these tools.
 //
-// Unlike the claude-code and codex providers this one never prepares a
-// dynamic pricing catalogue. The TS side does not either: the tool reports
-// carry their own cost figures, so a config produced here would only change
-// arguments the tools do not read. An ambient TOKENBOARD_CCUSAGE_CONFIG still
-// reaches ccusage through the package runner, exactly as it does in TS.
+// The tool reports carry their own cost figures, but the in-process native
+// adapters still price from the merged catalogue layer, so this provider
+// prepares the dynamic pricing catalogue like the claude-code and codex
+// providers do — reading TOKENBOARD_ENDPOINT from the environment, staying
+// offline in hook mode, and narrating pricing only when an endpoint is
+// configured. An ambient TOKENBOARD_CCUSAGE_CONFIG still reaches the reports
+// through the prepared config, exactly as it did on the ccusage path.
 package ccusagetool
 
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -47,6 +50,10 @@ type Options struct {
 	// Runner answers one report call; nil means the in-process adapter for the
 	// source. Tests inject a stub.
 	Runner ccusage.CommandRunner
+	// PricingFetcher replaces the catalogue HTTP client; tests use it. It is
+	// threaded into the pricing prepare the same way the claude-code and codex
+	// providers thread theirs.
+	PricingFetcher func(request *http.Request) (*http.Response, error)
 }
 
 // Collect gathers one ccusage-tool source's usage.
@@ -76,10 +83,21 @@ func Collect(ctx context.Context, source contract.Source, options Options) ([]co
 	if err != nil {
 		return nil, err
 	}
+	// Same consumption rule as the claude-code and codex providers: the
+	// endpoint comes from the environment, hook mode stays offline, and the
+	// pricing narration only belongs in the log when a server is configured.
+	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	var pricingStderr func(string)
+	if endpoint != "" {
+		pricingStderr = stderr
+	}
 	prepared, err := pricing.Prepare(pricing.PrepareInput{
+		Endpoint:       endpoint,
 		StateDir:       options.StateDir,
+		HookMode:       env("TOKENBOARD_HOOK_MODE") == "1",
 		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
-		Stderr:         stderr,
+		Fetcher:        options.PricingFetcher,
+		Stderr:         pricingStderr,
 	})
 	if err != nil {
 		return nil, err
