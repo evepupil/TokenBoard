@@ -314,7 +314,15 @@ function runCoordinator(trigger, runtime, result) {
         waitedForLock: lock.waited,
         skippedSync: true,
         skippedReason: skipReasons.resourcePressure,
-        resourcePressure: pressure.detail
+        resourcePressure: pressure.detail,
+        // Round 9 P2. The deferral here is caused by a real breach, but a second probe may still have
+        // answered with nothing, and "not blocking an idle machine" was only ever agreed on the
+        // condition that the blindness stays visible. Without this line a host with memory at 4% and a
+        // dead swap reader reports `{"resource-pressure": N}` forever and the half-blind floor cannot
+        // be found at all.
+        ...(pressure.hardEvidenceMissing?.length
+          ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] }
+          : {})
       }
     }
     // Granting a waiver is a spend, not a free pass: the attempt is recorded before the scan starts,

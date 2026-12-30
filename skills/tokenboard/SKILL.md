@@ -211,7 +211,9 @@ counts in `skippedReasons`. Windows has no soft signal at all, so a dead memory 
 only through those two fields. A waiver whose budget file cannot be written is not granted at all: `waiver-unavailable`. Load is a soft signal: it is not enough
 to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
 all counts as having reached that point), because on a permanently loaded host the soft signal
-alone means the hook never runs. The probe fails open, so an unreadable metric never stops a sync.
+alone means the hook never runs. A probe that throws fails open, so the guard itself never becomes a
+reason to collect nothing; a probe that answers without a reading does not block an idle machine but
+does cost a soft breach its waiver, and its signal name is reported.
 Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT` (default 10),
 `TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT` (default 90), `TOKENBOARD_RESOURCE_IO_AVG10_MAX`
 (default 60), `TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (default 2, fractions allowed),
@@ -305,14 +307,16 @@ If the binary is already current but the skill tree is missing or damaged, the a
 
 When the hook has been deferred repeatedly without any collection, `recentRuns` adds
 `skippedSinceLastSuccess`, `skippedSinceLastSuccessReasons`, `lastSkippedAt`, `lastSkippedReason`,
-`lastSuccessAt`, `starved` and a one-line `notice`; a round that bought a waiver records
+`lastSuccessAt` (plus `lastSuccessInFuture` when that record is ahead of this clock),
+`starved` and a one-line `notice`; a round that bought a waiver records
 `starvationWaiver`, and the signals that were not answering are aggregated as
 `hardEvidenceMissing` (signal names seen inside the recent 7-day window — a union, so it does not
 claim the probe is broken right now; names only, never paths or error text, with anything unrecognised counted as
 `hardEvidenceMissingOther`). Those keys appear only when there is something to
 report, so a normally throttled week keeps the shape it had before. A success record stamped ahead of
-this clock is not treated as a recent collection: the starvation notice still fires and says the
-record's time is later than the local clock. The two waiver-safety causes
+this clock is not treated as a recent collection: the starvation notice still fires, `lastSuccessAt`
+keeps the recorded value verbatim, and the record gains `lastSuccessInFuture: true` so a reader does
+not have to compare dates to learn the value cannot be trusted. The two waiver-safety causes
 `hard-signals-unreadable` and `waiver-unavailable` are counted there by name, which is what makes a
 silently unreadable probe or a read-only state directory visible rather than a run-log field nobody reads.
 

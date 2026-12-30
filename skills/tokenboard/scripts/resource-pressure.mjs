@@ -7,8 +7,14 @@ import os from 'node:os'
 // same usage anyway. Starting that scan on a machine that is already out of memory or
 // thrashing is how a two-minute sync turns into a 26-minute one that fails on the way out
 // (2026-11-24: TLS handshake timeout after 26.4 minutes under 37.9 GB of compressed memory).
-// This module answers one question — is the machine in a state where a scan should wait? —
-// with cheap, read-only probes, and fails open: an unreadable metric never stops a sync.
+// This module answers one question — is the machine in a state where a scan should wait? — with
+// cheap, read-only probes. "Unreadable" has two different consequences and they are not one claim:
+// a probe that *throws* is fail-open and never stops a sync (the guard must not itself become a
+// reason to collect nothing), while a probe that answers without a reading neither blocks an idle
+// machine — blindness is not evidence of pressure — nor lets a soft breach buy the starvation waiver,
+// since that waiver is precisely the decision to scan 4.6-7.6 GB trusting "the hard signals looked
+// fine". The signals that did not answer ride out on the result, so the blindness is visible instead
+// of permanently quiet; see the R4-2 split and ACCEPTED RESIDUAL below.
 export const defaultMemoryFreeMinPercent = 10
 export const defaultSwapUsedMaxPercent = 90
 export const defaultIoAvg10Max = 60
@@ -316,8 +322,9 @@ function runFirstUsable(runCommand, commands, args, parse) {
   let lastError
   for (const command of commands) {
     // A throwing probe is deliberately not absorbed: the caller's outer catch turns it into the
-    // module's long-standing fail-open answer ("an unreadable metric never stops a sync"). What
-    // this loop absorbs is only a probe that answered without producing a value.
+    // fail-open answer for that case ("a probe that cannot run never stops a sync"). What this loop
+    // absorbs is only a probe that answered without producing a value, which is the other half of
+    // the rule — it takes away the waiver, it does not stop an idle machine. See the R4-2 split.
     const result = runCommand(command, args)
     const parsed = parse(result?.stdout)
     if (parsed !== undefined) return { value: parsed, command }

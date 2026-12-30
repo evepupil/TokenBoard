@@ -385,6 +385,10 @@ function starvationFrom(ordered, nowMs) {
     ...(lastSuccessAtMs === null && futureSuccessAtMs === null
       ? {}
       : { lastSuccessAt: new Date(lastSuccessAtMs ?? futureSuccessAtMs).toISOString() }),
+    // Round 9 P3-B. The unusable instant is deliberately echoed unchanged (no consumer derives a
+    // duration from it, and readers expect the recorded value), so the trustworthiness needs its own
+    // machine-readable flag instead of asking every reader to compare the date against its own clock.
+    ...(futureSuccessAtMs === null ? {} : { lastSuccessInFuture: true }),
     starved: true,
     // `（${pairs}）` only when there is a group to show, and no promise about how many days the
     // window covers: the run log is pruned by entry count (`defaultMaxRunLogs`), not by date, so the

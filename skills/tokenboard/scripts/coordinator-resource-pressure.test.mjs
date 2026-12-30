@@ -930,3 +930,42 @@ test('TOKENBOARD_RESOURCE_WAIVER_GAP_MS actually sets the gap', () => {
   assert.deepEqual(seen, [true, false, true], 'a 30-minute constant would have blocked minute 12')
   assert.equal(scans, 2, 'only the two in-budget runs scanned')
 })
+
+test('a run deferred for real pressure still names the signal it could not read', () => {
+  // Round 9 P2. The wave accepts that an unreadable probe no longer blocks an idle machine
+  // *because* the blindness stays visible. That guarantee had a hole in the most common case: when
+  // a hard signal really is over the line and a second probe is dead, the coordinator takes the
+  // plain `resource-pressure` branch, which did not copy the field. Forty hooks on such a host
+  // reported `{"resource-pressure": 40}` and nothing about swap — the floor is half blind and the
+  // operator has no way to find out.
+  const fs = memoryRuntime()
+  const runs = []
+  const result = coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      now: () => pressureNowMs,
+      process: fakeProcess(940),
+      // memory genuinely at 4% (a real hard breach) and the swap reader answering with nothing.
+      resourcePressure: saturatedRoute({ memoryFreePercent: 4, swap: 'error' }),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    }
+  )
+  assert.deepEqual(runs, [])
+  assert.equal(result.skippedReason, skipReasons.resourcePressure, 'the true cause is still pressure')
+  assert.match(result.resourcePressure, /memory free 4%/, 'and the detail says so, not "unreadable"')
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.deepEqual(lastRun.coordination.hardEvidenceMissing, ['swap'])
+  const asReadByStatus = collectRecentRunSummary('/state/runs', {
+    now: new Date(pressureNowMs),
+    readdir: () => fs.readdir('/state/runs').filter((name) => name.endsWith('.json')),
+    readFile: (path) => fs.readFile(path, 'utf8')
+  })
+  assert.deepEqual(asReadByStatus.hardEvidenceMissing, ['swap'])
+  assert.deepEqual(asReadByStatus.skippedReasons, { 'resource-pressure': 1 })
+})

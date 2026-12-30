@@ -2042,6 +2042,10 @@ test('a success record from the future does not silence the starvation notice', 
   assert.equal(summary.starved, true, 'a timestamp ahead of this clock is not a recent collection')
   assert.match(summary.notice, /时钟/)
   assert.equal(summary.lastSuccessAt, new Date(nowMs + 6 * 3_600_000).toISOString(), 'the raw value is still shown')
+  // Round 9 P3-B: the raw future instant does reach the pasteable report, so the record needs a
+  // machine-readable marker rather than a reader parsing dates to learn it cannot be trusted. The
+  // value itself stays untouched — consumers and existing assertions key on it verbatim.
+  assert.equal(summary.lastSuccessInFuture, true)
 })
 
 test('status names which hard signals are not answering', () => {
@@ -2109,6 +2113,7 @@ test('the starvation notice keeps its 24-hour floor, and a fresh success still c
     readFile: (path) => files[basename(path)]
   })
   assert.equal(summary.starved, undefined, 'a collection 30 minutes ago is not starvation')
+  assert.equal('lastSuccessInFuture' in summary, false, 'a usable record carries no marker')
 })
 
 // ---------------------------------------------------------------------------
