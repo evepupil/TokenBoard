@@ -457,6 +457,12 @@ function createHarness() {
       platform: 'linux',
       log: () => {},
       exists: (path) => existingPaths.has(path),
+      // Fixture premise, same channel as `exists`: these are the tool's own
+      // PLAIN directories, never symlinks. Without the injection the P2-4
+      // guard would lstat these virtual paths on the real host and CI
+      // (`/root/.tokenboard`, 0700, non-root runner) died with EACCES.
+      // The permission-denied refusal has its own case.
+      lstat: () => ({ isSymbolicLink: () => false }),
       // A real `rmSync(dir, { recursive: true })` takes the whole subtree with
       // it, and the uninstall report is now sampled from the post-delete state,
       // so the fake has to model the recursion it replaces.
@@ -717,5 +723,48 @@ test('refuses to uninstall a symlinked config directory before any teardown', as
   } finally {
     rmSync(target, { recursive: true, force: true })
     rmSync(parent, { recursive: true, force: true })
+  }
+})
+
+// CI counterpart of the `/root/.tokenboard` fixture failure: when lstat
+// itself is denied (EACCES/EPERM — the CI user cannot traverse /root, mode
+// 0700), the guard must REFUSE with a locatable message, not silently pass
+// (silence would make the symlink check optional) and not raw-propagate a
+// syscall stack that doesn't say what to do. The `/root` unit case now
+// injects `lstat` to express its fixture premise ("this is the tool's own
+// plain directory"); the real EACCES shape is this test's contract.
+test('refuses a config directory whose lstat is permission-denied, naming the cause', () => {
+  for (const code of ['EACCES', 'EPERM']) {
+    const harness = createHarness()
+    let hookCalls = 0
+    let scheduleCalls = 0
+    assert.throws(
+      () =>
+        uninstallClient({
+          ...harness.options,
+          lstat: () => {
+            const error = new Error(`${code}: permission denied, lstat '/home/tokenboard/.tokenboard'`)
+            error.code = code
+            throw error
+          },
+          argv: ['--remove-config-dir'],
+          uninstallHooks: () => {
+            hookCalls += 1
+            return { hooks: [] }
+          },
+          uninstallSchedule: () => {
+            scheduleCalls += 1
+          }
+        }),
+      (error) => {
+        assert.match(error.message, new RegExp(`cannot verify .* symbolic link \\(lstat answered ${code}\\)`))
+        assert.ok(!error.message.includes('at Object'), 'the refusal should be a plain diagnosis, not a raw stack')
+        return true
+      },
+      `lstat ${code} must be refused with the cause named`
+    )
+    assert.equal(hookCalls, 0, 'an unverifiable config directory must not have torn down hooks')
+    assert.equal(scheduleCalls, 0, 'an unverifiable config directory must not have torn down the schedule')
+    assert.deepEqual(harness.removedPaths, [], 'an unverifiable config directory must not have removed anything')
   }
 })

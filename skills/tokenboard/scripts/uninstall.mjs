@@ -295,6 +295,15 @@ function assertConfigDirNotSymlinked(runtime) {
     stats = runtime.lstat(runtime.configDir)
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return
+    // Cannot even inspect the directory (EACCES/EPERM — e.g. the CI user
+    // traversing `/root/.tokenboard`). Silently continuing would make the
+    // symlink check optional, so refuse with the cause named.
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+      throw new Error(
+        `Refusing to remove ${runtime.configDir}: cannot verify it is not a symbolic link ` +
+          `(lstat answered ${error.code}). Fix access to the directory, or remove it by hand.`
+      )
+    }
     throw error
   }
   if (stats?.isSymbolicLink?.()) {
