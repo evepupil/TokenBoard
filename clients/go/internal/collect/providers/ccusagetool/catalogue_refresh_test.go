@@ -152,7 +152,11 @@ func TestStaysSilentOnPricingWithoutAnEndpoint(t *testing.T) {
 // the test supplied everything through fakes.
 func TestStateDirResolvesThroughTheInjectedEnvironment(t *testing.T) {
 	isolatedHome := t.TempDir()
+	// HOME alone only isolates os.UserHomeDir() on Unix — on Windows it reads
+	// USERPROFILE, so the pollution assert below would pass vacuously on the
+	// windows-latest CI leg. Pin both spellings (round-2 P3-2).
 	t.Setenv("HOME", isolatedHome)
+	t.Setenv("USERPROFILE", isolatedHome)
 	t.Setenv("TOKENBOARD_STATE_DIR", "")
 	t.Setenv("TOKENBOARD_CONFIG_DIR", "")
 	stateDir := t.TempDir()

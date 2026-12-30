@@ -195,9 +195,12 @@ func readCcusageTimeoutMs(env func(string) string) int {
 	return DefaultCcusageTimeoutMs
 }
 
-// homeDir mirrors the other providers' helper: an explicit option home wins,
-// otherwise the process home, otherwise empty (state.ResolveDir then yields a
-// relative .tokenboard, exactly like the claude-code and codex paths).
+// homeDir mirrors the codex helper: an explicit option home wins, otherwise the
+// process home, otherwise "". claudecode and DeepSeek Harness return "." on the
+// error leg instead; the values differ only textually — state.ResolveDir's
+// filepath.Join collapses both to the same relative ".tokenboard" — so the
+// memo keys cannot actually split on this (round-2 P3-3, verified rather than
+// unified).
 func homeDir(options Options) string {
 	if options.HomeDir != "" {
 		return options.HomeDir
