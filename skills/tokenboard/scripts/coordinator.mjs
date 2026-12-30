@@ -31,6 +31,7 @@ import {
   sourceCoveredByScheduledRun as scheduledRunCoversSource
 } from './scheduled-coverage.mjs'
 import { isWithinScheduleWindow, scheduleDayCandidate } from './schedule.mjs'
+import { skipReasons } from './skip-reasons.mjs'
 
 const defaultLockTimeoutMs = 60_000
 const defaultLockTimeoutRetryDelayMs = 60_000
@@ -155,7 +156,7 @@ function runCoordinator(trigger, runtime, result) {
   try {
     const pendingSources = readSignalSources(runtime)
     if (lock.waited && pendingSources.length === 0) {
-      return { ...result, waitedForLock: true, skippedSync: true }
+      return { ...result, waitedForLock: true, skippedSync: true, skippedReason: skipReasons.noPendingSignal }
     }
     let syncSources = mergeSources(pendingSources, [trigger.source])
     // A scheduled run that finished after the request already collected a source — whether
@@ -235,7 +236,7 @@ function runCoordinator(trigger, runtime, result) {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'scheduled-covered'
+        skippedReason: skipReasons.scheduledCovered
       }
     }
     const remainingMs = cooldownRemainingMs(runtime)
@@ -281,7 +282,7 @@ function runCoordinator(trigger, runtime, result) {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'resource-pressure',
+        skippedReason: skipReasons.resourcePressure,
         resourcePressure: pressure.detail
       }
     }
@@ -297,7 +298,7 @@ function runCoordinator(trigger, runtime, result) {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'failure-backoff',
+        skippedReason: skipReasons.failureBackoff,
         failureBackoffRemainingMs: failureBackoffRemainingMs(runtime)
       }
     }
@@ -317,7 +318,7 @@ function runCoordinator(trigger, runtime, result) {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'failure-backoff',
+        skippedReason: skipReasons.failureBackoff,
         failureBackoffRemainingMs: failureRemainingMs
       }
     }
@@ -390,7 +391,7 @@ function acquireCoordinatorLock(lockPath, trigger, runtime, result) {
         ...result,
         waitedForLock: true,
         skippedSync: true,
-        skippedReason: 'lock-timeout',
+        skippedReason: skipReasons.lockTimeout,
         error: wait.error || 'lock timeout',
         trailingScheduled,
         ...(trailingScheduled ? { trailingDelayMs } : {}),
@@ -438,7 +439,7 @@ function skippedForScheduledWindow({ trigger, runtime, result, lock, trailingSou
     ...result,
     waitedForLock: lock.waited,
     skippedSync: true,
-    skippedReason: 'scheduled-window',
+    skippedReason: skipReasons.scheduledWindow,
     ...(scheduled ? { trailingScheduled: true, trailingDelayMs: delayMs } : {}),
     trailingSources
   }
@@ -520,7 +521,7 @@ function cooldownResult({ result, lock, remainingMs, trailingScheduled, trailing
     ...result,
     waitedForLock: lock.waited,
     skippedSync: true,
-    skippedReason: 'cooldown',
+    skippedReason: skipReasons.cooldown,
     cooldownRemainingMs: remainingMs,
     trailingScheduled,
     ...(trailingScheduled ? { trailingDelayMs: remainingMs } : {}),
@@ -1157,7 +1158,7 @@ function deriveStatus(result) {
   // retry scheduled), so the run record is "skipped" even though the reason
   // travels in `error`. Counting it as an error made one long sync's own
   // contention look like a burst of failed runs in status.mjs.
-  if (result.error) return result.skippedSync && result.skippedReason === 'lock-timeout' ? 'skipped' : 'error'
+  if (result.error) return result.skippedSync && result.skippedReason === skipReasons.lockTimeout ? 'skipped' : 'error'
   if (result.skippedSync) return 'skipped'
   const hasCycleError = result.cycles.some((cycle) => cycle && cycle.error)
   return hasCycleError ? 'error' : 'success'

@@ -1673,6 +1673,10 @@ test('a machine that has never collected reports it as never collected', () => {
   assert.equal('lastSuccessAt' in summary, false, 'there is no success to name')
   assert.equal(summary.skippedSinceLastSuccess, 73)
   assert.match(summary.notice, /从未/)
+  // N4: the run log is pruned by entry count (`defaultMaxRunLogs`), not by date, so the report may
+  // not claim a seven-day span it cannot see — on the reporting machine 1024 entries is ~5.5 days.
+  assert.equal(summary.notice.includes('七天'), false, summary.notice)
+  assert.equal(summary.notice.includes('7 天'), false, summary.notice)
 })
 
 test('a short burst of skips is not called starvation', () => {
@@ -1886,88 +1890,12 @@ test('lastErrorAt is only ever a canonical ISO stamp read from the filename', ()
 // but not a lost name, so the mirror itself has to be checked against the source.
 // ---------------------------------------------------------------------------
 
-const statusModule = await import('./status.mjs')
-
-function withoutComments(source) {
-  return (
-    source
-      .replace(/\/\*[\s\S]*?\*\//g, ' ')
-      // A `//` preceded by ':' is a URL scheme inside a string, not a comment.
-      .split('\n')
-      .map((line) => line.replace(/(^|[^:])\/\/.*$/, '$1'))
-      .join('\n')
-  )
-}
-
-// Reads the reason names the coordinator actually produces. Comments are stripped first and the
-// result is deduplicated, because the guard compares *sets of names*: a note that merely mentions
-// the field, or the same literal written twice, is not a new reason and must not turn the suite red.
-function producerReasons(source) {
-  const literals = new Set()
-  const unexpected = new Set()
-  for (const line of withoutComments(source).split('\n')) {
-    for (const match of line.matchAll(/skippedReason:\s*([^,\n}]+)/g)) {
-      // An odd number of quotes before the match means this text sits inside a string literal
-      // (`'https://host/skippedReason: NotAReason'`), where it names nothing at all.
-      const before = line.slice(0, match.index)
-      if ((before.match(/'/g) || []).length % 2 === 1) continue
-      const value = match[1].trim()
-      const literal = /^'([^']+)'$/.exec(value)
-      if (literal) literals.add(literal[1])
-      // The run-log entry copies whatever the result already carries; it is not a producer.
-      else if (value !== 'result.skippedReason') unexpected.add(value)
-    }
-  }
-  return { literals: [...literals], unexpected: [...unexpected] }
-}
-
-test('the reason scan ignores prose that only mentions the field', () => {
-  // A comment or a doc line that quotes `skippedReason:` is not a new producer. Without the strip
-  // this reds a perfectly legal documentation edit, and the message blames a computed value.
-  const fixture = [
-    "// when the run is skipped we record skippedReason: 'not-a-producer' for the log",
-    "/* block comment mentioning skippedReason: 'also-not-a-producer' */",
-    '  // trailing note',
-    "  return { skippedSync: true, skippedReason: 'cooldown' } // inline skippedReason: 'inline-noise'",
-    "  const link = 'https://example.com/skippedReason: NotAReason'",
-    "  if (result.skippedReason === 'lock-timeout') return 'skipped'"
-  ].join('\n')
-  const { literals, unexpected } = producerReasons(fixture)
-  assert.deepEqual(literals, ['cooldown'])
-  assert.deepEqual(unexpected, [])
-})
-
-test('the same reason literal written twice is one name, not a mismatch', () => {
-  const fixture = [
-    "a({ skippedReason: 'cooldown' })",
-    "b({ skippedReason: 'cooldown' })",
-    "c({ skippedReason: 'lock-timeout' })"
-  ].join('\n')
-  assert.deepEqual(producerReasons(fixture).literals, ['cooldown', 'lock-timeout'])
-})
-
-test('every coordinator skippedReason is a literal this guard can see', () => {
-  const source = readFileSync(fileURLToPath(new URL('./coordinator.mjs', import.meta.url)), 'utf8')
-  const { unexpected } = producerReasons(source)
-  assert.deepEqual(
-    unexpected,
-    [],
-    'a computed skippedReason would escape both this guard and the closed set; name it as a literal'
-  )
-})
-
-test('the status closed set names exactly the reasons the coordinator emits', () => {
-  const source = readFileSync(fileURLToPath(new URL('./coordinator.mjs', import.meta.url)), 'utf8')
-  const { literals } = producerReasons(source)
-  const known = statusModule.knownSkipReasons
-  assert.ok(known, 'status.mjs must export the closed set this guard checks')
-  assert.deepEqual(
-    [...literals].sort(),
-    [...known].sort(),
-    'status.mjs knownSkipReasons must mirror every skippedReason in coordinator.mjs — a reason missing ' +
-      'here is silently bucketed as other, so the report loses the name while still looking healthy'
-  )
-})
+// The whitelist that names these reasons lives in `skip-reasons.mjs`, shared by the coordinator's
+// producers and this report. It used to be checked here by scanning `coordinator.mjs` for
+// `skippedReason: '<literal>'` — a scan that only saw one spelling, so a reason produced through a
+// variable or a hoisted const drifted past it while the report bucketed it as `other`.
+// `skip-reasons.test.mjs` now guards the relationship structurally; the behavioural half lives in
+// the closed-set tests below.
 
 // ---------------------------------------------------------------------------
 // G5 follow-up, third opening of the same proposition: `upload-backoff.json` and

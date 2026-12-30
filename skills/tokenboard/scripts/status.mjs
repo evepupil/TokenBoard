@@ -22,6 +22,7 @@ import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync
 import { readClientVersionState } from './client-version-state.mjs'
 import { listServerDeferrals } from './upload-deferral.mjs'
 import { usageSources } from './usage-sources.mjs'
+import { isKnownSkipReason } from './skip-reasons.mjs'
 
 // A recorded routing value normalizes to what the collector will see; an invalid one
 // reports the literal "invalid" so status never hides a stuck-off switch behind absence.
@@ -212,22 +213,11 @@ function publicClientStatus(client) {
   }
 }
 
-// The coordinator's own skip reasons (`coordinator.mjs`), as a closed set. Run logs are ordinary
-// user-writable files and this report gets pasted into issues, so an unlisted reason is counted but
-// never named — the same shape `publicScheduledSync` uses for `degradedSources`, which a review
-// turned into a bound after a hand-edited state file made the notice 60,011 characters long.
-//
-// Exported only so `status.test.mjs` can diff it against the literals in `coordinator.mjs`: this is
-// a hand-kept mirror of another file's values, the same two-copies hazard AGENTS records for the
-// usage-source enum. `other` stops a leak but not a lost name, so the mirror itself is checked.
-export const knownSkipReasons = new Set([
-  'scheduled-covered',
-  'scheduled-window',
-  'cooldown',
-  'resource-pressure',
-  'failure-backoff',
-  'lock-timeout'
-])
+// Skip reasons are read from a user-writable file and this report gets pasted into issues, so an
+// unlisted reason is counted (in `other`) but never named — the same bound #116 put on
+// `degradedSources` after a hand-edited state file made a notice 60,011 characters long. The names
+// come from `skip-reasons.mjs`, which the coordinator's producers also use, so there is no mirror to
+// fall out of date and nothing mutable to widen here.
 
 // A day without a collection, and at least five refusals to explain it. Fewer than five skips is
 // indistinguishable from a machine nobody used today; the reporting machine sits at 73 skips in a
@@ -293,7 +283,7 @@ export function collectRecentRunSummary(
         // reason": it stays out of the map entirely, which is what it has always meant.
         const rawReason = parsed.coordination?.skippedReason
         const hasReason = typeof rawReason === 'string' ? rawReason.length > 0 : rawReason != null
-        const knownReason = knownSkipReasons.has(rawReason) ? rawReason : undefined
+        const knownReason = isKnownSkipReason(rawReason) ? rawReason : undefined
         if (hasReason) {
           const bucket = knownReason ?? 'other'
           summary.skippedReasons[bucket] = (summary.skippedReasons[bucket] || 0) + 1
@@ -360,10 +350,13 @@ function starvationFrom(ordered, nowMs) {
     ...(lastSkippedReason ? { lastSkippedReason } : {}),
     ...(lastSuccessAtMs === null ? {} : { lastSuccessAt: new Date(lastSuccessAtMs).toISOString() }),
     starved: true,
+    // `（${pairs}）` only when there is a group to show, and no promise about how many days the
+    // window covers: the run log is pruned by entry count (`defaultMaxRunLogs`), not by date, so the
+    // reachable span is however many runs fit in that cap — about 5.5 days on the reporting machine.
     notice:
       lastSuccessAtMs === null
-        ? `最近七天从未采成：连续跳过 ${skips} 次（${pairs}）`
-        : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次（${pairs}）`
+        ? `可见运行记录内从未采成：连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+        : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
   }
 }
 

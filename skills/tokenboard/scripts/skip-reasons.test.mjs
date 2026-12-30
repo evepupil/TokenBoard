@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { coordinatedSync } from './coordinator.mjs'
+import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
+import { buildStatus } from './status.mjs'
+
+// The skip-reason names used to exist twice: as literals at each `coordinator.mjs` producer and as
+// a hand-copied `Set` in `status.mjs`, with a text scan standing in for the link between them. A
+// text scan only sees the one spelling it knows, so a reason added as `skippedReason: reason` or as
+// a local const slipped past it while the report silently bucketed it as `other`. These tests pin
+// the structural version: one module owns the names, both sides import it, and nothing about the
+// answer depends on how the source happens to be typed.
+
+function readScript(name) {
+  return readFileSync(fileURLToPath(new URL(`./${name}`, import.meta.url)), 'utf8')
+}
+
+function withoutComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .split('\n')
+    .map((line) => line.replace(/(^|[^:])\/\/.*$/, '$1'))
+    .join('\n')
+}
+
+// The scan the guard depends on, factored out so its own failure modes are testable: a guard that
+// reds on a documentation comment is worse than no guard, because the next maintainer deletes the
+// guard rather than the comment.
+function scanProducers(source) {
+  const producers = new Set()
+  for (const line of withoutComments(source).split('\n')) {
+    for (const match of line.matchAll(/skippedReason:\s*([^,\n}]+)/g)) {
+      const before = line.slice(0, match.index)
+      // Inside a string literal, the text names nothing.
+      if ((before.match(/'/g) || []).length % 2 === 1) continue
+      producers.add(match[1].trim())
+    }
+  }
+  return [...producers]
+}
+
+test('the reason names live in one module that both sides import', async () => {
+  const module = await import('./skip-reasons.mjs').catch(() => null)
+  assert.ok(module, 'skip-reasons.mjs must exist as the single owner of the skip-reason names')
+  assert.ok(module.skipReasons, 'it must export the name map')
+  assert.equal(typeof module.isKnownSkipReason, 'function', 'it must export a predicate, not a live Set')
+  assert.deepEqual(
+    Object.values(module.skipReasons).sort(),
+    [...module.knownSkipReasons].sort(),
+    'the map and the list must agree'
+  )
+})
+
+test('coordinator never spells a skip reason as a raw literal', async () => {
+  const producers = scanProducers(readScript('coordinator.mjs'))
+  assert.ok(producers.length >= 7, `expected every producer site to be visible, found ${producers.length}`)
+  const raw = producers.filter((value) => /^'[^']+'$/.test(value))
+  assert.deepEqual(
+    raw,
+    [],
+    'every producer must name the shared module: a literal here drifts from the report whitelist ' +
+      `without any test seeing it (${raw.join(', ')})`
+  )
+  assert.equal(
+    producers.every((value) => /^skipReasons\.[A-Za-z]+$/.test(value) || value === 'result.skippedReason'),
+    true,
+    `producers are module references plus the run-log passthrough, got ${producers.join(', ')}`
+  )
+})
+
+test('the producer scan survives comments and a repeated spelling', () => {
+  // The two shapes that made the old scan a liability rather than a guard.
+  const fixture = [
+    "// if the host is busy we set skippedReason: 'not-a-producer' in the log",
+    "/* block note: skippedReason: 'also-not-a-producer' */",
+    "  const link = 'https://example.com/skippedReason: NotAReason'",
+    '  return { skippedSync: true, skippedReason: skipReasons.cooldown } // trailing skipReasons.noise',
+    '  second({ skippedReason: skipReasons.cooldown })'
+  ].join('\n')
+  assert.deepEqual(scanProducers(fixture), ['skipReasons.cooldown'])
+})
+
+test('an importer cannot widen the report whitelist through the shared names', async () => {
+  const module = await import('./skip-reasons.mjs')
+  const statusModule = await import('./status.mjs')
+  assert.equal(
+    statusModule.knownSkipReasons,
+    undefined,
+    'status.mjs must not export a mutable Set that callers could .add() to defeat the redaction'
+  )
+  assert.throws(() => {
+    module.skipReasons.invented = 'invented'
+  }, TypeError)
+  assert.throws(() => {
+    module.knownSkipReasons.push('invented')
+  }, TypeError)
+  assert.equal(module.isKnownSkipReason('invented'), false)
+  assert.equal(module.isKnownSkipReason('resource-pressure'), true)
+  // A non-string must not pass either: run-log values are attacker-controlled.
+  assert.equal(module.isKnownSkipReason({ toString: () => 'cooldown' }), false)
+})
+
+test('the report still names each shared reason and buckets the rest', async () => {
+  const module = await import('./skip-reasons.mjs')
+  const files = {}
+  const known = [...module.knownSkipReasons]
+  known.forEach((reason, index) => {
+    files[`2026-10-13T09-${String(index).padStart(2, '0')}-00.000Z.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: reason }
+    })
+  })
+  const { collectRecentRunSummary } = await import('./status.mjs')
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[path.split('/').pop()]
+  })
+  for (const reason of known) assert.equal(summary.skippedReasons[reason], 1, `${reason} keeps its name`)
+})
+
+test('the waited-and-empty skip path carries a reason', () => {
+  // This path is reached only by waiting out another holder with an empty queue afterwards, and
+  // none of the injectable seams (memory fs, process.kill, sleep) let a test sit between the acquire
+  // and the signal read, so it is asserted where it is decided: the one return in `runCoordinator`
+  // that reports `waitedForLock` without running must name itself. The user-visible half — a notice
+  // that used to render `（）` — is covered behaviourally by the next test.
+  const source = withoutComments(readScript('coordinator.mjs'))
+  const waited = source
+    .split('\n')
+    .filter((line) => line.includes('waitedForLock: true') && line.includes('skippedSync: true'))
+  assert.equal(waited.length, 1, `expected exactly one waited-and-skipped return, found ${waited.length}`)
+  assert.ok(
+    /skippedReason:\s*skipReasons\.[A-Za-z]+/.test(waited[0]),
+    `that return must name its reason: ${waited[0].trim()}`
+  )
+})
+
+test('the starvation notice never renders an empty reason group', async () => {
+  const { collectRecentRunSummary } = await import('./status.mjs')
+  const files = {}
+  for (let index = 0; index < 6; index += 1) {
+    files[`2026-10-13T2${index}-00-00.000Z.json`] = JSON.stringify({
+      status: 'skipped',
+      // Six skips, none of them nameable: the reason group must collapse, not print empty brackets.
+      coordination: { skippedReason: `unlisted-${index}` }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[path.split('/').pop()]
+  })
+  assert.equal(summary.starved, true)
+  assert.equal(summary.notice.includes('（）'), false, `notice rendered ${summary.notice}`)
+})

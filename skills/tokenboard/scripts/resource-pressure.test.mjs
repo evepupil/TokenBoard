@@ -456,3 +456,24 @@ test('disabling the guard reports neither pressure nor starvation', () => {
   assert.equal(result.pressured, false)
   assert.equal(result.starved, undefined)
 })
+
+// N2: swap was the one hard signal with no behavioural pin. Moving it to `soft` and editing the
+// list assertion to match left the whole suite green, which means nothing tested that a swapping
+// machine still defers however starved it is — the exact 2026-11-24 condition.
+test('a swapping machine still defers however long it has gone without collecting', () => {
+  const result = readResourcePressure(
+    darwin({
+      runCommand: (command) =>
+        command === '/usr/bin/memory_pressure'
+          ? { stdout: 'System-wide memory free percentage: 40%\n' }
+          : { stdout: 'total = 1000.00M  used = 995.00M  free = 5.00M  (encrypted)\n' },
+      nowMs: testNowMs,
+      lastCollectionMs: testNowMs - 30 * 24 * hourMs
+    })
+  )
+  assert.equal(result.pressured, true, 'swap is a hard breach: starvation cannot waive it')
+  assert.equal(result.reason, 'swap')
+  assert.equal(result.severity, 'hard')
+  assert.equal(result.starved, undefined)
+  assert.match(result.detail, /swap used 99\.5% >= 90%/)
+})
