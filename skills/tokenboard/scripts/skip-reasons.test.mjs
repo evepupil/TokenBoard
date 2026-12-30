@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { coordinatedSync } from './coordinator.mjs'
 import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
 import { buildStatus } from './status.mjs'
-import { skipReasons } from './skip-reasons.mjs'
+import { knownSkipReasons as skipReasonsValues, skipReasons } from './skip-reasons.mjs'
 
 // The skip-reason names used to exist twice: as literals at each `coordinator.mjs` producer and as
 // a hand-copied `Set` in `status.mjs`, with a text scan standing in for the link between them. A
@@ -192,4 +192,44 @@ test('the starvation notice never renders an empty reason group', async () => {
   })
   assert.equal(summary.starved, true)
   assert.equal(summary.notice.includes('（）'), false, `notice rendered ${summary.notice}`)
+})
+
+test('every skipReasons reference names a key that exists', () => {
+  // The guard used to check only the spelling of a producer site. Writing
+  // `skippedReason: skipReasons.noPendingSignl` passes a spelling check, evaluates to
+  // `undefined`, and the reason silently disappears from the run record the report reads.
+  const references = new Set()
+  for (const file of ['coordinator.mjs', 'status.mjs', 'skip-reasons.mjs']) {
+    for (const match of withoutComments(readScript(file)).matchAll(/skipReasons\.([A-Za-z0-9_]+)/g)) {
+      references.add(match[1])
+    }
+  }
+  assert.ok(references.size >= 7, `expected the module's own keys plus every producer, saw ${references.size}`)
+  const missing = [...references].filter((key) => !(key in skipReasons))
+  assert.deepEqual(missing, [], `references that resolve to undefined: ${missing.join(', ')}`)
+})
+
+test('no declared reason is left unproduced', () => {
+  // A name in the map that nothing writes is a report whitelist entry with no producer behind it:
+  // it reads as "this reason is handled" while the corresponding branch has been deleted or renamed.
+  const coordinator = withoutComments(readScript('coordinator.mjs'))
+  const orphans = Object.keys(skipReasons).filter((key) => !coordinator.includes(`skipReasons.${key}`))
+  assert.deepEqual(orphans, [], `declared but never produced: ${orphans.join(', ')}`)
+})
+
+test('the reason names on disk are a declared contract', () => {
+  // These strings are written into `runs/*.json` and read back by `status.mjs`, so renaming one is
+  // a change to an on-disk format, not a refactor. Pinning the exact set turns that into a red test.
+  assert.deepEqual(
+    [...skipReasonsValues].sort(),
+    [
+      'cooldown',
+      'failure-backoff',
+      'lock-timeout',
+      'no-pending-signal',
+      'resource-pressure',
+      'scheduled-covered',
+      'scheduled-window'
+    ].sort()
+  )
 })
