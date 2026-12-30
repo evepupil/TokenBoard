@@ -1,11 +1,14 @@
 package pricing
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // A server-side catalogue generation change (the daily models.dev sync) expires
@@ -179,6 +182,45 @@ func TestUnpromptedNotModifiedFailsTheRestartPass(t *testing.T) {
 	cache := readJSONFile(t, filepath.Join(stateDir, CacheFileName))
 	if cache["fetchedAt"] != "2026-09-01T00:00:00.000Z" {
 		t.Fatalf("stale cache was re-stamped with fetchedAt = %v; an unprompted 304 must not count as a refresh", cache["fetchedAt"])
+	}
+}
+
+// TestPaginationPassStopsAtTheWallBudget pins round-2 P2-2: a degraded
+// endpoint that stalls every page must not be able to hold the round open
+// past the pass budget. Without the deadline the same fixture runs four
+// ~2s pages and COMPLETES after ~6s (old code: no request context at all).
+func TestPaginationPassStopsAtTheWallBudget(t *testing.T) {
+	original := PaginationBudget
+	PaginationBudget = 250 * time.Millisecond
+	t.Cleanup(func() { PaginationBudget = original })
+
+	pages := 0
+	fetcher := func(request *http.Request) (*http.Response, error) {
+		pages++
+		if request.URL.Query().Get("cursor") == "c3" {
+			return jsonResponse(t, cataloguePage([]map[string]any{modelRow("late-model", nil)}, nil), nil), nil
+		}
+		select {
+		case <-time.After(2 * time.Second):
+			return jsonResponse(t, cataloguePage([]map[string]any{
+				modelRow("model-"+request.URL.Query().Get("cursor"), nil),
+			}, fmt.Sprintf("c%d", pages)), nil), nil
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+	}
+	start := time.Now()
+	_, err := FetchCatalogue("https://tokenboard.example", Catalogue{}, false,
+		mustTime(t, "2026-09-10T00:00:00.000Z"), fetcher)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("error = %v, want the pass stopped at the wall budget (elapsed %s)", err, elapsed)
+	}
+	if pages != 1 {
+		t.Fatalf("pages = %d, want the pass to stop at the first stalled page", pages)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("elapsed = %s, want the round bounded near the budget", elapsed)
 	}
 }
 

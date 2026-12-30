@@ -9,6 +9,7 @@ package pricing
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -128,6 +129,9 @@ type LoadInput struct {
 	HookMode bool
 	Now      time.Time
 	// Fetcher replaces the HTTP client; tests use it to answer without network.
+	// Injected fetchers receive requests carrying the PaginationBudget context
+	// and must observe request.Context() cancellation, or the budget only
+	// bounds the real client.
 	Fetcher func(*http.Request) (*http.Response, error)
 	Stderr  func(line string)
 }
@@ -340,12 +344,9 @@ func isCacheFresh(catalogue Catalogue, now time.Time) bool {
 // the cached ETag, which describes the expired generation — and only report the
 // failure (which writes the backoff marker) if the restart also fails.
 //
-// Cost bound (round-1 P3-6, registered not fixed): two passes × 100 pages ×
-// the 20s per-request cap, with no backoff between the passes — a slow server
-// can hold a prepare for minutes. The pre-restart worst case was already
-// 100×20s per prepare and fifteen prepares per round, so the restart adds to an
-// existing budget problem rather than introducing one; a total wall-clock
-// budget across the round belongs in the request layer, not here.
+// Cost bound (round-2 P2-2): every pass carries PaginationBudget as a wall
+// deadline; the worst case per Prepare is two passes plus fresh budgets, with
+// no other way to hold the round open.
 func FetchCatalogue(
 	endpointOrigin string,
 	cached Catalogue,
@@ -361,7 +362,18 @@ func FetchCatalogue(
 	return restarted, err
 }
 
-// fetchCataloguePass runs one bounded pagination pass. sendETag controls whether
+// PaginationBudget bounds ONE catalogue pagination pass end to end. The
+// collector's run lock waits only 35s (cli.go withRunLock) before a hook
+// times out or yields, and a degraded endpoint can stall each page up to the
+// 20s RequestTimeout: a ~10-page catalogue would then hold the round open for
+// ~200s per pass (F3's restart doubles it). 90s is ~4x a healthy refresh at
+// observed page latencies, comfortably above normal slow-server paging, and
+// keeps the doubled worst case under the CLI's own 15-minute per-source
+// budget. A test may shrink it; production never does.
+var PaginationBudget = 90 * time.Second
+
+// fetchCataloguePass runs one bounded pagination pass under its own
+// PaginationBudget deadline. sendETag controls whether
 // the first page offers the cached ETag (the restart pass must not). The second
 // result reports a failure that a from-page-0 restart can recover: a 400/503 on
 // a page beyond the first — a first-page failure means the restart would issue
@@ -374,6 +386,8 @@ func fetchCataloguePass(
 	fetcher func(*http.Request) (*http.Response, error),
 	sendETag bool,
 ) (Catalogue, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), PaginationBudget)
+	defer cancel()
 	models := []Model{}
 	seen := map[string]bool{}
 	cursor := ""
@@ -382,7 +396,7 @@ func fetchCataloguePass(
 	seenCursors := map[string]bool{}
 	for page := 0; page < 100; page++ {
 		requestURL := ModelPricingURL(endpointOrigin, cursor)
-		request, err := http.NewRequest(http.MethodGet, requestURL, nil)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {
 			return Catalogue{}, false, err
 		}
