@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { billableCostSql } from '../../lib/usage-cost'
+import { billableCostSql, costUnavailableSourcesSql } from '../../lib/usage-cost'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
 import { getDailyTokenReport } from './report-queries'
 
@@ -170,24 +170,37 @@ describe('notification report queries', () => {
 
   // Which sources cannot report a cost is a repo-wide rule with one builder, `billableCostSql()`;
   // every other reader of `daily_usage`/`daily_usage_summary` goes through it. A second hand-written
-  // `CASE` here is a place where a newly added cost-unavailable source gets forgotten, and the
-  // report would then total that source's self-reported cost as if it were real. This pins the
-  // statement to the builder's own rendering, so re-hand-writing the clause fails even when the
-  // two happen to agree today; the money itself stays pinned by the SQLite cases above.
-  test('sums the report cost through the shared billable-cost builder', async () => {
-    const sql = await capturedReportSql()
-    const billable = `COALESCE(SUM(${billableCostSql()}), 0) as cost_usd`
+  // `CASE` here is the place a newly added cost-unavailable source gets forgotten, and the report
+  // would then total that source's self-reported cost as if it were real.
+  //
+  // The guard is per clause rather than per string: take every billable-cost clause in whatever
+  // statements the report builds, and require each to be byte-identical to what the builder renders
+  // for the same column pair, over the shared source list. So it does not care how many aggregations
+  // a later revision has, nor whether they are table-qualified (the style the rest of the repo uses)
+  // — and it still rejects a copy that merely agrees in value, whether re-wrapped across lines or
+  // carrying its own `IN (...)` list. The money itself stays pinned by the SQLite cases above.
+  test('builds every billable-cost clause in the report through the shared builder', async () => {
+    const statements = await capturedReportStatements()
+    const clauses = statements.flatMap((sql) => [...sql.matchAll(billableClausePattern)])
 
-    expect(sql).toContain(billable)
-    // Once is the whole point: the report has exactly one billable aggregation, and a copy
-    // of the clause elsewhere in the statement would not be covered by this guard.
-    expect(sql.split(billable).length - 1).toBe(1)
+    expect(clauses.length).toBeGreaterThanOrEqual(1)
+    for (const clause of clauses) {
+      const [text, sourceColumn, sourceList, costColumn] = clause
+      expect(text).toBe(billableCostSql({ sourceColumn, costColumn }))
+      expect(sourceList).toBe(costUnavailableSourcesSql)
+    }
   })
 })
 
-// Records the statement instead of running it, so the assertion is about the SQL the report
+// `CASE WHEN <column> IN (<list>) THEN 0 ELSE <column> END`, tolerant of line breaks: a copy has to
+// be found before it can be rejected, and the one this statement used to carry was spread over four
+// lines.
+const billableClausePattern =
+  /CASE\s+WHEN\s+([A-Za-z_][A-Za-z0-9_.]*)\s+IN\s*\(([^)]*)\)\s+THEN\s+0\s+ELSE\s+([A-Za-z_][A-Za-z0-9_.]*)\s+END/g
+
+// Records the statements instead of running them, so the assertion is about the SQL the report
 // builds. A null row is enough: the parse falls back to empty splits and zero totals.
-async function capturedReportSql() {
+async function capturedReportStatements() {
   const statements: string[] = []
   const db = {
     prepare(sql: string) {
@@ -214,8 +227,7 @@ async function capturedReportSql() {
     summaryStrict: true
   })
 
-  expect(statements).toHaveLength(1)
-  return statements[0]
+  return statements
 }
 
 function createSummarySchema(dbPath: string) {

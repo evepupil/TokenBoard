@@ -97,6 +97,56 @@ describe('notification adapters', () => {
     }
   })
 
+  // The add-up property is a property of what the card actually prints, and three of the four
+  // templates do not print everything: `wecomListLimit` and `dingtalkListLimit` both cap the list at
+  // three rows. So with a fourth source the card shows a subset plus a 「其余 1 项」note, and the
+  // rows that DO appear still have to carry the header's measure — their sum is the subset's total,
+  // not the day's. Without this case the truncation branch was never exercised at all, and a row
+  // that switched measure only past the cap would have sailed through.
+  test('keeps one measure when the list is truncated', () => {
+    const truncatedReport: DailyTokenReport = {
+      ...report,
+      totalTokens: 1500,
+      totalTokensWithoutCacheRead: 1120,
+      sourceSplit: [
+        { source: 'codex', totalTokens: 800, totalTokensWithoutCacheRead: 620 },
+        { source: 'claude-code', totalTokens: 400, totalTokensWithoutCacheRead: 280 },
+        { source: 'opencode', totalTokens: 200, totalTokensWithoutCacheRead: 150 },
+        { source: 'pi', totalTokens: 100, totalTokensWithoutCacheRead: 70 }
+      ],
+      topModels: [
+        { model: 'gpt-5', totalTokens: 800, totalTokensWithoutCacheRead: 620, costUsd: 0.8 },
+        { model: 'claude-sonnet-4-5', totalTokens: 400, totalTokensWithoutCacheRead: 280, costUsd: 0.4 },
+        { model: 'gpt-5-mini', totalTokens: 200, totalTokensWithoutCacheRead: 150, costUsd: 0.2 },
+        { model: 'kimi', totalTokens: 100, totalTokensWithoutCacheRead: 70, costUsd: 0.1 }
+      ]
+    }
+    const shownSources = truncatedReport.sourceSplit.slice(0, 3)
+    const shownModels = truncatedReport.topModels.slice(0, 3)
+
+    for (const format of [formatWeComDailyReport, formatDingTalkDailyReport, formatFeishuDailyReport]) {
+      const text = format(truncatedReport)
+      const sourceRows = rowTotals(text, '主要来源', '主要模型')
+      const modelRows = rowTotals(text, '主要模型', null)
+
+      expect(sourceRows).toEqual(shownSources.map((item) => item.totalTokens))
+      expect(modelRows).toEqual(shownModels.map((item) => item.totalTokens))
+      expect(text).toContain('其余 1 项请打开 TokenBoard 查看。')
+
+      const shownTotal = sourceRows.reduce((total, value) => total + value, 0)
+      // The subset adds up to itself, and is honestly smaller than the day: the gap is the row that
+      // got cut, not a different measure creeping back in.
+      expect(shownTotal).toBe(1400)
+      expect(shownTotal).toBeLessThan(truncatedReport.totalTokens)
+    }
+
+    // The plain-text template lists every row, so there the whole-day property still holds.
+    const text = formatDailyReport(truncatedReport)
+    expect(rowTotals(text, '主要来源', '主要模型')).toEqual(truncatedReport.sourceSplit.map((item) => item.totalTokens))
+    expect(rowTotals(text, '主要模型', null)).toEqual(truncatedReport.topModels.map((item) => item.totalTokens))
+    expect(text).not.toContain('其余')
+  })
+
   test('formats the daily token report without raw usage content', () => {
     const text = formatDailyReport(report)
 
