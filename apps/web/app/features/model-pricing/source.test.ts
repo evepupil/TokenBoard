@@ -121,6 +121,12 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=relative')
     expect(message).toContain('forced=no')
     expect(message).not.toContain('forced=yes')
+    // The shrink gate must never claim a refusal it did not make: the entry-count branches and the
+    // shrink branch are mutually exclusive by construction (shrinkFloor <= 5,000 < allowedEntries),
+    // so this reverse assertion is a guard against a future message edit or reordering that would
+    // make an over-growth refusal read as a collapse -- the operator would then reach for the shrink
+    // floor, a knob that cannot change this outcome.
+    expect(message).not.toContain('gate=shrink')
     // The ceiling did not bind this sync (6,000 < 20,000), so the new by-effective-ceiling
     // criterion must still classify it as relative -- guarding that the fix did not rewrite this
     // branch along with the two lying ones.
@@ -144,6 +150,7 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
     expect(message).toContain('clamped')
+    expect(message).not.toContain('gate=shrink')
   })
 
   // `claimModelPricingSync`'s INSERT bootstraps `model_count = 0` with `last_success_at = NULL`
@@ -164,6 +171,9 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
     expect(message).toContain('no accepted baseline')
+    // A zero count is no baseline, so the shrink floor is 0 by construction -- this refusal cannot
+    // be that branch, and must not claim it is.
+    expect(message).not.toContain('gate=shrink')
   })
 
   test('refuses exactly one entry past the allowed boundary', () => {
@@ -285,6 +295,10 @@ describe('model pricing source', () => {
     expect(message).toContain('forced=yes')
     expect(message).not.toContain('forced=no')
     expect(message).not.toContain('this is not a forced sync')
+    // The `not.toContain('forced=no')` above already excludes the shrink message transitively (it
+    // always carries that spelling); this names the discriminator directly so a future edit that
+    // renames the forced bit cannot silently let a forced collapse refusal read as this branch.
+    expect(message).not.toContain('gate=shrink')
   })
 
   // The third refusal branch -- no baseline at all -- is the one a first sync on a fresh database
@@ -301,6 +315,8 @@ describe('model pricing source', () => {
     expect(message).toContain('no accepted baseline')
     expect(message).toContain('gate=absolute')
     expect(message).toContain('forced=no')
+    // An omitted `previous` zeroes the shrink floor too, so this branch is unreachable here.
+    expect(message).not.toContain('gate=shrink')
   })
 
   // The defect this guards: the entry gate only bounds catalogue *growth*. A structurally
