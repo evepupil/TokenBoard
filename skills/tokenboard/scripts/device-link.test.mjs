@@ -835,13 +835,28 @@ test('the rename-with-retry module matches the client-binary twin', async () => 
   )
   assert.deepEqual(JSON.parse(moduleDelays[1].replace(/,\s*$/, '')), [50, 150, 400])
 
-  for (const name of ['isBusyRenameError', 'renameWithRetry']) {
+  // P3-A: the backoff actually sleeps. The sleep is pinned structurally rather
+  // than by a fake clock: `renameWithRetry` calls `sleepSync(delayMs)` per
+  // retry (body comparison below) and `sleepSync` itself must be an
+  // `Atomics.wait` (also compared), so the total bounded backoff is the delay
+  // table's sum — asserted here. A timing-injectable `sleep` seam was
+  // deliberately NOT added to `renameWithRetry`: it would make the twin bodies
+  // differ by construction and weaken this very byte-comparison guard, and a
+  // real-clock measurement is what "avoid flaky" rules out.
+  const totalBackoffMs = JSON.parse(moduleDelays[1].replace(/,\s*$/, '')).reduce((sum, ms) => sum + ms, 0)
+  assert.ok(
+    totalBackoffMs >= 600,
+    `the retry schedule must afford at least a 600ms total backoff, got ${totalBackoffMs}ms`
+  )
+
+  for (const name of ['isBusyRenameError', 'renameWithRetry', 'sleepSync']) {
     assert.equal(
       normalize(grabFunction(moduleSource, name, 'rename-with-retry.mjs')),
       normalize(grabFunction(binarySource, name, 'client-binary.mjs')),
       `the ${name} body diverged between rename-with-retry.mjs and client-binary.mjs`
     )
   }
+  assert.match(normalize(grabFunction(moduleSource, 'sleepSync', 'rename-with-retry.mjs')), /Atomics\.wait\(/)
 })
 
 // P3-4 behavior halves the review flagged as unpinned: EBUSY must retry like
