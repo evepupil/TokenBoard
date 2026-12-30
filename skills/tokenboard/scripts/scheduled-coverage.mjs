@@ -22,6 +22,8 @@ import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync
 //     `failed` (a failed run may still have collected the source, but that cannot be told
 //     apart from one that never reached it; a duplicate scan is the accepted cost)
 //   - the file's own `source` field matches the file it was read from
+//   - the row does not mark the requested source as skipped this round (`degradedSources`, see
+//     `skippedRequestedSource`): a run that skipped that source never scanned it
 //   - the request predates the run's start (`requestedAt <= startedAt`): a signal that
 //     arrived while the run was already scanning may describe sessions written after that
 //     scan began, and only the run *started after* the request is guaranteed to include it
@@ -55,10 +57,36 @@ export function sourceCoveredByScheduledRun({ stateDir, source, requestedAt, now
     }
     if (!state || state.status !== 'success') continue
     if (state.source !== candidate) continue
+    if (skippedRequestedSource(state, source)) continue
     if (!coversRequestedSignal(state, requestedMs, current)) continue
     return true
   }
   return false
+}
+
+// The shape this catches is a row that recorded `success` while naming the requested source as
+// skipped. It is reachable rather than theoretical: `buildSyncInvocation` injects
+// `TOKENBOARD_FAIL_ON_SOURCE_ERROR` through `onlyWhenUnset`, which keys on the *name*, so an
+// environment that already carries that variable with any value other than `1` (an empty value
+// included) leaves the collector in non-strict mode, where a claude-code/codex failure is recorded
+// non-fatal and the round exits 0. Such a round never scanned that source, so it cannot be the run
+// that covers the queued signal.
+//
+// Scope it honestly: a row that recorded `failed` was already refused three lines above
+// (`status !== 'success'`), so a machine running in strict mode never credited a lost source here
+// either. This closes the success branch only, and the cost is bounded the same way the rest of
+// the gate is — a signal that arrived after the round started was never covered anyway
+// (`requestedAt > startedAt`).
+//
+// The marker is per-source on purpose: the other twenty sources really were collected, and
+// rejecting the whole row would turn one slow provider into a nightly re-scan of everything.
+// Refusing this source costs one duplicate scan, which is the direction this gate is written to
+// prefer; the opposite direction loses the hook's sync.
+function skippedRequestedSource(state, source) {
+  return (
+    Array.isArray(state.degradedSources) &&
+    state.degradedSources.some((entry) => entry && typeof entry === 'object' && entry.source === source)
+  )
 }
 
 function coversRequestedSignal(state, requestedMs, nowMs) {
