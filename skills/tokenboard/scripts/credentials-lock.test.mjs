@@ -653,3 +653,43 @@ test('the pending sweep never fires under an injected foreign pid', async () => 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+// P3-D (r3 coverage gap, pre-existing since the recovery path was written):
+// `probeProcessLiveness` has a third answer — `'unknown'`
+// (`process-liveness.mjs`, the Windows tasklist branch when reliable signal-0
+// is unavailable). The recovery gate is `lockOwnerLiveness(...) !== 'dead'`,
+// so 'unknown' KEEPS the lock; a `=== 'alive'` rewrite would sweep a possibly
+// live holder's lock. No case had ever injected a liveness result of
+// 'unknown' (only identity-indeterminate ones), so that mutation was
+// invisible. The shape is narrow — Windows on a Node outside `engines`, the
+// known residual the module header records — but one case costs nothing and
+// it is the mirror of K1b's "unknown must not be judged dead".
+test("keeps a foreign holder's lock when the LIVENESS probe is indeterminate", async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    // No start identity on the record, foreign pid: liveness is the last word.
+    const holder = { pid: 2_000_000_001, token: 'indeterminate-holder' }
+    await writeFile(lockPath, JSON.stringify(holder))
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    assert.throws(
+      () =>
+        withCredentialsLock(
+          root,
+          () => {
+            ran = true
+          },
+          {
+            probeProcessLiveness: () => 'unknown',
+            probeProcessStartIdentity: () => ({ status: 'unknown' })
+          }
+        ),
+      /Timed out waiting for TokenBoard credentials lock/
+    )
+    assert.equal(ran, false, 'an indeterminate liveness probe must not admit a second writer')
+    assert.deepEqual(JSON.parse(await readFile(lockPath, 'utf8')), holder, 'the holder record must be left intact')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
