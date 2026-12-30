@@ -656,11 +656,7 @@ test('the collector checkout is deleted outside the credentials lock', () => {
     }
   })
 
-  assert.deepEqual(sequence, [
-    'lock',
-    'rm:/home/tokenboard/.tokenboard',
-    'rm:/home/tokenboard/.tokenboard/TokenBoard'
-  ])
+  assert.deepEqual(sequence, ['lock', 'rm:/home/tokenboard/.tokenboard', 'rm:/home/tokenboard/.tokenboard/TokenBoard'])
 })
 
 // P2-4: a symlinked config directory made `existsSync` report everything

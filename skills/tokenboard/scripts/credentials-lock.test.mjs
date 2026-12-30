@@ -621,7 +621,11 @@ test('the pending sweep never fires under an injected foreign pid', async () => 
       { process: { pid: foreignPid } }
     )
     assert.equal(ran, true, 'acquire itself must still work under the injected pid')
-    assert.equal(existsSync(foreignPending), true, 'the sweep must not delete pending files named for a pid that is not ours')
+    assert.equal(
+      existsSync(foreignPending),
+      true,
+      'the sweep must not delete pending files named for a pid that is not ours'
+    )
     rmSync(foreignPending, { force: true })
   } finally {
     await rm(root, { recursive: true, force: true })
