@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import test from 'node:test'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
@@ -313,7 +314,7 @@ test('preserves all server links across concurrent writers', async () => {
 // matches it, and waiting on the plain liveness probe (which answers
 // `alive` for our own pid) would wedge every credential write until the
 // pid changed. The lock now reclaims that shape (K1a-2, mirroring
-// coordinator-lock.mjs:396).
+// the bare-own-pid rule at the end of `isLockOwnerActive` in coordinator-lock.mjs).
 test('reclaims a device-link lock whose bare pid was recycled onto this process', async () => {
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-recycled-pid-'))
   const lockPath = join(root, 'device-link.json.lock')
@@ -347,6 +348,13 @@ test('does not reclaim an old device-link lock while a foreign owner pid is aliv
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-device-link-alive-owner-'))
   const lockPath = join(root, 'device-link.json.lock')
   const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' })
+  // P3-6: a failed spawn leaves `holder.pid` undefined; an undefined pid would
+  // land in the record as a malformed lock and get reclaimed through the
+  // grace-window branch, so the test would "prove" theft recovery instead of
+  // the alive-holder protection it names. Confirm the pid is real first.
+  await once(holder, 'spawn')
+  assert.ok(Number.isSafeInteger(holder.pid) && holder.pid > 0, `holder pid invalid: ${String(holder.pid)}`)
+  assert.notEqual(holder.pid, process.pid, 'the holder must be a different process')
   try {
     await writeFile(lockPath, JSON.stringify({ pid: holder.pid, token: 'live-foreign-owner' }))
     const expiredAt = new Date(Date.now() - 120_000)
@@ -741,4 +749,172 @@ test('writeDeviceLink updateOnly merges against the canonical config when it div
     else process.env.TOKENBOARD_CONFIG_DIR = previousConfigDir
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// P3-5: `resolveUpdateOnly` fail-closes on malformed requests, and it is the
+// only thing keeping `serverOrigin` — the store's map key — out of the
+// writable field set; naming it would let a write re-key the entry onto a
+// different origin (`effective.serverOrigin` is where the row lands).
+test('writeDeviceLink refuses malformed updateOnly requests', () => {
+  const files = new Map()
+  const fs = {
+    mkdirSync() {},
+    existsSync(p) {
+      return files.has(p)
+    },
+    readFileSync(p) {
+      return files.get(p)
+    },
+    writeFileSync(p, value) {
+      files.set(p, value)
+    },
+    chmodSync() {},
+    renameSync(from, to) {
+      files.set(to, files.get(from))
+      files.delete(from)
+    },
+    rmSync(p) {
+      files.delete(p)
+    }
+  }
+  const link = {
+    serverOrigin: 'https://tokenboard.example',
+    deviceId: 'dev_1',
+    installationId: 'inst_1',
+    installClaim: 'claim-1'
+  }
+
+  assert.throws(() => writeDeviceLink(link, { configDir: '/home/user/.tokenboard', fs, updateOnly: [] }), /non-empty/)
+  assert.throws(
+    () => writeDeviceLink(link, { configDir: '/home/user/.tokenboard', fs, updateOnly: 'installClaim' }),
+    /non-empty/
+  )
+  assert.throws(
+    () => writeDeviceLink(link, { configDir: '/home/user/.tokenboard', fs, updateOnly: ['serverOrigin'] }),
+    /updateOnly field: serverOrigin/
+  )
+  assert.throws(
+    () => writeDeviceLink(link, { configDir: '/home/user/.tokenboard', fs, updateOnly: ['deviceId', 'bogus'] }),
+    /updateOnly field: bogus/
+  )
+})
+
+// P3-4: this wave added `rename-with-retry.mjs` as the shared module, but
+// `client-binary.mjs` keeps its own private twin (that file is outside this
+// wave's boundary), and the review confirmed both bodies byte-identical
+// today. "Keep the two in step when either changes" is a comment; the guard
+// below is the gate. It pins the busy-error set and the retry schedule
+// against drift between the two implementations.
+test('the rename-with-retry module matches the client-binary twin', async () => {
+  const [moduleSource, binarySource] = await Promise.all([
+    readFile(new URL('./rename-with-retry.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('./client-binary.mjs', import.meta.url), 'utf8')
+  ])
+
+  const normalize = (text) =>
+    text
+      .replace(/^export /gm, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+
+  const grabFunction = (source, name, file) => {
+    const start = source.indexOf(`function ${name}(`)
+    assert.notEqual(start, -1, `${file}: renameWithRetry twin ${name} is gone`)
+    const end = source.indexOf('\n}', start)
+    assert.notEqual(end, -1, `${file}: could not find the end of ${name}`)
+    return source.slice(start, end + 2)
+  }
+
+  const moduleDelays = /const renameRetryDelaysMs = (\[[^\]]*\])/.exec(moduleSource)
+  const binaryDelays = /const renameRetryDelaysMs = (\[[^\]]*\])/.exec(binarySource)
+  assert.ok(moduleDelays && binaryDelays, 'both files must keep a renameRetryDelaysMs table')
+  assert.equal(
+    normalize(moduleDelays[1]),
+    normalize(binaryDelays[1]),
+    'the retry delay schedules diverged between rename-with-retry.mjs and client-binary.mjs'
+  )
+  assert.deepEqual(JSON.parse(moduleDelays[1].replace(/,\s*$/, '')), [50, 150, 400])
+
+  for (const name of ['isBusyRenameError', 'renameWithRetry']) {
+    assert.equal(
+      normalize(grabFunction(moduleSource, name, 'rename-with-retry.mjs')),
+      normalize(grabFunction(binarySource, name, 'client-binary.mjs')),
+      `the ${name} body diverged between rename-with-retry.mjs and client-binary.mjs`
+    )
+  }
+})
+
+// P3-4 behavior halves the review flagged as unpinned: EBUSY must retry like
+// EPERM, and a non-busy error (ENOENT — someone deleted the temp out from
+// under us) must surface after exactly one attempt, never burned through
+// four, never falling back to a direct write.
+test('rename retries treat EBUSY as busy and pass non-busy errors straight through', () => {
+  const files = new Map()
+  const attempts = []
+  const fs = {
+    mkdirSync() {},
+    existsSync(p) {
+      return files.has(p)
+    },
+    readFileSync(p) {
+      return files.get(p)
+    },
+    writeFileSync(p, value) {
+      files.set(p, value)
+    },
+    chmodSync() {},
+    rmSync(p) {
+      files.delete(p)
+    },
+    renameSync(from, to) {
+      attempts.push(1)
+      if (attempts.length === 1) {
+        const error = new Error('EBUSY')
+        error.code = 'EBUSY'
+        throw error
+      }
+      files.set(to, files.get(from))
+      files.delete(from)
+    }
+  }
+
+  writeDeviceLink(
+    {
+      serverOrigin: 'https://tokenboard.example',
+      deviceId: 'dev_1',
+      installationId: 'inst_1',
+      installClaim: 'claim-1'
+    },
+    { configDir: '/home/user/.tokenboard', fs }
+  )
+  assert.equal(attempts.length, 2, 'EBUSY is a busy error and must be retried')
+  assert.ok(files.has('/home/user/.tokenboard/device-link.json'))
+
+  attempts.length = 0
+  files.clear()
+  fs.renameSync = (from, to) => {
+    attempts.push(1)
+    const error = new Error('ENOENT')
+    error.code = 'ENOENT'
+    throw error
+  }
+  assert.throws(
+    () =>
+      writeDeviceLink(
+        {
+          serverOrigin: 'https://tokenboard.example',
+          deviceId: 'dev_2',
+          installationId: 'inst_2',
+          installClaim: 'claim-2'
+        },
+        { configDir: '/home/user/.tokenboard', fs }
+      ),
+    /ENOENT/
+  )
+  assert.equal(attempts.length, 1, 'a non-busy error must not be retried')
+  assert.deepEqual(
+    [...files.keys()].filter((name) => name.includes('.tmp-')),
+    [],
+    'the temp file is cleaned up when a non-busy rename error surfaces'
+  )
 })
