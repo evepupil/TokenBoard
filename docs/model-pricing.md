@@ -208,8 +208,15 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    both gates together.
    Two harder limits stay far above it, and that is the sense in which this gate answers first: the Go
    collector paginates the public endpoint 1,000 rows at a time and stops at 100 pages, so a catalogue
-   past **100,000** fails every user's upload path with "exceeded the pagination limit", and the diff
-   walk gives up past **200,000** active rows (`catalogueDiffMaxRows`, `repository.ts`).
+   past **100,000** makes `FetchCatalogue` fail with "exceeded the pagination limit"
+   (`clients/go/internal/pricing/catalogue.go`) — the diff walk gives up past **200,000** active rows
+   (`catalogueDiffMaxRows`, `repository.ts`). Reaching 100,000 does **not** block the upload path:
+   `Refresh` treats that failure like any other refresh failure — it records a backoff marker, falls
+   back to the last successful cached catalogue or the bundled static pricing, and returns no error to
+   the caller (`catalogue.go:236-260`). What degrades is price accuracy, silently except for a stderr
+   diagnostic, and the backoff means the next refresh does not retry immediately. It is still worth
+   staying well clear of: a catalogue that big would leave every collector pricing from a stale
+   snapshot indefinitely, not just this sync.
    Recording the missteps, because they are easy to repeat: 80,000 was unreachable (no real density
    fits it under 16 MiB). It was replaced by 24,000, which was *also* unreachable — that derivation
    used the median size of a single model's own JSON (654 B) as if it were the payload cost per
