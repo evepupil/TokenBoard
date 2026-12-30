@@ -2003,3 +2003,63 @@ test('a waiver that could not be verified shows up in the report, not only in th
   // and neither leaks the error text carried in the same record
   assert.equal(JSON.stringify(summary).includes('EROFS'), false)
 })
+
+// ---------------------------------------------------------------------------
+// R4-3 / visibility (round 6). Two separate holes in the same report:
+//  - a success record stamped ahead of this clock made the age negative, which read as
+//    "collected recently" and silenced the whole starvation notice;
+//  - the probe's "which signal could not be read" answer reached the run log but was
+//    never aggregated, so `tokenboard status` could say *that* the waiver was refused
+//    and *how many times*, but not what is broken — and under the R4-2 split, a blind
+//    probe on an idle (or Windows) host no longer skips at all, so the reason count
+//    would never show it either.
+// ---------------------------------------------------------------------------
+
+function runStamp(ms) {
+  return new Date(ms).toISOString().replace(/:/g, '-')
+}
+
+test('status names which hard signals are not answering', () => {
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {
+    [`${runStamp(nowMs - 3_600_000)}-a.json`]: JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'hard-signals-unreadable', hardEvidenceMissing: ['swap'] }
+    }),
+    [`${runStamp(nowMs - 2 * 3_600_000)}-b.json`]: JSON.stringify({
+      status: 'success',
+      coordination: { hardEvidenceMissing: ['memory'] }
+    }),
+    // anything outside the signal vocabulary is counted, never echoed: this output gets pasted
+    // into issues, and the field is written by a probe whose detail can carry paths.
+    [`${runStamp(nowMs - 3_600_000 - 1000)}-c.json`]: JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'hard-signals-unreadable', hardEvidenceMissing: ['/usr/bin/sysctl'] }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.hardEvidenceMissing, ['memory', 'swap'])
+  assert.equal(summary.hardEvidenceMissingOther, 1)
+  const rendered = JSON.stringify(summary)
+  assert.equal(rendered.includes('sysctl'), false, 'a path must not reach the report')
+  assert.equal(rendered.includes('/usr'), false)
+})
+
+test('a machine whose probes answer carries no blindness field at all', () => {
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {
+    [`${runStamp(nowMs - 3_600_000)}-a.json`]: JSON.stringify({ status: 'success' }),
+    [`${runStamp(nowMs - 2 * 3_600_000)}-b.json`]: JSON.stringify({ status: 'success' })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal('hardEvidenceMissing' in summary, false, 'a healthy week serialises as it did before')
+  assert.equal('hardEvidenceMissingOther' in summary, false)
+})

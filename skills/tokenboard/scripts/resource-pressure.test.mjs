@@ -687,3 +687,94 @@ test('an absent-by-config signal and an absent-by-probe-failure signal read diff
   // and the not-applicable side is recorded too, so a reader can see what was skipped and why
   assert.deepEqual(noSwapConfig.metrics.hardEvidenceNotApplicable.sort(), ['io', 'swap'])
 })
+
+// ---------------------------------------------------------------------------
+// R4-2 (round 6). The round-5 rule read "no hard signal breached" and "the hard probes
+// could not answer" as the same question, and answered both with "defer". A Mac with swap
+// turned off prints a perfectly parseable `total = 0.00M`; parseSwapUsage threw that answer
+// away, the collector filed it as missing evidence, and an *idle* machine got deferred by
+// every single hook — the exact failure this wave exists to remove, now manufactured by the
+// fix itself. The gate has to split two questions: "should this round defer for pressure?"
+// is answered only by a real breach; "may a soft breach buy the waiver?" is the one that
+// requires verified hard evidence.
+// ---------------------------------------------------------------------------
+
+const idleLoad = [0.4, 0.4, 0.4] // 16 CPUs => 0.025/cpu, far under the default 2/cpu
+
+test('an idle machine with unreadable hard evidence still collects', () => {
+  const { options } = darwinProbe({ swapStdout: null, load: idleLoad })
+  const result = readResourcePressure(options)
+  // Nothing is breached. Being blind is not the same as being busy, and a gate that defers
+  // a healthy idle machine never lets the queue drain: it converts "slow" into "never".
+  assert.equal(result.pressured, false, 'an unreadable probe is not evidence of pressure')
+  // The blindness must not disappear either: it is the only way anyone learns that this
+  // machine's floor is not actually working.
+  assert.deepEqual(result.hardEvidenceMissing, ['swap'], 'but it stays visible on the result')
+})
+
+test('a Mac with swap disabled is a configuration, not a failed probe', () => {
+  // Default load here is a real soft breach, so this also proves the waiver is reachable:
+  // a machine that cannot be asked for swap telemetry must still be allowed to collect.
+  const { options } = darwinProbe({ swapStdout: 'total = 0.00M  used = 0.00M  free = 0.00M' })
+  const result = readResourcePressure(options)
+  assert.deepEqual(result.hardEvidenceMissing, undefined, 'a parseable zero total is an answer')
+  assert.deepEqual(result.metrics.hardEvidenceNotApplicable, ['swap'])
+  assert.equal(result.pressured, false)
+  assert.equal(result.starved, true, 'the waiver channel must be open on a swapless Mac')
+})
+
+test('soft breach plus unreadable swap refuses the waiver', () => {
+  // The side of the split that must keep blocking: the probe answered with noise, so the
+  // memory/swap floor this machine is relying on is unknown while load says it is busy.
+  const { options } = darwinProbe({ swapStdout: 'total = garbage' })
+  const result = readResourcePressure(options)
+  assert.equal(result.pressured, true)
+  assert.equal(result.reason, 'hard-evidence-missing')
+  assert.deepEqual(result.hardEvidenceMissing, ['swap'])
+})
+
+test('darwin distinguishes a swapless machine from an unreadable swap probe', () => {
+  // The discriminator the brief demands: what differs is the *reason for the absence*, not
+  // whether a memory reading happens to exist. Swapping the two answers must redden this.
+  const noSwap = readResourcePressure(
+    darwinProbe({ swapStdout: 'total = 0.00M  used = 0.00M  free = 0.00M' }).options
+  )
+  const unreadable = readResourcePressure(darwinProbe({ swapStdout: 'command not found' }).options)
+  assert.deepEqual(noSwap.hardEvidenceMissing, undefined)
+  assert.deepEqual(unreadable.hardEvidenceMissing, ['swap'])
+  assert.equal(noSwap.pressured, false, 'no swap configured: nothing is breached')
+  assert.equal(unreadable.pressured, true, 'a swap floor we cannot read: no waiver')
+  assert.notEqual(noSwap.detail, unreadable.detail, 'the two absences must never print the same line')
+  assert.match(unreadable.detail, /hard evidence unreadable: swap/)
+})
+
+test('parseSwapUsage answers a zero swap total instead of staying silent', () => {
+  assert.deepEqual(parseSwapUsage('total = 0.00M  used = 0.00M  free = 0.00M'), {
+    totalMib: 0,
+    usedMib: 0,
+    usedPercent: 0,
+    noSwap: true
+  })
+  // Unparseable output is still no answer at all, which is what makes the two distinguishable.
+  assert.equal(parseSwapUsage('nonsense'), undefined)
+  assert.equal(parseSwapUsage('total = garbage'), undefined)
+})
+
+test('a Windows host whose memory probe is dead is reported, not just waved through', () => {
+  // Round 6 requirement 3. Windows never produces a soft breach, so after the R4-2 split the
+  // `hard-signals-unreadable` reason can never fire there: a `totalmem()` that answers 0 means the
+  // floor is off on that machine and nothing would ever say so. The visibility has to come through
+  // the result itself, on a run that is allowed to proceed.
+  const result = readResourcePressure({
+    platform: 'win32',
+    env: {},
+    freemem: () => 0,
+    totalmem: () => 0,
+    loadAverage: () => [0, 0, 0],
+    cpuCount: 8,
+    nowMs: testNowMs,
+    lastCollectionMs: testNowMs - hourMs
+  })
+  assert.equal(result.pressured, false, 'nothing was breached; blindness is not pressure')
+  assert.deepEqual(result.hardEvidenceMissing, ['memory'], 'and the blind signal is named on the result')
+})

@@ -132,18 +132,45 @@ export function readResourcePressure({
   const softOnly = hard.length === 0
   const missingHard = metrics.hardEvidenceMissing ?? []
 
-  // P1-1. `hard.length === 0` means "no hard signal breached", which was also true when the hard
-  // probes answered with nothing at all. With the waiver in place that made an unreadable machine
-  // look verified-and-healthy and let a 4.6-7.6 GB scan start — on exactly the host shape
-  // 2026-11-24 was (thrashing, which is when these probes are slowest or fail). So whenever nothing
-  // hard actually breached, unverified hard signals must block rather than clear the run.
+  // P1-1 + R4-2. This gate answers two different questions and must not answer them together.
   //
-  // A real hard breach still reports first, so an operator sees "swap at 90%" instead of
-  // "something could not be read". And the cost is stated, not hidden: if a platform move relocates
-  // one of these binaries, the waiver channel closes silently and the machine falls back to "the
-  // hook never collects". That is why this carries its own skip reason rather than being folded into
-  // `resource-pressure` — see `skip-reasons.mjs` and the `status.mjs` surface.
-  if (missingHard.length > 0 && hard.length === 0) {
+  //   "Should this round defer because the machine is under pressure?" — only a real breach says
+  //   so. Nothing breached means collect, whether or not every probe could answer.
+  //   "May a soft-only breach buy the starvation waiver?" — that one requires verified hard
+  //   evidence, because the waiver is precisely the decision to scan 4.6-7.6 GB on the strength of
+  //   "the hard signals looked fine".
+  //
+  // The round-5 version answered the first question with the second one's rule, so an unreadable
+  // probe deferred even a fully idle machine: a swapless Mac (which answers `total = 0.00M` clearly)
+  // was filed as "cannot tell" and lost every hook. On the unreadable axis this split restores the
+  // behaviour this wave started from — the block-on-blindness gate never existed before round 5 —
+  // so it is removing an addition, not accepting a new risk.
+  //
+  // ORDER IS THE CONTRACT: the no-breach return below must stay ahead of the missing-evidence
+  // branch, and `an idle machine with unreadable hard evidence still collects` is the guard for
+  // that position. Move them back around and an idle machine with a broken probe stops collecting
+  // again, with nothing in the output to say why.
+  //
+  // ACCEPTED RESIDUAL, stated here because it will look like a bug: a host whose hard probes stay
+  // broken *and* which really is busy still never collects from a hook, because the waiver is the
+  // only route that fires while a soft breach is up. That is deliberate — an unverified floor is
+  // not a licence to start a multi-GB scan — and the difference from the pre-wave failure is that
+  // it is diagnosable rather than silent: `hard-signals-unreadable` counts in `skippedReasons`, and
+  // `status.mjs` names the signals that are not answering. A machine whose floor is simply not
+  // working is visible; a machine whose floor is merely unreadable-while-idle is not being blocked.
+  //
+  // A real hard breach still reports first, so an operator reads "swap at 90%" rather than
+  // "something could not be read".
+  if (breaches.length === 0) {
+    return {
+      enabled: true,
+      pressured: false,
+      ...(missingHard.length > 0 ? { hardEvidenceMissing: [...missingHard] } : {}),
+      metrics
+    }
+  }
+
+  if (hard.length === 0 && missingHard.length > 0) {
     const softText = soft.map((breach) => breach.text)
     return {
       enabled: true,
@@ -156,7 +183,6 @@ export function readResourcePressure({
     }
   }
 
-  if (breaches.length === 0) return { enabled: true, pressured: false, metrics }
   // A starved run is one that has not collected anything for the whole staleness window, or one
   // with no usable record at all — never collected, a damaged checkpoint, or a checkpoint ahead of
   // this clock. All four mean the same thing to this decision: waiting has not been paying off.
@@ -177,6 +203,9 @@ export function readResourcePressure({
     ...(softOnly ? { softOnly: true, staleAfterMs: staleWindowMs } : {}),
     ...(starved ? { starved: true } : {}),
     ...(pressured ? { reason: breaches[0].reason } : {}),
+    // Surfaced even when a real breach decided the outcome, so a reader can tell "the swap floor
+    // blocked this" from "the swap floor does not exist on this host".
+    ...(missingHard.length > 0 ? { hardEvidenceMissing: [...missingHard] } : {}),
     metrics
   }
 }
@@ -307,7 +336,13 @@ function collectDarwinMetrics(metrics, runCommand) {
   }
 
   const swap = runFirstUsable(runCommand, darwinSysctlPaths, ['-n', 'vm.swapusage'], parseSwapUsage)
-  if (swap.value !== undefined) {
+  if (swap.value?.noSwap) {
+    // A host with swap turned off has no swap floor to read, which is a fact about the machine.
+    // `swapUsedPercent` stays unset on purpose: 0/0 is not a measurement of anything.
+    metrics.swapTotalMib = 0
+    metrics.darwinSwapCommand = swap.command
+    markNotApplicable(metrics, 'swap')
+  } else if (swap.value !== undefined) {
     metrics.swapUsedPercent = swap.value.usedPercent
     metrics.swapTotalMib = swap.value.totalMib
     metrics.darwinSwapCommand = swap.command
@@ -414,7 +449,12 @@ export function parseSwapUsage(stdout) {
   if (!total || !used) return undefined
   const totalMib = toMib(total[1], total[2])
   const usedMib = toMib(used[1], used[2])
-  if (!(totalMib > 0)) return undefined
+  // `total = 0.00M` is the machine answering "this host has no swap". Returning `undefined` here
+  // would make that answer indistinguishable from noise, and the collector files unknown answers as
+  // missing evidence — which since G5-R5 refuses the waiver, and a swapless Mac that is otherwise
+  // idle got deferred by every hook. Linux already separates the two through
+  // `meminfo.swapTotalKb > 0`; darwin needs the same distinction at the parse layer.
+  if (!(totalMib > 0)) return { totalMib: 0, usedMib, usedPercent: 0, noSwap: true }
   return { totalMib, usedMib, usedPercent: (usedMib / totalMib) * 100 }
 }
 

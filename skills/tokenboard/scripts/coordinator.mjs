@@ -292,7 +292,10 @@ function runCoordinator(trigger, runtime, result) {
       // keeps its own reason so `status.mjs` can count it separately: on the reporting machine the
       // darwin swap probe pointed at a path that does not exist, and every other platform move
       // would look identical to a healthy deferral under the shared `resource-pressure` name.
-      const unreadable = Array.isArray(pressure.hardEvidenceMissing) && pressure.hardEvidenceMissing.length > 0
+      // Keyed on the probe's own verdict rather than on the presence of the missing list, because
+      // the two can coexist: memory genuinely at 4% *and* swap unreadable is a real hard deferral,
+      // and reporting that as "unreadable" would hide the pressure that is actually there.
+      const unreadable = pressure.reason === 'hard-evidence-missing'
       // Two explicit returns rather than a ternary on `skippedReason`: the drift guard recognises a
       // module reference only in that position, and routing the name through a local variable or a
       // conditional is precisely the shape it could not see.
@@ -364,7 +367,12 @@ function runCoordinator(trigger, runtime, result) {
       ...result,
       ...runLockedCycles(trigger, runtime, syncSources, lock.owner.token),
       waitedForLock: lock.waited,
-      ...(starvationWaiver ? { starvationWaiver: true } : {})
+      ...(starvationWaiver ? { starvationWaiver: true } : {}),
+      // R4-2 visibility: since a blind probe no longer blocks an idle machine, the only way to learn
+      // that this host's floor is not answering is to record it on the run that went ahead anyway.
+      ...(pressure?.hardEvidenceMissing?.length
+        ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] }
+        : {})
     }
     completedResult = completed
     writeFailureCheckpoint(completed, runtime)

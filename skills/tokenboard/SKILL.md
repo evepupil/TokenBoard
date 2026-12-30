@@ -192,12 +192,21 @@ signal is queued the same way and the scheduled run, which is never gated, colle
 load rule uses the smaller of the 1- and 5-minute averages, so a single compile or install does
 not starve the hook for the evening while a genuinely saturated machine is still deferred.
 
-Memory, swap and I/O are hard signals and always defer. A hard probe that answers without producing
-a reading is treated the same way rather than as evidence of health, and defers under its own reason
-`hard-signals-unreadable` so an operator can tell "the host is busy" from "we could not tell" — on
-macOS the swap probe runs `/usr/sbin/sysctl` (trying `/usr/bin/sysctl` and the bare name next), and a
-platform that moves those binaries closes the waiver channel silently unless this reason is visible.
-A waiver whose budget file cannot be written is not granted at all: `waiver-unavailable`. Load is a soft signal: it is not enough
+Memory, swap and I/O are hard signals: a real breach always defers. A hard probe that answers without
+producing a reading is not evidence of health, but it is not evidence of pressure either, so the guard
+answers two questions separately — this round defers only for a real breach, and the waiver a soft
+breach buys requires the hard signals to have actually answered. Refusing that waiver is reported
+under its own reason `hard-signals-unreadable`, which is how an operator tells "the host is busy" from
+"we could not tell". A signal the machine genuinely does not have is not a failed probe: macOS
+answering `total = 0.00M` (swap turned off), Linux with `SwapTotal: 0` or a kernel without PSI, and
+Windows having no load average are recorded as not applicable and collect as normal. On macOS the swap
+probe tries `/usr/sbin/sysctl`, then `/usr/bin/sysctl`, `/sbin/sysctl` and the bare name. The accepted
+residual is stated rather than hidden: a host whose hard probes stay broken *and* which really is busy
+still never collects from a hook (the scheduled run is the backstop), because starting a multi-GB scan
+on an unverified floor is the worse bet — and it is diagnosable rather than silent, since
+`recentRuns.hardEvidenceMissing` names the signals that stopped answering and `hard-signals-unreadable`
+counts in `skippedReasons`. Windows has no soft signal at all, so a dead memory probe there surfaces
+only through those two fields. A waiver whose budget file cannot be written is not granted at all: `waiver-unavailable`. Load is a soft signal: it is not enough
 to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
 all counts as having reached that point), because on a permanently loaded host the soft signal
 alone means the hook never runs. The probe fails open, so an unreadable metric never stops a sync.
@@ -294,7 +303,10 @@ If the binary is already current but the skill tree is missing or damaged, the a
 
 When the hook has been deferred repeatedly without any collection, `recentRuns` adds
 `skippedSinceLastSuccess`, `skippedSinceLastSuccessReasons`, `lastSkippedAt`, `lastSkippedReason`,
-`lastSuccessAt`, `starved` and a one-line `notice`; those keys appear only when there is something to
+`lastSuccessAt`, `starved` and a one-line `notice`; a round that bought a waiver records
+`starvationWaiver`, and the signals that were not answering are aggregated as
+`hardEvidenceMissing` (names only, never paths or error text, with anything unrecognised counted as
+`hardEvidenceMissingOther`). Those keys appear only when there is something to
 report, so a normally throttled week keeps the shape it had before. The two waiver-safety causes
 `hard-signals-unreadable` and `waiver-unavailable` are counted there by name, which is what makes a
 silently unreadable probe or a read-only state directory visible rather than a run-log field nobody reads.

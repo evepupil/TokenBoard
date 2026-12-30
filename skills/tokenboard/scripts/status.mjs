@@ -17,6 +17,7 @@ import { redactPath } from './redact-path.mjs'
 import { deviceLinkStatus } from './device-link.mjs'
 import { hookStatus } from './hooks.mjs'
 import { readNotifyWorkerErrors } from './notify.mjs'
+import { hardPressureReasons } from './resource-pressure.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
 import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { readClientVersionState } from './client-version-state.mjs'
@@ -257,6 +258,13 @@ export function collectRecentRunSummary(
   }
   // Newest first, so the trailing run of refusals can be read without walking the whole log twice.
   const ordered = []
+  // Which hard signals stopped answering, aggregated across the window. Under the R4-2 split a blind
+  // probe no longer blocks an idle machine, so the skip-reason count alone would hide the case that
+  // matters most: a host whose floor is quietly not working. Signal names only — the same field on a
+  // run record sits next to probe detail that can carry paths, and this report gets pasted into
+  // issues, so anything outside the signal vocabulary is counted and never echoed.
+  const missingSignals = new Set()
+  let unknownSignals = 0
   for (const name of names) {
     const match = /^(\d{4}-\d{2}-\d{2})T/.exec(name)
     if (!match || !name.endsWith('.json')) continue
@@ -266,6 +274,12 @@ export function collectRecentRunSummary(
     const atMs = runStartMs(name)
     try {
       const parsed = JSON.parse(readFile(join(runsDir, name), 'utf8'))
+      for (const signal of Array.isArray(parsed.coordination?.hardEvidenceMissing)
+        ? parsed.coordination.hardEvidenceMissing
+        : []) {
+        if (typeof signal === 'string' && hardPressureReasons.includes(signal)) missingSignals.add(signal)
+        else unknownSignals += 1
+      }
       if (parsed.status === 'success') {
         summary.success += 1
         ordered.push({ kind: 'success', atMs })
@@ -298,6 +312,8 @@ export function collectRecentRunSummary(
       ordered.push({ kind: 'invalid', atMs })
     }
   }
+  if (missingSignals.size > 0) summary.hardEvidenceMissing = [...missingSignals].sort()
+  if (unknownSignals > 0) summary.hardEvidenceMissingOther = unknownSignals
   if (summary.lastErrorAt === null) delete summary.lastErrorAt
   ordered.sort((left, right) => (right.atMs ?? 0) - (left.atMs ?? 0))
   return Object.assign(summary, starvationFrom(ordered, now.getTime()))

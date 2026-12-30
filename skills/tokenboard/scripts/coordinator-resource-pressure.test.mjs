@@ -5,6 +5,7 @@ import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
 import { appendSignal } from './coordinator-signal.mjs'
 import { createResourcePressureProbe } from './resource-pressure.mjs'
 import { skipReasons } from './skip-reasons.mjs'
+import { collectRecentRunSummary } from './status.mjs'
 
 // Everything a G5 test needs to stand up the real probe without touching the host: the load
 // numbers are injected, so a busy CI box cannot flip these verdicts.
@@ -15,11 +16,18 @@ function saturatedRoute(options = {}) {
   return createResourcePressureProbe({
     platform: 'darwin',
     env: options.env || {},
-    runCommand: (command) => {
-      if (command === '/usr/bin/memory_pressure') {
+    runCommand: (command, args) => {
+      if (String(command).endsWith('/memory_pressure')) {
         return { stdout: `System-wide memory free percentage: ${options.memoryFreePercent ?? 62}%\n` }
       }
-      return { stdout: 'total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n' }
+      if (Array.isArray(args) && args.includes('vm.swapusage')) {
+        // 'error' models the probe answering with nothing at all; 'none' models a host that
+        // answered clearly: this Mac has no swap.
+        if (options.swap === 'error') return { error: 'ENOENT', stdout: undefined }
+        if (options.swap === 'none') return { stdout: 'total = 0.00M  used = 0.00M  free = 0.00M' }
+        return { stdout: 'total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n' }
+      }
+      return { stdout: '' }
     },
     loadAverage: () => options.loadAverage || [151, 148, 120],
     cpuCount: options.cpuCount || 16
@@ -773,14 +781,11 @@ test('unverified hard signals defer without starting a scan', () => {
       cooldownMs: 0,
       now: () => pressureNowMs,
       process: fakeProcess(910),
-      // A probe that answers, but answers with nothing for swap.
-      resourcePressure: () => ({
-        pressured: true,
-        severity: 'hard',
-        reason: 'hard-evidence-missing',
-        hardEvidenceMissing: ['swap'],
-        detail: 'hard evidence unreadable: swap; load 148 (9.3/cpu, 5m) > 2/cpu'
-      }),
+      // Driven by the real probe, not by a hand-copied object: the round-5 version spelled
+      // `hardEvidenceMissing: ['swap']` here, so renaming that field in the module reddened
+      // nothing in this file and the deferral quietly fell back to `resource-pressure` — "cannot
+      // tell" wearing "machine busy", which is the one distinction this reason exists to make.
+      resourcePressure: saturatedRoute({ swap: 'error' }),
       executeSync: (trigger) => {
         runs.push(trigger.source)
         return { source: trigger.source }
@@ -792,6 +797,67 @@ test('unverified hard signals defer without starting a scan', () => {
   const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
   assert.equal(lastRun.coordination.skippedReason, skipReasons.hardSignalsUnreadable)
   assert.deepEqual(lastRun.coordination.hardEvidenceMissing, ['swap'])
+  // Cross-layer on purpose: the field name is an agreement between `coordinator.mjs` (writer) and
+  // `status.mjs` (reader), and no other test in this repo drives both ends. Renaming it at the probe
+  // therefore has to redden here, not just in the probe's own file.
+  const asReadByStatus = collectRecentRunSummary('/state/runs', {
+    now: new Date(pressureNowMs),
+    readdir: () => ['2026-12-30T11-59-00.000Z-a.json'],
+    readFile: () => fs.files.get('/state/last-run.json')
+  })
+  assert.deepEqual(asReadByStatus.hardEvidenceMissing, ['swap'], 'status must see what the run log holds')
+})
+
+test('a swapless Mac still gets its waiver through the coordinator', () => {
+  // R4-2 end to end. `total = 0.00M` is an answer, so the floor on this host is complete as far as
+  // it goes; refusing the waiver here would starve every hook on a machine that merely disabled swap
+  // — the failure this wave was opened to remove.
+  const fs = memoryRuntime()
+  const runs = []
+  const result = starvedHook({
+    fs,
+    pid: 913,
+    clock: () => pressureNowMs,
+    pressure: saturatedRoute({ swap: 'none' }),
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, ['codex'], 'the scan has to run')
+  assert.notEqual(result.skippedReason, skipReasons.hardSignalsUnreadable)
+  assert.notEqual(result.skippedReason, skipReasons.resourcePressure)
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.equal(lastRun.coordination.starvationWaiver, true)
+  assert.equal(lastRun.coordination.hardEvidenceMissing, undefined, 'nothing was unreadable')
+})
+
+test('an idle machine with unreadable hard evidence collects, and says so', () => {
+  // The other half of the R4-2 split: being blind is not being busy, so this must scan — and the
+  // blindness has to reach the run log, because "this machine's floor is not working" is only
+  // fixable if someone can see it after the deferral stopped being the outcome.
+  const fs = memoryRuntime()
+  const runs = []
+  const result = starvedHook({
+    fs,
+    pid: 914,
+    clock: () => pressureNowMs,
+    pressure: saturatedRoute({ swap: 'error', loadAverage: [0.4, 0.4, 0.4] }),
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, ['codex'])
+  assert.equal(result.skippedReason, undefined)
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.deepEqual(lastRun.coordination.hardEvidenceMissing, ['swap'])
+  const asReadByStatus = collectRecentRunSummary('/state/runs', {
+    now: new Date(pressureNowMs),
+    readdir: () => ['2026-12-30T11-59-00.000Z-a.json'],
+    readFile: () => fs.files.get('/state/last-run.json')
+  })
+  assert.deepEqual(asReadByStatus.hardEvidenceMissing, ['swap'], 'a scan on a blind floor is still reported')
 })
 
 test('a waiver whose budget cannot be recorded is not granted', () => {
