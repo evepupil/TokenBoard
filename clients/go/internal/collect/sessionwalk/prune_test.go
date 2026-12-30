@@ -91,7 +91,7 @@ func TestResolveReportsNoPruningForAWholeTree(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 	if files.Gap != nil {
-		t.Fatalf("Pruned = %+v, want none for a tree the walk read completely", files.Gap)
+		t.Fatalf("Gap = %+v, want none for a tree the walk read completely", files.Gap)
 	}
 }
 

@@ -213,7 +213,7 @@ func TestResolveYieldsFilesExactlyAtTheDepthCap(t *testing.T) {
 	}
 	requirePaths(t, files.Paths, "d1/d2/d3/d4/d5/d6/d7/d8/at-cap.jsonl")
 	if files.Gap != nil {
-		t.Fatalf("Pruned = %+v, want a tree read exactly to the cap reported as complete", files.Gap)
+		t.Fatalf("Gap = %+v, want a tree read exactly to the cap reported as complete", files.Gap)
 	}
 }
 
@@ -237,7 +237,7 @@ func TestResolveCutsTheDirectoryWhoseListingExceedsTheEntryCap(t *testing.T) {
 	}
 	requirePaths(t, pruned.Paths)
 	if pruned.Gap == nil || pruned.Gap.EntryCuts != 1 {
-		t.Fatalf("Pruned = %+v, want the root listing reported as cut", pruned.Gap)
+		t.Fatalf("Gap = %+v, want the root listing reported as cut", pruned.Gap)
 	}
 	if pruned.Gap.DeepestCutDepth != 0 {
 		t.Errorf("DeepestCutDepth = %d, want 0 (the root itself is the cut directory)", pruned.Gap.DeepestCutDepth)
@@ -252,7 +252,7 @@ func TestResolveCutsTheDirectoryWhoseListingExceedsTheEntryCap(t *testing.T) {
 	}
 	requirePaths(t, files.Paths, "a.jsonl", "b.jsonl", "c.jsonl", "extra/d.jsonl")
 	if files.Gap != nil {
-		t.Fatalf("Pruned = %+v, want a listing at the cap reported as complete", files.Gap)
+		t.Fatalf("Gap = %+v, want a listing at the cap reported as complete", files.Gap)
 	}
 }
 
