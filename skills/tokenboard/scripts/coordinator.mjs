@@ -320,9 +320,7 @@ function runCoordinator(trigger, runtime, result) {
         // condition that the blindness stays visible. Without this line a host with memory at 4% and a
         // dead swap reader reports `{"resource-pressure": N}` forever and the half-blind floor cannot
         // be found at all.
-        ...(pressure.hardEvidenceMissing?.length
-          ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] }
-          : {})
+        ...(pressure.hardEvidenceMissing?.length ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] } : {})
       }
     }
     // Granting a waiver is a spend, not a free pass: the attempt is recorded before the scan starts,
