@@ -561,7 +561,17 @@ test('installClientBinary refuses a binary that does not answer version', async 
 
 test('runSelfUpdate refuses to run when no client is installed', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tokenboard-missing-client-'))
-  assert.throws(() => runSelfUpdate({ binaryPath: join(dir, 'missing-tokenboard') }), /is not installed/)
+  // The missing target still takes the self-update lock, so keep it in this
+  // test's own dir: an unisolated env would lock (and on a real machine would
+  // have contended with) the developer's actual ~/.tokenboard.
+  assert.throws(
+    () =>
+      runSelfUpdate({
+        binaryPath: join(dir, 'missing-tokenboard'),
+        env: { TOKENBOARD_STATE_DIR: dir }
+      }),
+    /is not installed/
+  )
 })
 
 test('runSelfUpdate restores a binary left behind by an interrupted swap', () => {
