@@ -1,7 +1,6 @@
 import { listLeaderboard, type LeaderboardEntry, type LeaderboardQuery } from './queries'
 import { leaderboardMetricSchema, leaderboardPeriodSchema } from './schema'
 import { usageSummaryStrictMode } from '../usage/deduped-daily-usage'
-import { sha256Hex } from '../../lib/crypto'
 import { localIsoDate, timezoneOffsetLabel } from '../../lib/time'
 import { defaultTimezone } from '../../lib/timezone'
 import type { Bindings } from '../../lib/db'
@@ -17,9 +16,10 @@ export type LeaderboardOptions = {
   period?: unknown
   metric?: unknown
   /**
-   * The signed-in viewer's user id, used only to flag their own row. It is resolved to a
-   * boolean inside the query and never carried into the view, so no internal id reaches a
-   * response. `null`/omitted for an anonymous viewer, which flags nobody.
+   * The signed-in viewer's user id. It is used to look up their own slug so their row can be
+   * flagged, and it stays inside this request: the ranked body carries no viewer at all, and the
+   * flag that reaches the page is a boolean. `null`/omitted for an anonymous viewer, which flags
+   * nobody.
    */
   viewerUserId?: string | null
 }
@@ -66,26 +66,35 @@ export async function getLeaderboard(
   const viewerUserId = options.viewerUserId ?? null
   const cache = leaderboardCache()
   const cacheRequest = cache
-    ? await leaderboardCacheRequest({ period, metric, timezone, rangeDate: today, summaryStrict, viewerUserId })
+    ? leaderboardCacheRequest({ period, metric, timezone, rangeDate: today, summaryStrict })
     : null
   if (cache && cacheRequest) {
     try {
       const cached = await cache.match(cacheRequest)
-      if (cached) return (await cached.json()) as LeaderboardView
+      if (cached) {
+        // The stored body is the same for every visitor; only the highlight below is theirs.
+        const view = (await cached.json()) as LeaderboardView
+        return decorateForViewer(view, await readViewerSlug(db, viewerUserId))
+      }
     } catch {
       // A cache fault falls through to the database; the board must still render.
     }
   }
 
-  const entries = await listLeaderboard(db, {
-    period,
-    metric,
-    startDate: range.startDate,
-    endDateExclusive: range.endDateExclusive,
-    limit: leaderboardRowLimit,
-    summaryStrict,
-    viewerUserId
-  })
+  // The ranked window and the viewer's own profile row are independent reads, so they run
+  // together: the slug only has to be in hand before the highlight is applied, not before the
+  // board exists.
+  const [entries, viewerSlug] = await Promise.all([
+    listLeaderboard(db, {
+      period,
+      metric,
+      startDate: range.startDate,
+      endDateExclusive: range.endDateExclusive,
+      limit: leaderboardRowLimit,
+      summaryStrict
+    }),
+    readViewerSlug(db, viewerUserId)
+  ])
 
   const view = {
     entries,
@@ -99,35 +108,46 @@ export async function getLeaderboard(
 
   if (cache && cacheRequest) {
     try {
+      // Written before the decoration, and the decoration copies rather than mutates, so what
+      // lands in the shared entry is a board with nobody flagged.
       await cache.put(cacheRequest, leaderboardCacheResponse(view))
     } catch {
       // Storing is best effort; the rendered board above is already the answer.
     }
   }
-  return view
+  return decorateForViewer(view, viewerSlug)
 }
 
 /**
  * A shared board only moves when someone uploads, yet the pages that render it are `no-store`
  * and recompute the whole aggregate per request — every visitor and every tab click pays the
- * same query. The Worker cache keeps one copy per (window, viewer) for a short window: the
- * board stays live within that window, and the entries are the same object the database path
- * returns, so a cached answer is indistinguishable from a fresh one except for its age.
+ * same query. The Worker cache keeps one copy per (period, metric, viewer timezone, window,
+ * summary mode) for a short window: the board stays live within that window, and what it holds is
+ * exactly the body the database path returns, so a cached answer is indistinguishable from a
+ * fresh one except for its age.
+ *
+ * The viewer is not part of that key, and that is the whole point of resolving the highlight
+ * after the cache instead of inside the ranked statement. A viewer-specific body is a
+ * viewer-specific key: each signed-in visitor used to re-aggregate the entire ranked window once
+ * per TTL, so the heaviest read on the site scaled with the number of people looking at it
+ * rather than with how often the data moves. Flagging the caller's row afterwards costs one
+ * primary-key lookup on their own profile, on the hit path as well as the miss path.
  *
  * That age is also the privacy window: this is the one public surface whose cached copy is not
- * re-checked per request, so a user who goes private keeps appearing for at most the TTL.
- * Thirty seconds bounds it to what a page load can expose anyway; checking visibility per hit
- * would put the D1 read the cache exists to remove back on every hit.
+ * re-checked per request, so a user who goes private keeps appearing for at most the TTL. Sharing
+ * the entry across viewers does not widen that bound — it has always been the age of the entry a
+ * viewer is served, and the lifetime below is unchanged. Thirty seconds bounds it to what a page
+ * load can expose anyway; checking visibility per hit would put the D1 read the cache exists to
+ * remove back on every hit.
  */
 const leaderboardCacheTtlSeconds = 30
 
-async function leaderboardCacheRequest(input: {
+function leaderboardCacheRequest(input: {
   period: LeaderboardQuery['period']
   metric: LeaderboardQuery['metric']
   timezone: string
   rangeDate: string
   summaryStrict: boolean
-  viewerUserId: string | null
 }) {
   const url = new URL('https://cache.tokenboard.internal/leaderboard')
   url.searchParams.set('period', input.period)
@@ -137,11 +157,46 @@ async function leaderboardCacheRequest(input: {
   // instead of serving yesterday's board until the TTL runs out.
   url.searchParams.set('date', input.rangeDate)
   url.searchParams.set('strict', input.summaryStrict ? '1' : '0')
-  // The viewer highlight is the only per-viewer field; hashing keeps the id out of the key.
-  if (input.viewerUserId) {
-    url.searchParams.set('viewer', (await sha256Hex(input.viewerUserId)).slice(0, 32))
-  }
+  // No viewer: the body this key addresses flags nobody, which is what makes one entry serve
+  // every visitor. See the note above on why the highlight moved out of the statement.
   return new Request(url.toString())
+}
+
+/**
+ * Flags the caller's own row, outside the cache.
+ *
+ * Matching on `slug` rather than `user_id` is exact, not approximate: `profiles.user_id` is the
+ * primary key and `profiles.slug` is unique, so a slug belongs to one profile. Both are pinned
+ * against the real schema in `service.viewer.sqlite.test.ts`, together with the old statement's
+ * answer for every kind of viewer — including the ones it flagged nobody for, because a private or
+ * opted-out profile has no row on a board that only ranks public participants.
+ *
+ * Returns a copy. The caller hands the undecorated view to the cache, and a shared entry must not
+ * be able to pick up the first reader's highlight.
+ */
+function decorateForViewer(view: LeaderboardView, viewerSlug: string | null): LeaderboardView {
+  if (!viewerSlug) return view
+  let flagged = false
+  const entries = view.entries.map((entry) => {
+    if (entry.slug !== viewerSlug) return entry
+    flagged = true
+    return { ...entry, isCurrentViewer: true }
+  })
+  return flagged ? { ...view, entries } : view
+}
+
+/**
+ * The caller's slug, which is all the highlight needs. `null` for an anonymous visitor, who is not
+ * flagged and costs no read at all. A signed-in visitor with no profile row gets `null` too: only
+ * the authenticated boundaries create one, and this page is public.
+ */
+async function readViewerSlug(db: D1Database, viewerUserId: string | null): Promise<string | null> {
+  if (!viewerUserId) return null
+  const row = await db
+    .prepare('SELECT slug FROM profiles WHERE user_id = ? LIMIT 1')
+    .bind(viewerUserId)
+    .first<{ slug: string | null }>()
+  return row?.slug ?? null
 }
 
 function leaderboardCacheResponse(view: LeaderboardView) {

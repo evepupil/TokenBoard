@@ -13,7 +13,6 @@ function createDb(
       costUsd: 2.5,
       costAvailable: 1,
       unpriced: 1,
-      isCurrentViewer: 0,
       primaryModel: 'claude-opus-4',
       sourceTokens: '[{"source":"claude-code","totalTokens":1000}]'
     }
@@ -76,35 +75,29 @@ describe('listLeaderboard', () => {
     expect(sqlStatements[0]).toContain('daily_usage_summary.usage_date >= ? AND daily_usage_summary.usage_date < ?')
     expect(sqlStatements[0]).toContain('deduped_daily_usage')
     expect(sqlStatements[0]).toContain('ORDER BY totalTokens DESC, costUsd DESC')
-    expect(bindings[0]).toEqual(['2026-04-01', '2026-05-01', '2026-04-01', '2026-05-01', null, 20])
+    expect(bindings[0]).toEqual(['2026-04-01', '2026-05-01', '2026-04-01', '2026-05-01', 20])
   })
 
-  // The viewer flag is the one field on an entry that depends on who is asking. It is resolved
-  // inside the statement — the id is bound, compared, and never selected — so the id cannot end
-  // up in a response by way of a row, and an anonymous viewer binds NULL, which matches nobody.
-  test('binds the viewer id for the highlight and never selects it', async () => {
+  // The ranked body is viewer-neutral on purpose. Resolving the highlight inside this statement
+  // put the viewer in the Worker-cache key, so every signed-in visitor re-aggregated the whole
+  // window once per TTL. `service.viewer.sqlite.test.ts` pins that the caller's row is still
+  // flagged, from the service; what belongs here is that nothing viewer-specific reaches this
+  // query at all — no placeholder, no column, and no id in any binding.
+  test('ranks a board that carries no viewer at all', async () => {
     const { db, sqlStatements, bindings } = createDb()
 
     const entries = await listLeaderboard(db, {
       period: 'daily',
       metric: 'tokens',
       startDate: '2026-04-01',
-      endDateExclusive: '2026-04-02',
-      viewerUserId: 'user_1'
-    })
-
-    expect(sqlStatements[0]).toContain('CASE WHEN profiles.user_id = ? THEN 1 ELSE 0 END as isCurrentViewer')
-    expect(sqlStatements[0]).not.toContain('profiles.user_id as')
-    expect(bindings[0]).toEqual(['2026-04-01', '2026-04-02', '2026-04-01', '2026-04-02', 'user_1', 50])
-    expect(entries[0]?.isCurrentViewer).toBe(false)
-
-    await listLeaderboard(db, {
-      period: 'daily',
-      metric: 'tokens',
-      startDate: '2026-04-01',
       endDateExclusive: '2026-04-02'
     })
-    expect(bindings[1]?.[4]).toBeNull()
+
+    expect(sqlStatements[0]).not.toContain('isCurrentViewer')
+    expect(sqlStatements[0]).not.toContain('profiles.user_id = ?')
+    expect(sqlStatements[0]).not.toContain('profiles.user_id as')
+    expect(bindings[0]).toEqual(['2026-04-01', '2026-04-02', '2026-04-01', '2026-04-02', 50])
+    expect(entries[0]?.isCurrentViewer).toBe(false)
   })
 
   test('lists monthly cost leaderboard ordered by cost first', async () => {
@@ -178,7 +171,9 @@ describe('listLeaderboard', () => {
     expect(entries[0]?.costUsd).toBe(2.5)
     expect(entries[0]?.costAvailable).toBe(false)
     expect(entries[0]?.primaryModel).toBeNull()
-    expect(entries[0]?.isCurrentViewer).toBe(true)
+    // The stub row still carries a flag column, and the mapping ignores it: a board cannot be
+    // highlighted by anything the statement returns, only by the service's own comparison.
+    expect(entries[0]?.isCurrentViewer).toBe(false)
     expect(entries[0]?.sourceBreakdown).toEqual([
       { source: 'codex', share: 1000 / 1300 },
       { source: 'antigravity-cli', share: 300 / 1300 }
