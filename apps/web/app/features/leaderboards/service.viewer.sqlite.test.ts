@@ -233,14 +233,23 @@ describe('leaderboard viewer highlight', () => {
   // did, and that clause lives in another file. Pinned from the shipped source text rather than from a
   // note: a comment can be left behind, this fails. Reading the file (instead of importing a fragment
   // of the statement) keeps `queries.ts`' public surface exactly as it is.
+  //
+  // The right boundary is the point of the lookahead. Without it a prefix match still succeeds when
+  // somebody appends a third condition (`AND profiles.total_tokens > 0`), which is precisely the
+  // change that alters who gets ranked and therefore the change this guard exists to catch. Requiring
+  // the block to end where the grouping begins also pins the predicate count to exactly two.
   test('the board still ranks only public, leaderboard-participating profiles', () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'queries.ts'), 'utf8')
     const normalized = source.replace(/\s+/g, ' ')
 
-    expect(
-      /WHERE profiles\.is_public = 1 AND profiles\.participates_in_leaderboards = 1/.test(normalized) ||
-        /WHERE profiles\.participates_in_leaderboards = 1 AND profiles\.is_public = 1/.test(normalized)
-    ).toBe(true)
+    const qualification =
+      /WHERE (?:profiles\.is_public = 1 AND profiles\.participates_in_leaderboards = 1|profiles\.participates_in_leaderboards = 1 AND profiles\.is_public = 1)(?= GROUP BY)/
+    expect(qualification.test(normalized)).toBe(true)
+
+    // The same set is applied twice in that statement — once to the outer query, once to the CTE the
+    // detail aggregates read — and the oracle assumes both. A copy drifting from the other would put a
+    // row on the board that the qualification clause says may not be there.
+    expect(normalized.match(/WHERE is_public = 1 AND participates_in_leaderboards = 1/g)?.length).toBe(1)
   })
 })
 
