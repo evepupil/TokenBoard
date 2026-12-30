@@ -868,3 +868,143 @@ function atomicMemoryFileOps(files) {
     }
   }
 }
+
+// K1b-4: acquireTrailingLock creates the file with wx and only then has the
+// payload on disk; a concurrent reader can observe an empty or half-written
+// record. Reclaiming that immediately is how two trailing workers end up alive
+// at once, so the unresolvable-pid branch must carry the same creation-window
+// fence coordinator-lock.mjs applies to its lock (30s mtime window), while a
+// record past the window is still reclaimed. publishTrailingLock must refuse a
+// lock whose token is no longer ours.
+test('notify keeps a freshly created partial trailing lock instead of sweeping it', () => {
+  const lockPath = '/state/trailing.lock'
+  const partial = '{"pid":'
+  const files = memoryFileMap([
+    ['/state/last-success.json', '2026-05-22T10:00:00.000Z'],
+    [lockPath, partial]
+  ])
+  const nowMs = Date.parse('2026-05-22T10:01:00.000Z')
+  const spawned = []
+  const result = runNotify({
+    argv: ['--source', 'codex'],
+    stateDir: '/state',
+    ...atomicMemoryFileOps(files),
+    now: () => nowMs,
+    stat: () => ({ mtimeMs: nowMs - 1_000 }),
+    mkdir: () => {},
+    exists: (path) => files.has(path),
+    readFile: (path) => files.get(path) || '',
+    writeFile: (path, value, options = {}) => {
+      if (options.flag === 'wx' && files.has(path)) {
+        const error = new Error('EEXIST')
+        error.code = 'EEXIST'
+        throw error
+      }
+      files.set(path, String(value))
+    },
+    unlink: (path) => files.delete(path),
+    process: { pid: 901, kill: () => true },
+    spawnDetached: () => {
+      spawned.push('spawned')
+      return { pid: 902, unref: () => {} }
+    },
+    executeSync: () => {
+      throw new Error('should not run')
+    }
+  })
+
+  assert.equal(result.error, undefined)
+  assert.equal(result.trailingScheduled, true)
+  assert.deepEqual(spawned, [], 'a holder inside the creation window must not be swept for a duplicate worker')
+  assert.equal(files.get(lockPath), partial, 'the half-written record must survive untouched')
+})
+
+test('notify still reclaims a trailing lock whose unparseable record is past the creation window', () => {
+  const lockPath = '/state/trailing.lock'
+  const files = memoryFileMap([
+    ['/state/last-success.json', '2026-05-22T10:00:00.000Z'],
+    [lockPath, '']
+  ])
+  const nowMs = Date.parse('2026-05-22T10:01:00.000Z')
+  const spawned = []
+  const result = runNotify({
+    argv: ['--source', 'codex'],
+    stateDir: '/state',
+    ...atomicMemoryFileOps(files),
+    now: () => nowMs,
+    stat: () => ({ mtimeMs: nowMs - 31_000 }),
+    mkdir: () => {},
+    exists: (path) => files.has(path),
+    readFile: (path) => files.get(path) || '',
+    writeFile: (path, value, options = {}) => {
+      if (options.flag === 'wx' && files.has(path)) {
+        const error = new Error('EEXIST')
+        error.code = 'EEXIST'
+        throw error
+      }
+      files.set(path, String(value))
+    },
+    unlink: (path) => files.delete(path),
+    process: { pid: 901, kill: () => true },
+    spawnDetached: () => {
+      spawned.push('spawned')
+      return { pid: 902, unref: () => {} }
+    },
+    executeSync: () => {
+      throw new Error('should not run')
+    }
+  })
+
+  assert.equal(result.error, undefined)
+  assert.deepEqual(spawned, ['spawned'], 'a confirmed-abandoned record must still be reclaimed')
+  const reclaimed = JSON.parse(files.get(lockPath))
+  assert.equal(reclaimed.pid, 902)
+  assert.notEqual(reclaimed.token, undefined)
+})
+
+test('notify refuses to publish over a trailing lock another holder took over', () => {
+  const lockPath = '/state/trailing.lock'
+  const attacker = JSON.stringify({
+    pid: 903,
+    token: 'replacement-owner',
+    startedAt: '2026-05-22T10:00:59.000Z'
+  })
+  const files = memoryFileMap([['/state/last-success.json', '2026-05-22T10:00:00.000Z']])
+  const result = runNotify({
+    argv: ['--source', 'codex'],
+    stateDir: '/state',
+    ...atomicMemoryFileOps(files),
+    now: () => Date.parse('2026-05-22T10:01:00.000Z'),
+    mkdir: () => {},
+    exists: (path) => files.has(path),
+    readFile: (path) => files.get(path) || '',
+    writeFile: (path, value, options = {}) => {
+      if (options.flag === 'wx' && files.has(path)) {
+        const error = new Error(`EEXIST: ${path}`)
+        error.code = 'EEXIST'
+        throw error
+      }
+      files.set(path, String(value))
+      if (sameMemoryPath(path, lockPath)) {
+        // A contender reclaimed and recreated the lock between our wx and our
+        // publication; the publish must notice instead of renaming over it.
+        files.set(lockPath, attacker)
+      }
+    },
+    unlink: (path) => files.delete(path),
+    process: { pid: 901, kill: () => true },
+    spawnDetached: () => {
+      return { pid: 902, unref: () => {} }
+    },
+    executeSync: () => {
+      throw new Error('should not run')
+    }
+  })
+
+  assert.equal(
+    typeof result.error === 'string' && /no longer ours/.test(result.error),
+    true,
+    `the takeover must surface as a trailing schedule failure, got ${JSON.stringify(result.error)}`
+  )
+  assert.equal(files.get(lockPath), attacker, 'the other holder record must survive our refused publication')
+})

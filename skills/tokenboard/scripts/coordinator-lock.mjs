@@ -488,7 +488,10 @@ function lockCleanupPath(lockPath) {
 // either implementation is honoured by the other.
 const lockCreationWindowMs = 30_000
 
-function isWithinCreationWindow(lockPath, runtime) {
+// Exported for the trailing lock (notify.mjs), whose wx-create-then-write
+// window is the identical hazard: sweeping an unparseable record inside that
+// window is how two holders end up alive at once. Same window, same semantics.
+export function isWithinCreationWindow(lockPath, runtime) {
   if (typeof runtime.stat !== 'function') {
     // No mtime to inspect (a test double, or a runtime that cannot stat):
     // there is no window to fence, so keep the previous behaviour rather than

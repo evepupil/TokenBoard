@@ -20,6 +20,7 @@ import { configDir, parseArgs, readConfig } from './config.mjs'
 import { parseScheduleTimes } from './schedule.mjs'
 import { printHelpIfRequested } from './cli-help.mjs'
 import { coordinatedSync } from './coordinator.mjs'
+import { isWithinCreationWindow } from './coordinator-lock.mjs'
 import { errorMessage } from './error-message.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
 import { currentProcessStartIdentity, probeProcessLiveness, probeProcessStartIdentity } from './process-liveness.mjs'
@@ -733,7 +734,11 @@ function trailingRuntime(options = {}) {
     writeFile: options.writeFile || writeFileSync,
     rename: options.rename || (hasCustomFileOps ? undefined : renameSync),
     link: options.link || (hasCustomFileOps ? undefined : linkSync),
-    unlink: options.unlink || unlinkSync
+    unlink: options.unlink || unlinkSync,
+    // Same wiring as coordinator.mjs: the creation-window fence needs the
+    // lock's mtime, and a test double that replaced the file operations must
+    // opt in explicitly rather than have the real statSync consult the disk.
+    stat: options.stat || (hasCustomFileOps ? undefined : statSync)
   }
 }
 
@@ -761,10 +766,10 @@ function acquireTrailingLock(lockPath, runtime) {
       if (isTrailingLockOwnedByCurrentProcess(record, runtime)) {
         return { acquired: false, ownedByCurrentProcess: true }
       }
-      if (!isTrailingLockStale(record, runtime)) return { acquired: false }
+      if (!isTrailingLockStale(lockPath, record, runtime)) return { acquired: false }
       if (!releaseTrailingLock(lockPath, runtime, { force: true, record })) {
         const current = readTrailingLockRecord(lockPath, runtime)
-        if (!current || isTrailingLockStale(current, runtime)) continue
+        if (!current || isTrailingLockStale(lockPath, current, runtime)) continue
         return { acquired: false }
       }
       continue
@@ -797,6 +802,15 @@ function publishTrailingLock(lockPath, record, runtime) {
 
   const tempPath = trailingPublishPath(lockPath, runtime)
   try {
+    // Rename is unconditional; the quarantine paths in coordinator-lock.mjs
+    // and credentials-lock.mjs all verify the record they are touching is
+    // still theirs before removing or replacing it. Publication is the same
+    // hazard: a contender that reclaimed this lock while our identity probe
+    // ran must not be renamed over.
+    const current = readTrailingLockRecord(lockPath, runtime)
+    if (!current || current.token !== record.token) {
+      throw new Error('TokenBoard trailing lock publication refused: the lock is no longer ours')
+    }
     runtime.writeFile(
       tempPath,
       JSON.stringify({
@@ -844,9 +858,19 @@ function releaseTrailingLock(lockPath, runtime, options = {}) {
   return removeTrailingLockRecord(lockPath, record.raw, runtime)
 }
 
-function isTrailingLockStale(record, runtime) {
+function isTrailingLockStale(lockPath, record, runtime) {
   const pid = record?.pid ?? null
-  if (pid === null) return true
+  if (pid === null) {
+    // An empty or half-written record is not proof of a dead holder:
+    // acquireTrailingLock creates the file with wx and only then has its
+    // payload on disk, so a concurrent reader can land inside that window.
+    // Reclaiming there lets two trailing workers start side by side — the
+    // same invariant coordinator-lock.mjs fences with its 30s creation
+    // window (and Go with lockStaleWindow), so the trailing lock reuses
+    // exactly that. Past the window the record is confirmed abandoned and
+    // still reclaimed: a dead holder must not pin the lock forever.
+    return !isWithinCreationWindow(lockPath, runtime)
+  }
   if (pid === runtime.process.pid && record.token) {
     return record.token !== runtime.ownerToken
   }
