@@ -333,10 +333,16 @@ the upstream URL and a response excerpt. The consequence is that a refused catal
 outage are indistinguishable here — both are `status: "failed"` over an old `lastSuccessAt`. To tell
 them apart, read `model_pricing_sync_state.last_error` or the Worker log. A refusal names the returned
 count, the accepted baseline and its date, and the allowance it exceeded, and carries two
-machine-readable discriminators: `gate=relative|absolute` for which ceiling refused, and
-`forced=yes|no` for whether the run had already stepped over the allowance. The three refusal
-branches (relative, absolute-with-baseline, absolute-with-no-baseline) each have a payload-level test
-asserting its own pair of markers — prose alone is not assertable, since the earlier wording "this is
+machine-readable discriminators: `gate=relative|absolute` for the ceiling that actually bound this
+sync, and `forced=yes|no` for whether the run had already stepped over the allowance. `gate` is
+classified by the effective bound, not by whether a baseline row exists: an allowance clamped to the
+ceiling (a baseline at or above 15,000 entries) and the `model_count = 0` bootstrap row that
+`claimModelPricingSync` inserts before the first success are both refusals by the absolute ceiling —
+`force` steps over neither. For the clamped case the refusal says so in its detail and the lever is
+the ceiling itself, not the growth floor or per-day term; a zero count is reported as no accepted
+baseline, matching the fresh-baseline fallback the allowance applies to it. The four refusal branches
+(relative, clamped-to-ceiling, forced absolute, no-baseline absolute) each have a payload-level test
+asserting its own markers — prose alone is not assertable, since the earlier wording "this is
 not a forced sync" contains the word `forced` and so passed on both branches.
 
 A forced sync (`POST /api/v1/model-pricing/sync`) steps over the *relative* allowance but never over

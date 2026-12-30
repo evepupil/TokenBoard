@@ -82,7 +82,9 @@ export type PricingFetcher = (input: RequestInfo | URL, init?: RequestInit) => P
 
 // What this deployment last accepted, read from `model_pricing_sync_state`. `modelCount` is
 // written only on the success and unchanged paths — `claimModelPricingSync`'s `DO UPDATE SET`
-// leaves it alone — so it is the size of the last catalogue that passed this guard.
+// leaves it alone — so it is the size of the last catalogue that passed this guard, except for
+// the `0` that `claimModelPricingSync`'s INSERT seeds on a deployment that has never succeeded.
+// A zero count means "nothing accepted yet", not a baseline of zero entries.
 export type ModelPricingBaseline = {
   modelCount: number
   lastSuccessAt: string | null
@@ -217,21 +219,36 @@ export function normalizeModelsDevPayload(
     // whether this request was already forced. A bare ceiling would read as "the catalogue is too
     // big" when the real question is whether the baseline is stale, and a forced refusal that
     // looked like an ordinary one would send the operator hunting for a lever they already pulled.
-    // Two machine-readable discriminators carry the branch, because prose cannot be asserted
+    // Machine-readable discriminators carry the branch, because prose cannot be asserted
     // unambiguously: the old wording "this is not a forced sync" itself contains the word
     // `forced`, so a test asking for that word passed on both branches and pinned nothing.
-    //   gate=relative | gate=absolute  -- which ceiling refused
+    //   gate=relative | gate=absolute  -- which ceiling actually bound this sync
     //   forced=yes    | forced=no      -- whether this run had already stepped over the allowance
+    // `gate` classifies by the bound that refused, NOT by whether a baseline row exists. Two
+    // reachable shapes have a baseline yet were refused by the absolute ceiling, and `force`
+    // steps over neither: an allowance clamped to `maxModelPricingEntries` (a baseline at or
+    // above 15,000 entries), and the bootstrap row `claimModelPricingSync` inserts with
+    // `model_count = 0` before any success. Labelling those `gate=relative` sends the operator
+    // to the growth floor or per-day term, knobs that cannot change the outcome.
+    // A `modelCount` of zero is no baseline at all — `allowedModelPricingEntries` returns the
+    // absolute ceiling for it — so it reads as "no accepted baseline" here too. With `previous`
+    // omitted the allowance is the ceiling by construction (the ternary above), so the
+    // `< maxModelPricingEntries` test cannot misclassify that branch even without the explicit
+    // `previous !== undefined` guard; the guard keeps the predicate honest if that changes.
     // The human-readable part still names the returned count, the accepted baseline and its date,
     // and the allowance, so an operator can tell a stale baseline from a catalogue that is simply
     // too big -- and a forced refusal no longer looks like the scheduled one they just retried.
-    const relativeGate = !input.force && previous
-    const baselineNote = previous
+    const usableBaseline = previous !== undefined && previous.modelCount > 0
+    const relativeGate = !input.force && usableBaseline && allowedEntries < maxModelPricingEntries
+    const clampedGate = !input.force && usableBaseline && allowedEntries >= maxModelPricingEntries
+    const baselineNote = usableBaseline
       ? `${previous.modelCount} entries accepted on ${previous.lastSuccessAt ?? 'an unknown date'}`
       : 'no accepted baseline to compare against'
     const detail = relativeGate
       ? `the relative growth allowance over ${baselineNote}`
-      : `the absolute ceiling of ${maxModelPricingEntries} (${baselineNote})`
+      : clampedGate
+        ? `the relative growth allowance over ${baselineNote} is clamped to the absolute ceiling of ${maxModelPricingEntries}; raising that ceiling is the lever, not the growth floor or per-day term`
+        : `the absolute ceiling of ${maxModelPricingEntries} (${baselineNote})`
     throw new Error(
       `Model pricing source returned ${models.length} models; refusing the catalogue because it exceeds ` +
         `the limit of ${allowedEntries} entries for this sync ` +

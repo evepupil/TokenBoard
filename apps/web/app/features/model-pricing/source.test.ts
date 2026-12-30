@@ -120,6 +120,49 @@ describe('model pricing source', () => {
     expect(message).toContain('gate=relative')
     expect(message).toContain('forced=no')
     expect(message).not.toContain('forced=yes')
+    // The ceiling did not bind this sync (6,000 < 20,000), so the new by-effective-ceiling
+    // criterion must still classify it as relative -- guarding that the fix did not rewrite this
+    // branch along with the two lying ones.
+    expect(message).not.toContain('clamped')
+  })
+
+  // The clamped shape: a usable baseline whose day-aware allowance is flattened against the
+  // absolute ceiling (18,000 + 5,000 floor -> min(20,000, 23,000) = 20,000). What refuses this
+  // sync is the ceiling, not the allowance, and `force` steps over neither -- labelling it
+  // `gate=relative` would send the operator to the growth floor or per-day term, knobs that
+  // cannot change this outcome.
+  test('a refusal at a clamped allowance reports the absolute ceiling and says it was clamped', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 18_000, lastSuccessAt: '2026-12-28T00:00:00.000Z' }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=no')
+    expect(message).toContain('clamped')
+  })
+
+  // `claimModelPricingSync`'s INSERT bootstraps `model_count = 0` with `last_success_at = NULL`
+  // on a deployment that has never succeeded (repository.ts), and service.ts hands that row to
+  // the guard verbatim. A zero count is not a baseline -- `allowedModelPricingEntries` returns
+  // the absolute ceiling for it -- so the refusal must not claim a relative allowance over
+  // "0 entries accepted on an unknown date", which would contradict the fresh-baseline fallback
+  // the docs promise.
+  test('a bootstrap zero-count baseline is refused at the absolute ceiling with no baseline claim', () => {
+    const message = thrownMessage(() =>
+      normalizeModelsDevPayload(pricedCatalogue(maxModelPricingEntries + 1), {
+        fetchedAt: '2026-12-29T00:00:00.000Z',
+        previous: { modelCount: 0, lastSuccessAt: null }
+      })
+    )
+
+    expect(message).toContain('refusing')
+    expect(message).toContain('gate=absolute')
+    expect(message).toContain('forced=no')
+    expect(message).toContain('no accepted baseline')
   })
 
   test('refuses exactly one entry past the allowed boundary', () => {
