@@ -39,7 +39,7 @@ func TestHookIncrementalPrintsTheScanGapOnStderr(t *testing.T) {
 		t.Fatalf("stderr = %q, want the scan-gap diagnostic", lines)
 	}
 	if !strings.Contains(joined, "-mindepth 9 -type d") {
-		t.Fatalf("stderr = %q, want the executable locating hint", lines)
+		t.Fatalf("stderr = %q, want the locating-hint template", lines)
 	}
 	if !strings.Contains(joined, string(contract.SourceClaudeCode)+":") {
 		t.Fatalf("stderr = %q, want the line tagged with the source", lines)

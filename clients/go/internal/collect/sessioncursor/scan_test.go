@@ -278,7 +278,7 @@ func TestScanPersistsThatTheLastScanWasIncomplete(t *testing.T) {
 		t.Fatalf("gaps = %d, want one report for the one root", len(second.Gaps))
 	}
 	if !strings.Contains(second.ScanGapDiagnostic(contract.SourceClaudeCode), "-mindepth 9 -type d") {
-		t.Fatalf("diagnostic = %q, want the executable locating hint", second.ScanGapDiagnostic(contract.SourceClaudeCode))
+		t.Fatalf("diagnostic = %q, want the locating-hint template", second.ScanGapDiagnostic(contract.SourceClaudeCode))
 	}
 	if err := second.Commit(contract.SourceClaudeCode); err != nil {
 		t.Fatal(err)
