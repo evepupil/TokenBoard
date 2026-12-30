@@ -8,9 +8,12 @@ export const tasklistTimeoutMs = 2_000
 // Exported so the credentials lock's wait budget can be pinned against it
 // (`credentials-lock.test.mjs`); the probe timeout itself is unchanged.
 export const processIdentityTimeoutMs = 2_000
-const darwinProcessInfoSize = 136
-const darwinStartSecondsOffset = 120
-const darwinStartMicrosecondsOffset = 128
+// Exported so the generated notify handler's hand-mirrored copies of these
+// three offsets can be pinned against the module (hooks-handler.test.mjs,
+// drift guard); the values themselves are unchanged.
+export const darwinProcessInfoSize = 136
+export const darwinStartSecondsOffset = 120
+export const darwinStartMicrosecondsOffset = 128
 const currentProcessIdentityCache = new Map()
 
 export function isProcessAlive(pid, options = {}) {

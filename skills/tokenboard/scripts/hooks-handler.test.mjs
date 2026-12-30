@@ -10,6 +10,9 @@ import { runInNewContext } from 'node:vm'
 import { buildNotifyHandler, notifyHandlerErrorLogMaxBytes, processIdentityCacheTtlMs } from './hooks.mjs'
 import {
   currentProcessStartIdentity,
+  darwinProcessInfoSize,
+  darwinStartMicrosecondsOffset,
+  darwinStartSecondsOffset,
   processIdentityTimeoutMs,
   supportsReliableSignalZero,
   tasklistTimeoutMs
@@ -1005,15 +1008,18 @@ async function readJsonFile(path) {
 // assertions: the fake clock is an input, the assertions are probe counts and
 // the dispatch-gate verdict.
 
-// P3-4 (round 1): the generated handler carries hand-mirrored copies of
-// process-liveness.mjs — the Windows signal-zero version gate (it cannot
-// import the module, it runs standalone next to the user's configs) and the
-// two probe timeouts. Nothing else pins them; changing a threshold on one
-// side used to keep the suite green while behavior silently forked. The
-// version table is the third opinion so both copies must be broken together
-// to pass. Sensitivity of this guard was mutation-proven before commit
-// (handler gate 16→15 and TASKLIST_TIMEOUT_MS 2000→3000 both turned it red).
-test('the handler Windows signal-zero gate and probe timeouts mirror process-liveness', () => {
+// P3-4 (round 1) + P3-a (round 2): the generated handler carries
+// hand-mirrored copies of process-liveness.mjs — the Windows signal-zero
+// version gate, both probe timeouts (TASKLIST_TIMEOUT_MS,
+// PROCESS_IDENTITY_TIMEOUT_MS) and the three Darwin process-info offsets
+// (DARWIN_PROCESS_INFO_SIZE, DARWIN_START_SECONDS_OFFSET,
+// DARWIN_START_MICROSECONDS_OFFSET). Nothing else pinned them; changing a
+// threshold on one side kept the suite green while behavior silently forked.
+// The version table is the third opinion so both copies must be broken
+// together to pass. Sensitivity was mutation-proven before and after
+// extension (gate 16→15, TASKLIST_TIMEOUT_MS 2000→3000, module-side
+// tasklistTimeoutMs and Darwin size 136→137 all turn this red).
+test('the handler mirrors of process-liveness gate and constants stay pinned', () => {
   const source = buildNotifyHandler({
     stateDir: '/home/user/.tokenboard',
     notifyScriptPath: '/repo/scripts/notify.mjs',
@@ -1070,6 +1076,15 @@ test('the handler Windows signal-zero gate and probe timeouts mirror process-liv
     processIdentityTimeoutMs,
     'handler PROCESS_IDENTITY_TIMEOUT_MS must equal process-liveness processIdentityTimeoutMs'
   )
+
+  for (const [name, moduleValue] of [
+    ['DARWIN_PROCESS_INFO_SIZE', darwinProcessInfoSize],
+    ['DARWIN_START_SECONDS_OFFSET', darwinStartSecondsOffset],
+    ['DARWIN_START_MICROSECONDS_OFFSET', darwinStartMicrosecondsOffset]
+  ]) {
+    const mirror = Number(source.match(new RegExp(`const ${name} = (\\d+);`))?.[1])
+    assert.equal(mirror, moduleValue, `handler ${name} must equal the process-liveness.mjs constant it mirrors`)
+  }
 })
 
 function sliceHandlerSource(source, startAnchor, endAnchor) {
