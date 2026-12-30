@@ -60,9 +60,11 @@ test('removes collector and config only when explicitly requested', () => {
     configDir: false,
     deviceLink: false
   })
+  // P2-2 order: the config file goes first, inside the credentials lock; the
+  // recursive collector delete runs after release, outside it (P3-1).
   assert.deepEqual(harness.removedPaths, [
-    '/home/tokenboard/.tokenboard/TokenBoard',
-    '/home/tokenboard/.tokenboard/config.json'
+    '/home/tokenboard/.tokenboard/config.json',
+    '/home/tokenboard/.tokenboard/TokenBoard'
   ])
 })
 
@@ -121,7 +123,7 @@ test('removes collector and config directory with all flag', () => {
     configDir: true,
     deviceLink: true
   })
-  assert.deepEqual(harness.removedPaths, ['/home/tokenboard/.tokenboard/TokenBoard', '/home/tokenboard/.tokenboard'])
+  assert.deepEqual(harness.removedPaths, ['/home/tokenboard/.tokenboard', '/home/tokenboard/.tokenboard/TokenBoard'])
 })
 
 // `TOKENBOARD_CONFIG_DIR` is unvalidated and the removal is recursive, so a value like
@@ -232,7 +234,7 @@ test('leaves collector directory before removing it', () => {
   })
 
   assert.deepEqual(harness.changedDirectories, ['/home/tokenboard'])
-  assert.deepEqual(harness.removedPaths, ['/home/tokenboard/.tokenboard/TokenBoard', '/home/tokenboard/.tokenboard'])
+  assert.deepEqual(harness.removedPaths, ['/home/tokenboard/.tokenboard', '/home/tokenboard/.tokenboard/TokenBoard'])
 })
 
 test('does not delete the config directory before the collector when they are the same path', () => {
@@ -605,4 +607,58 @@ test('the uninstall report is sampled after the delete, not before it', () => {
     false,
     'the device link exists again after the delete; the report may not claim it is gone'
   )
+})
+
+// P2-2: the lock was acquired only AFTER the hooks and the schedule had been
+// torn down, so a busy credentials lock (a sync mid-run) exited the uninstall
+// 1 with the hooks and schedule already gone and every file still in place —
+// the half-uninstalled machine the header comment says the guard ordering
+// exists to prevent. Fail-fast means the lock attempt precedes all teardown.
+test('uninstall withholds every teardown when the credentials lock cannot be acquired', () => {
+  const harness = createHarness()
+
+  assert.throws(
+    () =>
+      uninstallClient({
+        ...harness.options,
+        argv: ['--all'],
+        withCredentialsLock: () => {
+          throw new Error('Timed out waiting for TokenBoard credentials lock')
+        }
+      }),
+    /Timed out waiting for TokenBoard credentials lock/
+  )
+  assert.equal(harness.hookCalls, 0, 'a lock timeout must not have uninstalled the hooks')
+  assert.equal(harness.scheduleCalls, 0, 'a lock timeout must not have uninstalled the schedule')
+  assert.deepEqual(harness.removedPaths, [], 'a lock timeout must not have removed a single path')
+})
+
+// P3-1: the collector checkout delete (thousands of files, AV-scanning on
+// Windows) ran inside the credentials lock, where it can starve a credential
+// writer past its 6s budget. It must run outside the locked section — and,
+// per the Antigravity-incomplete invariant, still only after the hook-restore
+// check passed.
+test('the collector checkout is deleted outside the credentials lock', () => {
+  const harness = createHarness()
+  const sequence = []
+
+  uninstallClient({
+    ...harness.options,
+    argv: ['--all'],
+    rm: (path, options) => {
+      sequence.push(`rm:${path}`)
+      harness.options.rm(path, options)
+    },
+    withCredentialsLock: (_root, callback) => {
+      sequence.push('lock')
+      callback()
+      return 'released'
+    }
+  })
+
+  assert.deepEqual(sequence, [
+    'lock',
+    'rm:/home/tokenboard/.tokenboard',
+    'rm:/home/tokenboard/.tokenboard/TokenBoard'
+  ])
 })

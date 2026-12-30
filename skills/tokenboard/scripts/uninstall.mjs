@@ -34,15 +34,6 @@ export function uninstallClient(options = {}) {
   const removeConfigFile = plan.removeConfig && !plan.removeConfigDir && runtime.exists(runtime.configPath)
   if (removeConfigFile) assertRemovableConfigDir(runtime)
 
-  const hookResult = plan.removeHooks ? runtime.uninstallHooks(options.hookOptions || {}) : null
-  // The schedule is still removed when the Antigravity restore is incomplete: the abort
-  // below preserves the recovery data (the collector and config directories), not the whole
-  // install, and stopping the scheduled uploads is part of what the user asked for.
-  runtime.uninstallSchedule(options.scheduleOptions || {})
-  if (hasIncompleteHookRemoval(hookResult)) {
-    throw new Error('Antigravity statusline restoration is incomplete; local recovery state was preserved')
-  }
-
   const removed = {
     hook: plan.removeHooks,
     schedule: true,
@@ -52,28 +43,32 @@ export function uninstallClient(options = {}) {
     deviceLink: false
   }
 
+  // P2-2: everything with side effects lives inside the section that starts
+  // by acquiring the lock. A sync holding the credentials lock then makes the
+  // uninstall fail before it has touched a single hook, schedule entry, or
+  // path — the retry starts from the same machine state, instead of the old
+  // shape (hooks and schedule torn down, files and credentials intact, exit
+  // 1) that left the half-uninstalled state this function's header comment
+  // promises to avoid.
+  //
   // The credential writes (`config.mjs` `updateConfig`, `device-link.mjs`
-  // `writeDeviceLink`, and the callers that nest them) recreate the config
-  // directory and rename `config.json` in place while holding the shared
-  // credentials lock. An unlocked delete can land inside that window: the
-  // writer's rename then leaves `config.json` behind — carrying the
-  // still-valid upload token — in a directory the report will claim is
-  // cleaned. Holding the same lock over the removals serializes us with
-  // those writes, so the delete is the last word any writer in flight at the
-  // time we started gets to overwrite.
+  // `writeDeviceLink`, and the callers that nest them) rename `config.json`
+  // into place while holding the same lock; an unlocked delete can land inside
+  // one of those windows and the writer's rename leaves `config.json` behind
+  // — with the still-valid upload token — in a directory the report claims is
+  // cleaned. The config removals stay inside the lock for that reason.
   //
-  // The report itself is sampled after the delete (`!runtime.exists(...)`),
-  // not from the pre-delete state: a file that some writer recreated by the
-  // time our removal returns must not be reported as removed.
-  //
-  // The collector-only shape (config file and directory left alone) has no
-  // credentials to resurrect and does not need the lock; skipping it also
-  // avoids `withCredentialsLock`'s `mkdirSync` creating a state directory an
-  // uninstall was asked to clean up, not mint.
-  const performRemovals = () => {
-    if (removeCollector) {
-      removePath(runtime, runtime.collectorDir)
-      removed.collector = !runtime.exists(runtime.collectorDir)
+  // The report is sampled after each delete (`!runtime.exists(...)`): a file
+  // some writer recreated by the time our removal returns must not be reported
+  // as removed.
+  const teardownAndRemoveCredentials = () => {
+    const hookResult = plan.removeHooks ? runtime.uninstallHooks(options.hookOptions || {}) : null
+    // The schedule is still removed when the Antigravity restore is incomplete: the abort
+    // below preserves the recovery data (the collector and config directories), not the whole
+    // install, and stopping the scheduled uploads is part of what the user asked for.
+    runtime.uninstallSchedule(options.scheduleOptions || {})
+    if (hasIncompleteHookRemoval(hookResult)) {
+      throw new Error('Antigravity statusline restoration is incomplete; local recovery state was preserved')
     }
 
     if (removeConfigFile) {
@@ -85,18 +80,29 @@ export function uninstallClient(options = {}) {
       const deviceLinkWasPresent = runtime.exists(runtime.deviceLinkPath)
       removePath(runtime, runtime.configDir)
       // `--remove-config-dir` deletes the lock file too (it lives inside the
-      // directory); releasing a lock whose file is gone is a no-op by design,
-      // and `assertCredentialsLockOwnership` still fences writes against a
-      // displaced lock before they happen.
+      // directory); uninstall is the only caller allowed to release a lock
+      // whose file is gone — see `withCredentialsLock`'s `tolerateLockRemoval`
+      // option. Every other credential writer keeps the loud failure.
       removed.configDir = !runtime.exists(runtime.configDir)
       removed.deviceLink = deviceLinkWasPresent && !runtime.exists(runtime.deviceLinkPath)
     }
   }
 
   if (removeConfigFile || removeConfigDir) {
-    runtime.withCredentialsLock(runtime.configDir, performRemovals)
+    runtime.withCredentialsLock(runtime.configDir, teardownAndRemoveCredentials, {}, { tolerateLockRemoval: true })
   } else {
-    performRemovals()
+    teardownAndRemoveCredentials()
+  }
+
+  // P3-1: the collector delete is recursive (thousands of checkout files, an
+  // antivirus walking each one on Windows), so it runs outside the credentials
+  // lock — never starving a credential writer past its 6s budget — and only
+  // after the locked section passed, which keeps the Antigravity-incomplete
+  // invariant above intact (a refused hook restore still leaves the checkout
+  // for recovery).
+  if (removeCollector) {
+    removePath(runtime, runtime.collectorDir)
+    removed.collector = !runtime.exists(runtime.collectorDir)
   }
 
   runtime.log('TokenBoard client uninstall completed.')
