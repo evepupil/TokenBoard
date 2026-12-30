@@ -397,18 +397,34 @@ test('the credentials lock own-pid rule mirrors the coordinator lock', () => {
 
   const functionBody = (source, name, file) => {
     const start = source.indexOf(`function ${name}(`)
-    assert.notEqual(start, -1, `${file}: function ${name} is gone — the mirror half drifted`)
-    const end = source.indexOf('\n}', start)
-    assert.notEqual(end, -1, `${file}: could not find the end of ${name}`)
-    return source.slice(start, end)
+    assert.notEqual(
+      start,
+      -1,
+      `${file}: function ${name} is gone — semantic drift: the mirrored rule was deleted or renamed`
+    )
+    const stop = source.indexOf('\n}', start)
+    assert.notEqual(stop, -1, `${file}: could not find the end of ${name}`)
+    return source.slice(start, stop)
   }
 
-  const coordinator = functionBody(read('coordinator-lock.mjs'), 'isLockOwnerActive', 'coordinator-lock.mjs')
-  const credentials = functionBody(read('credentials-lock.mjs'), 'lockOwnerLiveness', 'credentials-lock.mjs')
+  // P3-B: collapse whitespace and tolerate statement braces so a purely
+  // formal tidy-up of either half (line wrapping, `return false` becoming a
+  // braced block, quote style) cannot read as semantic drift. The markers
+  // below therefore match RULES, not their surface text; a red here means a
+  // branch was removed, renamed, or reordered — never merely reformatted.
+  const squash = (text) => text.replace(/\s+/g, ' ')
+
+  const coordinator = squash(functionBody(read('coordinator-lock.mjs'), 'isLockOwnerActive', 'coordinator-lock.mjs'))
+  const credentials = squash(functionBody(read('credentials-lock.mjs'), 'lockOwnerLiveness', 'credentials-lock.mjs'))
 
   const marker = (body, pattern, file, label) => {
     const index = body.search(pattern)
-    assert.notEqual(index, -1, `${file}: ${label} is missing — the mirror half drifted`)
+    assert.notEqual(
+      index,
+      -1,
+      `${file}: ${label} is missing — semantic drift (rule removed or renamed). ` +
+        'If the rule is present but phrased differently, diff the two functions before touching this guard.'
+    )
     return index
   }
 
@@ -416,83 +432,89 @@ test('the credentials lock own-pid rule mirrors the coordinator lock', () => {
   //    start identity.
   const coordinatorLease = marker(
     coordinator,
-    /activeOwners\.has\(lockOwnerKey/,
+    /activeOwners\.has\(\s*lockOwnerKey/,
     'coordinator-lock.mjs',
     'the activeLease registry check'
   )
   const coordinatorIdentity = marker(
     coordinator,
-    /if \(record\.processStartIdentity\) \{/,
+    /if \(\s*record\.processStartIdentity\s*\)/,
     'coordinator-lock.mjs',
     'the identity branch'
   )
-  assert.ok(coordinatorLease < coordinatorIdentity, 'coordinator: the lease check must precede the identity branch')
+  assert.ok(
+    coordinatorLease < coordinatorIdentity,
+    'coordinator: semantic drift — the lease check must precede the identity branch'
+  )
 
   const credentialsLease = marker(
     credentials,
-    /heldLeaseKeys\.has\(leaseKey/,
+    /heldLeaseKeys\.has\(\s*leaseKey/,
     'credentials-lock.mjs',
     'the activeLease registry check'
   )
   const credentialsIdentity = marker(
     credentials,
-    /if \(owner\.processStartIdentity\) \{/,
+    /if \(\s*owner\.processStartIdentity\s*\)/,
     'credentials-lock.mjs',
     'the identity branch'
   )
-  assert.ok(credentialsLease < credentialsIdentity, 'credentials: the lease check must precede the identity branch')
+  assert.ok(
+    credentialsLease < credentialsIdentity,
+    'credentials: semantic drift — the lease check must precede the identity branch'
+  )
 
   // 2) a bare own-pid record with no lease is declared stale before the
   //    external liveness probe is consulted (own-pid liveness answers alive).
   const coordinatorSelfStale = marker(
     coordinator,
-    /if \(pid === runtime\.process\.pid\) return false/,
+    /if \(\s*pid === runtime\.process\.pid\s*\)\s*\{?\s*return false\b/,
     'coordinator-lock.mjs',
     'the bare-own-pid stale rule'
   )
   const coordinatorProbe = coordinator.lastIndexOf('probeProcessLiveness')
-  assert.notEqual(coordinatorProbe, -1, 'coordinator-lock.mjs: the liveness fallback is gone')
+  assert.notEqual(coordinatorProbe, -1, 'coordinator-lock.mjs: semantic drift — the liveness fallback is gone')
   assert.ok(
     coordinatorIdentity < coordinatorSelfStale,
-    'coordinator: the identity verdict must outrank the bare-own-pid rule'
+    'coordinator: semantic drift — the identity verdict must outrank the bare-own-pid rule'
   )
   assert.ok(
     coordinatorSelfStale < coordinatorProbe,
-    'coordinator: the bare-own-pid stale rule must precede the external probe'
+    'coordinator: semantic drift — the bare-own-pid stale rule must precede the external probe'
   )
 
   const credentialsSelfStale = marker(
     credentials,
-    /if \(!owner\.processStartIdentity\) return 'dead'/,
+    /if \(\s*!owner\.processStartIdentity\s*\)\s*\{?\s*return ['"]dead['"]/,
     'credentials-lock.mjs',
     'the bare-own-pid stale rule'
   )
   const credentialsProbe = credentials.lastIndexOf('probeProcessLiveness')
-  assert.notEqual(credentialsProbe, -1, 'credentials-lock.mjs: the liveness fallback is gone')
+  assert.notEqual(credentialsProbe, -1, 'credentials-lock.mjs: semantic drift — the liveness fallback is gone')
   assert.ok(
     credentialsLease < credentialsSelfStale,
-    'credentials: the stale verdict may only fire for a record with no live lease'
+    'credentials: semantic drift — the stale verdict may only fire for a record with no live lease'
   )
   assert.ok(
     credentialsSelfStale < credentialsIdentity,
-    "credentials: the bare-own-pid 'dead' verdict must stay gated on the missing identity"
+    "credentials: semantic drift — the bare-own-pid 'dead' verdict must stay gated on the missing identity"
   )
   assert.ok(
     credentialsSelfStale < credentialsProbe,
-    'credentials: the bare-own-pid stale rule must precede the external probe'
+    'credentials: semantic drift — the bare-own-pid stale rule must precede the external probe'
   )
 
   // 3) neither half short-circuits an indeterminate identity probe to
   //    dead/alive; both keep the conservative liveness fallthrough.
   assert.equal(
-    /status === 'unknown'/.test(coordinator),
+    /status === ['"]unknown['"]/.test(coordinator),
     false,
-    'coordinator: an unknown identity verdict must not be short-circuited'
+    'coordinator: semantic drift — an unknown identity verdict must not be short-circuited'
   )
   assert.equal(
-    /status === 'unknown'/.test(credentials),
+    /status === ['"]unknown['"]/.test(credentials),
     false,
-    'credentials: an unknown identity verdict must not be short-circuited'
+    'credentials: semantic drift — an unknown identity verdict must not be short-circuited'
   )
 })
 
