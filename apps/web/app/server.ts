@@ -310,15 +310,17 @@ async function runScheduledModelPricing(env: Bindings) {
     }
     // A source payload that lost most of the catalogue is the same failure class as the
     // zero-price flips above, one order of magnitude larger: every removed model is
-    // deactivated, collectors fall back to $0 costs for them, and every cursor and ETag is
-    // invalidated by the new generation. The source has changed shape before (0025/0038
+    // deactivated, collectors book their new usage as unpriced (the cost shown is a lower
+    // bound, not $0, and already-stored rows are not recomputed), and every cursor and ETag
+    // is invalidated by the new generation. The source has changed shape before (0025/0038
     // were the patches for it), so this is reported loudly rather than left to the next
     // day's successful sync.
     if (result.status === 'success' && isCatalogueCollapse(result)) {
       console.error(
         `TokenBoard model pricing sync: the source deactivated ${result.removalCount} of ` +
           `${result.storedModelCount} served model(s) in one sync — verify the upstream payload before ` +
-          'trusting the catalogue; collectors will bill the removed models at $0 until it recovers'
+          'trusting the catalogue; new usage for the removed models is booked as unpriced, so the costs ' +
+          'shown for them are a lower bound rather than a recorded $0 until the catalogue recovers'
       )
     }
   } catch (error) {
