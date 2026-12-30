@@ -545,6 +545,11 @@ test('writeDeviceLink retries a busy rename of the store', () => {
     }
   }
 
+  // Explicit `path` like the neighbouring fixture tests: without it
+  // `writeDeviceLink` derives the store path with the platform's `join`,
+  // which on Windows yields `\\home\\user\\...` and no longer matches the
+  // map keys these assertions use (the CI root cause — the retry itself
+  // worked, the store landed under the win32 spelling).
   writeDeviceLink(
     {
       serverOrigin: 'https://tokenboard.example',
@@ -552,7 +557,7 @@ test('writeDeviceLink retries a busy rename of the store', () => {
       installationId: 'inst_1',
       installClaim: 'claim-1'
     },
-    { configDir: '/home/user/.tokenboard', fs }
+    { configDir: '/home/user/.tokenboard', path, fs }
   )
 
   assert.equal(attempts, 2, 'a transient EPERM must be retried once, not fatal')
@@ -566,6 +571,7 @@ test('writeDeviceLink retries a busy rename of the store', () => {
 
 test('writeDeviceLink gives up after the bounded retries with the error visible', () => {
   const files = new Map()
+  const storePath = '/home/user/.tokenboard/device-link.json'
   let attempts = 0
   const fs = {
     mkdirSync() {},
@@ -599,12 +605,13 @@ test('writeDeviceLink gives up after the bounded retries with the error visible'
           installationId: 'inst_1',
           installClaim: 'claim-1'
         },
-        { configDir: '/home/user/.tokenboard', fs }
+        // explicit path (same Windows-join rationale as the retry case above)
+        { configDir: '/home/user/.tokenboard', path: storePath, fs }
       ),
     /EPERM/
   )
   assert.equal(attempts, 4, 'exactly one attempt plus the three backoff retries, then the error propagates')
-  assert.ok(!files.has('/home/user/.tokenboard/device-link.json'), 'a failed rename must not publish a store')
+  assert.ok(!files.has(storePath), 'a failed rename must not publish a store')
   assert.ok(!files.has('/home/user/.tokenboard/config.json'), 'no config write belongs to this fs-seam path')
   assert.deepEqual(
     [...files.keys()].filter((name) => name.includes('.tmp-')),
@@ -901,6 +908,7 @@ test('rename retries treat EBUSY as busy and pass non-busy errors straight throu
     }
   }
 
+  const storePath = '/home/user/.tokenboard/device-link.json'
   writeDeviceLink(
     {
       serverOrigin: 'https://tokenboard.example',
@@ -908,10 +916,10 @@ test('rename retries treat EBUSY as busy and pass non-busy errors straight throu
       installationId: 'inst_1',
       installClaim: 'claim-1'
     },
-    { configDir: '/home/user/.tokenboard', fs }
+    { configDir: '/home/user/.tokenboard', path: storePath, fs }
   )
   assert.equal(attempts.length, 2, 'EBUSY is a busy error and must be retried')
-  assert.ok(files.has('/home/user/.tokenboard/device-link.json'))
+  assert.ok(files.has(storePath))
 
   attempts.length = 0
   files.clear()
