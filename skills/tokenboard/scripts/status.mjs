@@ -283,6 +283,11 @@ function publicScheduledSync(value) {
   const degradedSources = Array.isArray(value.degradedSources) ? publicDegradedSources(value.degradedSources) : null
   const collection =
     value.collection && typeof value.collection === 'object' ? publicCollection(value.collection) : null
+  // `complete` is absent rather than `false` when the row carries no marker. It answers "was this
+  // round watched, and did it lose a source", and a row written before the field existed — or one
+  // whose child inherited the terminal, so nothing was watched — knows neither half. Consumers must
+  // therefore test `complete === false` and not `!complete`: the latter reads "unknown" as
+  // "incomplete", which is the exact confusion this field exists to remove.
   return {
     status: value.status,
     source: value.source,
@@ -290,8 +295,7 @@ function publicScheduledSync(value) {
     updatedAt: value.updatedAt,
     ...(value.completedAt ? { completedAt: value.completedAt } : {}),
     ...(Number.isSafeInteger(value.exitCode) ? { exitCode: value.exitCode } : {}),
-    ...(degradedSources ? { degradedSources } : {}),
-    ...(degradedSources ? { complete: degradedSources.length === 0 } : {}),
+    ...(degradedSources ? { degradedSources, complete: degradedSources.length === 0 } : {}),
     ...(collection ? { collection } : {}),
     ...(degradedSources && degradedSources.length > 0 ? { notice: degradedNotice(degradedSources) } : {})
   }

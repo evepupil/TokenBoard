@@ -709,19 +709,28 @@ export async function runCollectorProcess(invocation, logs, options = {}) {
   return { status: outcome.code ?? (outcome.signal ? 1 : 0), stdout: '', stderr: '', ...watched }
 }
 
-// The exit code alone cannot tell a complete scheduled round from a partial one. A
-// claude-code/codex failure is recorded non-fatal by the collector
+// The exit code alone cannot tell a complete scheduled round from a partial one, and the shape that
+// hides it is reachable: a claude-code/codex failure is recorded non-fatal by the collector
 // (`clients/go/internal/cli/cli.go`, the `fatal:` field of `sourceFailure`), and
-// `buildSyncInvocation` injects `TOKENBOARD_FAIL_ON_SOURCE_ERROR` only when the name is not
-// already in the environment — so an inherited empty value, or any non-strict caller, lets a
-// round that skipped a source for the whole night exit 0. This watch turns the captured child
-// output into two claims the state file can carry:
+// `buildSyncInvocation` injects `TOKENBOARD_FAIL_ON_SOURCE_ERROR` through `onlyWhenUnset`, which
+// keys on the variable *name* — so an environment that already carries it with any value other than
+// `1` (an empty value included) leaves the collector non-strict, and the round exits 0 with a source
+// it never read. A round that exits non-zero is recorded as `failed` either way, and still gains the
+// source name, which is the thing it could not report before.
+//
+// This watch turns the captured child output into two claims the state file can carry:
 //
 //   - `degradedSources`: every `Skipping <source> source:` line that names a real usage source.
 //     `Skipping unavailable <source> source:` is excluded on purpose: that is the collector's
 //     "this tool is not installed here" line, which the run itself does not count as a failure,
 //     and it is the normal state of any machine without all 21 tools. Other `Skipping …` warnings
 //     name a file, not a source, and are excluded by the ` source:` anchor plus the closed set.
+//     The coverage is therefore exactly "sources the collector reported in that one form": the three
+//     Antigravity sources fail through
+//     `Antigravity collection: source=… status=failed category=…` instead (`cli.go:1756-1759`), so
+//     they never land here. That is not a silent-success hole — their failures carry `fatal: true`
+//     (`cli.go:1754`), which makes the whole round fail — but an empty list means "no source skipped
+//     in this form", not "every source was collected in full".
 //   - `collection`: the `upserted`/`skipped` counts from the sync payload the client prints to
 //     stdout, so "this machine has delivered nothing for a week" is checkable without reading
 //     logs. Per-source row counts do not exist in any output this wave may read, and adding one
