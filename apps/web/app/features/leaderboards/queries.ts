@@ -28,9 +28,13 @@ export type LeaderboardEntry = {
   /** Every source the user ranked with, ordered by share, the largest first. */
   sourceBreakdown: LeaderboardSourceBreakdown[]
   /**
-   * Whether this row belongs to the signed-in viewer. Resolved inside SQL and carried as a
-   * boolean, so a viewer's own `user_id` never reaches the response — the board is public and
-   * the highlight is the only thing the viewer needs back.
+   * Whether this row belongs to the signed-in viewer.
+   *
+   * `listLeaderboard` never sets it: the board is ranked over every public participant, so a
+   * viewer-dependent column would put the viewer inside the Worker-cache key and make each
+   * signed-in visitor re-run the whole aggregate. `getLeaderboard` flags the row after the cache,
+   * from the viewer's own slug. Keeping the field here is what lets a cached body and a fresh one
+   * stay the same shape; no viewer identity is carried in either.
    */
   isCurrentViewer: boolean
 }
@@ -42,8 +46,6 @@ export type LeaderboardQuery = {
   endDateExclusive: string
   limit?: number
   summaryStrict?: boolean
-  /** The signed-in viewer, so their own row can be flagged; `null`/omitted means nobody. */
-  viewerUserId?: string | null
 }
 
 type LeaderboardRow = {
@@ -54,7 +56,6 @@ type LeaderboardRow = {
   costUsd: number
   costAvailable: number
   unpriced: number
-  isCurrentViewer: number
   primaryModel: string | null
   sourceTokens: string | null
 }
@@ -139,7 +140,6 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
             ELSE 1
           END), 1) as costAvailable,
           COALESCE(MAX(effective_daily_usage_summary.unpriced), 0) as unpriced,
-          CASE WHEN profiles.user_id = ? THEN 1 ELSE 0 END as isCurrentViewer,
           user_primary_model.model as primaryModel,
           user_source_tokens.sourceTokens as sourceTokens
         FROM profiles
@@ -172,7 +172,9 @@ export async function listLeaderboard(db: D1Database, input: LeaderboardQuery): 
       unpriced: Number(row.unpriced ?? 0) !== 0,
       primaryModel: row.primaryModel ?? null,
       sourceBreakdown: sourceBreakdownFromJson(row.sourceTokens, totalTokens),
-      isCurrentViewer: Number(row.isCurrentViewer) !== 0
+      // Never flagged here: the statement has no viewer to compare against, so the ranked body it
+      // produces is the same for every visitor. `getLeaderboard` sets this after the cache.
+      isCurrentViewer: false
     }
   })
 }
@@ -212,12 +214,12 @@ function compareCodeUnits(left: string, right: string) {
 
 function leaderboardBindings(input: LeaderboardQuery) {
   const limit = input.limit ?? 50
-  const viewerUserId = input.viewerUserId ?? null
   // Bindings follow the order the placeholders appear in the statement: the summary window's
-  // date bounds first (the CTEs sit above the `SELECT`), then the viewer id, then the limit.
+  // date bounds first (the CTEs sit above the `SELECT`), then the limit. Nothing viewer-specific
+  // is bound, which is what lets the ranked body be cached once for every visitor.
   return input.summaryStrict
-    ? [input.startDate, input.endDateExclusive, viewerUserId, limit]
-    : [input.startDate, input.endDateExclusive, input.startDate, input.endDateExclusive, viewerUserId, limit]
+    ? [input.startDate, input.endDateExclusive, limit]
+    : [input.startDate, input.endDateExclusive, input.startDate, input.endDateExclusive, limit]
 }
 
 function leaderboardOrderBy(metric: LeaderboardQuery['metric']) {

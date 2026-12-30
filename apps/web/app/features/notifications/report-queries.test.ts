@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
+import { billableCostSql, costUnavailableSourcesSql } from '../../lib/usage-cost'
 import { createSqliteD1, runSql } from '../../test/sqlite-d1'
 import { getDailyTokenReport } from './report-queries'
 
@@ -166,7 +167,73 @@ describe('notification report queries', () => {
     expect(report.costUsd).toBe(0)
     expect(report.topModels).toMatchObject([{ model: 'glm_for_coding', costUsd: 0, unpriced: true }])
   })
+
+  // Which sources cannot report a cost is a repo-wide rule with one builder, `billableCostSql()`;
+  // every other reader of `daily_usage`/`daily_usage_summary` goes through it. A second hand-written
+  // `CASE` here is the place a newly added cost-unavailable source gets forgotten, and the report
+  // would then total that source's self-reported cost as if it were real.
+  //
+  // The guard is per clause rather than per string: take every billable-cost clause in whatever
+  // statements the report builds, and require each to be byte-identical to what the builder renders
+  // for the same column pair, over the shared source list. So it does not care how many aggregations
+  // a later revision has, nor whether they are table-qualified (the style the rest of the repo uses)
+  // — and it rejects a copy that merely agrees in value, whether re-wrapped across lines or carrying
+  // its own `IN (...)` list. The money itself stays pinned by the SQLite cases above.
+  //
+  // What this cannot see is a single-line copy typed out from the builder's own output: that is
+  // byte-identical by construction. Provenance is covered next door, in
+  // `report-queries.billable-guard.test.ts`, which replaces the builder with a marker and fails if
+  // any billable clause still reads like a `CASE`.
+  test('matches every billable-cost clause to the shared builder rendering for the same columns', async () => {
+    const statements = await capturedReportStatements()
+    const clauses = statements.flatMap((sql) => [...sql.matchAll(billableClausePattern)])
+
+    expect(clauses.length).toBeGreaterThanOrEqual(1)
+    for (const clause of clauses) {
+      const [text, sourceColumn, sourceList, costColumn] = clause
+      expect(text).toBe(billableCostSql({ sourceColumn, costColumn }))
+      expect(sourceList).toBe(costUnavailableSourcesSql)
+    }
+  })
 })
+
+// `CASE WHEN <column> IN (<list>) THEN 0 ELSE <column> END`, tolerant of line breaks: a copy has to
+// be found before it can be rejected, and the one this statement used to carry was spread over four
+// lines.
+const billableClausePattern =
+  /CASE\s+WHEN\s+([A-Za-z_][A-Za-z0-9_.]*)\s+IN\s*\(([^)]*)\)\s+THEN\s+0\s+ELSE\s+([A-Za-z_][A-Za-z0-9_.]*)\s+END/g
+
+// Records the statements instead of running them, so the assertion is about the SQL the report
+// builds. A null row is enough: the parse falls back to empty splits and zero totals.
+async function capturedReportStatements() {
+  const statements: string[] = []
+  const db = {
+    prepare(sql: string) {
+      statements.push(sql)
+      return {
+        bind() {
+          return {
+            async first() {
+              return null
+            }
+          }
+        }
+      }
+    }
+  } as unknown as D1Database
+
+  await getDailyTokenReport({
+    db,
+    userId: 'user_1',
+    displayName: 'Example',
+    reportDate: '2026-06-02',
+    timezone: 'UTC',
+    dashboardUrl: 'https://tokenboard.example/dashboard',
+    summaryStrict: true
+  })
+
+  return statements
+}
 
 function createSummarySchema(dbPath: string) {
   runSql(

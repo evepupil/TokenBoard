@@ -332,7 +332,10 @@ describe('listLeaderboard against SQLite', () => {
     expect(entries[0]?.sourceBreakdown.reduce((total, item) => total + item.share, 0)).toBeCloseTo(1)
   })
 
-  test('flags the viewer row only, and flags nobody without a viewer', async () => {
+  // Nothing in the ranked body depends on who is asking, which is what lets one cached copy serve
+  // every visitor. The caller's own row is flagged afterwards, in `getLeaderboard`; the end-to-end
+  // highlight behaviour against a real `profiles` table lives in `service.viewer.sqlite.test.ts`.
+  test('ranks a viewer-neutral body that carries no internal id', async () => {
     const { db } = createDb(tempDirs, {
       profiles: [
         profile('u_alice', 'alice', { isPublic: 1, participates: 1 }),
@@ -344,22 +347,16 @@ describe('listLeaderboard against SQLite', () => {
       ]
     })
 
-    const withViewer = await listLeaderboard(db, monthly({ metric: 'tokens', viewerUserId: 'u_bob' }))
-    expect(withViewer.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
+    const entries = await listLeaderboard(db, monthly({ metric: 'tokens' }))
+
+    expect(entries.map((entry) => [entry.slug, entry.isCurrentViewer])).toEqual([
       ['alice', false],
-      ['bob', true]
+      ['bob', false]
     ])
-    // The viewer's id is resolved to a boolean inside SQL; nothing in the response carries it.
-    expect(JSON.stringify(withViewer)).not.toContain('u_bob')
-    expect(JSON.stringify(withViewer)).not.toContain('u_alice')
-
-    const anonymous = await listLeaderboard(db, monthly({ metric: 'tokens' }))
-    expect(anonymous.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
-
-    // A signed-in viewer who is not on the board (private, or no usage) flags nobody rather
-    // than failing.
-    const absentViewer = await listLeaderboard(db, monthly({ metric: 'tokens', viewerUserId: 'u_private' }))
-    expect(absentViewer.map((entry) => entry.isCurrentViewer)).toEqual([false, false])
+    // The board is public; the accounts behind these rows are not. Nothing but the slug and the
+    // display name may come back.
+    expect(JSON.stringify(entries)).not.toContain('u_alice')
+    expect(JSON.stringify(entries)).not.toContain('u_bob')
   })
 
   test('returns at most the requested number of rows', async () => {

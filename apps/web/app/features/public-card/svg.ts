@@ -649,7 +649,7 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
     case 'totalTokens': {
       const fresh = input.totalTokensWithoutCacheRead
       if (fresh !== undefined && fresh < input.totalTokens) {
-        return isEn ? `Fresh ${formatEditorialTokens(fresh)}` : `不含缓存 ${formatEditorialTokens(fresh)}`
+        return isEn ? `Fresh ${formatEditorialTokens(fresh)}` : `不含缓存读 ${formatEditorialTokens(fresh)}`
       }
       return isEn ? 'All-time volume' : '全周期累计'
     }
@@ -698,7 +698,7 @@ function metricSubCaption(input: UsageCardInput, metric: PublicCardMetric, confi
     case 'todayTokens': {
       const fresh = input.todayTokensWithoutCacheRead
       if (fresh !== undefined && fresh < (input.todayTokens ?? 0)) {
-        return isEn ? `Fresh ${formatEditorialTokens(fresh)}` : `不含缓存 ${formatEditorialTokens(fresh)}`
+        return isEn ? `Fresh ${formatEditorialTokens(fresh)}` : `不含缓存读 ${formatEditorialTokens(fresh)}`
       }
       return isEn ? 'Local day' : '当日累计'
     }

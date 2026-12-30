@@ -19,11 +19,12 @@ export default createRoute(async (c) => {
   // `no-store`, so every anonymous request reaches D1. Without a ceiling the heaviest read on the
   // site is an unbounded anonymous amplifier; the same 120/60s applies here as on the other
   // anonymous read paths. Placed before the session read so the ceiling covers that request too.
-  // Unlike the card and pricing endpoints, the ceiling also charges the Worker-cache hit: the
-  // viewer id is part of the cache key, so a hit cannot even be identified without the session
-  // read, and a replayed signed session cookie whose row is gone still costs a D1 lookup on
-  // every request (an invalid signature is rejected before D1) — charging every request is
-  // what keeps that bounded.
+  // Unlike the card and pricing endpoints, the ceiling also charges the Worker-cache hit. The
+  // cached body is shared across viewers, but a signed-in request still reaches D1 twice before
+  // it renders — the profile row behind the viewer's zone, then their own row for the highlight —
+  // and a replayed session cookie whose row is gone keeps costing those lookups on every request
+  // (an invalid signature is rejected before D1). Charging every request is what keeps bounded
+  // the work an anonymous replay can trigger.
   await enforceRequestRateLimit(c.env, {
     policy: readRateLimitPolicies.publicLeaderboardRead,
     subject: clientIpRateLimitSubject(c.req.raw.headers)
