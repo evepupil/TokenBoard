@@ -115,8 +115,17 @@ send `If-None-Match` to receive `304` when the active catalogue generation and p
 A Cache Rule on the deployed zone rewrites a short positive `max-age` under `/api/public/*`
 to the four-hour Browser Cache TTL, so the public route cannot express its policy as a
 `max-age` of 60 — it reached clients as `max-age=14400`. The public route therefore answers
-`public, max-age=0, must-revalidate`, which the zone passes through untouched (measured), and
-relies on the ETag to turn each revalidation into a `304`. Its Worker cache entry is written
+`public, max-age=0, must-revalidate`, whose header value the zone passes through untouched
+(measured), and relies on the ETag to turn each revalidation into a `304`. **Passing the header
+through is not the same as honoring it as a freshness guarantee.** Re-measured on both deployed
+zones with a read-only `curl`: `/api/public/model-pricing` is still cached and served from the
+edge — `cf-cache-status: HIT`, `age` at least 174 seconds. So public-catalogue freshness is
+decided by the zone's own cache configuration, at minutes-to-hours granularity, not by this
+directive; `must-revalidate` here bounds what a revalidating client does when it reaches the
+origin, it does not promise that nothing ever serves a stale copy. Do not "fix" this by switching
+to `no-store`: that removes the edge's ability to absorb reads and pushes every request back to
+the origin, which also increases pressure on the IP ceiling below.
+Its Worker cache entry is written
 separately under `public, max-age=300` so an edge hit does not reach D1; `server.ts` splits the
 two the same way for the usage cards. A request answered from that Worker cache entry returns
 before the endpoint's 120/60s IP ceiling runs, so a cache hit is not charged against it; every
@@ -130,6 +139,14 @@ so do every 15-minute-window policy and the write-side ceilings (per-upload-toke
 ingest check, the per-user notifications form) — those are abuse guards whose exact, global
 counts matter more than the D1 round trips they cost. The collector is unaffected either way:
 it reads `/api/v1/model-pricing`, which is not matched by the rule and keeps `max-age=60`.
+The "every miss is charged" premise above, and the note that a novel `cursor` always misses, hold
+only against the *Worker's* own cache key, which is built from `provider`, `includeInactive`,
+`limit` and `cursor`. The **zone's** Cache Key is configured outside this repository and carries
+no record here — the measured evidence is that a non-whitelisted query parameter is folded into
+one edge entry rather than producing a distinct miss, so a request that varies only such a
+parameter does not add to the D1-read or rate-limit count this ceiling is sized for, whatever
+the Worker's own key does. Anyone who changes that zone-side whitelist has to re-check this
+paragraph's premise against it, since nothing in the repo currently pins it.
 An invalid, expired, or filter-mismatched cursor or limit returns HTTP 400 with an explicit API
 error; discard that cursor and restart from the first page. Keep the same `provider`,
 `includeInactive`, and active generation (implicitly carried by the cursor) when following a

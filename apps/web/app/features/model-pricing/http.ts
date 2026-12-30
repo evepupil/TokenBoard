@@ -11,17 +11,28 @@ import { modelPricingLimitSchema, modelPricingProviderSchema } from './validatio
 // 24-hour cache and only revalidates with the ETag.
 export const MODEL_PRICING_CACHE_CONTROL = 'public, max-age=60, stale-while-revalidate=300'
 
-// The public route's policy, which does have to survive that Cache Rule. It treats a short
-// positive `max-age` as "not set" and substitutes the four-hour Browser Cache TTL, so the
-// `max-age=60` above reached clients as `max-age=14400` — 240x what this code chose. Two
-// values are passed through untouched, and both are measured on the zone: `no-store`, and
-// `max-age=0, must-revalidate` — the latter being what the public cards already ship. A zero
-// lifetime with `must-revalidate` is therefore both honest and durable: nothing may serve a
-// stale copy, and the generation-bound ETag makes each revalidation a 304.
+// The public route's policy, which has to survive that Cache Rule. It treats a short positive
+// `max-age` as "not set" and substitutes the four-hour Browser Cache TTL, so the `max-age=60`
+// above reached clients as `max-age=14400` — 240x what this code chose. Two values keep their
+// header spelling through the zone, both measured on the deployed zone: `no-store`, and
+// `max-age=0, must-revalidate` — the latter being what the public cards already ship.
+//
+// What "passed through untouched" covers is only the header value itself. It is not a statement
+// that the edge never serves a cached copy: re-measured on both deployed zones, `/api/public/`
+// is still cached and answered from the edge, and a read-only `curl` of this path came back
+// `cf-cache-status: HIT` at an `age` of at least 174 seconds. So `must-revalidate` here is not a
+// "nothing may serve a stale copy" guarantee — that would require the zone's Cache Rule to honor
+// the directive, and it does not. Public-catalogue freshness is decided by the zone's own cache
+// configuration (minutes to hours, not seconds), and this constant only controls what a
+// revalidating client does when it does reach the origin — the generation-bound ETag turns a
+// revalidation that finds nothing new into a 304.
 //
 // The Worker's own entry is separate, so an edge hit does not have to reach D1. That split
-// mirrors `server.ts`, which stores cards under `PUBLIC_API_WORKER_CACHE_CONTROL` and
-// answers under `PUBLIC_API_CLIENT_CACHE_CONTROL`.
+// mirrors `server.ts`, which stores cards under `PUBLIC_API_WORKER_CACHE_CONTROL` and answers
+// under `PUBLIC_API_CLIENT_CACHE_CONTROL`. The Worker's cache key below is built from four query
+// parameters; whatever the zone's own Cache Key treats as significant is configured outside this
+// repository and is not recorded here, so nothing about this list should be read as proof of
+// what the edge actually keys on.
 export const MODEL_PRICING_WORKER_CACHE_CONTROL = 'public, max-age=300'
 export const MODEL_PRICING_CLIENT_CACHE_CONTROL = 'public, max-age=0, must-revalidate'
 const modelPricingCacheQueryKeys = ['provider', 'includeInactive', 'limit', 'cursor'] as const
