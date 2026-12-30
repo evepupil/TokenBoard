@@ -33,3 +33,12 @@ clients/go/testdata/tool-goldens-fixtures/
 # reformatting them here could make the two gates unsatisfiable at once.
 clients/go/internal/contract/goldens/
 clients/go/internal/pricing/goldens/
+
+# Agent scratch workspaces (plan briefs, review reports, captured command
+# output). Git ignores them through their own `.gitignore`, but prettier does
+# not consult gitignore, and these files record real command output: a payload
+# that is not valid JSON but is named `*.json` makes `prettier --check` exit 2,
+# which reads as "the change broke formatting" and blocks the very gate used to
+# verify a change. `pnpm format` would also reformat evidence mid-review,
+# breaking the input a review round was counted against.
+.superpowers/
