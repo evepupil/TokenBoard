@@ -196,13 +196,16 @@ Memory, swap and I/O are hard signals and always defer. Load is a soft signal: i
 to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
 all counts as having reached that point), because on a permanently loaded host the soft signal
 alone means the hook never runs. The probe fails open, so an unreadable metric never stops a sync.
-Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT`,
-`TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT`, `TOKENBOARD_RESOURCE_IO_AVG10_MAX`,
-`TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (fractions allowed) and `TOKENBOARD_RESOURCE_WAIVER_GAP_MS` (positive whole
-milliseconds, default 30 minutes — the minimum spacing between two soft-signal waivers);
-`TOKENBOARD_RESOURCE_GUARD=off` disables the guard. Each granted waiver is recorded in
-`starvation-attempt.json` under the config directory, separately from `last-failure.json`,
-so losing a lock race never triggers the endpoint failure backoff.
+Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT` (default 10),
+`TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT` (default 90), `TOKENBOARD_RESOURCE_IO_AVG10_MAX`
+(default 60), `TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (default 2, fractions allowed),
+`TOKENBOARD_RESOURCE_STALE_AFTER_MS` (default 172800000 — 48 hours; past this much time with nothing
+collected the soft signal stops deferring) and `TOKENBOARD_RESOURCE_WAIVER_GAP_MS` (default 1800000 —
+30 minutes; the minimum spacing between two soft-signal waivers, so one starved window buys a bounded
+number of scans). `TOKENBOARD_RESOURCE_GUARD=off` disables the guard. "Nothing collected" counts both
+writers: a finished scheduled run that did not skip this source resets the window too. Each granted
+waiver is recorded in `starvation-attempt.json` under the config directory, separately from
+`last-failure.json`, so losing a lock race never triggers the endpoint failure backoff.
 
 A hook run that fails for a reason a rerun would repeat (an unreachable endpoint a TLS
 handshake cannot complete, a broken provider) writes a private failure checkpoint, and further
