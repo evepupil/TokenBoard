@@ -2,8 +2,12 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { win32 as windowsPath } from 'node:path'
 
-const tasklistTimeoutMs = 2_000
-const processIdentityTimeoutMs = 2_000
+// Exported so the credentials lock's wait budget can be pinned against it
+// (`credentials-lock.test.mjs`); the probe timeout itself is unchanged.
+export const tasklistTimeoutMs = 2_000
+// Exported so the credentials lock's wait budget can be pinned against it
+// (`credentials-lock.test.mjs`); the probe timeout itself is unchanged.
+export const processIdentityTimeoutMs = 2_000
 const darwinProcessInfoSize = 136
 const darwinStartSecondsOffset = 120
 const darwinStartMicrosecondsOffset = 128
