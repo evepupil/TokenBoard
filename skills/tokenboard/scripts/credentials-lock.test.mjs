@@ -35,16 +35,20 @@ test('stale lock rollback preserves both owners and reports the conflict', async
 // carries the holder's start identity, so a known different identity marks
 // the pid as reused and the lock recoverable — without it, the reused pid
 // would look alive and every acquire would time out.
-// Note: lockOwnerLiveness re-probes the current process's start identity at
-// recovery time, so this test depends on that probe answering within its 2s
-// budget on the platform running it. A transient probe failure downgrades to
-// the liveness path (pid alive → the lock is kept), turning the assertion red
-// spuriously; the probe has been reliable on the macOS/Linux/Windows runners.
-test('a lock whose pid was reused is recovered by start identity', async () => {
+// Note: recovery does not re-probe this process — `lockOwnerLiveness` reuses
+// the start identity that `acquireCredentialsLock` resolved before the wait
+// clock started — so this test no longer depends on a recovery-time probe
+// answering inside its timeout, which is what made it flake on a loaded
+// Windows runner. It still needs the platform probe to answer once, before the
+// wait starts; where it cannot, there is nothing to pin and the test reports
+// itself skipped.
+test('a lock whose pid was reused is recovered by start identity', async (t) => {
   const { currentProcessStartIdentity } = await import('./process-liveness.mjs')
   if (!currentProcessStartIdentity()) {
     // A platform whose start-identity probe is unavailable keeps the plain
-    // liveness behaviour; there is nothing to pin here.
+    // liveness behaviour; there is nothing to pin here. Skip visibly instead
+    // of returning silently, so a green run never hides a zero-assertion pass.
+    t.skip('the platform start-identity probe did not answer; nothing to pin')
     return
   }
   const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
@@ -63,4 +67,175 @@ test('a lock whose pid was reused is recovered by start identity', async () => {
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// The same shape as above, but with the recovery probes injected: a reused pid
+// is our own pid, and re-probing it at recovery time is both unnecessary and
+// the exact thing that was flaking. Scope of the zero-spawn claim: the counters
+// below only cover the *injected* probes — neither injected probe may be called
+// at all. The real spawn is eliminated a different way, by the shortcut hitting
+// this process's cached identity, and in this test the cache is warmed by the
+// gate call at the top of it, not by a separate resolution inside
+// `acquireCredentialsLock`.
+test('recovers a reused-pid lock without a live identity probe', async (t) => {
+  const { currentProcessStartIdentity } = await import('./process-liveness.mjs')
+  if (!currentProcessStartIdentity()) {
+    // The shortcut reads the identity that this process cached for itself, so
+    // there is nothing to pin where the platform probe cannot answer. Skip
+    // visibly instead of returning silently, same as the test above.
+    t.skip('this process has no cached start identity; nothing to pin')
+    return
+  }
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    await writeFile(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: 'reused-pid-token', processStartIdentity: 'a-different-process' })
+    )
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let identityProbes = 0
+    let livenessProbes = 0
+    let ran = false
+    withCredentialsLock(
+      root,
+      () => {
+        ran = true
+      },
+      {
+        probeProcessStartIdentity: () => {
+          identityProbes += 1
+          return { status: 'unknown' }
+        },
+        probeProcessLiveness: () => {
+          livenessProbes += 1
+          return 'alive'
+        }
+      }
+    )
+    assert.equal(ran, true, 'the cached identity must sweep the reused-pid lock')
+    assert.equal(identityProbes, 0, 'our own pid must not be re-probed at recovery time')
+    assert.equal(livenessProbes, 0, 'a known identity must not fall through to the liveness probe')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// One slow probe must not decide the outcome. The record belongs to another pid,
+// so no shortcut applies and the acquire loop has to get its second attempt:
+// the first probe is made to run its full timeout, which is what a PowerShell
+// launch that gets killed at the boundary costs on a loaded host.
+test('one indeterminate identity probe does not decide the outcome', async () => {
+  const { processIdentityTimeoutMs } = await import('./process-liveness.mjs')
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    await writeFile(
+      lockPath,
+      JSON.stringify({ pid: 2_000_000_000, token: 'other-holder', processStartIdentity: 'a-different-process' })
+    )
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    const waited = new Int32Array(new SharedArrayBuffer(4))
+    let identityProbes = 0
+    let ran = false
+    withCredentialsLock(
+      root,
+      () => {
+        ran = true
+      },
+      {
+        probeProcessStartIdentity: () => {
+          identityProbes += 1
+          if (identityProbes === 1) {
+            Atomics.wait(waited, 0, 0, processIdentityTimeoutMs)
+            return { status: 'unknown' }
+          }
+          return { status: 'known', value: 'a-later-process' }
+        },
+        probeProcessLiveness: () => 'alive'
+      }
+    )
+    assert.equal(ran, true, 'the loop must be able to try again after one indeterminate probe')
+    assert.equal(identityProbes, 2, 'the retry must be the second identity probe')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// Mutual exclusion, and the reason the rejected alternative (treat an
+// indeterminate identity as a dead holder and steal the lock) is not viable: an
+// unknown probe is not evidence that the holder is gone. Under that design this
+// test fails because the callback runs while the foreign holder still exists.
+test("keeps a live foreign holder's lock when the identity probe is indeterminate", async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const holder = { pid: 2_000_000_000, token: 'foreign-holder', processStartIdentity: 'a-different-process' }
+    await writeFile(lockPath, JSON.stringify(holder))
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    assert.throws(
+      () =>
+        withCredentialsLock(
+          root,
+          () => {
+            ran = true
+          },
+          {
+            probeProcessStartIdentity: () => ({ status: 'unknown' }),
+            probeProcessLiveness: () => 'alive'
+          }
+        ),
+      /Timed out waiting for TokenBoard credentials lock/
+    )
+    assert.equal(ran, false, 'an indeterminate probe must not let a second writer in')
+    assert.deepEqual(JSON.parse(await readFile(lockPath, 'utf8')), holder, 'the holder record must be left intact')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// A contract on the constants rather than a stopwatch: proving the retry
+// behaviour by waiting would need two full identity probes (over four seconds)
+// and would still only demonstrate it on the machine that ran it, while the
+// question is purely arithmetic — the budget has to afford more than one probe.
+// Shrink the budget or raise either probe timeout and these assertions go red
+// without timing anything.
+//
+// Assertion 1 pins the in-contract worst iteration: with a cold identity cache
+// and our own pid, `startIdentityForPid` spends two start-identity probes back
+// to back (`currentProcessStartIdentity` does not cache a non-`known` result,
+// so the fallback probe runs too), while the liveness leg is a transient
+// `kill(0)` on every supported runtime. The budget must cover that 2 × 2s and
+// still leave room to start a second attempt.
+//
+// Assertion 2 pins the stranger-pid iteration on Windows where
+// `supportsReliableSignalZero` is false (Node < 22.16, or any 23.x — all
+// outside `engines`): liveness falls back to a tasklist spawn, so one identity
+// probe plus one tasklist probe must fit with 1s of headroom left for
+// `lockRetryDelayMs` and spawn overhead.
+//
+// Known residual deliberately not covered here: on that same Windows corner,
+// with a cold cache and our own pid, one iteration costs
+// 2 + 2 + 2 = 6s — exactly the budget — so that corner can still see zero
+// retries. It is accepted because the runtime itself is out of contract (the
+// entry points only warn); closing it means removing the duplicate self-pid
+// probe, which needs a reshape of the injected-probe test cases and is tracked
+// as a follow-up.
+test('the credentials wait budget can afford two identity probes', async () => {
+  const { processIdentityTimeoutMs, tasklistTimeoutMs } = await import('./process-liveness.mjs')
+  const { lockWaitTimeoutMs } = await import('./credentials-lock.mjs')
+  // In-contract worst case: two self-pid identity probes, transient liveness;
+  // a second attempt must still fit.
+  assert.ok(
+    lockWaitTimeoutMs >= 2 * processIdentityTimeoutMs + 1_000,
+    `lockWaitTimeoutMs ${lockWaitTimeoutMs} must stay above two identity probes (${processIdentityTimeoutMs} each) plus margin`
+  )
+  // Out-of-contract Windows worst case for a stranger pid: one identity probe
+  // plus one tasklist probe, with 1s of headroom left for `lockRetryDelayMs`
+  // and spawn overhead.
+  assert.ok(
+    lockWaitTimeoutMs >= processIdentityTimeoutMs + tasklistTimeoutMs + 1_000,
+    `lockWaitTimeoutMs ${lockWaitTimeoutMs} must stay at least 1s above one identity probe plus one tasklist probe (${processIdentityTimeoutMs} + ${tasklistTimeoutMs})`
+  )
 })
