@@ -1581,3 +1581,190 @@ test('status keeps the degraded report bounded against a blown-up state file', (
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// G5-4: starvation must be visible. `resource-pressure` and `lock-timeout` skips
+// already land in the 7-day totals, but a week that reads "success 2 / skipped
+// 379" does not tell an operator that nothing has been collected for four days.
+// The block is added only when there is something to say, so a normally throttled
+// week serialises exactly as it did before.
+// ---------------------------------------------------------------------------
+
+const starvationNow = new Date('2026-10-14T00:00:00.000Z')
+
+function skipRuns({ count, startHour, reason, stepMinutes = 10 }) {
+  const files = {}
+  for (let index = 0; index < count; index += 1) {
+    const hour = startHour + Math.floor((index * stepMinutes) / 60)
+    const minute = (startHour * 60 + index * stepMinutes) % 60
+    const name = `2026-10-13T${String(hour).padStart(2, '0')}-${String(minute).padStart(2, '0')}-00.000Z-s${index}.json`
+    files[name] = JSON.stringify({ status: 'skipped', coordination: { skippedReason: reason } })
+  }
+  return files
+}
+
+function summarize(files) {
+  return collectRecentRunSummary('/state/runs', {
+    now: starvationNow,
+    readdir: () => Object.keys(files),
+    readFile: (path) => {
+      const name = basename(path)
+      if (!(name in files)) throw new Error('unexpected ' + name)
+      return files[name]
+    }
+  })
+}
+
+test('a host that has collected nothing for over a day reports the streak', () => {
+  const summary = summarize({
+    '2026-10-12T10-00-00.000Z-old-success.json': JSON.stringify({ status: 'success' }),
+    ...skipRuns({ count: 4, startHour: 20, reason: 'resource-pressure' }),
+    ...skipRuns({ count: 2, startHour: 21, reason: 'lock-timeout' })
+  })
+  assert.equal(summary.starved, true)
+  assert.equal(summary.lastSuccessAt, '2026-10-12T10:00:00.000Z')
+  assert.equal(summary.skippedSinceLastSuccess, 6)
+  assert.deepEqual(summary.skippedSinceLastSuccessReasons, { 'resource-pressure': 4, 'lock-timeout': 2 })
+  assert.equal(summary.lastSkippedAt, '2026-10-13T21:10:00.000Z')
+  assert.equal(summary.lastSkippedReason, 'lock-timeout')
+  assert.match(summary.notice, /6 次/)
+  assert.match(summary.notice, /resource-pressure/)
+  assert.match(summary.notice, /lock-timeout/)
+})
+
+test('a normally throttled week keeps the run summary byte-for-byte as before', () => {
+  // A success two hours ago plus cooldown skips is designed throttling, not starvation, and an
+  // operator comparing two reports must not see a shape difference.
+  const summary = summarize({
+    '2026-10-13T22-00-00.000Z-recent.json': JSON.stringify({ status: 'success' }),
+    ...skipRuns({ count: 8, startHour: 22, reason: 'cooldown' })
+  })
+  assert.equal(summary.starved, undefined)
+  assert.equal('skippedSinceLastSuccess' in summary, false)
+  assert.equal('lastSuccessAt' in summary, false)
+  assert.equal('notice' in summary, false)
+  assert.deepEqual(Object.keys(summary), [
+    'windowDays',
+    'total',
+    'success',
+    'error',
+    'skipped',
+    'invalid',
+    'skippedReasons'
+  ])
+})
+
+test('the starvation window is the boundary: 23h is healthy, 24h is not', () => {
+  const skips = skipRuns({ count: 6, startHour: 20, reason: 'resource-pressure' })
+  for (const [successAt, expectStarved] of [
+    ['2026-10-12T23-00-00.000Z.json', true],
+    ['2026-10-13T00-30-00.000Z.json', false]
+  ]) {
+    const summary = summarize({ [successAt]: JSON.stringify({ status: 'success' }), ...skips })
+    // Absence is the "nothing to say" signal, the way `complete` is absent for an unwatched round.
+    assert.equal('starved' in summary, expectStarved, `success at ${successAt}`)
+    if (expectStarved) assert.equal(summary.starved, true)
+  }
+})
+
+test('a machine that has never collected reports it as never collected', () => {
+  const summary = summarize(skipRuns({ count: 73, startHour: 0, reason: 'resource-pressure', stepMinutes: 5 }))
+  assert.equal(summary.starved, true)
+  assert.equal('lastSuccessAt' in summary, false, 'there is no success to name')
+  assert.equal(summary.skippedSinceLastSuccess, 73)
+  assert.match(summary.notice, /从未/)
+})
+
+test('a short burst of skips is not called starvation', () => {
+  // Below the floor this is indistinguishable from a machine nobody used today.
+  const summary = summarize({
+    ...skipRuns({ count: 4, startHour: 20, reason: 'resource-pressure' })
+  })
+  assert.equal(summary.starved, undefined)
+})
+
+test('an unknown skip reason is counted but never echoed', () => {
+  // Run logs are user-writable and status.mjs output gets pasted into issues, so only the closed
+  // set of coordinator skip reasons may appear by name.
+  const injected = 'https://user:token@example.com/Users/mison/.tokenboard'
+  const summary = summarize({
+    ...skipRuns({ count: 5, startHour: 20, reason: 'resource-pressure' }),
+    '2026-10-13T23-30-00.000Z-tampered.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: injected },
+      error: '/Users/mison/.claude/projects/session.jsonl leaked'
+    })
+  })
+  assert.equal(summary.starved, true)
+  assert.equal(summary.skippedSinceLastSuccess, 6)
+  assert.deepEqual(summary.skippedSinceLastSuccessReasons, { 'resource-pressure': 5 })
+  assert.equal('lastSkippedReason' in summary, false, 'the newest skip has no nameable reason')
+  // Scoped to the fields this wave added: the pre-existing `skippedReasons` map is *not* bounded
+  // this way and does echo the injected string, which is recorded as a separate finding rather
+  // than widened into this change.
+  const newFields = JSON.stringify({
+    skippedSinceLastSuccess: summary.skippedSinceLastSuccess,
+    skippedSinceLastSuccessReasons: summary.skippedSinceLastSuccessReasons,
+    lastSkippedAt: summary.lastSkippedAt,
+    lastSkippedReason: summary.lastSkippedReason,
+    starved: summary.starved,
+    notice: summary.notice
+  })
+  assert.equal(newFields.includes('mison'), false, 'no local path may reach the new fields')
+  assert.equal(newFields.includes('token@'), false, 'no credential may reach the new fields')
+  assert.equal(newFields.includes('session.jsonl'), false, 'no run-log text may reach the new fields')
+  assert.ok(summary.notice.length < 200, `notice grew to ${summary.notice.length} characters`)
+})
+
+test('a record whose status cannot be read stops the streak', () => {
+  // Better to stay quiet than to claim a streak through a half-written file.
+  const summary = summarize({
+    ...skipRuns({ count: 6, startHour: 18, reason: 'resource-pressure' }),
+    '2026-10-13T23-55-00.000Z-truncated.json': '{"status": "ski'
+  })
+  assert.equal(summary.invalid, 1)
+  assert.equal(summary.starved, undefined)
+})
+
+test('the notice stays a single bounded line however many runs the log holds', () => {
+  const summary = summarize(skipRuns({ count: 400, startHour: 0, reason: 'lock-timeout', stepMinutes: 1 }))
+  assert.equal(summary.starved, true)
+  assert.ok(summary.notice.length < 200, `notice grew to ${summary.notice.length} characters`)
+  assert.deepEqual(Object.keys(summary.skippedSinceLastSuccessReasons), ['lock-timeout'])
+})
+
+test('status surfaces the starvation streak through the CLI from a temp state dir', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-starved-'))
+  const stateRoot = mkdtempSync(join(tmpdir(), 'tokenboard-status-starved-state-'))
+  try {
+    writeFileSync(join(root, 'config.json'), '{}\n')
+    mkdirSync(join(stateRoot, 'runs'), { recursive: true })
+    // Six pressure skips and nothing else: the shape the reporting machine is in now.
+    for (let index = 0; index < 6; index += 1) {
+      const started = new Date(Date.now() - (index + 1) * 40 * 60 * 1000).toISOString()
+      const runId = started.replace(/:/g, '-')
+      writeFileSync(
+        join(stateRoot, 'runs', `${runId}.json`),
+        JSON.stringify({
+          runId,
+          startedAt: started,
+          status: 'skipped',
+          coordination: { skippedReason: 'resource-pressure' }
+        })
+      )
+    }
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: stateRoot },
+      encoding: 'utf8'
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.recentRuns.starved, true)
+    assert.equal(report.recentRuns.skippedSinceLastSuccess, 6)
+    assert.match(report.recentRuns.notice, /resource-pressure/)
+    assert.equal(result.stdout.includes(String(stateRoot)), false, 'the temp state path must not be echoed')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(stateRoot, { recursive: true, force: true })
+  }
+})

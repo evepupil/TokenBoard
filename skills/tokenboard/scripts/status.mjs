@@ -211,6 +211,25 @@ function publicClientStatus(client) {
   }
 }
 
+// The coordinator's own skip reasons (`coordinator.mjs`), as a closed set. Run logs are ordinary
+// user-writable files and this report gets pasted into issues, so an unlisted reason is counted but
+// never named — the same shape `publicScheduledSync` uses for `degradedSources`, which a review
+// turned into a bound after a hand-edited state file made the notice 60,011 characters long.
+const knownSkipReasons = new Set([
+  'scheduled-covered',
+  'scheduled-window',
+  'cooldown',
+  'resource-pressure',
+  'failure-backoff',
+  'lock-timeout'
+])
+
+// A day without a collection, and at least five refusals to explain it. Fewer than five skips is
+// indistinguishable from a machine nobody used today; the reporting machine sits at 73 skips in a
+// single day, so the floor never hides the case this block exists for.
+export const starvationNoticeAfterMs = 24 * 60 * 60 * 1000
+export const starvationNoticeMinSkips = 5
+
 // Aggregates the coordinator's bounded run-log directory (1024 files max) into per-status
 // counts for the last 7 days. Run logs contain local paths and full diagnostic output, so
 // this reports only counts and a timestamp — never file contents or error text. A half-written
@@ -241,37 +260,103 @@ export function collectRecentRunSummary(
     skippedReasons: {},
     lastErrorAt: null
   }
+  // Newest first, so the trailing run of refusals can be read without walking the whole log twice.
+  const ordered = []
   for (const name of names) {
     const match = /^(\d{4}-\d{2}-\d{2})T/.exec(name)
     if (!match || !name.endsWith('.json')) continue
     const startedMs = Date.parse(`${match[1]}T00:00:00.000Z`)
     if (!Number.isFinite(startedMs) || startedMs < windowStartMs) continue
     summary.total += 1
+    const atMs = runStartMs(name)
     try {
       const parsed = JSON.parse(readFile(join(runsDir, name), 'utf8'))
-      if (parsed.status === 'success') summary.success += 1
-      else if (parsed.status === 'error') {
+      if (parsed.status === 'success') {
+        summary.success += 1
+        ordered.push({ kind: 'success', atMs })
+      } else if (parsed.status === 'error') {
         summary.error += 1
-        // runId embeds the ISO start time with ':' replaced by '-'; restore it just long
-        // enough to Date.parse the prefix before the random suffix.
-        const timestampPart = name.slice(0, name.indexOf('.json'))
-        const runStarted = Date.parse(timestampPart.slice(0, 24).replace(/T(\d{2})-(\d{2})-(\d{2})/, 'T$1:$2:$3'))
-        if (Number.isFinite(runStarted) && (!summary.lastErrorAt || runStarted > Date.parse(summary.lastErrorAt))) {
-          summary.lastErrorAt = new Date(runStarted).toISOString()
+        if (Number.isFinite(atMs) && (!summary.lastErrorAt || atMs > Date.parse(summary.lastErrorAt))) {
+          summary.lastErrorAt = new Date(atMs).toISOString()
         }
+        ordered.push({ kind: 'error', atMs })
       } else if (parsed.status === 'skipped') {
         summary.skipped += 1
         const reason = parsed.coordination?.skippedReason
         if (typeof reason === 'string' && reason) {
           summary.skippedReasons[reason] = (summary.skippedReasons[reason] || 0) + 1
         }
-      } else summary.invalid += 1
+        ordered.push({
+          kind: 'skipped',
+          atMs,
+          ...(knownSkipReasons.has(reason) ? { reason } : {})
+        })
+      } else {
+        summary.invalid += 1
+        ordered.push({ kind: 'invalid', atMs })
+      }
     } catch {
       summary.invalid += 1
+      ordered.push({ kind: 'invalid', atMs })
     }
   }
   if (summary.lastErrorAt === null) delete summary.lastErrorAt
-  return summary
+  ordered.sort((left, right) => (right.atMs ?? 0) - (left.atMs ?? 0))
+  return Object.assign(summary, starvationFrom(ordered, now.getTime()))
+}
+
+// runId embeds the ISO start time with ':' replaced by '-'; restore it just long enough to
+// Date.parse the prefix before the random suffix.
+function runStartMs(name) {
+  const timestampPart = name.slice(0, name.indexOf('.json'))
+  const parsed = Date.parse(timestampPart.slice(0, 24).replace(/T(\d{2})-(\d{2})-(\d{2})/, 'T$1:$2:$3'))
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+// Reads the streak of refusals that sits on top of the log. The fields are added only when there is
+// something to say, so a normally throttled week serialises exactly as it did before this existed.
+function starvationFrom(ordered, nowMs) {
+  let skips = 0
+  let lastSuccessAtMs = null
+  let lastSkippedAtMs = null
+  let lastSkippedReason
+  const reasons = {}
+  for (const record of ordered) {
+    // A record whose status could not be read says nothing either way, and guessing would put an
+    // accusation into a report an operator pastes into an issue.
+    if (record.kind === 'invalid') return {}
+    if (record.kind === 'success') {
+      lastSuccessAtMs = record.atMs
+      break
+    }
+    // An error in between is a different complaint (already carried by `error` and `lastErrorAt`);
+    // it does not erase the skips it sits among, and it is not counted as one.
+    if (record.kind !== 'skipped') continue
+    skips += 1
+    if (lastSkippedAtMs === null) {
+      lastSkippedAtMs = record.atMs
+      lastSkippedReason = record.reason
+    }
+    if (record.reason) reasons[record.reason] = (reasons[record.reason] || 0) + 1
+  }
+  if (skips < starvationNoticeMinSkips) return {}
+  const starved = lastSuccessAtMs === null || nowMs - lastSuccessAtMs >= starvationNoticeAfterMs
+  if (!starved) return {}
+  const pairs = Object.entries(reasons)
+    .map(([reason, count]) => `${reason} ${count}`)
+    .join('、')
+  return {
+    skippedSinceLastSuccess: skips,
+    skippedSinceLastSuccessReasons: reasons,
+    ...(lastSkippedAtMs === null ? {} : { lastSkippedAt: new Date(lastSkippedAtMs).toISOString() }),
+    ...(lastSkippedReason ? { lastSkippedReason } : {}),
+    ...(lastSuccessAtMs === null ? {} : { lastSuccessAt: new Date(lastSuccessAtMs).toISOString() }),
+    starved: true,
+    notice:
+      lastSuccessAtMs === null
+        ? `最近七天从未采成：连续跳过 ${skips} 次（${pairs}）`
+        : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次（${pairs}）`
+  }
 }
 
 function publicScheduledSync(value) {
