@@ -26,7 +26,10 @@ import {
 import { cleanStateDirPath } from './config.mjs'
 import { errorMessage } from './error-message.mjs'
 import { currentProcessStartIdentity, probeProcessStartIdentity } from './process-liveness.mjs'
-import { sourceCoveredByScheduledRun as scheduledRunCoversSource } from './scheduled-coverage.mjs'
+import {
+  lastVerifiedScheduledCollectMs,
+  sourceCoveredByScheduledRun as scheduledRunCoversSource
+} from './scheduled-coverage.mjs'
 import { isWithinScheduleWindow, scheduleDayCandidate } from './schedule.mjs'
 
 const defaultLockTimeoutMs = 60_000
@@ -270,7 +273,7 @@ function runCoordinator(trigger, runtime, result) {
     // forever the way it did on the reporting machine between 2026-12-26 and 12-30. The probe
     // decides the trade; this side only supplies the state it cannot see.
     const pressure = runtime.resourcePressure
-      ? runtime.resourcePressure({ lastSuccessMs: lastSuccessfulSyncMs(runtime), nowMs: runtime.now() })
+      ? runtime.resourcePressure({ lastCollectionMs: lastCollectionMs(runtime, trigger.source), nowMs: runtime.now() })
       : null
     if (pressure?.pressured) {
       keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
@@ -282,6 +285,23 @@ function runCoordinator(trigger, runtime, result) {
         resourcePressure: pressure.detail
       }
     }
+    // The waiver is spent, not free: a run let through because nothing has collected still has to
+    // get the collector lock and finish to count. If the previous waived run failed, the failure
+    // checkpoint it wrote holds the next ones back, so a host whose every attempt loses the lock
+    // costs one scan per backoff window instead of one per hook event. Without this the waiver
+    // feeds on itself — a waived run that fails never writes the success checkpoint, so the next
+    // run reads just as starved, and the machine trades "never collects" for "always scans".
+    if (pressure?.starved === true && failureBackoffRemainingMs(runtime) > 0) {
+      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
+      return {
+        ...result,
+        waitedForLock: lock.waited,
+        skippedSync: true,
+        skippedReason: 'failure-backoff',
+        failureBackoffRemainingMs: failureBackoffRemainingMs(runtime)
+      }
+    }
+    const starvationWaiver = pressure?.starved === true
     // The cooldown above is scoped to the last *success*. Without this check a failing upload
     // endpoint means every session-end trigger starts a fresh scan that fails again — on
     // 2026-11-24 one such run spent 26.4 minutes scanning and then timed out at upload, with
@@ -305,7 +325,8 @@ function runCoordinator(trigger, runtime, result) {
     const completed = {
       ...result,
       ...runLockedCycles(trigger, runtime, syncSources, lock.owner.token),
-      waitedForLock: lock.waited
+      waitedForLock: lock.waited,
+      ...(starvationWaiver ? { starvationWaiver: true } : {})
     }
     completedResult = completed
     writeFailureCheckpoint(completed, runtime)
@@ -824,6 +845,30 @@ function lastSuccessfulSyncMs(runtime) {
   return Number.isNaN(timestamp) ? undefined : timestamp
 }
 
+// When did anything last actually collect? Both writers count: the hook path's
+// `last-success.json` and a finished, non-degraded scheduled run. Taking only the hook checkpoint
+// would call a machine starved while its nightly sync is working, which is precisely the state on
+// the reporting machine — and every one of those wrongly-waived runs costs a lock wait plus a scan.
+function lastCollectionMs(runtime, source) {
+  const hookMs = lastSuccessfulSyncMs(runtime)
+  let scheduledMs
+  try {
+    scheduledMs = lastVerifiedScheduledCollectMs({
+      stateDir: runtime.stateDir,
+      source,
+      now: runtime.now,
+      readFile: runtime.readFile
+    })
+  } catch {
+    // Reading the scheduled row is best-effort: an unreadable file contributes no evidence, which
+    // leaves the hook checkpoint as the only witness rather than failing the hook outright.
+    scheduledMs = undefined
+  }
+  if (!Number.isFinite(hookMs)) return scheduledMs
+  if (!Number.isFinite(scheduledMs)) return hookMs
+  return Math.max(hookMs, scheduledMs)
+}
+
 function isInsideScheduledWindow(runtime, now = runtime.now()) {
   const window = runtime.scheduleWindow
   if (!window) return false
@@ -901,6 +946,12 @@ function scheduleDeferredFollowUps(trigger, runtime, result) {
 // deferral bookkeeping is not overwritten.
 function scheduleTransientRetries(trigger, runtime, result) {
   if (!result.transientSources?.length) return result
+  // A waived run that lost the collector lock is not retried out of process. The waiver exists to
+  // buy one attempt at collecting; chaining three more 60-second attempts behind it turns "the hook
+  // never runs" into "the hook always runs and never finishes", which is the failure this wave is
+  // meant to remove, not introduce. The sources stay queued, and the failure checkpoint paces the
+  // next real trigger instead.
+  if (result.starvationWaiver === true) return { ...result, transientRetriesSkipped: true }
   const attempt = numberOrDefault(runtime.transientAttempts, 0) + 1
   if (attempt > numberOrDefault(runtime.maxTransientRetries, defaultMaxTransientRetries)) {
     // Out of attempts: report it as such rather than scheduling another link in the chain. The
@@ -977,7 +1028,10 @@ function writeFailureCheckpoint(result, runtime) {
   // permanently down, one transiently busy — does record: without it the permanently failing
   // source re-scans through every minute of the retry chain.
   const hasPermanentFailure = (result.cycles || []).some((cycle) => cycle?.error && cycle.transient !== true)
-  if (!hasPermanentFailure) return
+  // A run let through by the starvation waiver is the exception to the transient exclusion. Those
+  // attempts have no retry chain of their own (see `scheduleTransientRetries`), so without a
+  // checkpoint nothing would pace them and every hook event would start another losing scan.
+  if (!hasPermanentFailure && result.starvationWaiver !== true) return
   const path = join(runtime.stateDir, 'last-failure.json')
   const value = new Date(runtime.now()).toISOString()
   try {

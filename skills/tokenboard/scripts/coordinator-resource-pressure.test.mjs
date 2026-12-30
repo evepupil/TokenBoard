@@ -284,5 +284,186 @@ test('the coordinator hands the probe its own clock and success checkpoint', () 
   )
   assert.ok(seen.length > 0, 'the gate must be able to ask the probe with context')
   assert.equal(seen[0].nowMs, pressureNowMs)
-  assert.equal(seen[0].lastSuccessMs, pressureNowMs - 5 * pressureHourMs)
+  assert.equal(seen[0].lastCollectionMs, pressureNowMs - 5 * pressureHourMs)
+})
+
+// ---------------------------------------------------------------------------
+// N1: the staleness signal must not feed on itself. Measuring it from the hook
+// checkpoint alone means a waived run that fails never moves it, so the next hook
+// reads just as starved, and the machine swaps "never collects" for "always scans,
+// never finishes" — on a host with 367 lock-timeouts in ten days that is the worse
+// half of the trade. Two things close it: count a verified scheduled collection,
+// and make each waiver cost a bounded attempt.
+// ---------------------------------------------------------------------------
+
+function scheduledRow({ completedAtMs, degraded = null, status = 'success', source = 'all' }) {
+  return JSON.stringify({
+    schemaVersion: 'tokenboard-scheduled-sync/v1',
+    source,
+    status,
+    startedAt: new Date(completedAtMs - 60_000).toISOString(),
+    updatedAt: new Date(completedAtMs).toISOString(),
+    completedAt: new Date(completedAtMs).toISOString(),
+    exitCode: 0,
+    ...(degraded ? { degradedSources: degraded } : {})
+  })
+}
+
+function starvedLoad() {
+  return saturatedRoute({ loadAverage: [151, 148, 120], cpuCount: 16 })
+}
+
+function runStarvedHook(fs, { pid, executeSync, scheduleTrailing }) {
+  return coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      // The bound under test is the failure backoff, which notify.mjs sets to ten minutes and the
+      // coordinator defaults to off; without it nothing paces a failed waiver at all.
+      failureBackoffMs: 10 * 60 * 1000,
+      now: () => pressureNowMs,
+      process: fakeProcess(pid),
+      resourcePressure: starvedLoad(),
+      scheduleTrailing,
+      executeSync
+    }
+  )
+}
+
+test('a finished scheduled collection disarms the waiver', () => {
+  // Nothing was ever collected through the hook path, but the nightly run finished an hour ago and
+  // lost no source. The data exists; a waived scan would only duplicate it and burn the lock.
+  const fs = memoryRuntime({
+    '/state/scheduled-sync-state.json': scheduledRow({ completedAtMs: pressureNowMs - pressureHourMs })
+  })
+  const runs = []
+  const result = runStarvedHook(fs, {
+    pid: 801,
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, [], 'a fresh scheduled collection is a collection')
+  assert.equal(result.skippedReason, 'resource-pressure')
+})
+
+test('a scheduled round that skipped the source does not count as collected', () => {
+  const fs = memoryRuntime({
+    '/state/scheduled-sync-state.json': scheduledRow({
+      completedAtMs: pressureNowMs - pressureHourMs,
+      degraded: [{ source: 'codex', reason: 'scan-timeout' }]
+    })
+  })
+  const runs = []
+  const result = runStarvedHook(fs, {
+    pid: 802,
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, ['codex'], 'a degraded round never collected codex')
+  assert.equal(result.starvationWaiver, true)
+})
+
+test('an expired or failed scheduled row does not count as collected', () => {
+  for (const [label, row] of [
+    ['older than the evidence window', scheduledRow({ completedAtMs: pressureNowMs - 25 * pressureHourMs })],
+    ['failed', scheduledRow({ completedAtMs: pressureNowMs - pressureHourMs, status: 'failed' })],
+    ['still running', scheduledRow({ completedAtMs: pressureNowMs - pressureHourMs, status: 'running' })]
+  ]) {
+    const fs = memoryRuntime({ '/state/scheduled-sync-state.json': row })
+    const runs = []
+    runStarvedHook(fs, {
+      pid: 813,
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    })
+    assert.deepEqual(runs, ['codex'], label)
+  }
+})
+
+test('a waived run that loses the collector lock schedules no trailing retries', () => {
+  const fs = memoryRuntime()
+  const trailing = []
+  const result = runStarvedHook(fs, {
+    pid: 803,
+    scheduleTrailing: (trigger) => {
+      trailing.push(trigger)
+      return true
+    },
+    executeSync: () => {
+      throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+    }
+  })
+  assert.deepEqual(trailing, [], 'a waiver buys one attempt, not a 60s chain behind it')
+  assert.equal(result.transientRetriesSkipped, true)
+})
+
+test('a failed waiver is paced, so the next hook defers instead of scanning again', () => {
+  const fs = memoryRuntime()
+  // Round one: waived, and it fails.
+  const first = runStarvedHook(fs, {
+    pid: 804,
+    scheduleTrailing: () => true,
+    executeSync: () => {
+      throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+    }
+  })
+  assert.equal(first.starvationWaiver, true)
+  assert.ok(fs.files.get('/state/last-failure.json'), 'the failed waiver left a checkpoint')
+
+  // Round two: same readings, still starved. It must not spend another scan.
+  const runs = []
+  const second = runStarvedHook(fs, {
+    pid: 805,
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, [], 'waived attempts are bounded by the failure backoff')
+  assert.equal(second.skippedReason, 'failure-backoff')
+})
+
+test('consecutive starved hooks cost one scan per backoff window, not one per hook', () => {
+  // The bound the review asked for. Sixty hooks in an hour on a permanently loaded, never-collected
+  // machine: unbounded waivers would run all 60 and hold the lock 60 times 60 seconds. Paced by the
+  // ten-minute failure backoff, exactly six attempts fit (minutes 1, 11, 21, 31, 41, 51) and every
+  // other trigger defers.
+  const fs = memoryRuntime()
+  let clock = pressureNowMs
+  let runs = 0
+  let waivers = 0
+  let heldLockSeconds = 0
+  for (let minute = 1; minute <= 60; minute += 1) {
+    clock = pressureNowMs + minute * 60 * 1000
+    const result = coordinatedSync(
+      { kind: 'notify', source: 'codex' },
+      {
+        ...fs,
+        stateDir: '/state',
+        cooldownMs: 0,
+        failureBackoffMs: 10 * 60 * 1000,
+        now: () => clock,
+        process: fakeProcess(900 + minute),
+        resourcePressure: starvedLoad(),
+        scheduleTrailing: () => true,
+        executeSync: () => {
+          runs += 1
+          heldLockSeconds += 60 // the waived attempt holds the lock for its 60s collector wait
+          throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+        }
+      }
+    )
+    if (result.starvationWaiver === true) waivers += 1
+  }
+  assert.equal(waivers, 6, 'one waiver per ten-minute window, not one per hook')
+  assert.equal(runs, 6, `sixty starved hooks must not buy sixty scans (got ${runs})`)
+  assert.ok(heldLockSeconds <= 6 * 60, `held-lock budget exceeded: ${heldLockSeconds}s`)
 })

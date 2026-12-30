@@ -39,8 +39,14 @@ const severityByReason = new Map([
 // its 1,024-entry cap (`defaultMaxRunLogs`), the entries inside it are 381 `resource-pressure`
 // skips against 31 successes over ten days, and `last-success.json` has not moved since
 // 2026-12-26 18:45. Two days is the point where "wait for a quieter moment" has demonstrably
-// stopped meaning "wait", and it is still long enough that a scheduled sync every few hours keeps
-// the soft gate fully armed.
+// stopped meaning "wait".
+//
+// What arms this gate is `lastCollectionMs`, and it has to be the union of both writers. The
+// resource-pressure gate exists only on the hook path (it is read at `coordinator.mjs`, which
+// `notify.mjs` drives; the scheduled sync never passes through it), so a scheduled sync does not
+// "keep the soft gate armed" by running — it arms it only by being *read* as evidence that the data
+// was collected. Without that second witness this module would call a machine with a healthy nightly
+// sync starved forever, and every hook event would then buy a lock wait plus a redundant scan.
 export const defaultStarvationStaleAfterMs = 48 * 60 * 60_000
 
 export function readResourcePressure({
@@ -53,7 +59,7 @@ export function readResourcePressure({
   freemem = () => os.freemem(),
   totalmem = () => os.totalmem(),
   nowMs = Date.now(),
-  lastSuccessMs = undefined
+  lastCollectionMs = undefined
 } = {}) {
   if (!isGuardEnabled(env)) {
     return { enabled: false, pressured: false, detail: 'resource guard disabled' }
@@ -115,7 +121,7 @@ export function readResourcePressure({
   // A starved run is one that has not collected anything for the whole staleness window, or one
   // with no usable record at all — never collected, a damaged checkpoint, or a checkpoint ahead of
   // this clock. All four mean the same thing to this decision: waiting has not been paying off.
-  const starved = softOnly && isStarved({ lastSuccessMs, nowMs, staleAfterMs })
+  const starved = softOnly && isStarved({ lastCollectionMs, nowMs, staleAfterMs })
   const pressured = !starved
 
   return {
@@ -135,7 +141,7 @@ export function readResourcePressure({
 
 // Production wiring: notify.mjs's main block builds this probe and hands it to the coordinator, so
 // every hook-triggered sync (including the trailing retries) is gated. The coordinator owns the
-// state directory, so it supplies `lastSuccessMs` and `nowMs` per call; callers that pass nothing
+// state directory, so it supplies `lastCollectionMs` and `nowMs` per call; callers that pass nothing
 // (a bare `createResourcePressureProbe()()` in a script or a test) get the no-record behaviour,
 // which is starvation for a soft-only breach and unchanged behaviour for a hard one.
 export function createResourcePressureProbe(options = {}) {
@@ -151,9 +157,9 @@ function definedOnly(value) {
 
 // A timestamp that cannot be trusted is treated as no timestamp: `last-success.json` is rewritten
 // by the next collection, so this cannot strand the run the way refusing to start would.
-function isStarved({ lastSuccessMs, nowMs, staleAfterMs }) {
-  if (!Number.isFinite(lastSuccessMs) || !Number.isFinite(nowMs)) return true
-  const ageMs = nowMs - lastSuccessMs
+function isStarved({ lastCollectionMs, nowMs, staleAfterMs }) {
+  if (!Number.isFinite(lastCollectionMs) || !Number.isFinite(nowMs)) return true
+  const ageMs = nowMs - lastCollectionMs
   if (ageMs < 0) return true
   return ageMs >= staleAfterMs
 }

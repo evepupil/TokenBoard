@@ -32,9 +32,9 @@ function darwin(overrides = {}) {
     // Most of these tests are about whether a breach *blocks*, which since G5-1 also depends on
     // how long it has been since anything was collected. Default to "collected an hour ago" so a
     // load breach reads as blocking, exactly as it did before that rule existed; the starvation
-    // tests below pass their own `lastSuccessMs` explicitly.
+    // tests below pass their own `lastCollectionMs` explicitly.
     nowMs: testNowMs,
-    lastSuccessMs: testNowMs - hourMs,
+    lastCollectionMs: testNowMs - hourMs,
     ...overrides
   }
 }
@@ -323,7 +323,7 @@ test('a soft breach does not block a run that has not collected for 48 hours', (
       loadAverage: () => [151, 148, 120],
       cpuCount: 16,
       nowMs: testNowMs,
-      lastSuccessMs: testNowMs - 49 * hourMs
+      lastCollectionMs: testNowMs - 49 * hourMs
     })
   )
   assert.equal(result.pressured, false, 'starvation outranks the load signal')
@@ -342,7 +342,7 @@ test('the staleness window is the boundary itself: 47h and 47:59 block, 48h does
     [48 * hourMs, false],
     [49 * hourMs, false]
   ]) {
-    const result = readResourcePressure(darwin({ ...saturated, nowMs: testNowMs, lastSuccessMs: testNowMs - ageMs }))
+    const result = readResourcePressure(darwin({ ...saturated, nowMs: testNowMs, lastCollectionMs: testNowMs - ageMs }))
     assert.equal(
       result.pressured,
       expectBlocks,
@@ -360,7 +360,7 @@ test('a hard breach still blocks no matter how stale the last collection is', ()
     darwin({
       runCommand: () => ({ stdout: 'System-wide memory free percentage: 4%\n' }),
       nowMs: testNowMs,
-      lastSuccessMs: testNowMs - 30 * 24 * hourMs
+      lastCollectionMs: testNowMs - 30 * 24 * hourMs
     })
   )
   assert.equal(result.pressured, true)
@@ -383,7 +383,7 @@ test('a mixed breach blocks on the hard signal: a soft one cannot dilute it', ()
     loadAverage: () => [151, 148, 120],
     cpuCount: 16,
     nowMs: testNowMs,
-    lastSuccessMs: testNowMs - 49 * hourMs
+    lastCollectionMs: testNowMs - 49 * hourMs
   })
   assert.equal(result.pressured, true)
   assert.equal(result.reason, 'io')
@@ -394,11 +394,11 @@ test('a mixed breach blocks on the hard signal: a soft one cannot dilute it', ()
 test('an unknown last success is treated as starvation, not as freshness', () => {
   // A machine that has never completed a hook sync has the strongest claim on the next
   // window where only the soft signal is talking.
-  for (const lastSuccessMs of [undefined, null, NaN]) {
+  for (const lastCollectionMs of [undefined, null, NaN]) {
     const result = readResourcePressure(
-      darwin({ loadAverage: () => [151, 148, 120], cpuCount: 16, nowMs: testNowMs, lastSuccessMs })
+      darwin({ loadAverage: () => [151, 148, 120], cpuCount: 16, nowMs: testNowMs, lastCollectionMs })
     )
-    assert.equal(result.pressured, false, `lastSuccessMs=${String(lastSuccessMs)} must count as starved`)
+    assert.equal(result.pressured, false, `lastCollectionMs=${String(lastCollectionMs)} must count as starved`)
     assert.equal(result.starved, true)
   }
 })
@@ -410,7 +410,7 @@ test('a last-success timestamp in the future is unusable and counts as starvatio
       loadAverage: () => [151, 148, 120],
       cpuCount: 16,
       nowMs: testNowMs,
-      lastSuccessMs: testNowMs + 6 * hourMs
+      lastCollectionMs: testNowMs + 6 * hourMs
     })
   )
   assert.equal(result.pressured, false)
@@ -424,7 +424,7 @@ test('TOKENBOARD_RESOURCE_STALE_AFTER_MS retunes the starvation window', () => {
       loadAverage: () => [151, 148, 120],
       cpuCount: 16,
       nowMs: testNowMs,
-      lastSuccessMs: testNowMs - 2 * oneHour,
+      lastCollectionMs: testNowMs - 2 * oneHour,
       env: { TOKENBOARD_RESOURCE_STALE_AFTER_MS: String(oneHour) }
     })
   )
@@ -449,7 +449,7 @@ test('disabling the guard reports neither pressure nor starvation', () => {
       loadAverage: () => [151, 148, 120],
       cpuCount: 16,
       nowMs: testNowMs,
-      lastSuccessMs: testNowMs - 49 * hourMs
+      lastCollectionMs: testNowMs - 49 * hourMs
     })
   )
   assert.equal(result.enabled, false)
