@@ -28,7 +28,8 @@ audio, embedding and other modality rows remain available when they also expose 
 token prices. Missing or zero context limits are stored as `0` instead of inventing a context size.
 A failed sync never clears or partially replaces the last successful catalogue. The diff publish
 is a single transactional batch up to the D1 statement limit; only a single sync removing 4,705 or
-more models (45% of the 10,431-entry catalogue measured 2026-12-29) would split it, and any later
+more models (45% of the 10,431-entry catalogue measured 2026-12-29 — re-count it with the command in
+"Sync size guards" item 1) would split it, and any later
 sync converges on whatever landed. A stored row whose content no longer parses is treated as changed and
 overwritten by the next publish, so one corrupt row cannot wedge the sync; only an unreadable
 primary key, which the diff cannot name, still fails closed.
@@ -59,8 +60,10 @@ server-side D1 update path; it does not create GitHub commits or pull requests.
 
 Each due sync diffs the normalized source against the stored active catalogue and publishes only
 the changed rows, plus explicit deactivations for rows the source no longer publishes. A day's
-upstream edits are a handful of models out of ~8,300 (measured 2026-10-13: 8 price changes, 3
-renames against an 8,319-row catalogue), so an unchanged or barely changed day writes one state
+upstream edits are a handful of models out of ~8,300 (a single-day record from 2026-10-13: 8 price
+changes, 3 renames against an 8,319-row catalogue — kept here as history, with no per-run artifact
+in the repo, so the equivalent today is the sync result's own `changed`/`removalCount` counts rather
+than a re-runnable probe), so an unchanged or barely changed day writes one state
 row instead of rewriting the whole table through staging, the catalogue and its indexes, and a
 full-table `is_active` flip. A forced sync always publishes — and so bumps the generation for
 cursor and ETag invalidation — even when the diff is empty. Rows whose content did not change
@@ -115,16 +118,38 @@ send `If-None-Match` to receive `304` when the active catalogue generation and p
 A Cache Rule on the deployed zone rewrites a short positive `max-age` under `/api/public/*`
 to the four-hour Browser Cache TTL, so the public route cannot express its policy as a
 `max-age` of 60 — it reached clients as `max-age=14400`. The public route therefore answers
-`public, max-age=0, must-revalidate`, whose header value the zone passes through untouched
-(measured), and relies on the ETag to turn each revalidation into a `304`. **Passing the header
-through is not the same as honoring it as a freshness guarantee.** Re-measured on both deployed
-zones with a read-only `curl`: `/api/public/model-pricing` is still cached and served from the
-edge — `cf-cache-status: HIT`, `age` at least 174 seconds. So public-catalogue freshness is
-decided by the zone's own cache configuration, at minutes-to-hours granularity, not by this
-directive; `must-revalidate` here bounds what a revalidating client does when it reaches the
-origin, it does not promise that nothing ever serves a stale copy. Do not "fix" this by switching
-to `no-store`: that removes the edge's ability to absorb reads and pushes every request back to
-the origin, which also increases pressure on the IP ceiling below.
+`public, max-age=0, must-revalidate`, whose header value the zone passes through untouched, and
+relies on the ETag to turn each revalidation into a `304`. **Passing the header through is not the
+same as honoring it as a freshness guarantee:** the same path is served from the edge cache. Probe
+it with (repeat a handful of times; use `curl` or another non-default User-Agent — see "Checking
+whether a sync has recovered" below, since Cloudflare's bot rules answer the stock `Python-urllib`
+UA with 403, which reads like an outage):
+
+```bash
+for run in 1 2 3 4 5; do
+  curl -s -o /dev/null -D - https://tokenboard.chaosyn.com/api/public/model-pricing \
+    | grep -iE '^(cf-cache-status|age|cache-control):'
+  sleep 20
+done
+```
+
+Probes on 2026-12-29 and 2026-12-30 recorded `cf-cache-status: HIT` on this path with
+`cache-control` still `public, max-age=0, must-revalidate`, and `age` values spanning **0, 21, 42
+and above 170 seconds** across runs minutes apart; one probe returned no `cf-cache-status` header
+at all. **`age` is not a bound the zone enforces.** It counts up only while one edge entry stays
+unreplaced, so its value depends on when the origin last refilled that entry — an `age` of 0 means
+the entry was filled moments ago, **not** that the path is uncached. Read the spread as the
+observation, not as a contradiction: the two durable findings are that HITs occur at all and that
+the header is not rewritten. So public-catalogue freshness is decided by the zone's own cache
+configuration, at minutes-to-hours granularity, not by this directive; `must-revalidate` here
+bounds what a revalidating client does when it reaches the origin, it does not promise that nothing
+ever serves a stale copy. Do not "fix" this by switching to `no-store`: that removes the edge's
+ability to absorb reads and pushes every request back to the origin, which also increases pressure
+on the IP ceiling below. **Scope of these probes:** they cover the public Worker
+`tokenboard.chaosyn.com` only. The private zone was not probed in the 2026-12-30 round, so its
+edge behavior is unmeasured here and should not be assumed to match — re-run the loop above
+against it (and against `/api/v1/model-pricing`, which the rule does not match) before restating
+any figure for that deployment.
 Its Worker cache entry is written
 separately under `public, max-age=300` so an edge hit does not reach D1; `server.ts` splits the
 two the same way for the usage cards. A request answered from that Worker cache entry returns
@@ -142,10 +167,14 @@ it reads `/api/v1/model-pricing`, which is not matched by the rule and keeps `ma
 The "every miss is charged" premise above, and the note that a novel `cursor` always misses, hold
 only against the *Worker's* own cache key, which is built from `provider`, `includeInactive`,
 `limit` and `cursor`. The **zone's** Cache Key is configured outside this repository and carries
-no record here — the measured evidence is that a non-whitelisted query parameter is folded into
-one edge entry rather than producing a distinct miss, so a request that varies only such a
-parameter does not add to the D1-read or rate-limit count this ceiling is sized for, whatever
-the Worker's own key does. Anyone who changes that zone-side whitelist has to re-check this
+no record here. What was observed (public Worker, 2026-12-29 probe record, and not re-run by the
+2026-12-30 round — treat it as the weaker of the two cache claims above) is that a non-whitelisted
+query parameter is folded into one edge entry rather than producing a distinct miss: repeat
+`curl -s -o /dev/null -D - "https://tokenboard.chaosyn.com/api/public/model-pricing?nonce=$RANDOM"`
+and watch for `cf-cache-status: HIT` on a parameter the Worker's own key ignores, while the
+documented four still separate entries. On that reading, a request that varies only such a
+parameter does not add to the D1-read or rate-limit count this ceiling is sized for, whatever the
+Worker's own key does. Anyone who changes that zone-side whitelist has to re-check this
 paragraph's premise against it, since nothing in the repo currently pins it.
 An invalid, expired, or filter-mismatched cursor or limit returns HTTP 400 with an explicit API
 error; discard that cursor and restart from the first page. Keep the same `provider`,
@@ -190,12 +219,27 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
 
 1. **Entry-count gate — 20,000** (`maxModelPricingEntries`, `source.ts`). Counted in the entries the
    guard actually accepts: rows with numeric input *and* output prices, which is 10,431 of the 10,883
-   entries upstream (522 of them at 0/0) as measured 2026-12-29. It is a collector-compatibility and
+   entries upstream (522 of them at 0/0) as measured 2026-12-29. Re-measured the same way on
+   2026-12-30: 10,436 of 10,888, 520 at 0/0. Reproduce with:
+
+   ```bash
+   curl -s --max-time 60 https://models.dev/api.json -o /tmp/models-dev.json
+   node -e 'const r=JSON.parse(require("fs").readFileSync("/tmp/models-dev.json","utf8"));
+   const ok=(v)=>typeof v==="number"&&Number.isFinite(v)&&v>=0;
+   let total=0,acc=0,zero=0;
+   for(const p of Object.values(r)) for(const m of Object.values(p?.models??{})){total++;
+     if(ok(m?.cost?.input)&&ok(m?.cost?.output)){acc++;if(m.cost.input===0&&m.cost.output===0)zero++;}}
+   console.log({total,accepted:acc,zeroPrice:zero});'
+   wc -c < /tmp/models-dev.json
+   ```
+
+   It is a collector-compatibility and
    diagnosability gate, not a memory gate.
    The placement arithmetic has to use the byte gate's own denominator: the 16 MiB limit is charged
    against the *whole payload* — provider metadata, JSON syntax, and the 452 entries the guard never
    accepted — while this counter only sees accepted entries. The measured payload is 7,524,100 bytes
-   over 10,431 accepted entries, i.e. **721 bytes per accepted entry**, so 16 MiB carries about
+   (2026-12-29; 7,530,821 on the 2026-12-30 re-check) over 10,431 accepted entries, i.e.
+   **721 bytes per accepted entry**, so 16 MiB carries about
    **23,259** accepted entries today (23,258 if you take the 7,524,113-byte reading). A ceiling of
    20,000 therefore answers before the byte gate for as long as the average stays at or below
    `16 MiB / 20,000` — about **839 bytes per accepted entry** (exactly 838.9, so at a flat 839 the
@@ -226,7 +270,11 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    accepted baseline, the limit is `min(20,000, baseline + max(5,000, 200 per day of outage))`. The
    floor covers an ordinary day's churn many times over — measured ~55-64 new priced entries per day
    across 2026-12, but ~22 per day over the longer 2026-08-17 (6,198) to 2026-12-29 (10,431) series,
-   so treat the rate as a window, not a constant. The per-day term is what stops the gate latching: a
+   so treat the rate as a window, not a constant. Only the two dated endpoints of that series are
+   recoverable from this file (and only the 2026-12-29 one has a command, item 1 above); the
+   day-by-day readings behind the 55-64 band were taken off deployment history during 2026-12 and no
+   per-day artifact is kept here, so re-derive the band from item 1's command on two dates before
+   changing `modelPricingGrowthEntriesPerDay`. The per-day term is what stops the gate latching: a
    refusal leaves `model_count` where it was, so a fixed allowance would re-compare the same catalogue
    against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp:**
    once the baseline reaches `20,000 - 5,000 = 15,000`, the day-aware widening is flattened by the
@@ -250,11 +298,14 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    (49 days: allowance still short; 50 days: just clears).
    The scheduled path refuses a catalogue below `max(0, min(modelPricingShrinkFloorEntries, baseline
    - allowance))`, reusing the same `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
-   constants as item 2 rather than inventing new ones: a real day's churn (measured ~55-64 entries/day
-   up in 2026-12, same order of magnitude for deprecations down) has to stay clear of the guard in
+   constants as item 2 rather than inventing new ones: a real day's churn (the 55-64/day window item 2
+   records is an *upward* count from dated endpoints; equal downward churn is an inference from that
+   same order of magnitude, not a measured deprecation series — re-derive both directions from item 1's
+   command on two dates before moving this constant) has to stay clear of the guard in
    both directions, and only the lower of the two terms binds depending on how large the baseline is
-   relative to the allowance — and for a floor, "lower" means "wider": at the measured healthy size
-   (10,436 entries, one day stale) the 5,000 constant is the lower term, so that is the line, not
+   relative to the allowance — and for a floor, "lower" means "wider": at the healthy size counted
+   with item 1's command on 2026-12-30 (10,436 accepted entries) the 5,000 constant is the lower
+   term, so that is the line, not
    `10,436 - 5,000 = 5,436`. Deliberately `min`, not `max`: taking the higher term would raise the
    refusal line for exactly the large-catalogue case and make a legitimate mass deprecation harder to
    publish, while adding nothing against the collapse class. `force` steps over this floor, exactly as
@@ -264,9 +315,10 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    **What this gate removes is the worst case, not the class.** It refuses below 5,000 entries at a
    healthy baseline, so it does stop the "500 out of 10,431, 50 days to climb back" shape above — but
    the collapse it lets through is 5,000 entries, about a 52% removal, and recovery from *that* floor
-   is still bounded by item 2's day-aware allowance: from a 5,000-entry baseline the measured 10,436
-   needs **28 days** to pass the growth gate again, and 11,000 needs **30 days** (`5,000 + 200 × d`
-   crossing the target). So this gate turns a multi-month outage into a multi-week one for the worst
+   is still bounded by item 2's day-aware allowance (`5,000 + 200 × d` must reach the target): from a
+   5,000-entry baseline, the size item 1 measured on 2026-12-30 (10,436 accepted entries) takes
+   **28 days** to pass the growth gate again, and 11,000 takes **30 days**.
+   So this gate turns a multi-month outage into a multi-week one for the worst
    accepted collapse; it does not close the class, and a refused sync is still the operator-facing
    signal, not a resolved problem.
 4. **Response-byte gate — 16 MiB** (`maxModelPricingSourceBytes`). The payload is read whole into a
@@ -331,6 +383,13 @@ numbers. Report two counts:
   private.
 
 Both should fall toward zero on the first successful sync after this change.
+
+The upstream half of that diff is reproducible with the command in "Sync size guards" item 1. The
+served half is the `(provider, modelId)` set collected by paging this endpoint with `limit=1000`
+following `nextCursor` to exhaustion (the loop itself is not written out here because checking a
+transcription of it means probing a live deployment, which is not something this document's
+maintenance pass does). The counts quoted above are therefore the 2026-12-29 record read through that
+method, not a re-runnable artifact stored in the repo.
 
 Use `curl` (or any client that sends a non-default User-Agent) rather than Python's `urllib` defaults:
 Cloudflare's managed bot rules answer the stock `Python-urllib/X.Y` UA with **403**, which looks like
