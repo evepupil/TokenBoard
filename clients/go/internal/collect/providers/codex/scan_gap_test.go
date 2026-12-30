@@ -171,3 +171,55 @@ func TestCodexHomeHasPrunedSessionsAnswersForTheSameRootsTheScopeWalks(t *testin
 		t.Fatal("a home nothing was skipped from must not report a cut")
 	}
 }
+
+// The CLI's warm probe resolves Codex homes from the environment only, while the scoped
+// collection prefers explicit options (SessionScopeOptions.CodexHomes / CodexHome) and only
+// then falls back to the same two variables. Nothing in the CLI sets those fields today, so
+// the two agree - and if a caller ever starts passing them, the warm would probe one tree
+// and advance a cursor belonging to another. This is the guard that makes that dependency
+// visible instead of implicit.
+func TestWarmHomesAndTheCollectionResolveTheSameHomesFromTheEnvironment(t *testing.T) {
+	first := t.TempDir()
+	second := t.TempDir()
+	encoded := `["` + filepath.ToSlash(first) + `","` + filepath.ToSlash(second) + `"]`
+	env := func(key string) string {
+		if key == "TOKENBOARD_CODEX_HOMES_JSON" {
+			return encoded
+		}
+		return ""
+	}
+
+	viaEnvironment, err := ResolveHomes(ResolveHomesInput{JSONValue: encoded})
+	if err != nil {
+		t.Fatalf("ResolveHomes: %v", err)
+	}
+	runner := newScopeRunner(SessionScopeOptions{Env: env})
+	viaCollection, err := runner.resolveHomes()
+	if err != nil {
+		t.Fatalf("scopeRunner.resolveHomes: %v", err)
+	}
+	if len(viaEnvironment) != len(viaCollection) {
+		t.Fatalf("homes = %q vs %q, want the same count", viaEnvironment, viaCollection)
+	}
+	for index := range viaEnvironment {
+		if viaEnvironment[index] != viaCollection[index] {
+			t.Fatalf("homes = %q vs %q, want identical entries", viaEnvironment, viaCollection)
+		}
+	}
+
+	// And the divergence this guards: explicit options are honoured by the collection and
+	// are not visible to an environment-only read, which is exactly the shape a future CLI
+	// caller would introduce.
+	explicit := t.TempDir()
+	options := SessionScopeOptions{CodexHomes: []string{explicit}, Env: env}
+	preferringOptions, err := newScopeRunner(options).resolveHomes()
+	if err != nil {
+		t.Fatalf("explicit resolveHomes: %v", err)
+	}
+	if len(preferringOptions) != 1 || preferringOptions[0] != explicit {
+		t.Fatalf("homes = %q, want the explicit list to win in the collection", preferringOptions)
+	}
+	if len(viaEnvironment) == len(preferringOptions) && viaEnvironment[0] == preferringOptions[0] {
+		t.Fatal("the environment-only reading agreed with an explicit override; the guard above is vacuous")
+	}
+}
