@@ -268,6 +268,7 @@ test('a damaged success checkpoint must not fail the hook nor claim freshness', 
 test('the coordinator hands the probe its own clock and success checkpoint', () => {
   const fs = memoryRuntime({ '/state/last-success.json': successfulAt(pressureNowMs - 5 * pressureHourMs) })
   const seen = []
+  let scans = 0
   coordinatedSync(
     { kind: 'notify', source: 'codex' },
     {
@@ -754,4 +755,112 @@ test('a waiver deferred by the failure backoff does not spend the budget', () =>
     new Date(pressureNowMs - 40 * 60 * 1000).toISOString(),
     'the record must be untouched: no scan ran, so nothing was spent'
   )
+})
+
+// ---------------------------------------------------------------------------
+// Round 5: two new skip reasons, both of which mean "the waiver could not be
+// verified as safe", and neither of which was previously visible anywhere.
+// ---------------------------------------------------------------------------
+
+test('unverified hard signals defer without starting a scan', () => {
+  const fs = memoryRuntime()
+  const runs = []
+  const result = coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      now: () => pressureNowMs,
+      process: fakeProcess(910),
+      // A probe that answers, but answers with nothing for swap.
+      resourcePressure: () => ({
+        pressured: true,
+        severity: 'hard',
+        reason: 'hard-evidence-missing',
+        hardEvidenceMissing: ['swap'],
+        detail: 'hard evidence unreadable: swap; load 148 (9.3/cpu, 5m) > 2/cpu'
+      }),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    }
+  )
+  assert.deepEqual(runs, [], 'a multi-GB scan must not start on an unverified floor')
+  assert.equal(result.skippedReason, skipReasons.hardSignalsUnreadable)
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.equal(lastRun.coordination.skippedReason, skipReasons.hardSignalsUnreadable)
+  assert.deepEqual(lastRun.coordination.hardEvidenceMissing, ['swap'])
+})
+
+test('a waiver whose budget cannot be recorded is not granted', () => {
+  // P2-W: the bound depended on a writable file. With the write failing the gate silently
+  // degenerated to "waive on every hook" — 60 hooks, 60 scans — which is the shape this whole
+  // wave exists to remove, and the only trace was a field nobody reads.
+  const fs = memoryRuntime()
+  const writeFile = fs.writeFile
+  fs.writeFile = (path, value, options) => {
+    // The writer goes through a temp file plus rename, so every path in that pair has to fail —
+    // blocking only the final name would let the temp write succeed and the rename still land.
+    if (String(path).includes('starvation-attempt.json')) {
+      throw Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' })
+    }
+    return writeFile(path, value, options)
+  }
+  const runs = []
+  const result = starvedHook({
+    fs: { ...fs, writeFile: fs.writeFile },
+    pid: 911,
+    clock: () => pressureNowMs,
+    pressure: alwaysBusyLoad(),
+    executeSync: (trigger) => {
+      runs.push(trigger.source)
+      return { source: trigger.source }
+    }
+  })
+  assert.deepEqual(runs, [], 'no budget record, no waiver')
+  assert.equal(result.skippedReason, skipReasons.waiverUnavailable)
+  const lastRun = JSON.parse(fs.files.get('/state/last-run.json'))
+  assert.equal(lastRun.coordination.skippedReason, skipReasons.waiverUnavailable)
+  assert.match(lastRun.coordination.starvationAttemptError, /EROFS/, 'and the cause is on the record')
+})
+
+test('TOKENBOARD_RESOURCE_WAIVER_GAP_MS actually sets the gap', () => {
+  // The knob is documented in README and SKILL.md, and the pacing tests above only exercised the
+  // 30-minute default, so replacing the resolver with a constant kept every case green.
+  const tenMinutes = { TOKENBOARD_RESOURCE_WAIVER_GAP_MS: String(10 * 60 * 1000) }
+  const fs = memoryRuntime()
+  const schedule = [
+    [1, true],
+    [6, false],
+    [12, true]
+  ]
+  const seen = []
+  let scans = 0
+  for (const [minute, expectWaiver] of schedule) {
+    const runs = []
+    const result = starvedHook({
+      fs,
+      pid: 920 + minute,
+      clock: () => pressureNowMs + minute * 60 * 1000,
+      env: tenMinutes,
+      pressure: saturatedRoute({
+        loadAverage: [151, 148, 120],
+        cpuCount: 16,
+        env: tenMinutes
+      }),
+      // Attempts fail on purpose: a success would write `last-success.json` and refresh the very
+      // staleness the later runs are meant to be judged against, which is how this case first
+      // failed for the wrong reason.
+      executeSync: (trigger) => {
+        scans += 1
+        throw Object.assign(new Error('TokenBoard collector lock busy'), { transient: true })
+      }
+    })
+    seen.push(result.starvationWaiver === true)
+    assert.equal(result.starvationWaiver === true, expectWaiver, `minute ${minute} under a 10-minute gap`)
+  }
+  assert.deepEqual(seen, [true, false, true], 'a 30-minute constant would have blocked minute 12')
+  assert.equal(scans, 2, 'only the two in-budget runs scanned')
 })

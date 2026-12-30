@@ -288,6 +288,24 @@ function runCoordinator(trigger, runtime, result) {
       : null
     if (pressure?.pressured) {
       keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
+      // `hard-evidence-missing` is the probe saying "I could not tell", not "the host is busy". It
+      // keeps its own reason so `status.mjs` can count it separately: on the reporting machine the
+      // darwin swap probe pointed at a path that does not exist, and every other platform move
+      // would look identical to a healthy deferral under the shared `resource-pressure` name.
+      const unreadable = Array.isArray(pressure.hardEvidenceMissing) && pressure.hardEvidenceMissing.length > 0
+      // Two explicit returns rather than a ternary on `skippedReason`: the drift guard recognises a
+      // module reference only in that position, and routing the name through a local variable or a
+      // conditional is precisely the shape it could not see.
+      if (unreadable) {
+        return {
+          ...result,
+          waitedForLock: lock.waited,
+          skippedSync: true,
+          skippedReason: skipReasons.hardSignalsUnreadable,
+          hardEvidenceMissing: pressure.hardEvidenceMissing,
+          resourcePressure: pressure.detail
+        }
+      }
       return {
         ...result,
         waitedForLock: lock.waited,
@@ -325,7 +343,22 @@ function runCoordinator(trigger, runtime, result) {
     // Spend the waiver only once the run is actually going to scan. Recording it above the
     // failure-backoff gate let an endpoint outage burn a 30-minute budget on a run that never
     // started, which is the cost of the waiver without any of its collection.
-    if (starvationWaiver) recordStarvationAttempt(runtime)
+    if (starvationWaiver && !recordStarvationAttempt(runtime)) {
+      // No budget record means no bound, and an unbound waiver is 60 scans an hour rather than 2.
+      // Refusing the waiver is the safe direction: a state directory that cannot be written is also
+      // one where the success checkpoint, the cursors and the run log cannot be written, so the scan
+      // this would buy could not be recorded or acknowledged either. The cost is that a transient
+      // write error closes the waiver channel until writes come back — acceptable next to the
+      // alternative, and it is visible as its own skip reason rather than silent.
+      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
+      return {
+        ...result,
+        waitedForLock: lock.waited,
+        skippedSync: true,
+        skippedReason: skipReasons.waiverUnavailable,
+        starvationAttemptError: runtime.starvationAttemptError
+      }
+    }
 
     const completed = {
       ...result,
@@ -1155,6 +1188,8 @@ function writeRunLogEntry(result, startedAtMs, runtime) {
         : {}),
       ...(result.failureCheckpointError ? { failureCheckpointError: result.failureCheckpointError } : {}),
       ...(result.starvationWaiver ? { starvationWaiver: true } : {}),
+      ...(result.hardEvidenceMissing ? { hardEvidenceMissing: result.hardEvidenceMissing } : {}),
+      ...(result.starvationAttemptError ? { starvationAttemptError: result.starvationAttemptError } : {}),
       ...(runtime.starvationAttemptError ? { starvationAttemptError: runtime.starvationAttemptError } : {}),
       ...(result.trailingScheduled != null ? { trailingScheduled: result.trailingScheduled } : {}),
       ...(result.trailingDelayMs != null ? { trailingDelayMs: result.trailingDelayMs } : {}),

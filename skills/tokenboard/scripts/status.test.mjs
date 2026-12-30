@@ -1980,3 +1980,26 @@ test('the report folds unrecognized server-deferral keys the same way', () => {
   })
   assert.deepEqual(clean.uploadDeferral, { all: { resumeNotBefore: futureUntil } }, 'a known map is untouched')
 })
+
+test('a waiver that could not be verified shows up in the report, not only in the run log', () => {
+  // P2-W's defect was that a failed budget write was recorded in a field nobody reads. The fix has
+  // to be visible where operators actually look, so both new causes get their own named count here.
+  const files = {
+    '2026-10-13T20-00-00.000Z-a.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'waiver-unavailable', starvationAttemptError: 'EROFS: read-only file system' }
+    }),
+    '2026-10-13T20-10-00.000Z-b.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'hard-signals-unreadable', hardEvidenceMissing: ['swap'] }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.skippedReasons, { 'waiver-unavailable': 1, 'hard-signals-unreadable': 1 })
+  // and neither leaks the error text carried in the same record
+  assert.equal(JSON.stringify(summary).includes('EROFS'), false)
+})

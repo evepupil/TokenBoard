@@ -127,10 +127,36 @@ export function readResourcePressure({
     })
   }
   for (const breach of breaches) breach.severity = severityByReason.get(breach.reason) ?? 'hard'
-  if (breaches.length === 0) return { enabled: true, pressured: false, metrics }
-
   const hard = breaches.filter((breach) => breach.severity === 'hard')
+  const soft = breaches.filter((breach) => breach.severity === 'soft')
   const softOnly = hard.length === 0
+  const missingHard = metrics.hardEvidenceMissing ?? []
+
+  // P1-1. `hard.length === 0` means "no hard signal breached", which was also true when the hard
+  // probes answered with nothing at all. With the waiver in place that made an unreadable machine
+  // look verified-and-healthy and let a 4.6-7.6 GB scan start — on exactly the host shape
+  // 2026-11-24 was (thrashing, which is when these probes are slowest or fail). So whenever nothing
+  // hard actually breached, unverified hard signals must block rather than clear the run.
+  //
+  // A real hard breach still reports first, so an operator sees "swap at 90%" instead of
+  // "something could not be read". And the cost is stated, not hidden: if a platform move relocates
+  // one of these binaries, the waiver channel closes silently and the machine falls back to "the
+  // hook never collects". That is why this carries its own skip reason rather than being folded into
+  // `resource-pressure` — see `skip-reasons.mjs` and the `status.mjs` surface.
+  if (missingHard.length > 0 && hard.length === 0) {
+    const softText = soft.map((breach) => breach.text)
+    return {
+      enabled: true,
+      pressured: true,
+      severity: 'hard',
+      reason: 'hard-evidence-missing',
+      hardEvidenceMissing: [...missingHard],
+      detail: `hard evidence unreadable: ${missingHard.join(', ')}${softText.length ? `; ${softText.join('; ')}` : ''}`,
+      metrics
+    }
+  }
+
+  if (breaches.length === 0) return { enabled: true, pressured: false, metrics }
   // A starved run is one that has not collected anything for the whole staleness window, or one
   // with no usable record at all — never collected, a damaged checkpoint, or a checkpoint ahead of
   // this clock. All four mean the same thing to this decision: waiting has not been paying off.
@@ -246,43 +272,111 @@ function readPositiveNumberEnv(env, name, fallback) {
   return value
 }
 
-function collectDarwinMetrics(metrics, runCommand) {
-  const memory = runCommand('/usr/bin/memory_pressure', [])
-  const freePercent = parseMemoryPressureOutput(memory?.stdout)
-  if (freePercent !== undefined) metrics.memoryFreePercent = freePercent
+// macOS keeps system binaries in two places and neither is guaranteed across setups:
+// `sysctl` lives in /usr/sbin (that is where it is on the reporting machine, and /usr/bin/sysctl
+// does not exist there at all), while `memory_pressure` lives in /usr/bin. A single hard-coded path
+// silently produced no reading — `spawnSync` reports ENOENT without throwing, so the field was
+// simply never written and the swap floor never existed on macOS. Candidates are tried in order and
+// the first one that answers wins.
+const darwinMemoryPressurePaths = ['/usr/bin/memory_pressure', '/sbin/memory_pressure']
+const darwinSysctlPaths = ['/usr/sbin/sysctl', '/usr/bin/sysctl', '/sbin/sysctl', 'sysctl']
 
-  const swap = runCommand('/usr/bin/sysctl', ['-n', 'vm.swapusage'])
-  const swapUsage = parseSwapUsage(swap?.stdout)
-  if (swapUsage) {
-    metrics.swapUsedPercent = swapUsage.usedPercent
-    metrics.swapTotalMib = swapUsage.totalMib
+// Runs each candidate until one yields usable output. Returns the parsed value plus the command
+// that produced it, so callers can record which path won.
+function runFirstUsable(runCommand, commands, args, parse) {
+  let lastError
+  for (const command of commands) {
+    // A throwing probe is deliberately not absorbed: the caller's outer catch turns it into the
+    // module's long-standing fail-open answer ("an unreadable metric never stops a sync"). What
+    // this loop absorbs is only a probe that answered without producing a value.
+    const result = runCommand(command, args)
+    const parsed = parse(result?.stdout)
+    if (parsed !== undefined) return { value: parsed, command }
+    if (result?.error) lastError = result.error
   }
+  return { value: undefined, error: lastError }
+}
+
+function collectDarwinMetrics(metrics, runCommand) {
+  const memory = runFirstUsable(runCommand, darwinMemoryPressurePaths, [], parseMemoryPressureOutput)
+  if (memory.value !== undefined) {
+    metrics.memoryFreePercent = memory.value
+    metrics.darwinMemoryCommand = memory.command
+  } else {
+    markMissing(metrics, 'memory')
+  }
+
+  const swap = runFirstUsable(runCommand, darwinSysctlPaths, ['-n', 'vm.swapusage'], parseSwapUsage)
+  if (swap.value !== undefined) {
+    metrics.swapUsedPercent = swap.value.usedPercent
+    metrics.swapTotalMib = swap.value.totalMib
+    metrics.darwinSwapCommand = swap.command
+  } else {
+    markMissing(metrics, 'swap')
+  }
+}
+
+// "This platform should have produced a hard reading and did not." Distinct from a breach: no
+// threshold was exceeded, we simply cannot tell. `markNotApplicable` is the other branch and must
+// never block: a machine with no swap, or a kernel without PSI, has nothing to read.
+function markMissing(metrics, signal) {
+  const missing = metrics.hardEvidenceMissing ?? []
+  if (!missing.includes(signal)) missing.push(signal)
+  metrics.hardEvidenceMissing = missing
+}
+
+function markNotApplicable(metrics, signal) {
+  const na = metrics.hardEvidenceNotApplicable ?? []
+  if (!na.includes(signal)) na.push(signal)
+  metrics.hardEvidenceNotApplicable = na
 }
 
 function collectLinuxMetrics(metrics, readFile) {
   const meminfo = parseMeminfo(readFile('/proc/meminfo'))
   if (meminfo.totalKb > 0) {
     metrics.memoryFreePercent = (meminfo.availableKb / meminfo.totalKb) * 100
+  } else {
+    markMissing(metrics, 'memory')
   }
   if (meminfo.swapTotalKb > 0) {
     metrics.swapUsedPercent = ((meminfo.swapTotalKb - meminfo.swapFreeKb) / meminfo.swapTotalKb) * 100
     metrics.swapTotalMib = meminfo.swapTotalKb / 1024
+  } else {
+    // No swap configured is a valid machine, not a failed probe.
+    markNotApplicable(metrics, 'swap')
   }
-  // PSI (kernel 4.20+, cgroup v2 hosts) is the only direct I/O contention signal here. When
-  // the file is absent the rule simply does not apply; a missing signal is not pressure.
-  let psi
+  // PSI (kernel 4.20+, cgroup v2 hosts) is the only direct I/O contention signal here. An absent
+  // file means the kernel does not offer it — not applicable. A file that is there but refuses to
+  // read is a lost reading and counts against the waiver.
+  let psiText
+  let psiAbsent = false
   try {
-    psi = parsePsiIo(readFile('/proc/pressure/io'))
-  } catch {
-    psi = undefined
+    psiText = readFile('/proc/pressure/io')
+  } catch (error) {
+    if (error?.code === 'ENOENT') psiAbsent = true
+    else markMissing(metrics, 'io')
   }
-  if (psi !== undefined) metrics.ioAvg10 = psi
+  if (!psiAbsent) {
+    const parsed = parsePsiIo(psiText)
+    if (parsed !== undefined) metrics.ioAvg10 = parsed
+    else if (psiText === undefined) {
+      // already recorded as missing above
+    } else markMissing(metrics, 'io')
+  } else {
+    markNotApplicable(metrics, 'io')
+  }
 }
 
 function collectWindowsMetrics(metrics, freemem, totalmem) {
   const total = totalmem()
-  if (!(total > 0)) return
+  if (!(total > 0)) {
+    markMissing(metrics, 'memory')
+    return
+  }
   metrics.memoryFreePercent = (freemem() / total) * 100
+  // Windows has no load average (`os.loadavg()` is [0,0,0]) and no swap/PSI probe here. That is
+  // deliberately NOT recorded as missing evidence: the platform simply has no soft signal to waive
+  // on, and treating absent load as a lost hard reading would block every Windows run outright.
 }
 
 function collectLoadMetrics(metrics, loadAverage, cpuCount) {

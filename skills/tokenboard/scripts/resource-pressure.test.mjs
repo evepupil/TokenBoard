@@ -21,11 +21,13 @@ function darwin(overrides = {}) {
   return {
     platform: 'darwin',
     env: {},
+    // Matched by argument, not by the command path: the previous stub keyed on the literal
+    // `/usr/bin/sysctl`, which is not a path that exists on macOS, so it confirmed the
+    // implementation's own wrong assumption instead of catching it.
     runCommand: (command, args) => {
-      if (command === '/usr/bin/memory_pressure') return { stdout: 'System-wide memory free percentage: 62%\n' }
-      if (command === '/usr/bin/sysctl')
+      if (Array.isArray(args) && args.includes('vm.swapusage'))
         return { stdout: 'total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n' }
-      return { stdout: '' }
+      return { stdout: 'System-wide memory free percentage: 62%\n' }
     },
     loadAverage: () => [1, 1, 1],
     cpuCount: 8,
@@ -483,11 +485,196 @@ test('an explicit staleAfterMs is honoured, not quietly discarded', () => {
   // Until this case existed the probe ignored the field: it read only its own env default, so a
   // caller widening the window changed nothing while looking like it did.
   const sixDays = 6 * 24 * hourMs
-  const base = { loadAverage: () => [151, 148, 120], cpuCount: 16, nowMs: testNowMs, lastCollectionMs: testNowMs - sixDays }
+  const base = {
+    loadAverage: () => [151, 148, 120],
+    cpuCount: 16,
+    nowMs: testNowMs,
+    lastCollectionMs: testNowMs - sixDays
+  }
   assert.equal(readResourcePressure(darwin(base)).pressured, false, '6 days is past the 48h default')
 
   const widened = readResourcePressure(darwin({ ...base, staleAfterMs: 7 * 24 * hourMs }))
   assert.equal(widened.pressured, true, 'under a 7-day window a 6-day-old collection is not starvation')
   assert.equal(widened.reason, 'load')
   assert.equal(widened.staleAfterMs, 7 * 24 * hourMs, 'the reported window is the one applied')
+})
+
+// ---------------------------------------------------------------------------
+// P1-1 / P1-2 (round 5). "No hard signal breached" and "the hard signals were never
+// read" were the same value, so a probe that answers with nothing became `softOnly`
+// and a starved hook was waved into a 4.6-7.6 GB scan. On darwin the second half was
+// already true in production: the swap probe called /usr/bin/sysctl, which does not
+// exist on macOS, so swap never entered metrics at all.
+// ---------------------------------------------------------------------------
+
+function darwinProbe({
+  swapStdout,
+  memoryStdout = 'System-wide memory free percentage: 83%\n',
+  load = [151, 148, 120]
+}) {
+  const calls = []
+  return {
+    calls,
+    options: {
+      platform: 'darwin',
+      env: {},
+      runCommand: (command, args) => {
+        calls.push({ command, args })
+        if (command.endsWith('/memory_pressure')) return { stdout: memoryStdout }
+        if (Array.isArray(args) && args.includes('vm.swapusage')) {
+          return swapStdout === null ? { error: 'ENOENT', stdout: undefined } : { stdout: swapStdout }
+        }
+        return { stdout: '' }
+      },
+      loadAverage: () => load,
+      cpuCount: 16,
+      nowMs: testNowMs,
+      lastCollectionMs: testNowMs - 49 * hourMs
+    }
+  }
+}
+
+test('an unreadable hard signal is not evidence of health', () => {
+  const { options } = darwinProbe({ swapStdout: null })
+  const result = readResourcePressure(options)
+  assert.deepEqual(result.hardEvidenceMissing, ['swap'])
+  assert.equal(result.pressured, true, 'a missing hard reading must block, not waive')
+  assert.equal(result.starved, undefined, 'the waiver must not fire on unverified hard signals')
+  assert.match(result.detail, /hard evidence unreadable: swap/)
+})
+
+test('a readable hard signal still allows the waiver', () => {
+  const { options } = darwinProbe({ swapStdout: 'total = 12288.00M  used = 3000.00M  free = 9288.00M' })
+  const result = readResourcePressure(options)
+  assert.equal(result.hardEvidenceMissing, undefined)
+  assert.equal(result.pressured, false)
+  assert.equal(result.starved, true)
+})
+
+test('a swapping machine is caught by the darwin probe, not just documented', () => {
+  // The default threshold is 90%. The reporting machine measured 10994/12288 = 89.5% at the time of
+  // this wave, i.e. just under it, so the fixture crosses deliberately at 11100/12288 = 90.3%.
+  // The point is not the exact number: before the path fix this reading never reached the rule at
+  // all on macOS, whatever it was.
+  const { options } = darwinProbe({ swapStdout: 'total = 12288.00M  used = 11100.00M  free = 1188.00M  (encrypted)' })
+  const result = readResourcePressure(options)
+  assert.equal(result.pressured, true)
+  assert.equal(result.reason, 'swap')
+  assert.equal(result.severity, 'hard')
+})
+
+test('the darwin swap probe tries a path that exists on macOS', () => {
+  // The old stub matched the literal `/usr/bin/sysctl`, so it confirmed the implementation's own
+  // wrong assumption. Matching by argument instead means a wrong path now shows up as an absent
+  // hard reading (the test above) rather than as silent success.
+  const { calls, options } = darwinProbe({ swapStdout: 'total = 1000.00M  used = 10.00M  free = 990.00M' })
+  readResourcePressure(options)
+  const swapCalls = calls.filter((call) => Array.isArray(call.args) && call.args.includes('vm.swapusage'))
+  assert.ok(swapCalls.length >= 1, 'the swap probe must run')
+  assert.notDeepEqual(
+    swapCalls.map((call) => call.command),
+    ['/usr/bin/sysctl'],
+    '/usr/bin/sysctl does not exist on macOS; a single wrong path must not be the only attempt'
+  )
+  const success = swapCalls.at(-1)
+  assert.ok(/\/sbin\/sysctl$|^sysctl$/.test(success.command), `swap must land on a real path, got ${success.command}`)
+})
+
+test('win32 keeps its waiver channel even though it has no load average', () => {
+  // os.loadavg() is [0,0,0] on Windows. Treating "no load" as a missing hard signal would let the
+  // P1-1 fix silently close starvation waivers for every Windows install.
+  const result = readResourcePressure({
+    platform: 'win32',
+    env: {},
+    freemem: () => 13 * 1024 ** 3,
+    totalmem: () => 16 * 1024 ** 3,
+    loadAverage: () => [0, 0, 0],
+    cpuCount: 8,
+    nowMs: testNowMs,
+    lastCollectionMs: testNowMs - 49 * hourMs
+  })
+  // Windows has no load average, so it never produces a soft breach and the waiver path is not
+  // reached at all; what this pins is that the P1-1 rule must not read "no load" as a missing
+  // hard signal, which would have made every Windows run blocked outright.
+  assert.equal(result.hardEvidenceMissing, undefined)
+  assert.equal(result.pressured, false)
+})
+
+test('a linux box without swap or PSI is not punished for its kernel', () => {
+  // SwapTotal=0 and no /proc/pressure/io are legitimate configurations, not probe failures.
+  const result = readResourcePressure({
+    platform: 'linux',
+    env: {},
+    readFile: (path) => {
+      if (path === '/proc/meminfo') return 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nSwapTotal: 0 kB\n'
+      const error = new Error('ENOENT')
+      error.code = 'ENOENT'
+      throw error
+    },
+    loadAverage: () => [151, 148, 120],
+    cpuCount: 16,
+    nowMs: testNowMs,
+    lastCollectionMs: testNowMs - 49 * hourMs
+  })
+  assert.equal(result.hardEvidenceMissing, undefined)
+  assert.equal(result.pressured, false)
+  assert.equal(result.starved, true)
+})
+
+test('a linux box whose PSI file exists but will not read is treated as missing evidence', () => {
+  const result = readResourcePressure({
+    platform: 'linux',
+    env: {},
+    readFile: (path) => {
+      if (path === '/proc/meminfo') return 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nSwapTotal: 0 kB\n'
+      const error = new Error('EACCES')
+      error.code = 'EACCES'
+      throw error
+    },
+    loadAverage: () => [151, 148, 120],
+    cpuCount: 16,
+    nowMs: testNowMs,
+    lastCollectionMs: testNowMs - 49 * hourMs
+  })
+  assert.deepEqual(result.hardEvidenceMissing, ['io'])
+  assert.equal(result.pressured, true)
+})
+
+test('an absent-by-config signal and an absent-by-probe-failure signal read differently', () => {
+  // The reviewer's discriminating case: on `5daff072` both situations produced the identical detail
+  // string, so a test that only asks "is swap missing" cannot tell a correct fix from a wrong one —
+  // both block, or both waive, with no observable difference. Same host, same load breach, same
+  // starvation: only the reason for the missing reading differs, and that difference has to be in
+  // the output, not in a comment.
+  const load = [151, 148, 120]
+  const base = { platform: 'linux', env: {}, loadAverage: () => load, cpuCount: 16, nowMs: testNowMs, lastCollectionMs: testNowMs - 49 * hourMs }
+  const noSwapConfig = readResourcePressure({
+    ...base,
+    readFile: (path) => {
+      if (path === '/proc/meminfo') return 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nSwapTotal: 0 kB\n'
+      const error = new Error('ENOENT')
+      error.code = 'ENOENT'
+      throw error
+    }
+  })
+  const swapProbeFailed = readResourcePressure({
+    ...base,
+    readFile: (path) => {
+      if (path === '/proc/meminfo') return 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nSwapTotal: 0 kB\n'
+      if (path === '/proc/pressure/io') {
+        const error = new Error('EACCES')
+        error.code = 'EACCES'
+        throw error
+      }
+      return ''
+    }
+  })
+  assert.deepEqual(noSwapConfig.hardEvidenceMissing, undefined, 'a machine with no swap is not a failed probe')
+  assert.deepEqual(swapProbeFailed.hardEvidenceMissing, ['io'], 'a refused file is')
+  assert.equal(noSwapConfig.pressured, false)
+  assert.equal(swapProbeFailed.pressured, true)
+  assert.notEqual(noSwapConfig.detail, swapProbeFailed.detail, 'the two must never print the same line')
+  assert.match(swapProbeFailed.detail, /hard evidence unreadable: io/)
+  // and the not-applicable side is recorded too, so a reader can see what was skipped and why
+  assert.deepEqual(noSwapConfig.metrics.hardEvidenceNotApplicable.sort(), ['io', 'swap'])
 })
