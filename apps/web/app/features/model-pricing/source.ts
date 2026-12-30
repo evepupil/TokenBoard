@@ -5,12 +5,18 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 // An entry-count ceiling for the catalogue, chosen so this gate is the one that answers before the
 // byte gate does. The arithmetic has to use the same denominator the byte gate sees: the 16 MiB
 // limit is charged against the whole payload (provider metadata, JSON syntax, and the entries
-// `normalizeModel` rejects), while this counter only sees accepted entries. Measured 2026-12-29:
-// 7,524,100 bytes over 10,431 accepted entries = 721.3 bytes per accepted entry, so 16 MiB carries
-// about 23,259 accepted entries today. A ceiling of 20,000 therefore answers first for as long as
+// `normalizeModel` rejects), while this counter only sees accepted entries. Each density has to be
+// divided within one reading, so both dated readings are kept rather than a single "today" figure:
+//   - 2026-12-29: 7,524,100 bytes over 10,431 accepted entries = 721.3 B/entry -> 16 MiB carries
+//     about 23,259 entries;
+//   - 2026-12-30: 7,530,821 bytes over 10,436 accepted entries = 721.6 B/entry -> about 23,249.
+// The readings agree to 0.04% on density (721.32 vs 721.62) and to about 10 entries on capacity
+// (23,259.0 vs 23,249.4); re-derive from the command
+// in docs/model-pricing.md ("Sync size guards" item 1) before quoting either as current.
+// A ceiling of 20,000 therefore answers first for as long as
 // the average stays at or below 16 MiB / 20,000 -- about 839 bytes per accepted entry (exactly
-// 838.9; at a density of a flat 839 the byte gate would answer first, at roughly 19,997 entries),
-// which is 16% above the measured 721.3.
+// 838.86; at a density of a flat 839 the byte gate would answer first, at roughly 19,997 entries),
+// which is 16% above either density (16.3% over 721.3, 16.25% over 721.6).
 //
 // That is a conditional guarantee, not an absolute one, and the condition is stated so the next
 // reader can check it: once the average density passes about 839 bytes per accepted entry (bigger price
@@ -40,14 +46,22 @@ export const maxModelPricingSourceBytes = 16 * 1024 * 1024
 // which carries the same derivation and the crossover the day-aware allowance below depends on.
 export const maxModelPricingEntries = 20_000
 // Growth allowance over the last accepted baseline. The floor covers an ordinary day's churn
-// many times over (measured ~55-64 new priced entries per day across 2026-12; ~22/day over the
-// longer 2026-08-17..2026-12-29 series) so a healthy catalogue is never refused, and the per-day
+// many times over: the 2026-08-17 (6,198 accepted) to 2026-12-29 (10,431) endpoints reproduce as
+// ~32 entries/day (4,233 over 134 days; an earlier revision of this comment said ~22, which does not
+// follow from those endpoints), the single day-pair recorded in docs/model-pricing.md moved by 5, and
+// the ~55-64/day band quoted for 2026-12 comes off deployment history with no per-day artifact kept.
+// Treat all three as a lumpy window, not a rate. The floor keeps a healthy catalogue from ever being
+// refused, and the per-day
 // term is what keeps the gate from latching: see `allowedModelPricingEntries`.
 export const modelPricingGrowthFloorEntries = 5_000
 export const modelPricingGrowthEntriesPerDay = 200
-// Downward mirror of `modelPricingGrowthFloorEntries`. Same magnitude, derived the same way from
-// the measured ~55-64 new priced entries per day across 2026-12 (roughly the same order of
-// deprecation churn downward): a real day's churn is far below 5,000 entries in either direction,
+// Downward mirror of `modelPricingGrowthFloorEntries`. Same magnitude, and derived from the same
+// dated readings as the growth floor (the 2026-08-17..2026-12-29 endpoints give ~32 entries/day, and
+// the December band quoted in docs is ~55-64/day off deployment history). Note the asymmetry in what
+// is actually measured: those counts are *upward* additions, and equal downward churn is an inference
+// from that order of magnitude, not a measured deprecation series -- re-derive both directions from
+// the command in docs/model-pricing.md before moving this constant.
+// The point stands either way: a real day's churn is far below 5,000 entries in either direction,
 // so a shrink past that much of the catalogue is a structural change, not ordinary turnover. It
 // cannot go lower without letting "a day's churn many times over" become the collapse the guard
 // exists to stop, and cannot go higher without risking that a genuinely smaller catalogue -- one
@@ -156,15 +170,17 @@ export async function fetchModelPricingSource(
 // The allowance is time-aware on purpose. A fixed allowance would reproduce the very bug this
 // gate is meant to stop: a refusal leaves `model_count` untouched, so the next sync compares
 // against the same stale baseline and refuses again, forever. Growing the allowance by
-// `modelPricingGrowthEntriesPerDay` per day of outage — against measured growth of ~55-64 entries
-// per day in December 2026 and ~22 per day over the longer 2026-08-17..2026-12-29 series — means
+// `modelPricingGrowthEntriesPerDay` per day of outage — against the dated readings in
+// docs/model-pricing.md (~32 entries/day from the 2026-08-17..2026-12-29 endpoints, ~55-64/day quoted
+// for December 2026 off deployment history) — means
 // the gap closes on its own, so recovery does not depend on someone noticing in time.
 //
 // That property is conditional, and the condition is the clamp below: once the baseline reaches
 // `maxModelPricingEntries - modelPricingGrowthFloorEntries` (today 15,000), the day-aware widening
 // is flattened by the absolute ceiling and the gate becomes a flat wall again, which can refuse
 // forever. Growing past this ceiling does not make refusals disappear -- it hands the refusal to
-// the byte gate at 23,259 accepted entries, so the same outage reappears as an opaque
+// the byte gate at whatever capacity the current density gives (23,259 on the 2026-12-29 reading,
+// 23,249 on 2026-12-30), so the same outage reappears as an opaque
 // "response exceeded 16 MiB" instead of a numbered refusal. That is why the ceiling needs a human
 // to re-derive it (with the byte gate, the floor and the per-day term) rather than being treated
 // as unreachable-in-practice: the failure shape moves, it is not removed.

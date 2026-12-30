@@ -171,8 +171,11 @@ no record here. What was observed (public Worker, 2026-12-29 probe record, and n
 2026-12-30 round — treat it as the weaker of the two cache claims above) is that a non-whitelisted
 query parameter is folded into one edge entry rather than producing a distinct miss: repeat
 `curl -s -o /dev/null -D - "https://tokenboard.chaosyn.com/api/public/model-pricing?nonce=$RANDOM"`
-and watch for `cf-cache-status: HIT` on a parameter the Worker's own key ignores, while the
-documented four still separate entries. On that reading, a request that varies only such a
+and watch for `cf-cache-status: HIT` on a parameter the Worker's own key ignores. Whether the edge
+separates entries the way the Worker's key does for the four documented parameters is **not recorded
+in this repository** — a probe that adds `?provider=openai` may return no `cf-cache-status` header at
+all, which does not distinguish MISS from BYPASS or DYNAMIC, so no claim about edge keying for those
+four is made here. On the reading above, a request that varies only a non-whitelisted
 parameter does not add to the D1-read or rate-limit count this ceiling is sized for, whatever the
 Worker's own key does. Anyone who changes that zone-side whitelist has to re-check this
 paragraph's premise against it, since nothing in the repo currently pins it.
@@ -237,17 +240,23 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    diagnosability gate, not a memory gate.
    The placement arithmetic has to use the byte gate's own denominator: the 16 MiB limit is charged
    against the *whole payload* — provider metadata, JSON syntax, and the 452 entries the guard never
-   accepted — while this counter only sees accepted entries. The measured payload is 7,524,100 bytes
-   (2026-12-29; 7,530,821 on the 2026-12-30 re-check) over 10,431 accepted entries, i.e.
-   **721 bytes per accepted entry**, so 16 MiB carries about
-   **23,259** accepted entries today (23,258 if you take the 7,524,113-byte reading). A ceiling of
+   accepted — while this counter only sees accepted entries. Density therefore has to be divided
+   **within one reading**, never across two: 2026-12-29 gives 7,524,100 bytes over 10,431 accepted
+   entries = **721.3 bytes per accepted entry**, so 16 MiB carries about **23,259** entries (23,258 on
+   the 7,524,113-byte second reading), and 2026-12-30 gives 7,530,821 bytes over 10,436 accepted
+   entries = **721.6**, about **23,249**. The two readings agree to 0.04% on density (721.32 vs 721.62)
+   and to about 10 entries on capacity (23,259.0 vs 23,249.4), which is the reason both are kept: no
+   single capacity number here is "today's",
+   and re-running the command above is how the current one gets quoted. A ceiling of
    20,000 therefore answers before the byte gate for as long as the average stays at or below
-   `16 MiB / 20,000` — about **839 bytes per accepted entry** (exactly 838.9, so at a flat 839 the
-   byte gate would answer first, around 19,997 entries) — 16% above the measured 721. Answering first is
+   `16 MiB / 20,000` — about **839 bytes per accepted entry** (exactly 838.86, so at a flat 839 the
+   byte gate would answer first, around 19,997 entries) — 16% above either density (16.3% over 721.3,
+   16.25% over 721.6). Answering first is
    what makes the refusal actionable: this gate names the returned count, the baseline, its date and
    the allowance, where the byte gate can only say `response exceeded 16 MiB`.
    **The guarantee is conditional.** Once the average passes about 839 bytes per accepted entry (larger
-   price objects, more metadata per model), the byte gate answers first again and the operator loses
+   price objects, more metadata per model -- against the two dated readings above it sits at 721.3 and
+   721.6, so the margin today is about 16%), the byte gate answers first again and the operator loses
    the numbered explanation; the response is then the same as for raising the byte ceiling — re-derive
    both gates together.
    Two harder limits stay far above it, and that is the sense in which this gate answers first: the Go
@@ -265,23 +274,24 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    Recording the missteps, because they are easy to repeat: 80,000 was unreachable (no real density
    fits it under 16 MiB). It was replaced by 24,000, which was *also* unreachable — that derivation
    used the median size of a single model's own JSON (654 B) as if it were the payload cost per
-   accepted entry, ignoring everything else in the document, and 24,000 exceeded the 23,259 the byte
-   gate actually allows. 20,000 is the first value derived from bytes-per-accepted-entry.
+   accepted entry, ignoring everything else in the document, and 24,000 exceeded the byte gate's own
+   capacity on either dated reading above (23,249-23,259). 20,000 is the first value derived from bytes-per-accepted-entry.
 2. **Growth allowance** (`allowedModelPricingEntries`, `source.ts`). When the sync state carries an
    accepted baseline, the limit is `min(20,000, baseline + max(5,000, 200 per day of outage))`. The
-   floor covers an ordinary day's churn many times over — measured ~55-64 new priced entries per day
-   across 2026-12, but ~22 per day over the longer 2026-08-17 (6,198) to 2026-12-29 (10,431) series,
-   so treat the rate as a window, not a constant. Only the two dated endpoints of that series are
-   recoverable from this file (and only the 2026-12-29 one has a command, item 1 above); the
-   day-by-day readings behind the 55-64 band were taken off deployment history during 2026-12 and no
-   per-day artifact is kept here, so re-derive the band from item 1's command on two dates before
-   changing `modelPricingGrowthEntriesPerDay`. The per-day term is what stops the gate latching: a
+   floor covers an ordinary day's churn many times over. The dated endpoints in this file reproduce
+   as follows: 2026-08-17 (6,198 accepted) to 2026-12-29 (10,431) is 4,233 entries over 134 days, i.e.
+   **~32 per day** — an earlier revision of this paragraph wrote ~22 there, which does not follow from
+   its own endpoints — while the single day-pair measured here (10,431 on 2026-12-29, 10,436 on
+   2026-12-30) moved by only 5. The ~55-64/day band quoted for 2026-12 comes off deployment history
+   during that month and no per-day artifact is kept in the repo, so treat the rate as a lumpy window,
+   not a constant, and re-derive it from item 1's command on two dates before changing
+   `modelPricingGrowthEntriesPerDay`. The per-day term is what stops the gate latching: a
    refusal leaves `model_count` where it was, so a fixed allowance would re-compare the same catalogue
    against the same stale baseline and refuse it forever. **This recovery is conditional on the clamp:**
    once the baseline reaches `20,000 - 5,000 = 15,000`, the day-aware widening is flattened by the
    absolute ceiling and the gate becomes a flat wall that can refuse forever.
-   Do not read the byte gate as a reason that is unreachable: 15,000 is below the ~23,259 accepted
-   entries 16 MiB carries, so the byte gate never blocks growth from reaching 15,000. What actually
+   Do not read the byte gate as a reason that is unreachable: 15,000 is below the ~23,25x accepted
+   entries 16 MiB carries on either dated reading above (23,249 to 23,259), so the byte gate never blocks growth from reaching 15,000. What actually
    happens is that growth past **this** ceiling transfers the refusal to the byte gate — the outage
    does not disappear, it reappears as an opaque size error instead of a numbered one. The conclusion
    is therefore procedural, not physical: anyone who raises `maxModelPricingSourceBytes` (or sees the
@@ -300,9 +310,10 @@ so raising the wrong one "fixes" a failure while breaking something downstream.
    The scheduled path refuses a catalogue below
    `max(0, min(modelPricingShrinkFloorEntries, baseline - allowance))`, reusing the same
    `modelPricingGrowthFloorEntries` / `modelPricingGrowthEntriesPerDay`
-   constants as item 2 rather than inventing new ones: a real day's churn (the 55-64/day window item 2
-   records is an *upward* count from dated endpoints; equal downward churn is an inference from that
-   same order of magnitude, not a measured deprecation series — re-derive both directions from item 1's
+   constants as item 2 rather than inventing new ones: a real day's churn (item 2's dated endpoints
+   reproduce as ~32 entries/day and its December band is ~55-64/day off deployment history -- both are
+   *upward* counts; equal downward churn is an inference from that same order of magnitude, not a
+   measured deprecation series — re-derive both directions from item 1's
    command on two dates before moving this constant) has to stay clear of the guard in
    both directions, and only the lower of the two terms binds depending on how large the baseline is
    relative to the allowance — and for a floor, "lower" means "wider": at the healthy size counted
