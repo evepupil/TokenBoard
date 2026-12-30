@@ -1573,8 +1573,9 @@ test('status keeps the degraded report bounded against a blown-up state file', (
 
     assert.equal(result.status, 0)
     assert.deepEqual(JSON.parse(result.stdout).scheduledSync, { status: 'invalid' })
-    // A well-formed report of this shape is around a kilobyte; the unbounded one measured
-    // ~246 kilobytes before the reader capped the list.
+    // A well-formed report of this shape is under a kilobyte (685 characters measured here). Before
+    // the reader capped the list, the same fixture printed 485,897 characters with a 60,011-character
+    // notice line.
     assert.ok(result.stdout.length < 20_000, `status output grew to ${result.stdout.length} characters`)
   } finally {
     rmSync(root, { recursive: true, force: true })
