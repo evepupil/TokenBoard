@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { lastVerifiedScheduledCollectMs, sourceCoveredByScheduledRun } from './scheduled-coverage.mjs'
 import { writeScheduledSyncState } from './scheduled-sync-state.mjs'
-import { memoryRuntime } from './coordinator-test-helpers.mjs'
+import { memoryRuntime, normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 
 const stateDir = '/state'
 const source = 'codex'
@@ -261,17 +261,23 @@ test('the scheduled collector refuses to answer without its own age bound', () =
       completedAt: new Date(completedMs).toISOString()
     })
   }
+  // The implementation builds this path with `path.join(stateDir, name)`, which on Windows arrives as
+  // `\state\scheduled-sync-state.json`. A fixture keyed by the POSIX literal silently misses, and
+  // because three of the four assertions below expect `undefined`, that miss reads as four passes —
+  // so the key is normalised, and the positive case is asserted first to fail loudly if it ever
+  // breaks again.
   const readFile = (path) => {
-    if (!(path in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-    return files[path]
+    const key = normalizeMemoryPath(path)
+    if (!(key in files)) throw Object.assign(new Error('ENOENT: ' + key), { code: 'ENOENT' })
+    return files[key]
   }
   const clock = () => current
   const ask = (maxAgeMs) =>
     lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', maxAgeMs, now: clock, readFile })
 
+  assert.equal(ask(24 * 3_600_000), completedMs, 'the fixture has to be readable on this platform first')
   assert.equal(ask(undefined), undefined, 'no maxAgeMs must yield no evidence, not the coverage default')
   assert.equal(ask(0), undefined, 'a zero bound is not a bound')
   // the discriminating pair: same row, same clock, only the bound differs
   assert.equal(ask(60_000), undefined, 'a two-hour row is outside a one-minute bound')
-  assert.equal(ask(24 * 3_600_000), completedMs, 'and inside a 24-hour one')
 })

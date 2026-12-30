@@ -7,6 +7,14 @@ import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
 import { buildStatus } from './status.mjs'
 import { knownSkipReasons as skipReasonsValues, skipReasons } from './skip-reasons.mjs'
 
+// `collectRecentRunSummary` joins its directory with `path.join`, so on Windows the paths handed to
+// `readFile` look like `\state\runs\<name>.json`. Splitting on '/' alone yields the whole path as the
+// "name", the lookup misses, and a test that expects `undefined` passes for the wrong reason — the
+// failure this file actually shipped with. Split on both separators.
+function byName(files) {
+  return (path) => files[String(path).split(/[\\/]/).pop()]
+}
+
 // The skip-reason names used to exist twice: as literals at each `coordinator.mjs` producer and as
 // a hand-copied `Set` in `status.mjs`, with a text scan standing in for the link between them. A
 // text scan only sees the one spelling it knows, so a reason added as `skippedReason: reason` or as
@@ -125,8 +133,13 @@ test('the report still names each shared reason and buckets the rest', async () 
   const summary = collectRecentRunSummary('/state/runs', {
     now: new Date('2026-10-14T00:00:00.000Z'),
     readdir: () => Object.keys(files),
-    readFile: (path) => files[path.split('/').pop()]
+    readFile: byName(files)
   })
+  assert.equal(
+    Object.values(summary.skippedReasons).reduce((a, b) => a + b, 0),
+    known.length,
+    'every record must have been read on this platform before names are judged'
+  )
   for (const reason of known) assert.equal(summary.skippedReasons[reason], 1, `${reason} keeps its name`)
 })
 
@@ -196,8 +209,9 @@ test('the starvation notice never renders an empty reason group', async () => {
   const summary = collectRecentRunSummary('/state/runs', {
     now: new Date('2026-10-14T00:00:00.000Z'),
     readdir: () => Object.keys(files),
-    readFile: (path) => files[path.split('/').pop()]
+    readFile: byName(files)
   })
+  assert.equal(summary.skipped, Object.keys(files).length, 'the fixture has to be readable first')
   assert.equal(summary.starved, true)
   assert.equal(summary.notice.includes('（）'), false, `notice rendered ${summary.notice}`)
 })
