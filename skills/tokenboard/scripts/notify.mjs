@@ -822,6 +822,26 @@ function publishTrailingLock(lockPath, record, runtime) {
     // still theirs before removing or replacing it. Publication is the same
     // hazard: a contender that reclaimed this lock while our identity probe
     // ran must not be renamed over.
+    //
+    // This is a read-back, NOT a compare-and-swap. SQLite-style CAS or an
+    // inode check would need a quarantine-rename of our own per publish and
+    // that reopens the create-gap this wave just fenced, so the residual
+    // windows stay — both directions:
+    // - missed takeover: if a contender reclaims and recreates the lock
+    //   AFTER this read-back but before runtime.rename below, the rename
+    //   still overwrites them.
+    // - false refusal (inferred, not reproduced): a reclaimer's quarantine
+    //   cycle makes lockPath momentarily absent — removeTrailingLockRecord
+    //   renames lockPath away and restores it when the raw it reads back no
+    //   longer matches what it verified (its raw-mismatch restore branch). A read-back landing in
+    //   that gap sees no record and refuses our OWN publish even though the
+    //   lock returns to ours right after; at the child-pid call site the
+    //   spawn already happened, so the published identity never lands and
+    //   the record keeps the (soon-exiting) parent pid.
+    // Both are bounded: the child still releases by token (an absent or
+    // replaced record is left alone), the downstream sync.lock /
+    // collector-run.lock serialize real worker runs, and the next event
+    // re-acquires with a fresh record.
     const current = readTrailingLockRecord(lockPath, runtime)
     if (!current || current.token !== record.token) {
       throw new Error('TokenBoard trailing lock publication refused: the lock is no longer ours')
