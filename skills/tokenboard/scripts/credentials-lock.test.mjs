@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -319,3 +319,32 @@ test('never reclaims this process own active lease on a same-root re-entry', asy
   }
 })
 
+
+// K1a-7: when the lock path is a directory, the old recovery renamed the
+// whole directory into a `.stale-*` quarantine and the non-recursive cleanup
+// then threw a bare ERR_FS_EISDIR — leaving the "lock" parked in a leftover
+// quarantine file with nothing at the lock path. The directory fence must
+// fail with a message that names the shape, leave the directory untouched at
+// the lock path, and create no quarantine remnant.
+test('a directory at the lock path fails with a clear error and leaves no quarantine behind', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    mkdirSync(lockPath)
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    assert.throws(
+      () =>
+        withCredentialsLock(root, () => {
+          ran = true
+        }),
+      /credentials lock path is a directory/
+    )
+    assert.equal(ran, false)
+    assert.equal(statSync(lockPath).isDirectory(), true, 'the directory at the lock path must not be deleted')
+    const leftovers = readdirSync(root).filter((name) => name.includes('.stale-'))
+    assert.deepEqual(leftovers, [], 'no quarantine remnant may be left behind')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

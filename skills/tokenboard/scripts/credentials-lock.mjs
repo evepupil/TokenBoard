@@ -127,6 +127,16 @@ function releaseCredentialsLock(lockPath, owner) {
 function recoverCredentialsLock(lockPath, runtime) {
   const identity = readLockIdentity(lockPath)
   if (!identity) return
+  // Directory fence (the shape `coordinator-lock.mjs:49/128` calls
+  // `record.directory`): a directory cannot be this module's lock record, and
+  // the quarantine rename below would MOVE somebody's directory into a
+  // `.stale-*` name and then fail non-recursive cleanup with a bare
+  // ERR_FS_EISDIR — raw error, evidence parked in a remnant, nothing left at
+  // the lock path. Refuse with the real diagnosis and touch nothing; removing
+  // the directory is a human call, not a lock-recovery one.
+  if (isDirectoryLockPath(lockPath)) {
+    throw new Error('TokenBoard credentials lock path is a directory, not a lock file. Remove it by hand and retry.')
+  }
   const owner = readLockOwner(lockPath)
   const ageMs = readLockAgeMs(lockPath)
   if (!owner) {
@@ -138,10 +148,20 @@ function recoverCredentialsLock(lockPath, runtime) {
   removeCredentialsLock(lockPath, identity, owner)
 }
 
+function isDirectoryLockPath(lockPath) {
+  try {
+    return statSync(lockPath).isDirectory()
+  } catch {
+    // Gone between the identity read and this check: not a directory, and the
+    // recovery path handles the vanished file with its existing ENOENT checks.
+    return false
+  }
+}
+
 function removeCredentialsLock(lockPath, identity, owner) {
   if (!sameLockIdentity(lockPath, identity)) return
   if (owner && !sameLockOwner(lockPath, owner)) return
-  const quarantinePath = `${lockPath}.stale-${process.pid}-${randomBytes(8).toString('hex')}`
+  const quarantinePath = quarantinePathFor(lockPath)
   try {
     renameSync(lockPath, quarantinePath)
   } catch (error) {
@@ -152,7 +172,37 @@ function removeCredentialsLock(lockPath, identity, owner) {
     restoreCredentialsLock(lockPath, quarantinePath)
     return
   }
-  rmSync(quarantinePath, { force: true })
+  removeQuarantinedLock(quarantinePath, lockPath)
+}
+
+function quarantinePathFor(lockPath) {
+  return `${lockPath}.stale-${process.pid}-${randomBytes(8).toString('hex')}`
+}
+
+// `removeQuarantinedLock` backs up the directory fence in
+// `recoverCredentialsLock`: if a directory took the lock path in the window
+// between the fence check and the rename, the quarantine now holds that
+// directory and a non-recursive `rmSync` refuses it. Never delete a foreign
+// tree — put the directory back at the lock path (only while nothing else
+// claimed it; the quarantine file stays as evidence otherwise) and report the
+// shape with a message that says what to do, instead of a bare EISDIR.
+function removeQuarantinedLock(quarantinePath, lockPath) {
+  try {
+    rmSync(quarantinePath, { force: true })
+  } catch (error) {
+    if (isDirectoryLockPath(quarantinePath)) {
+      if (lockPath && !readLockIdentity(lockPath)) {
+        try {
+          renameSync(quarantinePath, lockPath)
+        } catch {
+          // Lost the race for the lock path: leaving the quarantine file is
+          // better than clobbering a live owner's record or their directory.
+        }
+      }
+      throw new Error('TokenBoard credentials lock path is a directory, not a lock file', { cause: error })
+    }
+    throw error
+  }
 }
 
 export function restoreCredentialsLock(lockPath, quarantinePath) {
@@ -166,7 +216,10 @@ export function restoreCredentialsLock(lockPath, quarantinePath) {
     }
     throw new Error('TokenBoard replacement credentials lock could not be restored', { cause: error })
   }
-  rmSync(quarantinePath, { force: true })
+  // The quarantine's old slot now holds another owner's lock, so there is no
+  // path to restore to: on an EISDIR-shaped cleanup failure the quarantine
+  // file stays (evidence) and the replacement owner at `lockPath` is untouched.
+  removeQuarantinedLock(quarantinePath, null)
 }
 
 export function assertCredentialsLockOwnership(root) {
