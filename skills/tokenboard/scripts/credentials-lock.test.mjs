@@ -383,27 +383,6 @@ test('a successful acquire sweeps pending remnants left by this pid only', async
   }
 })
 
-// K1a-1 support: `uninstall.mjs` deletes the whole config directory — the
-// lock file included — from inside its own critical section. Release must
-// then be a silent no-op, not an "ownership changed" failure that would
-// make a completed uninstall report an error. A displaced-but-present lock
-// (the theft case) keeps throwing, which the config write-fence test pins.
-test('releasing a lock whose file was removed by the callback is a no-op', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
-  const lockPath = join(root, 'device-link.json.lock')
-  try {
-    const { withCredentialsLock } = await import('./credentials-lock.mjs')
-    const value = withCredentialsLock(root, () => {
-      rmSync(lockPath, { force: true })
-      return 'removed'
-    })
-    assert.equal(value, 'removed', 'the callback result must survive a lock file deleted inside the section')
-    assert.equal(existsSync(lockPath), false)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
 // The own-pid reclaim rule in `lockOwnerLiveness` claims to mirror the
 // coordinator lock's `isLockOwnerActive` (lease registry ahead of the identity
 // branch, bare-own-pid stale ahead of the external liveness fallback, and an
@@ -515,4 +494,106 @@ test('the credentials lock own-pid rule mirrors the coordinator lock', () => {
     false,
     'credentials: an unknown identity verdict must not be short-circuited'
   )
+})
+
+// P2-3: `releaseCredentialsLock` must stay strict for the credential writers
+// (config.mjs, device-link.mjs, rotate-token.mjs, setup.mjs). The baseline
+// threw when the lock file vanished mid-section; this wave needs a silent
+// release only for uninstall's directory wipe, so the tolerance is an
+// explicit per-caller option. Nothing had pinned the release-time throw at
+// all (the config.test case pins the pre-write fence) — these tests close
+// that gap.
+test('release rejects a vanished lock file by default', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    assert.throws(
+      () =>
+        withCredentialsLock(root, () => {
+          rmSync(lockPath, { force: true })
+        }),
+      /credentials lock ownership changed/
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('release rejects a displaced lock file with another owner, with or without the option', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    for (const tolerate of [false, true]) {
+      assert.throws(
+        () =>
+          withCredentialsLock(
+            root,
+            () => {
+              writeFileSync(lockPath, JSON.stringify({ pid: 999_998, token: 'replacement' }))
+            },
+            {},
+            { tolerateLockRemoval: tolerate }
+          ),
+        /credentials lock ownership changed/,
+        `a present foreign record must throw regardless of tolerateLockRemoval=${tolerate}`
+      )
+      rmSync(lockPath, { force: true })
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('tolerateLockRemoval releases quietly when the callback deleted the lock file', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    const value = withCredentialsLock(
+      root,
+      () => {
+        rmSync(lockPath, { force: true })
+        return 'removed'
+      },
+      {},
+      { tolerateLockRemoval: true }
+    )
+    assert.equal(value, 'removed')
+    assert.equal(existsSync(lockPath), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// P3-2: after the config-directory wipe, another writer can recreate the
+// directory and its own lock in the window before our release. A successful
+// uninstall must not report failure because somebody else's fresh record now
+// sits at the path — the option makes release skip foreign records without
+// ever deleting them.
+test('tolerateLockRemoval survives a foreign lock recreated right after the wipe', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tokenboard-credentials-lock-'))
+  const lockPath = join(root, 'device-link.json.lock')
+  try {
+    const { withCredentialsLock } = await import('./credentials-lock.mjs')
+    let ran = false
+    const value = withCredentialsLock(
+      root,
+      () => {
+        rmSync(root, { recursive: true, force: true })
+        mkdirSync(root, { recursive: true, mode: 0o700 })
+        writeFileSync(lockPath, JSON.stringify({ pid: 999_997, token: 'recreated-foreign' }))
+        ran = true
+        return 'wiped'
+      },
+      {},
+      { tolerateLockRemoval: true }
+    )
+    assert.equal(ran, true)
+    assert.equal(value, 'wiped', 'the uninstall must report success when a foreign lock took the path back')
+    assert.deepEqual(JSON.parse(readFileSync(lockPath, 'utf8')), { pid: 999_997, token: 'recreated-foreign' })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

@@ -57,10 +57,19 @@ export function credentialsLockPath(root) {
 // carry `process`, `probeProcessStartIdentity` and `probeProcessLiveness`, and
 // every default is the real implementation, so the callers in config.mjs,
 // device-link.mjs, rotate-token.mjs and setup.mjs keep working untouched.
-export function withCredentialsLock(root, callback, runtime = {}) {
+// `options.tolerateLockRemoval` is reserved for `uninstall.mjs`: its own
+// critical section deletes the locked directory (the lock file included), so
+// at release time "our record is no longer at the path" — gone, or replaced
+// by a fresh foreign file after the wipe — is the expected outcome, not an
+// ownership failure that would make a successful uninstall report an error
+// (P3-2). Every other credential writer keeps the baseline strictness. An
+// in-place rewrite of our own record (same dev/ino, foreign token) throws
+// under both settings: that is displacement, not the caller's own removal.
+export function withCredentialsLock(root, callback, runtime = {}, options = {}) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const lockPath = credentialsLockPath(root)
   const owner = acquireCredentialsLock(lockPath, runtime)
+  const acquireIdentity = readLockIdentity(lockPath)
   const previousLease = activeLease
   const heldKey = leaseKey(lockPath, owner.token)
   activeLease = { root, lockPath, owner }
@@ -75,7 +84,7 @@ export function withCredentialsLock(root, callback, runtime = {}) {
     activeLease = previousLease
     heldLeaseKeys.delete(heldKey)
     try {
-      releaseCredentialsLock(lockPath, owner)
+      releaseCredentialsLock(lockPath, owner, acquireIdentity, options.tolerateLockRemoval === true)
     } catch (error) {
       if (!callbackFailed) throw error
     }
@@ -117,19 +126,18 @@ function acquireCredentialsLock(lockPath, runtime) {
   throw new Error('Timed out waiting for TokenBoard credentials lock')
 }
 
-function releaseCredentialsLock(lockPath, owner) {
+function releaseCredentialsLock(lockPath, owner, acquireIdentity = null, tolerateLockRemoval = false) {
   const identity = readLockIdentity(lockPath)
   if (!identity) {
-    // The lock file is gone entirely. Nothing of ours is left to remove, and
-    // there is no other-owner record to protect, so there is nothing to
-    // release — returning here cannot admit a second writer. This is the
-    // shape `uninstall.mjs` needs: `--remove-config-dir` deletes the whole
-    // config directory, lock file included, from inside its own critical
-    // section. A displaced lock that still exists (quarantined and
-    // re-created by another owner) keeps falling into the ownership check
-    // below, and any mid-flight takeover is fenced before writes by
-    // `assertCredentialsLockOwnership`, which reads the file or its absence.
-    return
+    if (tolerateLockRemoval) return
+    throw new Error('TokenBoard credentials lock ownership changed')
+  }
+  if (acquireIdentity && (identity.dev !== acquireIdentity.dev || identity.ino !== acquireIdentity.ino)) {
+    // The bytes at the path are not the file we linked. `uninstall.mjs`'s wipe
+    // makes this the normal ending; for everybody else it is the displaced
+    // lock the baseline reported as an ownership change.
+    if (tolerateLockRemoval) return
+    throw new Error('TokenBoard credentials lock ownership changed')
   }
   if (!sameLockOwner(lockPath, owner)) {
     throw new Error('TokenBoard credentials lock ownership changed')
