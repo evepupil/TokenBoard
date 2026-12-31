@@ -207,7 +207,9 @@ export function allowedModelPricingEntries(previousModelCount: number, staleDays
 // rewrites `model_count` down to that collapsed size. Recovery afterwards is bounded by the *same*
 // day-aware allowance this function widens with, in reverse: climbing from a collapsed baseline
 // back to a healthy size takes `days` such that `collapsed + max(5,000, 200 * days)` reaches it
-// again, which at the numbers measured 2026-12-29 (500 collapsed vs 10,431 healthy) is roughly 50
+// again, which on the shape this gate's own test refuses (a 500-entry collapsed payload -- that
+// fixture's size, not a measured upstream catalogue -- against the 10,431 entries measured
+// healthy on 2026-12-29) is roughly 50
 // days. That is why the only thing standing between a truncation and a long outage is this guard
 // refusing the truncation in the first place, so `model_count` keeps its true value.
 //
