@@ -422,9 +422,14 @@ func PartialLine(source string, cuts int, categories map[string]bool) string {
 // the OS denied - either a directory whose listing failed or a single log that could not be opened).
 // Not counted: `symlink` is the scanner refusing a link by policy, `vanished` means the log rotated
 // away mid-scan (including a path that stopped being a directory, which `ignorableScanError` maps
-// here rather than to `unreadable`), and `max-size` is the per-file byte budget with its own
-// path-carrying diagnostic. Reporting those as pruned history would state a fact the walk did not
-// establish; MS7 and TestGrokBuildDoesNotCallAMaxSizeFileAPartial hold that line.
+// here rather than to `unreadable`). `max-size` is the per-file byte budget, excluded because what
+// it drops is bounded and known: the one named file, whose size is on disk and which already has its
+// own path-carrying diagnostic. A depth or entries ceiling, or a denied read, instead leaves a whole
+// stretch of history unaccounted for at an unknown size. Counting a bounded budget the same way
+// would keep any machine that permanently holds one oversized log reporting "never fully collected",
+// which is what makes this line actionable at all.
+// TestGrokBuildDoesNotCallASymlinkSkipAPartial and TestCollectDoesNotCallASymlinkSkipAPartial hold
+// the symlink line; TestGrokBuildDoesNotCallAMaxSizeFileAPartial holds the max-size one.
 func PartialCategoryForReason(reason string) string {
 	switch reason {
 	case "max-depth":
