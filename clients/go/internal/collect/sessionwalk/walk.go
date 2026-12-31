@@ -15,6 +15,16 @@
 // repository copy dropped inside a project directory into a collection outage.
 // Callers must treat a non-nil Files.Gap as "this scan did not see everything":
 // sessioncursor keys its cursor-entry reclamation and its scan watermark on it.
+//
+// A ceiling is the only thing that yields a Gap here. A listing this walk is not
+// allowed to read is not a budget event: readDirectoryEntries tolerates only
+// fs.ErrNotExist, so a denied open or read returns an error, and the callers that
+// walk a session root (sessioncursor's scan loop, the Codex discovery paths) fail
+// the whole round instead of reporting a pruned region. That asymmetry with
+// sessionscan and adapters/tools/discover.go, which count a denied listing as a
+// gap and keep collecting, is recorded, not resolved - the per-path split into
+// "fails the source / reports a gap / treats it as absent" lives in
+// docs/specs/go-client-spec.md §3 item 5 (the F-B paragraph).
 package sessionwalk
 
 import (
