@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/redact"
 )
 
@@ -235,6 +236,55 @@ func (g *Gap) Diagnostic(source string) string {
 		}
 	}
 	return redact.LocalPaths(line)
+}
+
+// PruneCategories names which ceilings cut this tree, in the order `PartialCategoryWords` fixes.
+// Only the two reasons in record() can create a cut, so a gap with CutDirs > 0 always yields at
+// least one category; no path, count, or limit appears here.
+func (g *Gap) PruneCategories() []string {
+	if g == nil {
+		return nil
+	}
+	categories := []string{}
+	if g.DepthCuts > 0 {
+		categories = append(categories, "depth")
+	}
+	if g.EntryCuts > 0 {
+		categories = append(categories, "entries")
+	}
+	if g.RootCut {
+		categories = append(categories, "rootcut")
+	}
+	return categories
+}
+
+// PartialDiagnostic is the machine-readable sibling of Diagnostic: one short line, no path, no
+// command template, safe to forward into a status report that gets pasted into an issue. Diagnostic
+// stays the human-facing one (it names the root and hands out the find/ls templates); the two are
+// deliberately different lengths because they have different readers.
+func (g *Gap) PartialDiagnostic(source string) string {
+	if g == nil {
+		return ""
+	}
+	return PartialDiagnostic(source, []*Gap{g})
+}
+
+// PartialDiagnostic is the shared renderer behind the per-root and per-source forms: one short line,
+// the sum of pruned directories, and the union of categories in a fixed order. Both walkers render
+// through `sessionscan.RenderPartialLine`, so the category vocabulary has one owner.
+func PartialDiagnostic(source string, gaps []*Gap) string {
+	cut := 0
+	seen := map[string]bool{}
+	for _, gap := range gaps {
+		if gap == nil {
+			continue
+		}
+		cut += gap.CutDirs
+		for _, category := range gap.PruneCategories() {
+			seen[category] = true
+		}
+	}
+	return sessionscan.RenderPartialLine(source, cut, seen)
 }
 
 // quotePath makes a root safe to paste into a shell when it holds spaces. A path holding a

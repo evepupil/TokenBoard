@@ -19,9 +19,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/mtime"
+	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
 
 const (
@@ -57,7 +59,9 @@ type Options struct {
 	// MaxDirectoryEntries rejects larger listings.
 	MaxDirectoryEntries int
 	// OnSkipped reports a path the scan deliberately passed over. Reasons:
-	// max-depth, symlink, max-size, max-entries, unreadable, vanished.
+	// max-depth, symlink, max-size, max-entries, unreadable, vanished. A path is a directory for
+	// max-depth/max-entries and a denied listing, and a single log for a denied read, so callers must
+	// not assume a uniform granularity - `PartialTally` counts each event as one item.
 	OnSkipped func(path, reason string)
 }
 
@@ -142,8 +146,8 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 	return nil
 }
 
-// readDirectoryEntries lists a directory, bounding the listing before it is
-// sorted. ok=false means the directory was skipped (reported via OnSkipped).
+// readDirectoryEntries lists a directory, bounding the listing before it is sorted. ok=false means
+// the directory was skipped (reported via OnSkipped).
 func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bool, error) {
 	maxEntries := options.MaxDirectoryEntries
 	if maxEntries == 0 {
@@ -362,4 +366,130 @@ func ReadLines(filePath string, onSkippedLine func(bytes int), yield func(line s
 			return readErr
 		}
 	}
+}
+
+// G6 closure: the single source of truth for the three compact-line category words. Both walkers
+// render through `RenderPartialLine`, so renaming a word here changes both sides together instead of
+// leaving one green while the skill's closed set silently drops its line. Any word outside this list
+// is rejected by the skill's `partialSourceReasons`, which reads as `complete: true` - the exact
+// failure mode the closed-set guards exist to prevent.
+var PartialCategoryWords = []string{"depth", "entries", "rootcut"}
+
+// RenderPartialLine renders the compact, path-free per-source line from a set of categories.
+// Called by `sessionwalk.PartialDiagnostic` (cursor/walker gaps) and through `PartialTally` below
+// (bounded lookback gaps), so there is one definition of the format and one place to change it.
+//
+// `<n>` is the number of **items** the walk passed over, not the number of directories: a skipped
+// directory and a single session log the scan could not even `lstat` are each one item. That is
+// deliberate - a directory the listing was denied on hides many logs, while a file whose read was
+// denied hides exactly one, and neither case may go unreported. It is therefore a magnitude hint on
+// a floor, never a count of lost usage. `sessionwalk` only ever reports directory items, so its
+// number is `Gap.CutDirs`; `PartialTally` counts whatever the scan skipped.
+func RenderPartialLine(source string, cuts int, categories map[string]bool) string {
+	if cuts <= 0 || len(categories) == 0 {
+		return ""
+	}
+	// G6 closure 8(d): the slug must be a contract.Source member. A display label ("Pi",
+	// "Grok Build") or an ad-hoc name would be dropped whole by the skill's closed set, so the line
+	// would vanish without a trace - refuse it here where the producer can be found.
+	if !isContractSource(source) {
+		return ""
+	}
+	words := make([]string, 0, len(PartialCategoryWords))
+	for _, word := range PartialCategoryWords {
+		if categories[word] {
+			words = append(words, word)
+		}
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Partial %s source: scan gap (%d item(s) pruned: %s)",
+		source, cuts, strings.Join(words, "|"))
+}
+
+// PartialLine is the low-level sessionscan entry point, kept for callers that already hold a count.
+// A provider that receives `Options.OnSkipped` should use `PartialTally` instead: that is where the
+// counted reason set lives, so a new skip reason cannot silently change what the number means.
+func PartialLine(source string, cuts int, categories map[string]bool) string {
+	return RenderPartialLine(source, cuts, categories)
+}
+
+// PartialCategoryForReason maps one `Options.OnSkipped` reason to the category it belongs to, or ""
+// when the reason must not appear in the report at all.
+//
+// Counted: `max-depth` (recursion ceiling), `max-entries` (listing ceiling) and `unreadable` (a read
+// the OS denied - either a directory whose listing failed or a single log that could not be opened).
+// Not counted: `symlink` is the scanner refusing a link by policy, `vanished` means the log rotated
+// away mid-scan (including a path that stopped being a directory, which `ignorableScanError` maps
+// here rather than to `unreadable`), and `max-size` is the per-file byte budget. What separates
+// `max-size` from the counted reasons is the size of the hole it leaves: the check drops exactly one
+// named file whose byte size was just read, while a depth or entries ceiling stops the walk early and
+// a denied read drops a log or a whole listing, each with an unknown amount of history behind it.
+// Counting a bounded budget the same way would keep any machine that permanently holds one oversized
+// log reporting "never fully collected", which is what makes this line actionable at all. (Every
+// reason also gets a path-carrying human diagnostic, so that is not part of the distinction.)
+// TestGrokBuildDoesNotCallASymlinkSkipAPartial and TestCollectDoesNotCallASymlinkSkipAPartial
+// (providers/pi) hold the symlink line; TestGrokBuildDoesNotCallAMaxSizeFileAPartial the max-size one.
+func PartialCategoryForReason(reason string) string {
+	switch reason {
+	case "max-depth":
+		return "depth"
+	case "max-entries", "unreadable":
+		return "entries"
+	default:
+		return ""
+	}
+}
+
+// PartialTally is the single counting rule behind every provider's partial line. Before this existed
+// each provider repeated the reason test and the mapping (`providers/pi` and `providers/grokbuild`
+// had byte-identical copies), so a change on one side left the other green - a mutation that cut
+// `max-entries` and `unreadable` out of the grok copy kept both packages passing.
+type PartialTally struct {
+	items      int
+	categories map[string]bool
+}
+
+func NewPartialTally() *PartialTally {
+	return &PartialTally{categories: map[string]bool{}}
+}
+
+// Skip records one `Options.OnSkipped` event. The item count and the category set advance together
+// from the same predicate, so they cannot drift: an uncounted reason adds neither.
+func (t *PartialTally) Skip(reason string) {
+	if t == nil {
+		return
+	}
+	category := PartialCategoryForReason(reason)
+	if category == "" {
+		return
+	}
+	t.items++
+	t.categories[category] = true
+}
+
+// Items is how many skipped entries were counted, for tests and diagnostics.
+func (t *PartialTally) Items() int {
+	if t == nil {
+		return 0
+	}
+	return t.items
+}
+
+// Line renders the compact line, or "" when nothing counted happened.
+func (t *PartialTally) Line(source string) string {
+	if t == nil {
+		return ""
+	}
+	return RenderPartialLine(source, t.items, t.categories)
+}
+
+func isContractSource(source string) bool {
+	for _, candidate := range contract.AllSources() {
+		if string(candidate) == source {
+			return true
+		}
+	}
+	return false
 }

@@ -62,9 +62,14 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	// appears in more than one fork.
 	seenEntryIDs := map[string]bool{}
 	scannedFiles := 0
+	// G6: one tally for the whole scan, so the round can say once, per source and without a path,
+	// that the bounded walk passed over history. Which reasons count lives in `sessionscan.PartialTally`,
+	// not here, so the rule cannot drift between providers.
+	partial := sessionscan.NewPartialTally()
 	err = sessionscan.Scan(root, sessionscan.Options{
 		Matches: func(name string) bool { return strings.HasSuffix(name, ".jsonl") },
 		OnSkipped: func(path, reason string) {
+			partial.Skip(reason)
 			if options.Stderr != nil {
 				options.Stderr("Skipping " + label + " session path (" + reason + "): " + path)
 			}
@@ -81,13 +86,29 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	// Signals "nothing to collect here" so an all-source run skips this source
 	// instead of reporting it as collected with zero usage.
 	if scannedFiles == 0 {
 		return nil, errors.New("No " + label + " sessions found: " + root)
 	}
-	return aggregate.Snapshots()
+	// Both failures above (no sessions at all, and a row the contract refuses) return before this
+	// point, so the line only ever accompanies a round that delivers: a round the caller records as
+	// `failed` must not also claim partial success. The earlier placement sat before
+	// `aggregate.Snapshots()`, which is exactly the hole
+	// TestFailedSnapshotRoundPrintsNoPartialLine closes - and no existing case noticed it, because
+	// they all failed the *scan*, not the aggregate.
+	//
+	// The delivered totals are a floor rather than an exact count. The path-carrying
+	// `Skipping ... (max-depth)` lines above stay for humans; they carry paths and `sync.mjs` cannot
+	// attribute them.
+	snapshots, err := aggregate.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	if line := partial.Line(string(source)); line != "" && options.Stderr != nil {
+		options.Stderr(line)
+	}
+	return snapshots, nil
 }
 
 // readUsageEvents yields one usage event per usage-carrying entry.

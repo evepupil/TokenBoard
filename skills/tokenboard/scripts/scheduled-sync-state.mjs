@@ -12,6 +12,22 @@ const scheduledSyncStatuses = new Set(['running', 'success', 'failed', 'deferred
 // stored: it embeds absolute session paths (`…/No Pi sessions found: /Users/dev/.pi/…`), and this
 // file is printed by `status.mjs`, which gets pasted into issues.
 const degradedSourceReasons = new Set(['scan-timeout', 'source-error'])
+// G6 step 2: the pruned-scan column. Its `reason` is a join over the same three words the client
+// prints, in the client's canonical order, so the closed set is seven strings rather than free text.
+// Kept deliberately separate from `degradedSourceReasons`: the two columns answer different questions
+// ("delivered nothing" vs "delivered most of it"), and merging them is what would make a partial
+// collection read as a missing one.
+export const partialCategoryWords = ['depth', 'entries', 'rootcut']
+export const partialSourceReasons = new Set([
+  'depth',
+  'entries',
+  'rootcut',
+  'depth|entries',
+  'depth|rootcut',
+  'entries|rootcut',
+  'depth|entries|rootcut'
+])
+
 // The closed usage set, so a hand-edited or corrupted file cannot name an arbitrary string as a
 // source and have it echoed back.
 const degradedSourceNames = new Set(usageSources)
@@ -49,6 +65,10 @@ export function writeScheduledSyncState(input, providedRuntime) {
   // never watched). An empty array is a claim: the round was watched and nothing was skipped.
   // Collapsing the two would make "no failures" and "nobody looked" read the same.
   const degradedSources = canonicalDegradedSources(input?.degradedSources)
+  const partialSources = canonicalPartialSources(input?.partialSources)
+  // A count of partial signals this skill could not name (see `createCollectorWatch`). Kept as a
+  // number, never as the unknown text, and omitted when it is not a positive integer.
+  const partialOther = canonicalPartialOther(input?.partialOther)
   const collection = canonicalCollectionSummary(input?.collection)
   const runtime = providedRuntime || productionRuntime()
   const path = scheduledSyncStatePath(stateDir, source)
@@ -62,6 +82,8 @@ export function writeScheduledSyncState(input, providedRuntime) {
     ...(input?.exitCode === undefined ? {} : { exitCode: canonicalExitCode(input.exitCode) }),
     ...(typeof input?.error === 'string' && input.error.trim() ? { error: input.error } : {}),
     ...(degradedSources ? { degradedSources } : {}),
+    ...(partialSources ? { partialSources } : {}),
+    ...(partialOther ? { partialOther } : {}),
     ...(collection ? { collection } : {})
   }
 
@@ -110,6 +132,8 @@ export function isScheduledSyncState(value) {
     (value.exitCode === undefined || Number.isSafeInteger(value.exitCode)) &&
     (value.error === undefined || (typeof value.error === 'string' && value.error.length > 0)) &&
     (value.degradedSources === undefined || isDegradedSourceList(value.degradedSources)) &&
+    (value.partialSources === undefined || isPartialSourceList(value.partialSources)) &&
+    (value.partialOther === undefined || (Number.isSafeInteger(value.partialOther) && value.partialOther > 0)) &&
     (value.collection === undefined || isCollectionSummary(value.collection))
   )
 }
@@ -202,6 +226,53 @@ function canonicalDegradedSources(value) {
   return [...reasons].map(([source, reason]) => ({ source, reason }))
 }
 
+// G6 step 2: same shape as the degraded column, separate meaning. A source pruned under two roots
+// unions its categories, always joined in `partialCategoryWords` order, so the persisted value is one
+// of the seven canonical strings and the reader can hold it to a closed set.
+function canonicalPartialOther(value) {
+  // `0` and absence mean the same thing to every consumer ("nothing went unreported"), and the row
+  // omits it rather than storing a claim. Anything else that is present is a caller bug, so it is
+  // refused here instead of being dropped on the floor: silently losing this count is exactly the
+  // invisible-partial failure G6 exists to remove.
+  if (value === undefined || value === 0) return undefined
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid TokenBoard scheduled sync partial other count: ${String(value)}`)
+  }
+  return value
+}
+
+function canonicalPartialSources(value) {
+  if (value === undefined) return null
+  if (!Array.isArray(value)) {
+    throw new Error('Invalid TokenBoard scheduled sync partial sources: an array is required')
+  }
+  const merged = new Map()
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Invalid TokenBoard scheduled sync partial source: an entry must be an object')
+    }
+    if (typeof entry.source !== 'string' || !degradedSourceNames.has(entry.source)) {
+      throw new Error('Invalid TokenBoard scheduled sync partial source: not a usage source')
+    }
+    if (typeof entry.reason !== 'string' || !partialSourceReasons.has(entry.reason)) {
+      throw new Error(`Invalid TokenBoard scheduled sync partial source reason for ${entry.source}`)
+    }
+    const count = entry.count
+    if (count !== undefined && (!Number.isSafeInteger(count) || count <= 0)) {
+      throw new Error(`Invalid TokenBoard scheduled sync partial source count for ${entry.source}`)
+    }
+    const previous = merged.get(entry.source)
+    const seen = previous?.words ?? new Set()
+    for (const word of entry.reason.split('|')) seen.add(word)
+    merged.set(entry.source, { words: seen, count: (previous?.count ?? 0) + (count ?? 0) })
+  }
+  return [...merged].map(([source, entry]) => ({
+    source,
+    reason: partialCategoryWords.filter((word) => entry.words.has(word)).join('|'),
+    ...(entry.count > 0 ? { count: entry.count } : {})
+  }))
+}
+
 // The per-round collection surface: what the client's own payload says it delivered. `upserted`
 // counts rows the server wrote this round, `skipped` counts rows it already had; neither is
 // per-source (the payload does not split them, and this wave adds no client protocol field), so
@@ -228,6 +299,25 @@ function canonicalCollectionSummary(value) {
     throw new Error('Invalid TokenBoard scheduled sync collection summary: unknown key')
   }
   return summary
+}
+
+function isPartialSourceList(value) {
+  // Bounded the same way the degraded list is: at most one entry per usage source, exactly two
+  // properties, and a reason from the closed set of canonical joins. `status.mjs` echoes these names
+  // into a report that gets pasted into issues, so an unbounded or duplicated list is not merely
+  // untidy - it is the shape that previously turned a notice into 60 KB of text.
+  if (!Array.isArray(value) || value.length > degradedSourceNames.size) return false
+  const seen = new Set()
+  return value.every((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+    if (Object.keys(entry).length !== 2 && Object.keys(entry).length !== 3) return false
+    if (typeof entry.source !== 'string' || !degradedSourceNames.has(entry.source)) return false
+    if (typeof entry.reason !== 'string' || !partialSourceReasons.has(entry.reason)) return false
+    if (entry.count !== undefined && (!Number.isSafeInteger(entry.count) || entry.count <= 0)) return false
+    if (seen.has(entry.source)) return false
+    seen.add(entry.source)
+    return true
+  })
 }
 
 function isDegradedSourceList(value) {

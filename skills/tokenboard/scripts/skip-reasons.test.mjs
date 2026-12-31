@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { coordinatedSync } from './coordinator.mjs'
@@ -263,4 +264,34 @@ test('the two round-5 waiver-safety reasons are part of the contract', () => {
   // report can count: an unreadable hard signal, and a waiver budget that cannot be written.
   assert.equal(skipReasons.hardSignalsUnreadable, 'hard-signals-unreadable')
   assert.equal(skipReasons.waiverUnavailable, 'waiver-unavailable')
+})
+
+// ---------------------------------------------------------------------------
+// G6 closure items 5/11/14. `PartialCategoryWords` in Go, `partialCategoryWords` in sync.mjs and
+// `partialSourceReasons` in scheduled-sync-state.mjs are three spellings of one contract. If the
+// client adds a word that the state file's closed set does not accept, the whole line is dropped and
+// the round reads `complete: true` - the exact failure mode this wave exists to remove. Pin the
+// three copies against each other from the Go source rather than by duplicating the words here.
+// ---------------------------------------------------------------------------
+
+test('the partial category vocabulary agrees across Go, the watch parser and the state reader', async () => {
+  const root = fileURLToPath(new URL('../../..', import.meta.url))
+  const goSource = readFileSync(join(root, 'clients/go/internal/collect/sessionscan/sessionscan.go'), 'utf8')
+  const wordsMatch = /var PartialCategoryWords = \[\]string\{([^}]*)\}/.exec(goSource)
+  assert.ok(wordsMatch, 'Go must declare PartialCategoryWords in one place')
+  const goWords = wordsMatch[1]
+    .split(',')
+    .map((word) => word.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
+
+  const { partialCategoryWords } = await import('./sync.mjs')
+  const { partialSourceReasons } = await import('./scheduled-sync-state.mjs')
+  assert.deepEqual(partialCategoryWords, goWords, 'sync.mjs must parse every word Go emits')
+
+  // The read-side closed set is exactly the canonical joins of those words in order.
+  const expected = new Set()
+  for (let mask = 1; mask < 1 << goWords.length; mask += 1) {
+    expected.add(goWords.filter((unused, index) => (mask & (1 << index)) !== 0).join('|'))
+  }
+  assert.deepEqual([...partialSourceReasons].sort(), [...expected].sort(), 'state reader closed set drifted')
 })

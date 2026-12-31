@@ -281,3 +281,80 @@ test('the scheduled collector refuses to answer without its own age bound', () =
   // the discriminating pair: same row, same clock, only the bound differs
   assert.equal(ask(60_000), undefined, 'a two-hour row is outside a one-minute bound')
 })
+
+// ---------------------------------------------------------------------------
+// G6 step 3. A round that only *pruned* items is the shape #117 created: exit 0, nothing in
+// `degradedSources`, and history the machine has never read (a whole directory, or single logs). Coverage must refuse it (that region
+// is exactly what the queued hook still has to collect), while the starvation clock must still credit
+// the round - otherwise a host pruned every day buys a multi-GB scan every waiver gap.
+// ---------------------------------------------------------------------------
+
+test('a run that pruned the requested source does not cover it', () => {
+  assert.equal(
+    covered(
+      stateFs({
+        partialSources: [{ source, reason: 'depth' }]
+      })
+    ),
+    false
+  )
+})
+
+test('a partial signal this skill cannot name still refuses coverage', () => {
+  // G6 closure item 14: `partialOther` is a count with no source attached, so it cannot be matched
+  // to the requested source. Coverage takes the uncertain answer - a queued signal loses one
+  // duplicate scan, while crediting the row would drop a region nobody has ever read.
+  assert.equal(covered(stateFs({ partialOther: 1 })), false)
+  assert.equal(covered(stateFs({ partialOther: 0 })), true, 'a zero count is not a signal')
+})
+
+test('an unattributed partial signal still counts as a collection for the starvation clock', () => {
+  // The asymmetry is the whole design (G6 step 3 ruling), so the carried field must not leak into
+  // the clock's question: it ignores both partial columns and looks only at `degradedSources`.
+  const fs = stateFs({ partialOther: 4 })
+  assert.equal(
+    lastVerifiedScheduledCollectMs({
+      stateDir,
+      source,
+      maxAgeMs: 24 * 3600_000,
+      now: () => Date.parse(now),
+      readFile: fs.readFile
+    }),
+    Date.parse(now),
+    'a pruned round delivered most of the tree, so it credits the gap'
+  )
+})
+
+test('a run that pruned another source still covers this one', () => {
+  assert.equal(
+    covered(
+      stateFs({
+        partialSources: [{ source: 'claude-code', reason: 'entries|rootcut' }]
+      })
+    ),
+    true,
+    'the marker is per-source, exactly as with degraded sources'
+  )
+})
+
+test('a pruned night is not coverage, but it still counts as a collection', () => {
+  // The asymmetry is the design, so it is pinned as one case: same state row, three consumers,
+  // two different answers. If someone "harmonises" them, this reddens.
+  const fs = stateFs({ partialSources: [{ source, reason: 'depth|entries' }] })
+  assert.equal(
+    sourceCoveredByScheduledRun({ stateDir, source, now, requestedAt: '2026-11-27T12:00:00.000Z', ...fs }),
+    false,
+    'coverage: a pruned region is still owed'
+  )
+  assert.equal(
+    lastVerifiedScheduledCollectMs({
+      stateDir,
+      source,
+      maxAgeMs: 24 * 3600_000,
+      now: () => Date.parse(now),
+      readFile: fs.readFile
+    }),
+    Date.parse(now),
+    'starvation: the round delivered, so the clock moves'
+  )
+})

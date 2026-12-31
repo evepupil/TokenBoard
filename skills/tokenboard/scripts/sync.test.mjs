@@ -31,9 +31,10 @@ import {
   recordScheduledFailure,
   runSyncInvocation,
   runSync,
-  writeRedactedOutput
+  writeRedactedOutput,
+  partialCategoryWords
 } from './sync.mjs'
-import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
+import { readScheduledSyncState, scheduledSyncStatePath, writeScheduledSyncState } from './scheduled-sync-state.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
 import { clientBinaryPath, recoverOrphanedBinary } from './client-binary.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
@@ -3074,4 +3075,224 @@ test('a skipped source travels from the collector stream into the state file on 
   } finally {
     rmSync(stateDir, { recursive: true, force: true })
   }
+})
+
+// ---------------------------------------------------------------------------
+// G6 step 2: `Partial <source> source: scan gap (...)` is the client's compact pruned-scan line
+// (`sessionwalk.PartialDiagnostic`). It has to land in its own column: `degradedSources` means "this
+// source delivered nothing", and a pruned scan delivered most of the tree.
+// ---------------------------------------------------------------------------
+
+test('a pruned scan is recorded as a partial source and stays out of the degraded column', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial claude-code source: scan gap (14 item(s) pruned: depth)',
+      'Partial codex source: scan gap (1 item(s) pruned: entries|rootcut)',
+      'Skipping qwen source: qwen daily exited with code 2',
+      'Skipping unavailable amp source: not installed'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [
+    { source: 'claude-code', reason: 'depth', count: 14 },
+    { source: 'codex', reason: 'entries|rootcut', count: 1 }
+  ])
+  assert.deepEqual(
+    result.degradedSources,
+    [{ source: 'qwen', reason: 'source-error' }],
+    'partial and degraded stay separate lists'
+  )
+  assert.doesNotMatch(JSON.stringify(result), /Users|projects|under /)
+})
+
+test('the same source pruned under two roots unions its categories', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (3 item(s) pruned: entries)',
+      'Partial codex source: scan gap (1 item(s) pruned: depth)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(
+    result.partialSources,
+    [{ source: 'codex', reason: 'depth|entries', count: 4 }],
+    'canonical order, counts summed, not first-seen order'
+  )
+})
+
+test('a partial line that is not exactly the compact shape is dropped entirely', async () => {
+  // The client's own format ends at the closing parenthesis, so anything trailing means a different
+  // producer (an older client, or the long diagnostic misrouted). Dropping the line is the safe
+  // answer: keeping it could carry a path into a report that is pasted into issues.
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (1 item(s) pruned: depth) under /Users/dev/.codex/sessions'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+})
+
+test('a partial line with an unknown word or an unknown slug is counted, never echoed', async () => {
+  // G6 closure item 14: the closed set still decides what is *written down* - no free text from a
+  // newer client may reach a report that gets pasted into issues - but silence is not the price.
+  // Each unnameable line increments `partialOther`, so `complete` turns false and the nightly
+  // coverage gate refuses the row, instead of a rename quietly becoming "nothing was pruned".
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (2 item(s) pruned: symlink)',
+      'Partial some-new-tool source: scan gap (1 item(s) pruned: depth)',
+      'Partial claude-code source: scan gap (0 item(s) pruned: )'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [], 'the closed set holds: nothing free-text reaches the state file')
+  assert.equal(result.partialOther, 3, 'three unnameable partial signals, none of them dropped quietly')
+  assert.doesNotMatch(JSON.stringify(result), /symlink|some-new-tool/)
+})
+
+test('a partial line with an impossible count is counted as drift, not treated as clean', async () => {
+  // Go's renderer returns an empty string for cuts <= 0, so a zero here means the producer changed.
+  // Silently ignoring it would read as "nothing was pruned", which is the failure mode of item 14.
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (0 item(s) pruned: depth)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+  assert.equal(result.partialOther, 1)
+})
+
+test('a negative or non-numeric item count is counted as partialOther, not dropped', async () => {
+  // G6 round 2 item 4: the old pattern required `\d+`, so `pruned: -3` matched nothing at all and the
+  // line vanished without a count - the one outcome the closed set was built to avoid. The count
+  // token is now read as text and only accepted when it is a positive integer; anything else says
+  // "a bounded walk passed over history" and must still show up as one unattributed signal.
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (-3 item(s) pruned: depth)',
+      'Partial claude-code source: scan gap (1.5 item(s) pruned: entries)',
+      'Partial pi source: scan gap (many item(s) pruned: depth)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+  assert.equal(result.partialOther, 3)
+  assert.doesNotMatch(JSON.stringify(result), /-3|1\.5|many/)
+})
+
+test('a partial line whose words are only partly known keeps the known part and counts the rest', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (4 item(s) pruned: depth|quantum)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 4 }])
+  assert.equal(result.partialOther, 1)
+})
+
+test('a clean round writes no partialOther claim', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (1 item(s) pruned: depth)'],
+    code: 0
+  })
+  assert.equal(
+    result.partialOther,
+    undefined,
+    'a fully named line is not an unreported signal, so the field stays absent'
+  )
+})
+
+test('a round nobody watched writes no partial marker at all', async () => {
+  // Same inherited-terminal shape the degraded column documents: no pipes means no witness, and an
+  // empty `partialSources: []` is a claim, so it must not be written here.
+  const { EventEmitter } = await import('node:events')
+  const child = new EventEmitter()
+  const result = await runCollectorProcess(
+    { command: 'collector', args: [], cwd: '/repo', env: {}, shell: false },
+    null,
+    {
+      spawn: () => {
+        queueMicrotask(() => child.emit('exit', 0, null))
+        return child
+      }
+    }
+  )
+  assert.equal(result.partialSources, undefined)
+})
+
+// ---------------------------------------------------------------------------
+// G6 closure F-C: multiple Codex homes are a supported configuration, so the same source emits one
+// `Partial codex source:` line per home. The watch must aggregate them into one partialSources entry
+// (counts summed, categories unioned), not produce N entries and not assume one line per source.
+// ---------------------------------------------------------------------------
+
+test('multiple homes of one source aggregate into a single partial entry', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (3 item(s) pruned: depth)',
+      'Partial codex source: scan gap (7 item(s) pruned: entries|rootcut)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth|entries|rootcut', count: 10 }])
+})
+
+test('the aggregated partial entry survives the scheduled state round trip', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-fc-'))
+  try {
+    const written = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'success',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      partialSources: [{ source: 'codex', reason: 'depth|entries|rootcut', count: 10 }],
+      partialOther: 2
+    })
+    assert.deepEqual(written.partialSources, [{ source: 'codex', reason: 'depth|entries|rootcut', count: 10 }])
+    assert.equal(written.partialOther, 2, 'the unattributed count has to survive being written down')
+    assert.deepEqual(readScheduledSyncState(scheduledSyncStatePath(stateDir)), written)
+    assert.throws(
+      () => writeScheduledSyncState({ stateDir, source: 'all', status: 'success', partialOther: -1 }),
+      /partial other count/,
+      'a negative count is a caller bug, not something to drop quietly'
+    )
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// G6 closure item 5/11: the compact line's category vocabulary is spelled in four places (Go's
+// sessionscan/sessionwalk renderers, this module's parser, and the state file's closed set). The
+// failure direction is silent `complete: true` - a new client word would be dropped by the closed set
+// here rather than reported. So the parser's list is asserted against the Go source, and unknown
+// words fall into `partialOther` instead of vanishing.
+// ---------------------------------------------------------------------------
+
+test('the partial category vocabulary matches the Go renderer and unknown words are counted', async () => {
+  const goSource = readFileSync(
+    new URL('../../../clients/go/internal/collect/sessionscan/sessionscan.go', import.meta.url),
+    'utf8'
+  )
+  const declared = /var PartialCategoryWords = \[\]string\{([^}]*)\}/.exec(goSource)
+  assert.ok(declared, 'Go must declare PartialCategoryWords as the single source of truth')
+  const goWords = declared[1]
+    .split(',')
+    .map((word) => word.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
+  assert.deepEqual(partialCategoryWords, goWords, 'skill parser drifted from the Go vocabulary')
+
+  const { partialSourceReasons } = await import('./scheduled-sync-state.mjs')
+  // The state closed set is exactly the non-empty canonical joins of the same words.
+  const joins = []
+  for (let mask = 1; mask < 1 << goWords.length; mask += 1) {
+    joins.push(goWords.filter((unused, index) => (mask & (1 << index)) !== 0).join('|'))
+  }
+  assert.deepEqual([...partialSourceReasons].sort(), joins.sort(), 'state closed set drifted')
+})
+
+test('an unknown category word is counted as partialOther, never dropped', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (2 item(s) pruned: depth|symlink)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 2 }])
+  assert.equal(result.partialOther, 1)
 })

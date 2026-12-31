@@ -63,10 +63,13 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 
 	roots := sessionRoots(options.GrokHome, options.Env)
 	scannedFiles := 0
+	// G6: one tally across both roots; the counted reason set lives in `sessionscan.PartialTally`.
+	partial := sessionscan.NewPartialTally()
 	for _, root := range roots {
 		err := sessionscan.Scan(root, sessionscan.Options{
 			Matches: func(name string) bool { return name == usageFileName },
 			OnSkipped: func(path, reason string) {
+				partial.Skip(reason)
 				if options.Stderr != nil {
 					options.Stderr("Skipping " + label + " session path (" + reason + "): " + path)
 				}
@@ -90,7 +93,18 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	if scannedFiles == 0 {
 		return nil, errors.New("No " + label + " sessions found: " + strings.Join(roots, ", "))
 	}
-	return aggregate.Snapshots()
+	// Only a round that delivers gets the line: both failures above return first, and a `failed` round
+	// must not also claim partial success. The delivered totals are a floor, not an exact count; the
+	// path-carrying `Skipping ... (max-depth)` lines above stay for humans, and `sync.mjs` cannot
+	// attribute them.
+	snapshots, err := aggregate.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	if line := partial.Line(string(source)); line != "" && options.Stderr != nil {
+		options.Stderr(line)
+	}
+	return snapshots, nil
 }
 
 // readUsageEvents yields one usage event per completed turn.

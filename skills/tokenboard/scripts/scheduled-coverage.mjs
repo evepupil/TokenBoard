@@ -22,8 +22,12 @@ import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync
 //     `failed` (a failed run may still have collected the source, but that cannot be told
 //     apart from one that never reached it; a duplicate scan is the accepted cost)
 //   - the file's own `source` field matches the file it was read from
-//   - the row does not mark the requested source as skipped this round (`degradedSources`, see
-//     `skippedRequestedSource`): a run that skipped that source never scanned it
+//   - neither column marks the requested source as skipped or pruned this round:
+//     `degradedSources` means the source delivered nothing (`degradedRequestedSource`, which the
+//     starvation clock also uses), and `partialSources` means a bounded walk passed over items of it (a directory, or logs it could not read)
+//     (`prunedOrSkippedRequestedSource`). Coverage uses the union of the two: a pruned region is
+//     exactly what the queued hook still owes, while the starvation clock deliberately credits the
+//     delivered round to avoid a scan storm.
 //   - the request predates the run's start (`requestedAt <= startedAt`): a signal that
 //     arrived while the run was already scanning may describe sessions written after that
 //     scan began, and only the run *started after* the request is guaranteed to include it
@@ -57,7 +61,7 @@ export function sourceCoveredByScheduledRun({ stateDir, source, requestedAt, now
     }
     if (!state || state.status !== 'success') continue
     if (state.source !== candidate) continue
-    if (skippedRequestedSource(state, source)) continue
+    if (prunedOrSkippedRequestedSource(state, source)) continue
     if (!coversRequestedSignal(state, requestedMs, current)) continue
     return true
   }
@@ -100,7 +104,7 @@ export function lastVerifiedScheduledCollectMs({ stateDir, source, maxAgeMs, now
     }
     if (!state || state.status !== 'success') continue
     if (state.source !== candidate) continue
-    if (skippedRequestedSource(state, source)) continue
+    if (degradedRequestedSource(state, source)) continue
     if (typeof state.completedAt !== 'string') continue
     const startedMs = Date.parse(state.startedAt)
     const completedMs = Date.parse(state.completedAt)
@@ -131,11 +135,33 @@ export function lastVerifiedScheduledCollectMs({ stateDir, source, maxAgeMs, now
 // rejecting the whole row would turn one slow provider into a nightly re-scan of everything.
 // Refusing this source costs one duplicate scan, which is the direction this gate is written to
 // prefer; the opposite direction loses the hook's sync.
-function skippedRequestedSource(state, source) {
+function listsSource(entries, source) {
   return (
-    Array.isArray(state.degradedSources) &&
-    state.degradedSources.some((entry) => entry && typeof entry === 'object' && entry.source === source)
+    Array.isArray(entries) && entries.some((entry) => entry && typeof entry === 'object' && entry.source === source)
   )
+}
+
+// The starvation clock's question: did this round *not collect* the source at all? Only the
+// degraded column answers that. Ruling G6 step 3 keeps partials out of it deliberately - a host whose
+// walk is pruned every day still delivered most of the tree, and treating that as "no collection"
+// would make it buy a multi-GB scan every waiver gap (worst case ~48/day): one form of starvation
+// traded for a scan storm. Visibility is solved by reporting, not by raising the pass rate.
+function degradedRequestedSource(state, source) {
+  return listsSource(state.degradedSources, source)
+}
+
+// Coverage's question is wider: a round that skipped the source **or** passed over items of it (a
+// cut directory, or logs it could not read) still owes that history. Crediting a pruned row would drop the queued signal for a part of the tree this
+// machine has never read, which is permanent data loss wearing a green round; the accepted cost is
+// one extra retry scan. The marker stays per-source, so the other twenty sources are unaffected.
+function prunedOrSkippedRequestedSource(state, source) {
+  // `partialOther` is the residue of a partial line this skill could not name - an unknown source
+  // slug or an unknown category word from a newer client. It carries no source, so it cannot be
+  // attributed to the requested one, and this gate's stated preference is the uncertain answer:
+  // refuse the row (cost: one duplicate scan) rather than credit a round that says it passed over
+  // history somewhere. The starvation clock deliberately keeps ignoring both partial columns.
+  if (Number.isSafeInteger(state.partialOther) && state.partialOther > 0) return true
+  return degradedRequestedSource(state, source) || listsSource(state.partialSources, source)
 }
 
 function coversRequestedSignal(state, requestedMs, nowMs) {

@@ -1183,6 +1183,11 @@ func CodexHomeHasPrunedSessions(codexHome string, symlinkRoots []string) (bool, 
 func (runner *scopeRunner) readSessionRoots(codexHome string, homeIndex int) ([]sessionRoot, [][]string, error) {
 	roots := make([]sessionRoot, 0, len(codexSessionRootNames))
 	pathsByRoot := make([][]string, 0, len(codexSessionRootNames))
+	// G6 step 1: the long per-root diagnostic says which root was cut and how to list the offenders;
+	// this collects the same gaps so the run can also say the machine-readable thing once for the
+	// whole source. Emitting inside the loop would print one Partial line per root and the skill
+	// attributes per source.
+	var scopeGaps []*sessionwalk.Gap
 	for _, name := range codexSessionRootNames {
 		rootPath := filepath.Join(codexHome, name)
 		files, ok, err := scopeResolveSessionFiles(rootPath, sessionwalk.Options{
@@ -1202,6 +1207,7 @@ func (runner *scopeRunner) readSessionRoots(codexHome string, homeIndex int) ([]
 			// sources, and the providerRun wires this sink to its stderr. The
 			// scoped collection then reports what it could read instead of failing
 			// the whole source over one over-deep subtree.
+			scopeGaps = append(scopeGaps, files.Gap)
 			if runner.options.OnProjectionDiagnostic != nil {
 				runner.options.OnProjectionDiagnostic(files.Gap.Diagnostic("codex"))
 			}
@@ -1224,6 +1230,11 @@ func (runner *scopeRunner) readSessionRoots(codexHome string, homeIndex int) ([]
 			homeIndex:    homeIndex,
 		})
 		pathsByRoot = append(pathsByRoot, files.Paths)
+	}
+	if runner.options.OnProjectionDiagnostic != nil {
+		if line := sessionwalk.PartialDiagnostic("codex", scopeGaps); line != "" {
+			runner.options.OnProjectionDiagnostic(line)
+		}
 	}
 	return roots, pathsByRoot, nil
 }
