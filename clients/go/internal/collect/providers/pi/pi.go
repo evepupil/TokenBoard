@@ -312,9 +312,10 @@ func defaultAgentDir() string {
 
 // G6 closure F-A: which ceilings cut a subtree. `symlink` is a policy refusal and `max-size` is a
 // single oversized file; neither is a directory of session history the walk lost, so neither produces
-// a `Partial` line. `unreadable` is a directory whose listing failed (chmod 000): the whole subtree
-// was skipped with the round succeeding, so it is reported as `rootcut` or `entries` below rather
-// than disappearing from the report.
+// a `Partial` line. `unreadable` is a directory whose listing failed (a denied read, or a path that
+// is not a directory on the platforms where that is observable): the whole subtree was skipped while
+// the round still succeeded, so it is reported in the `entries` category below rather than
+// disappearing from the report.
 func partialCategoryForReason(reason string) string {
 	switch reason {
 	case "max-depth":

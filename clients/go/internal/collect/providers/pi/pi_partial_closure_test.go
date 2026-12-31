@@ -3,8 +3,11 @@ package pi
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 )
 
 // G6 closure F-A / item 1. Two shapes of "a whole subtree was not read" that the round still
@@ -44,8 +47,15 @@ func TestCollectReportsEntriesCutAsPartialLine(t *testing.T) {
 }
 
 func TestCollectReportsUnreadableDirectoryAsPartialLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// `os.Chmod(dir, 0o000)` only clears the read-only attribute there; the listing still
+		// succeeds, so no subtree is actually lost and no line can be expected. The mapping this
+		// case exists to prove is asserted on every platform by
+		// TestPartialCategoryMappingIsPlatformIndependent below.
+		t.Skip("chmod 000 does not deny reads on Windows")
+	}
 	if os.Geteuid() == 0 {
-		t.Skip("root bypasses chmod 000")
+		t.Skip("root can read a 000-mode file")
 	}
 	agentDir := t.TempDir()
 	sessions := filepath.Join(agentDir, "sessions")
@@ -88,4 +98,33 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf)
+}
+
+// TestPartialCategoryMappingIsPlatformIndependent is the Windows tooth for the `unreadable` class.
+// A 000-mode directory can only be produced where POSIX permissions are honoured, so the end-to-end
+// case above skips there; the mapping it demonstrates must not skip with it, because an unreadable
+// directory reaching the report as anything other than `entries` - or a policy refusal suddenly
+// becoming a cut - is exactly the drift the category list exists to catch.
+func TestPartialCategoryMappingIsPlatformIndependent(t *testing.T) {
+	for reason, want := range map[string]string{
+		"unreadable":  "entries",
+		"max-entries": "entries",
+		"max-depth":   "depth",
+		"symlink":     "",
+		"max-size":    "",
+		"vanished":    "",
+	} {
+		if got := partialCategoryForReason(reason); got != want {
+			t.Fatalf("partialCategoryForReason(%q) = %q, want %q", reason, got, want)
+		}
+	}
+	// Rendered through the shared entry point, using only the mapping: an unreadable directory must
+	// produce the compact `entries` line, with no path and no reason string in it.
+	line := sessionscan.PartialLine("pi", 2, map[string]bool{partialCategoryForReason("unreadable"): true})
+	if line != "Partial pi source: scan gap (2 subtree(s) pruned: entries)" {
+		t.Fatalf("line = %q, want the compact entries form", line)
+	}
+	if empty := sessionscan.PartialLine("pi", 2, map[string]bool{partialCategoryForReason("symlink"): true}); empty != "" {
+		t.Fatalf("a policy refusal rendered a line: %q", empty)
+	}
 }
