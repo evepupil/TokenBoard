@@ -192,7 +192,7 @@ OpenCode / Pi / Grok Build / DeepSeek Harness 约束：
 - DSH 超限（压缩 512 MiB / 解压 4 GiB，单帧 1 GiB，以及目录扫描的深度/条目上限被截断）必须让该来源失败，不得跳过文件（跳过会让服务端历史被动下降）；`since` 窗口外的旧文件可按 mtime 预过滤（保留 24h 余量），窗口内不得按 mtime 丢数据。
 - 扫描用户主目录下的 session 必须 bounded：限制递归深度、不跟随 symlink、逐行流式读取。默认跳过超限文件；**DSH 例外**：压缩日志超限使来源失败而不是跳过（见上一条），普通文本日志流式读取、不设大小上限。
 - 这四类来源不安装 hook，不得进入 hook mode 采集，也不得参与 hook cursor warm。
-- 未安装的来源在 `--source all` 中按 unavailable 跳过；真实读取失败必须报错，禁止静默丢数据。
+- 未安装的来源在 `--source all` 中按 unavailable 跳过；真实读取失败必须报错（**或记入可见的剪枝上报**），禁止静默丢数据。本句正在另 PR 补全：被拒的目录列举在 `sessionscan`/`adapters/tools` 走「记剪枝事件 + 播 `Partial <source> source: scan gap (…)` + 该轮照常成功」，而让该源失败的一路仍覆盖 `sessionwalk`、`antigravityscan`、claude 适配层、openclaw 与 DSH；三分法与逐处行号见 `docs/specs/go-client-spec.md` §3 第 5 条（F-B 段）。
 
 ccusage 工具类来源约束（amp、droid、codebuff、hermes、goose、kilo、copilot、gemini-cli、kimi、qwen、openclaw、zcode）：
 
