@@ -3149,6 +3149,17 @@ test('a partial line with an unknown word or an unknown slug is counted, never e
   assert.doesNotMatch(JSON.stringify(result), /symlink|some-new-tool/)
 })
 
+test('a partial line with an impossible count is counted as drift, not treated as clean', async () => {
+  // Go's renderer returns an empty string for cuts <= 0, so a zero here means the producer changed.
+  // Silently ignoring it would read as "nothing was pruned", which is the failure mode of item 14.
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (0 subtree(s) pruned: depth)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+  assert.equal(result.partialOther, 1)
+})
+
 test('a partial line whose words are only partly known keeps the known part and counts the rest', async () => {
   const { result } = await captureCollector({
     stderr: ['Partial codex source: scan gap (4 subtree(s) pruned: depth|quantum)'],

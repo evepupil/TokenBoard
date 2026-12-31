@@ -779,11 +779,15 @@ export function createCollectorWatch() {
         // count the client should never have printed - still says "a bounded walk cut subtrees this
         // round", so it is counted rather than dropped. The count is all that is kept; the unknown
         // text never reaches the state file, `status` or a notice.
-        if (!degradedSourceNames.has(source) || known.length === 0 || known.length !== seen.size) {
+        const named = degradedSourceNames.has(source) && known.length > 0 && known.length === seen.size
+        const counted = Number.isSafeInteger(count) && count > 0
+        if (!named || !counted) {
           partialOther += 1
-          if (!degradedSourceNames.has(source) || known.length === 0) return
+          // Only a line this mirror can still attribute to a source keeps an entry. An impossible
+          // count (`pruned: 0`) arrives with valid words, and dropping it without the count would
+          // re-open the same hole: the renderer in Go never prints cuts <= 0, so it means drift.
+          if (!counted || !degradedSourceNames.has(source) || known.length === 0) return
         }
-        if (!Number.isSafeInteger(count) || count <= 0) return
         // F-C: a supported multi-home configuration (TOKENBOARD_CODEX_HOMES) runs the same source's
         // scoped collect once per home, so the client prints several `Partial codex source: ...` lines
         // for one round. One entry per source, `<n>` summed and categories unioned in canonical order
