@@ -59,6 +59,9 @@ export function runNotify(options = {}) {
   const trigger = { kind: 'notify', source }
   return coordinatedSync(trigger, {
     stateDir,
+    // Every other knob below resolves from `env`; the resource gate has to read the same object or
+    // an embedder that passes its own env silently keeps getting `process.env` inside the coordinator.
+    env,
     cooldownMs: readNotifyCooldownMs(options.cooldownMs, env, options.configCooldownMs),
     failureBackoffMs: readNotifyFailureBackoffMs(options.failureBackoffMs, env, options.configFailureBackoffMs),
     scheduleWindow: readNotifyScheduleWindow(options.scheduleTimes, env, options.configScheduleTimes),

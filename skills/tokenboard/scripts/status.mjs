@@ -17,10 +17,13 @@ import { redactPath } from './redact-path.mjs'
 import { deviceLinkStatus } from './device-link.mjs'
 import { hookStatus } from './hooks.mjs'
 import { readNotifyWorkerErrors } from './notify.mjs'
+import { hardPressureReasons } from './resource-pressure.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
 import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { readClientVersionState } from './client-version-state.mjs'
 import { listServerDeferrals } from './upload-deferral.mjs'
+import { usageSources } from './usage-sources.mjs'
+import { isKnownSkipReason } from './skip-reasons.mjs'
 
 // A recorded routing value normalizes to what the collector will see; an invalid one
 // reports the literal "invalid" so status never hides a stuck-off switch behind absence.
@@ -152,7 +155,7 @@ export function buildStatus({
     // The server's own retry floor (Retry-After) recorded by the collector, keyed by
     // source. A scheduled sync deferred for it is not a fault; this is what makes the
     // wait visible instead of looking like a stalled sync.
-    ...(uploadDeferral ? { uploadDeferral } : {}),
+    ...(uploadDeferral ? { uploadDeferral: publicServerDeferrals(uploadDeferral) } : {}),
     // Fatal diagnostics from the detached notify worker. The worker's stdio is
     // ignored, so without this the only sign that a hook stopped dispatching
     // is the absence of runs.
@@ -211,6 +214,18 @@ function publicClientStatus(client) {
   }
 }
 
+// Skip reasons are read from a user-writable file and this report gets pasted into issues, so an
+// unlisted reason is counted (in `other`) but never named — the same bound #116 put on
+// `degradedSources` after a hand-edited state file made a notice 60,011 characters long. The names
+// come from `skip-reasons.mjs`, which the coordinator's producers also use, so there is no mirror to
+// fall out of date and nothing mutable to widen here.
+
+// A day without a collection, and at least five refusals to explain it. Fewer than five skips is
+// indistinguishable from a machine nobody used today; the reporting machine sits at 73 skips in a
+// single day, so the floor never hides the case this block exists for.
+export const starvationNoticeAfterMs = 24 * 60 * 60 * 1000
+export const starvationNoticeMinSkips = 5
+
 // Aggregates the coordinator's bounded run-log directory (1024 files max) into per-status
 // counts for the last 7 days. Run logs contain local paths and full diagnostic output, so
 // this reports only counts and a timestamp — never file contents or error text. A half-written
@@ -241,37 +256,189 @@ export function collectRecentRunSummary(
     skippedReasons: {},
     lastErrorAt: null
   }
+  // Newest first, so the trailing run of refusals can be read without walking the whole log twice.
+  const ordered = []
+  // Which hard signals stopped answering, aggregated across the **7-day window this function already
+  // scans** — a union, not a live status. A probe that failed once six days ago still appears here
+  // until that record ages out; narrowing this to the newest run would hide exactly the shape that
+  // matters (a probe flaking twice a day and self-healing before every read). README and SKILL.md
+  // both state the window, because "names only" without it reads like a current fault.
+  // Signal names only — the same field on a
+  // run record sits next to probe detail that can carry paths, and this report gets pasted into
+  // issues, so anything outside the signal vocabulary is counted and never echoed.
+  const missingSignals = new Set()
+  let unknownSignals = 0
   for (const name of names) {
     const match = /^(\d{4}-\d{2}-\d{2})T/.exec(name)
     if (!match || !name.endsWith('.json')) continue
     const startedMs = Date.parse(`${match[1]}T00:00:00.000Z`)
     if (!Number.isFinite(startedMs) || startedMs < windowStartMs) continue
     summary.total += 1
+    const atMs = runStartMs(name)
     try {
       const parsed = JSON.parse(readFile(join(runsDir, name), 'utf8'))
-      if (parsed.status === 'success') summary.success += 1
-      else if (parsed.status === 'error') {
+      for (const signal of Array.isArray(parsed.coordination?.hardEvidenceMissing)
+        ? parsed.coordination.hardEvidenceMissing
+        : []) {
+        if (typeof signal === 'string' && hardPressureReasons.includes(signal)) missingSignals.add(signal)
+        else unknownSignals += 1
+      }
+      if (parsed.status === 'success') {
+        summary.success += 1
+        ordered.push({ kind: 'success', atMs })
+      } else if (parsed.status === 'error') {
         summary.error += 1
-        // runId embeds the ISO start time with ':' replaced by '-'; restore it just long
-        // enough to Date.parse the prefix before the random suffix.
-        const timestampPart = name.slice(0, name.indexOf('.json'))
-        const runStarted = Date.parse(timestampPart.slice(0, 24).replace(/T(\d{2})-(\d{2})-(\d{2})/, 'T$1:$2:$3'))
-        if (Number.isFinite(runStarted) && (!summary.lastErrorAt || runStarted > Date.parse(summary.lastErrorAt))) {
-          summary.lastErrorAt = new Date(runStarted).toISOString()
+        if (Number.isFinite(atMs) && (!summary.lastErrorAt || atMs > Date.parse(summary.lastErrorAt))) {
+          summary.lastErrorAt = new Date(atMs).toISOString()
         }
+        ordered.push({ kind: 'error', atMs })
       } else if (parsed.status === 'skipped') {
         summary.skipped += 1
-        const reason = parsed.coordination?.skippedReason
-        if (typeof reason === 'string' && reason) {
-          summary.skippedReasons[reason] = (summary.skippedReasons[reason] || 0) + 1
+        // The reason is used two ways below — as a `skippedReasons` key and as `lastSkippedReason` —
+        // and both go through the closed set, so a run log that carries free text is counted (in
+        // `other`) but never rendered. A skip that recorded no reason at all is not "an unknown
+        // reason": it stays out of the map entirely, which is what it has always meant.
+        const rawReason = parsed.coordination?.skippedReason
+        const hasReason = typeof rawReason === 'string' ? rawReason.length > 0 : rawReason != null
+        const knownReason = isKnownSkipReason(rawReason) ? rawReason : undefined
+        if (hasReason) {
+          const bucket = knownReason ?? 'other'
+          summary.skippedReasons[bucket] = (summary.skippedReasons[bucket] || 0) + 1
         }
-      } else summary.invalid += 1
+        ordered.push({ kind: 'skipped', atMs, ...(knownReason ? { reason: knownReason } : {}) })
+      } else {
+        summary.invalid += 1
+        ordered.push({ kind: 'invalid', atMs })
+      }
     } catch {
       summary.invalid += 1
+      ordered.push({ kind: 'invalid', atMs })
     }
   }
+  if (missingSignals.size > 0) summary.hardEvidenceMissing = [...missingSignals].sort()
+  if (unknownSignals > 0) summary.hardEvidenceMissingOther = unknownSignals
   if (summary.lastErrorAt === null) delete summary.lastErrorAt
-  return summary
+  ordered.sort((left, right) => (right.atMs ?? 0) - (left.atMs ?? 0))
+  return Object.assign(summary, starvationFrom(ordered, now.getTime()))
+}
+
+// runId embeds the ISO start time with ':' replaced by '-'; restore it just long enough to
+// Date.parse the prefix before the random suffix.
+function runStartMs(name) {
+  const timestampPart = name.slice(0, name.indexOf('.json'))
+  const parsed = Date.parse(timestampPart.slice(0, 24).replace(/T(\d{2})-(\d{2})-(\d{2})/, 'T$1:$2:$3'))
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+// Reads the streak of refusals that sits on top of the log. The fields are added only when there is
+// something to say, so a normally throttled week serialises exactly as it did before this existed.
+function starvationFrom(ordered, nowMs) {
+  let skips = 0
+  let lastSuccessAtMs = null
+  // R4-3. A success record stamped ahead of this clock (fast clock at write time, a snapshot
+  // restored backwards, a hand-edited log) is not evidence of a recent collection, and it must not
+  // end the walk either: it sorts to the top of the log, so treating it as the boundary meant one
+  // bad record silently cancelled the entire starvation notice. Walk past it, keep counting, and
+  // say what happened in its own words.
+  let futureSuccessAtMs = null
+  let lastSkippedAtMs = null
+  let lastSkippedReason
+  const reasons = {}
+  for (const record of ordered) {
+    // A record whose status could not be read says nothing either way, and guessing would put an
+    // accusation into a report an operator pastes into an issue.
+    if (record.kind === 'invalid') return {}
+    if (record.kind === 'success') {
+      if (Number.isFinite(record.atMs) && record.atMs > nowMs) {
+        if (futureSuccessAtMs === null) futureSuccessAtMs = record.atMs
+        continue
+      }
+      lastSuccessAtMs = record.atMs
+      break
+    }
+    // An error in between is a different complaint (already carried by `error` and `lastErrorAt`);
+    // it does not erase the skips it sits among, and it is not counted as one.
+    if (record.kind !== 'skipped') continue
+    skips += 1
+    if (lastSkippedAtMs === null) {
+      lastSkippedAtMs = record.atMs
+      lastSkippedReason = record.reason
+    }
+    if (record.reason) reasons[record.reason] = (reasons[record.reason] || 0) + 1
+  }
+  if (skips < starvationNoticeMinSkips) return {}
+  // Only non-future successes reach `ageMs`, so the age cannot go negative here; the floor itself
+  // is untouched — dropping `starvationNoticeAfterMs` to 0 would "fix" this by alarming on every
+  // ordinary cooldown streak.
+  const starved = lastSuccessAtMs === null || nowMs - lastSuccessAtMs >= starvationNoticeAfterMs
+  if (!starved) return {}
+  const pairs = Object.entries(reasons)
+    .map(([reason, count]) => `${reason} ${count}`)
+    .join('、')
+  return {
+    skippedSinceLastSuccess: skips,
+    skippedSinceLastSuccessReasons: reasons,
+    ...(lastSkippedAtMs === null ? {} : { lastSkippedAt: new Date(lastSkippedAtMs).toISOString() }),
+    ...(lastSkippedReason ? { lastSkippedReason } : {}),
+    // The raw value is shown either way — including the future one — because the reader needs to see
+    // *which* record could not be trusted, not just that something was wrong with the clock.
+    ...(lastSuccessAtMs === null && futureSuccessAtMs === null
+      ? {}
+      : { lastSuccessAt: new Date(lastSuccessAtMs ?? futureSuccessAtMs).toISOString() }),
+    // Round 9 P3-B. The unusable instant is deliberately echoed unchanged (no consumer derives a
+    // duration from it, and readers expect the recorded value), so the trustworthiness needs its own
+    // machine-readable flag instead of asking every reader to compare the date against its own clock.
+    ...(futureSuccessAtMs === null ? {} : { lastSuccessInFuture: true }),
+    starved: true,
+    // `（${pairs}）` only when there is a group to show, and no promise about how many days the
+    // window covers: the run log is pruned by entry count (`defaultMaxRunLogs`), not by date, so the
+    // reachable span is however many runs fit in that cap — about 5.5 days on the reporting machine.
+    notice:
+      lastSuccessAtMs === null && futureSuccessAtMs !== null
+        ? `上次成功记录的时刻晚于本机时钟，不能当作近期采集：连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+        : lastSuccessAtMs === null
+          ? `可见运行记录内从未采成：连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+          : `距上次成功采集已超过 24 小时，连续跳过 ${skips} 次${pairs ? `（${pairs}）` : ''}`
+  }
+}
+
+// Both state files below are keyed by usage source and are ordinary user-writable files, so a key
+// outside the closed set is counted but never echoed. `all` is the whole-collector pause the client
+// writes and is reportable too. Same shape as #116's `degradedSources` bound and the skip-reason
+// closed set — three openings of one proposition, now all three closed.
+const reportableSources = new Set([...usageSources, 'all'])
+
+function latestIso(values) {
+  let latest = null
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    if (!Number.isFinite(Date.parse(value))) continue
+    if (latest === null || Date.parse(value) > Date.parse(latest)) latest = value
+  }
+  return latest
+}
+
+// Folds unnamed sources into one `other` entry that keeps the count and the latest deadline, so
+// folding never makes the report claim a shorter pause than the machine actually has.
+function foldUnreportedSources(entries, otherEntry) {
+  const named = {}
+  const unnamed = []
+  for (const [source, value] of entries) {
+    if (!value || typeof value !== 'object') continue
+    if (reportableSources.has(source)) named[source] = value
+    else unnamed.push(value)
+  }
+  if (unnamed.length > 0) named.other = otherEntry(unnamed)
+  return { named, unnamed }
+}
+
+function publicServerDeferrals(value) {
+  if (!value || typeof value !== 'object') return null
+  const { named } = foldUnreportedSources(Object.entries(value), (list) => ({
+    resumeNotBefore: latestIso(list.map((entry) => entry.resumeNotBefore)),
+    count: list.length
+  }))
+  return Object.keys(named).length > 0 ? named : null
 }
 
 function publicScheduledSync(value) {
@@ -636,19 +803,30 @@ function readUploadBackoff(stateDir) {
     if (typeof parsed !== 'object' || parsed === null) return null
     const now = Date.now()
     const active = (value) => typeof value === 'string' && Date.parse(value) > now
-    const sources = {}
+    const allEntries = []
+    const pairs = []
     if (typeof parsed.sources === 'object' && parsed.sources !== null) {
       for (const [source, entry] of Object.entries(parsed.sources)) {
         if (typeof entry !== 'object' || entry === null) continue
         if (!active(entry.pausedUntil)) continue
-        sources[source] = {
+        const value = {
           pausedUntil: entry.pausedUntil,
           consecutiveFailures: Number.isSafeInteger(entry.consecutiveFailures) ? entry.consecutiveFailures : null
         }
+        allEntries.push(value)
+        pairs.push([source, value])
       }
     }
+    // The aggregate keeps every active pause, named or not, so folding a name away can never make
+    // the report claim a shorter pause than the machine has.
+    const { named } = foldUnreportedSources(pairs, (list) => ({
+      pausedUntil: latestIso(list.map((entry) => entry.pausedUntil)),
+      consecutiveFailures: null,
+      count: list.length
+    }))
+    const sources = named
     const legacyActive = active(parsed.pausedUntil)
-    const sourceEntries = Object.values(sources)
+    const sourceEntries = allEntries
     if (!legacyActive && sourceEntries.length === 0) return null
     // Order by the parsed instant: Go writes RFC3339Nano and would not sort
     // against the collector's toISOString spelling as strings.

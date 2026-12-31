@@ -64,6 +64,55 @@ export function sourceCoveredByScheduledRun({ stateDir, source, requestedAt, now
   return false
 }
 
+// The same row, asked a different question: when did a scheduled run last verifiably collect this
+// source? The coverage gate asks "was this signal already handled", which needs the request time;
+// the resource-pressure gate asks "has anything been collected lately", which does not. Everything
+// else is deliberately shared, because a scheduled round is only evidence of a scan under the same
+// conditions: finished (`success`, not `running`/`deferred`/`failed`), naming itself consistently,
+// not skipping the source we care about, and recent enough to still be the newest word on it —
+// the state file is overwritten every run, so an old completion proves nothing (same bound as
+// age bound the caller passes in.
+//
+// This exists so starvation is measured against *all* collection, not only the hook path's.
+// `last-success.json` is written by `coordinator.mjs` alone, and the scheduled sync never passes
+// through the coordinator: on an install where the nightly run works, a hook that judged staleness
+// from the hook checkpoint alone would consider itself starved forever and keep taking waived
+// scans that the schedule has already made redundant.
+export function lastVerifiedScheduledCollectMs({ stateDir, source, maxAgeMs, now = Date.now, readFile } = {}) {
+  if (typeof stateDir !== 'string' || !stateDir) return undefined
+  if (typeof source !== 'string' || !source) return undefined
+  // The caller supplies how far back a completion still counts, and a missing bound yields no
+  // evidence rather than falling back to the coverage window. `maximumCoverCompletionAgeMs` answers
+  // "did this round already cover that queued signal", which is a different question from "is this
+  // collection recent enough to count against the starvation window": sharing one constant made the
+  // 48h window behave as 24h and left no knob that could raise it back.
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return undefined
+  const current = typeof now === 'function' ? now() : now
+  if (!Number.isFinite(current)) return undefined
+  const runtime = typeof readFile === 'function' ? { readFile } : undefined
+  let latest
+  for (const candidate of scheduledStateSources(source)) {
+    let state
+    try {
+      state = readScheduledSyncState(scheduledSyncStatePath(stateDir, candidate), runtime)
+    } catch {
+      continue
+    }
+    if (!state || state.status !== 'success') continue
+    if (state.source !== candidate) continue
+    if (skippedRequestedSource(state, source)) continue
+    if (typeof state.completedAt !== 'string') continue
+    const startedMs = Date.parse(state.startedAt)
+    const completedMs = Date.parse(state.completedAt)
+    if (!Number.isFinite(startedMs) || !Number.isFinite(completedMs)) continue
+    if (completedMs < startedMs) continue
+    if (completedMs > current) continue
+    if (current - completedMs > maxAgeMs) continue
+    if (latest === undefined || completedMs > latest) latest = completedMs
+  }
+  return latest
+}
+
 // The shape this catches is a row that recorded `success` while naming the requested source as
 // skipped. It is reachable rather than theoretical: `buildSyncInvocation` injects
 // `TOKENBOARD_FAIL_ON_SOURCE_ERROR` through `onlyWhenUnset`, which keys on the *name*, so an

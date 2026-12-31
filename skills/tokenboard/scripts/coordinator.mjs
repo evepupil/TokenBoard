@@ -26,8 +26,13 @@ import {
 import { cleanStateDirPath } from './config.mjs'
 import { errorMessage } from './error-message.mjs'
 import { currentProcessStartIdentity, probeProcessStartIdentity } from './process-liveness.mjs'
-import { sourceCoveredByScheduledRun as scheduledRunCoversSource } from './scheduled-coverage.mjs'
+import {
+  lastVerifiedScheduledCollectMs,
+  sourceCoveredByScheduledRun as scheduledRunCoversSource
+} from './scheduled-coverage.mjs'
 import { isWithinScheduleWindow, scheduleDayCandidate } from './schedule.mjs'
+import { skipReasons } from './skip-reasons.mjs'
+import { resolveStarvationAttemptGapMs, resolveStarvationWindowMs } from './resource-pressure.mjs'
 
 const defaultLockTimeoutMs = 60_000
 const defaultLockTimeoutRetryDelayMs = 60_000
@@ -152,7 +157,7 @@ function runCoordinator(trigger, runtime, result) {
   try {
     const pendingSources = readSignalSources(runtime)
     if (lock.waited && pendingSources.length === 0) {
-      return { ...result, waitedForLock: true, skippedSync: true }
+      return { ...result, waitedForLock: true, skippedSync: true, skippedReason: skipReasons.noPendingSignal }
     }
     let syncSources = mergeSources(pendingSources, [trigger.source])
     // A scheduled run that finished after the request already collected a source — whether
@@ -232,7 +237,7 @@ function runCoordinator(trigger, runtime, result) {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'scheduled-covered'
+        skippedReason: skipReasons.scheduledCovered
       }
     }
     const remainingMs = cooldownRemainingMs(runtime)
@@ -265,17 +270,65 @@ function runCoordinator(trigger, runtime, result) {
     // the scheduled sync — which never passes through here — is the backstop. No trailing
     // retry is scheduled: under sustained pressure it would only re-probe and re-skip, and the
     // next real trigger re-evaluates anyway.
-    const pressure = runtime.resourcePressure ? runtime.resourcePressure() : null
+    // The gate is told how long this machine has gone without collecting, from the same
+    // checkpoint the cooldown above uses, so a soft-only breach (load) cannot starve the hook
+    // forever the way it did on the reporting machine between 2026-12-26 and 12-30. The probe
+    // decides the trade; this side only supplies the state it cannot see.
+    const staleAfterMs = resolveStarvationWindowMs(runtime.env)
+    const attemptGapMs = resolveStarvationAttemptGapMs(runtime.env)
+    const lastAttemptMs = lastStarvationAttemptMs(runtime)
+    const waiverBudgetOpen = lastAttemptMs === null || runtime.now() - lastAttemptMs >= attemptGapMs
+    const pressure = runtime.resourcePressure
+      ? runtime.resourcePressure({
+          lastCollectionMs: lastCollectionMs(runtime, trigger.source, staleAfterMs),
+          nowMs: runtime.now(),
+          staleAfterMs,
+          waiverBudgetOpen
+        })
+      : null
     if (pressure?.pressured) {
       keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
+      // `hard-evidence-missing` is the probe saying "I could not tell", not "the host is busy". It
+      // keeps its own reason so `status.mjs` can count it separately: on the reporting machine the
+      // darwin swap probe pointed at a path that does not exist, and every other platform move
+      // would look identical to a healthy deferral under the shared `resource-pressure` name.
+      // Keyed on the probe's own verdict rather than on the presence of the missing list, because
+      // the two can coexist: memory genuinely at 4% *and* swap unreadable is a real hard deferral,
+      // and reporting that as "unreadable" would hide the pressure that is actually there.
+      const unreadable = pressure.reason === 'hard-evidence-missing'
+      // Two explicit returns rather than a ternary on `skippedReason`: the drift guard recognises a
+      // module reference only in that position, and routing the name through a local variable or a
+      // conditional is precisely the shape it could not see.
+      if (unreadable) {
+        return {
+          ...result,
+          waitedForLock: lock.waited,
+          skippedSync: true,
+          skippedReason: skipReasons.hardSignalsUnreadable,
+          hardEvidenceMissing: pressure.hardEvidenceMissing,
+          resourcePressure: pressure.detail
+        }
+      }
       return {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'resource-pressure',
-        resourcePressure: pressure.detail
+        skippedReason: skipReasons.resourcePressure,
+        resourcePressure: pressure.detail,
+        // Round 9 P2. The deferral here is caused by a real breach, but a second probe may still have
+        // answered with nothing, and "not blocking an idle machine" was only ever agreed on the
+        // condition that the blindness stays visible. Without this line a host with memory at 4% and a
+        // dead swap reader reports `{"resource-pressure": N}` forever and the half-blind floor cannot
+        // be found at all.
+        ...(pressure.hardEvidenceMissing?.length ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] } : {})
       }
     }
+    // Granting a waiver is a spend, not a free pass: the attempt is recorded before the scan starts,
+    // so a run that dies on the lock, crashes, or never reaches the upload still costs the next hook
+    // the gap. Without this the waiver feeds on itself — a failed waiver never writes the success
+    // checkpoint, so the following run reads just as starved and the machine trades "never collects"
+    // for "always scans".
+    const starvationWaiver = pressure?.starved === true
     // The cooldown above is scoped to the last *success*. Without this check a failing upload
     // endpoint means every session-end trigger starts a fresh scan that fails again — on
     // 2026-11-24 one such run spent 26.4 minutes scanning and then timed out at upload, with
@@ -291,15 +344,44 @@ function runCoordinator(trigger, runtime, result) {
         ...result,
         waitedForLock: lock.waited,
         skippedSync: true,
-        skippedReason: 'failure-backoff',
+        skippedReason: skipReasons.failureBackoff,
         failureBackoffRemainingMs: failureRemainingMs
+      }
+    }
+
+    // Spend the waiver only once the run is actually going to scan. Recording it above the
+    // failure-backoff gate let an endpoint outage burn a 30-minute budget on a run that never
+    // started, which is the cost of the waiver without any of its collection.
+    if (starvationWaiver && !recordStarvationAttempt(runtime)) {
+      // No budget record means no bound, and an unbound waiver is 60 scans an hour rather than 2.
+      // Refusing the waiver is the safe direction: a state directory that cannot be written is also
+      // one where the success checkpoint, the cursors and the run log cannot be written, so the scan
+      // this would buy could not be recorded or acknowledged either. The cost is that a transient
+      // write error closes the waiver channel until writes come back — acceptable next to the
+      // alternative, and it is visible as its own skip reason rather than silent.
+      keepCooldownTrigger(trigger, runtime, pendingSources, syncSources, coveredSet)
+      return {
+        ...result,
+        waitedForLock: lock.waited,
+        skippedSync: true,
+        skippedReason: skipReasons.waiverUnavailable,
+        starvationAttemptError: runtime.starvationAttemptError,
+        // By construction a waiver is only ever *sought* when the hard signals all answered (the
+        // probe refuses it first, under `hard-signals-unreadable`), so this list is empty here today.
+        // Carried anyway: SKILL.md promises users that the signal name is reported on a refusal, and
+        // that should hold by construction rather than by a reach argument the next refactor voids.
+        ...(pressure?.hardEvidenceMissing?.length ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] } : {})
       }
     }
 
     const completed = {
       ...result,
       ...runLockedCycles(trigger, runtime, syncSources, lock.owner.token),
-      waitedForLock: lock.waited
+      waitedForLock: lock.waited,
+      ...(starvationWaiver ? { starvationWaiver: true } : {}),
+      // R4-2 visibility: since a blind probe no longer blocks an idle machine, the only way to learn
+      // that this host's floor is not answering is to record it on the run that went ahead anyway.
+      ...(pressure?.hardEvidenceMissing?.length ? { hardEvidenceMissing: [...pressure.hardEvidenceMissing] } : {})
     }
     completedResult = completed
     writeFailureCheckpoint(completed, runtime)
@@ -363,7 +445,7 @@ function acquireCoordinatorLock(lockPath, trigger, runtime, result) {
         ...result,
         waitedForLock: true,
         skippedSync: true,
-        skippedReason: 'lock-timeout',
+        skippedReason: skipReasons.lockTimeout,
         error: wait.error || 'lock timeout',
         trailingScheduled,
         ...(trailingScheduled ? { trailingDelayMs } : {}),
@@ -411,7 +493,7 @@ function skippedForScheduledWindow({ trigger, runtime, result, lock, trailingSou
     ...result,
     waitedForLock: lock.waited,
     skippedSync: true,
-    skippedReason: 'scheduled-window',
+    skippedReason: skipReasons.scheduledWindow,
     ...(scheduled ? { trailingScheduled: true, trailingDelayMs: delayMs } : {}),
     trailingSources
   }
@@ -493,7 +575,7 @@ function cooldownResult({ result, lock, remainingMs, trailingScheduled, trailing
     ...result,
     waitedForLock: lock.waited,
     skippedSync: true,
-    skippedReason: 'cooldown',
+    skippedReason: skipReasons.cooldown,
     cooldownRemainingMs: remainingMs,
     trailingScheduled,
     ...(trailingScheduled ? { trailingDelayMs: remainingMs } : {}),
@@ -594,6 +676,7 @@ function buildRuntime(options = {}) {
     throw new Error('coordinatedSync requires executeSync')
   }
   const processValue = options.process || process
+  const env = options.env || process.env
   const platform = options.platform || process.platform
   const nodeVersion = options.nodeVersion || process.versions.node
   const readProcessStartIdentity = options.readProcessStartIdentity
@@ -630,6 +713,7 @@ function buildRuntime(options = {}) {
   return {
     stateDir: readStateDir(options),
     executeSync: options.executeSync,
+    env,
     cooldownMs: numberOrDefault(options.cooldownMs, 300_000),
     // Zero disables it; `notify.mjs` resolves the env/config value and the validator there
     // allows an explicit 0 for exactly this.
@@ -798,6 +882,106 @@ function cooldownRemainingMs(runtime) {
   const elapsedMs = runtime.now() - timestamp
   if (elapsedMs < 0) return 0
   return Math.max(0, runtime.cooldownMs - elapsedMs)
+}
+
+// The last time a hook-path sync actually collected, for the resource-pressure gate. Deliberately
+// never throws: `cooldownRemainingMs` may fail a run over a damaged checkpoint because that file is
+// what its own debounce reads, but here a bad value can only cost one extra scan or one extra
+// deferral, and the next successful run rewrites it. A future timestamp is passed through as-is and
+// judged unusable by the probe, which is the same shape `cooldownRemainingMs` uses for its own guard.
+function lastSuccessfulSyncMs(runtime) {
+  const path = join(runtime.stateDir, 'last-success.json')
+  if (!runtime.exists(path)) return undefined
+  let raw
+  try {
+    raw = readTimestamp(path, runtime)
+  } catch {
+    return undefined
+  }
+  const timestamp = new Date(raw).getTime()
+  return Number.isNaN(timestamp) ? undefined : timestamp
+}
+
+// When did anything last actually collect? Both writers count: the hook path's
+// `last-success.json` and a finished, non-degraded scheduled run. Taking only the hook checkpoint
+// would call a machine starved while its nightly sync is working, which is precisely the state on
+// the reporting machine — and every one of those wrongly-waived runs costs a lock wait plus a scan.
+function lastCollectionMs(runtime, source, staleAfterMs) {
+  const hookMs = lastSuccessfulSyncMs(runtime)
+  let scheduledMs
+  try {
+    scheduledMs = lastVerifiedScheduledCollectMs({
+      stateDir: runtime.stateDir,
+      source,
+      // Same number the gate will use, so widening the window widens how far back a collection is
+      // seen with it. It used to borrow the coverage gate's 24h bound, which pinned the effective
+      // window at 24h no matter what `TOKENBOARD_RESOURCE_STALE_AFTER_MS` said.
+      maxAgeMs: staleAfterMs,
+      now: runtime.now,
+      readFile: runtime.readFile
+    })
+  } catch {
+    // Reading the scheduled row is best-effort: an unreadable file contributes no evidence, which
+    // leaves the hook checkpoint as the only witness rather than failing the hook outright.
+    scheduledMs = undefined
+  }
+  if (!Number.isFinite(hookMs)) return scheduledMs
+  if (!Number.isFinite(scheduledMs)) return hookMs
+  return Math.max(hookMs, scheduledMs)
+}
+
+// The waiver budget: one file holding the instant of the last granted waiver. Deliberately separate
+// from `last-failure.json`, which means "a rerun would fail the same way" — a waiver that lost a lock
+// race is not that, and reusing it would both vanish when the documented backoff is set to 0 and
+// punish a machine that has already gone quiet, which `coordinator.mjs` refuses to do for contention.
+// Best-effort in both directions: a missing or damaged record reads as "no recent waiver", costing at
+// most one extra attempt.
+function lastStarvationAttemptMs(runtime) {
+  const path = join(runtime.stateDir, 'starvation-attempt.json')
+  if (!runtime.exists(path)) return null
+  let raw
+  try {
+    raw = readTimestamp(path, runtime)
+  } catch {
+    return null
+  }
+  const timestamp = new Date(raw).getTime()
+  if (Number.isNaN(timestamp)) return null
+  // A record in the future is unusable, exactly as in `cooldownRemainingMs` and
+  // `failureBackoffRemainingMs`: trusting it makes the remaining gap larger than the gap itself,
+  // with no upper bound but the clock skew, so a single bad write would starve the waiver path
+  // until time caught up. Treating it like a damaged record costs at most one extra scan.
+  if (timestamp > runtime.now()) return null
+  return timestamp
+}
+
+function recordStarvationAttempt(runtime) {
+  const path = join(runtime.stateDir, 'starvation-attempt.json')
+  const value = new Date(runtime.now()).toISOString()
+  try {
+    if (typeof runtime.rename !== 'function') {
+      runtime.writeFile(path, value, { mode: 0o600 })
+      return true
+    }
+    const temporaryPath = `${path}.tmp-${randomBytes(8).toString('hex')}`
+    try {
+      runtime.writeFile(temporaryPath, value, { flag: 'wx', mode: 0o600 })
+      runtime.rename(temporaryPath, path)
+      return true
+    } catch (error) {
+      try {
+        runtime.unlink(temporaryPath)
+      } catch {
+        // The temp file may not exist yet; the write error is the one worth reporting.
+      }
+      throw error
+    }
+  } catch (error) {
+    // Same treatment as the failure checkpoint: losing it costs at most one extra scan, and failing
+    // a hook over bookkeeping would bury the real outcome. It is still recorded.
+    runtime.starvationAttemptError = errorMessage(error)
+    return false
+  }
 }
 
 function isInsideScheduledWindow(runtime, now = runtime.now()) {
@@ -1020,6 +1204,10 @@ function writeRunLogEntry(result, startedAtMs, runtime) {
         ? { failureBackoffRemainingMs: result.failureBackoffRemainingMs }
         : {}),
       ...(result.failureCheckpointError ? { failureCheckpointError: result.failureCheckpointError } : {}),
+      ...(result.starvationWaiver ? { starvationWaiver: true } : {}),
+      ...(result.hardEvidenceMissing ? { hardEvidenceMissing: result.hardEvidenceMissing } : {}),
+      ...(result.starvationAttemptError ? { starvationAttemptError: result.starvationAttemptError } : {}),
+      ...(runtime.starvationAttemptError ? { starvationAttemptError: runtime.starvationAttemptError } : {}),
       ...(result.trailingScheduled != null ? { trailingScheduled: result.trailingScheduled } : {}),
       ...(result.trailingDelayMs != null ? { trailingDelayMs: result.trailingDelayMs } : {}),
       ...(result.trailingSources ? { trailingSources: result.trailingSources } : {}),
@@ -1079,7 +1267,7 @@ function deriveStatus(result) {
   // retry scheduled), so the run record is "skipped" even though the reason
   // travels in `error`. Counting it as an error made one long sync's own
   // contention look like a burst of failed runs in status.mjs.
-  if (result.error) return result.skippedSync && result.skippedReason === 'lock-timeout' ? 'skipped' : 'error'
+  if (result.error) return result.skippedSync && result.skippedReason === skipReasons.lockTimeout ? 'skipped' : 'error'
   if (result.skippedSync) return 'skipped'
   const hasCycleError = result.cycles.some((cycle) => cycle && cycle.error)
   return hasCycleError ? 'error' : 'success'

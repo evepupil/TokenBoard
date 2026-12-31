@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,8 +13,12 @@ import {
   readRoutingDiagnostics,
   readUploadBackoff,
   redactPath,
+  starvationNoticeAfterMs,
   tsCollectorDeprecation
 } from './status.mjs'
+import { coordinatedSync } from './coordinator.mjs'
+import { fakeProcess, memoryRuntime } from './coordinator-test-helpers.mjs'
+import { createResourcePressureProbe } from './resource-pressure.mjs'
 import { clientVersionStatePath } from './client-version-state.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
 import { scheduledSyncStatePath } from './scheduled-sync-state.mjs'
@@ -1580,4 +1584,639 @@ test('status keeps the degraded report bounded against a blown-up state file', (
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// ---------------------------------------------------------------------------
+// G5-4: starvation must be visible. `resource-pressure` and `lock-timeout` skips
+// already land in the 7-day totals, but a week that reads "success 2 / skipped
+// 379" does not tell an operator that nothing has been collected for four days.
+// The block is added only when there is something to say, so a normally throttled
+// week serialises exactly as it did before.
+// ---------------------------------------------------------------------------
+
+const starvationNow = new Date('2026-10-14T00:00:00.000Z')
+
+function skipRuns({ count, startHour, reason, stepMinutes = 10 }) {
+  const files = {}
+  for (let index = 0; index < count; index += 1) {
+    const hour = startHour + Math.floor((index * stepMinutes) / 60)
+    const minute = (startHour * 60 + index * stepMinutes) % 60
+    const name = `2026-10-13T${String(hour).padStart(2, '0')}-${String(minute).padStart(2, '0')}-00.000Z-s${index}.json`
+    files[name] = JSON.stringify({ status: 'skipped', coordination: { skippedReason: reason } })
+  }
+  return files
+}
+
+function summarize(files) {
+  return collectRecentRunSummary('/state/runs', {
+    now: starvationNow,
+    readdir: () => Object.keys(files),
+    readFile: (path) => {
+      const name = basename(path)
+      if (!(name in files)) throw new Error('unexpected ' + name)
+      return files[name]
+    }
+  })
+}
+
+test('a host that has collected nothing for over a day reports the streak', () => {
+  const summary = summarize({
+    '2026-10-12T10-00-00.000Z-old-success.json': JSON.stringify({ status: 'success' }),
+    ...skipRuns({ count: 4, startHour: 20, reason: 'resource-pressure' }),
+    ...skipRuns({ count: 2, startHour: 21, reason: 'lock-timeout' })
+  })
+  assert.equal(summary.starved, true)
+  assert.equal(summary.lastSuccessAt, '2026-10-12T10:00:00.000Z')
+  assert.equal(summary.skippedSinceLastSuccess, 6)
+  assert.deepEqual(summary.skippedSinceLastSuccessReasons, { 'resource-pressure': 4, 'lock-timeout': 2 })
+  assert.equal(summary.lastSkippedAt, '2026-10-13T21:10:00.000Z')
+  assert.equal(summary.lastSkippedReason, 'lock-timeout')
+  // The round is judged starved from a *trustworthy* past success, so this absence is a real
+  // statement: stamping the marker unconditionally, or laundering a future record into a past one,
+  // reddens here.
+  assert.equal('lastSuccessInFuture' in summary, false, 'a usable record carries no marker')
+  assert.match(summary.notice, /6 次/)
+  assert.match(summary.notice, /resource-pressure/)
+  assert.match(summary.notice, /lock-timeout/)
+})
+
+test('a normally throttled week keeps the run summary byte-for-byte as before', () => {
+  // A success two hours ago plus cooldown skips is designed throttling, not starvation, and an
+  // operator comparing two reports must not see a shape difference.
+  const summary = summarize({
+    '2026-10-13T22-00-00.000Z-recent.json': JSON.stringify({ status: 'success' }),
+    ...skipRuns({ count: 8, startHour: 22, reason: 'cooldown' })
+  })
+  assert.equal(summary.starved, undefined)
+  assert.equal('skippedSinceLastSuccess' in summary, false)
+  assert.equal('lastSuccessAt' in summary, false)
+  assert.equal('notice' in summary, false)
+  assert.deepEqual(Object.keys(summary), [
+    'windowDays',
+    'total',
+    'success',
+    'error',
+    'skipped',
+    'invalid',
+    'skippedReasons'
+  ])
+})
+
+test('the starvation window is the boundary: 23h is healthy, 24h is not', () => {
+  const skips = skipRuns({ count: 6, startHour: 20, reason: 'resource-pressure' })
+  for (const [successAt, expectStarved] of [
+    ['2026-10-12T23-00-00.000Z.json', true],
+    ['2026-10-13T00-30-00.000Z.json', false]
+  ]) {
+    const summary = summarize({ [successAt]: JSON.stringify({ status: 'success' }), ...skips })
+    // Absence is the "nothing to say" signal, the way `complete` is absent for an unwatched round.
+    assert.equal('starved' in summary, expectStarved, `success at ${successAt}`)
+    if (expectStarved) assert.equal(summary.starved, true)
+  }
+})
+
+test('a machine that has never collected reports it as never collected', () => {
+  const summary = summarize(skipRuns({ count: 73, startHour: 0, reason: 'resource-pressure', stepMinutes: 5 }))
+  assert.equal(summary.starved, true)
+  assert.equal('lastSuccessAt' in summary, false, 'there is no success to name')
+  assert.equal(summary.skippedSinceLastSuccess, 73)
+  assert.match(summary.notice, /从未/)
+  // N4: the run log is pruned by entry count (`defaultMaxRunLogs`), not by date, so the report may
+  // not claim a seven-day span it cannot see — on the reporting machine 1024 entries is ~5.5 days.
+  assert.equal(summary.notice.includes('七天'), false, summary.notice)
+  assert.equal(summary.notice.includes('7 天'), false, summary.notice)
+})
+
+test('a short burst of skips is not called starvation', () => {
+  // Below the floor this is indistinguishable from a machine nobody used today.
+  const summary = summarize({
+    ...skipRuns({ count: 4, startHour: 20, reason: 'resource-pressure' })
+  })
+  assert.equal(summary.starved, undefined)
+})
+
+test('an unknown skip reason is counted but never echoed', () => {
+  // Run logs are user-writable and status.mjs output gets pasted into issues, so only the closed
+  // set of coordinator skip reasons may appear by name.
+  const injected = 'https://user:token@example.com/Users/mison/.tokenboard'
+  const summary = summarize({
+    ...skipRuns({ count: 5, startHour: 20, reason: 'resource-pressure' }),
+    '2026-10-13T23-30-00.000Z-tampered.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: injected },
+      error: '/Users/mison/.claude/projects/session.jsonl leaked'
+    })
+  })
+  assert.equal(summary.starved, true)
+  assert.equal(summary.skippedSinceLastSuccess, 6)
+  assert.deepEqual(summary.skippedSinceLastSuccessReasons, { 'resource-pressure': 5 })
+  assert.equal('lastSkippedReason' in summary, false, 'the newest skip has no nameable reason')
+  // Every surface is bounded now: `skippedReasons` buckets unlisted names under `other` and the
+  // streak fields carry the same closed-set value, so the whole summary — not just the new keys —
+  // must be free of the injected text.
+  const serialized = JSON.stringify(summary)
+  assert.equal(serialized.includes('mison'), false, 'no local path may reach the report')
+  assert.equal(serialized.includes('tb_upload_SECRET'), false, 'no credential may reach the report')
+  assert.equal(serialized.includes('session.jsonl'), false, 'no run-log text may reach the report')
+  assert.ok(summary.notice.length < 200, `notice grew to ${summary.notice.length} characters`)
+})
+
+test('a record whose status cannot be read stops the streak', () => {
+  // Better to stay quiet than to claim a streak through a half-written file.
+  const summary = summarize({
+    ...skipRuns({ count: 6, startHour: 18, reason: 'resource-pressure' }),
+    '2026-10-13T23-55-00.000Z-truncated.json': '{"status": "ski'
+  })
+  assert.equal(summary.invalid, 1)
+  assert.equal(summary.starved, undefined)
+})
+
+test('the notice stays a single bounded line however many runs the log holds', () => {
+  const summary = summarize(skipRuns({ count: 400, startHour: 0, reason: 'lock-timeout', stepMinutes: 1 }))
+  assert.equal(summary.starved, true)
+  assert.ok(summary.notice.length < 200, `notice grew to ${summary.notice.length} characters`)
+  assert.deepEqual(Object.keys(summary.skippedSinceLastSuccessReasons), ['lock-timeout'])
+})
+
+test('status surfaces the starvation streak through the CLI from a temp state dir', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-status-starved-'))
+  const stateRoot = mkdtempSync(join(tmpdir(), 'tokenboard-status-starved-state-'))
+  try {
+    writeFileSync(join(root, 'config.json'), '{}\n')
+    mkdirSync(join(stateRoot, 'runs'), { recursive: true })
+    // Six pressure skips and nothing else: the shape the reporting machine is in now.
+    for (let index = 0; index < 6; index += 1) {
+      const started = new Date(Date.now() - (index + 1) * 40 * 60 * 1000).toISOString()
+      const runId = started.replace(/:/g, '-')
+      writeFileSync(
+        join(stateRoot, 'runs', `${runId}.json`),
+        JSON.stringify({
+          runId,
+          startedAt: started,
+          status: 'skipped',
+          coordination: { skippedReason: 'resource-pressure' }
+        })
+      )
+    }
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./status.mjs', import.meta.url))], {
+      env: { ...process.env, TOKENBOARD_CONFIG_DIR: root, TOKENBOARD_STATE_DIR: stateRoot },
+      encoding: 'utf8'
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.recentRuns.starved, true)
+    assert.equal(report.recentRuns.skippedSinceLastSuccess, 6)
+    assert.match(report.recentRuns.notice, /resource-pressure/)
+    assert.equal(result.stdout.includes(String(stateRoot)), false, 'the temp state path must not be echoed')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(stateRoot, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// G5 follow-up (same proposition as #116's `degradedSources` bound): the
+// seven-day `skippedReasons` map took the run log's `coordination.skippedReason`
+// verbatim as an object key. Run logs are user-writable and this report is pasted
+// into issues, so a tampered file put arbitrary text — paths, URLs, tokens — into
+// the output. Unknown values now bucket under `other`, with their count kept.
+// ---------------------------------------------------------------------------
+
+const tamperedReasonA = 'https://user:tb_upload_SECRET@example.com/Users/mison/.tokenboard'
+const tamperedReasonB = '/Users/mison/.claude/projects/-x/session.jsonl leaked'
+
+test('an unknown skip reason buckets under other and is never used as a key', () => {
+  const files = {
+    '2026-10-13T09-00-00.000Z-a.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'resource-pressure' }
+    }),
+    '2026-10-13T09-10-00.000Z-b.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: tamperedReasonA }
+    }),
+    '2026-10-13T09-20-00.000Z-c.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: tamperedReasonB }
+    }),
+    // A skip that recorded no reason at all is not "an unknown reason": it stays out of the map.
+    '2026-10-13T09-30-00.000Z-d.json': JSON.stringify({ status: 'skipped', coordination: {} })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.skippedReasons, { 'resource-pressure': 1, other: 2 })
+  const serialized = JSON.stringify(summary)
+  assert.equal(serialized.includes('mison'), false, 'no local path may reach the report')
+  assert.equal(serialized.includes('tb_upload_SECRET'), false, 'no credential may reach the report')
+  assert.equal(serialized.includes(tamperedReasonB), false, 'no run-log text may reach the report')
+})
+
+test('known reasons are still counted by name, and the key set stays bounded', () => {
+  const files = {}
+  const reasons = [
+    'scheduled-covered',
+    'scheduled-window',
+    'cooldown',
+    'resource-pressure',
+    'failure-backoff',
+    'lock-timeout'
+  ]
+  reasons.forEach((reason, index) => {
+    files[`2026-10-13T09-${String(index).padStart(2, '0')}-00.000Z-k${index}.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: reason }
+    })
+  })
+  // Six distinct unknown reasons must collapse into the one `other` key, not six.
+  for (let index = 0; index < 6; index += 1) {
+    files[`2026-10-13T10-${String(index).padStart(2, '0')}-00.000Z-u${index}.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: `unknown-reason-${index}-${'x'.repeat(500)}` }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.skippedReasons, {
+    'scheduled-covered': 1,
+    'scheduled-window': 1,
+    cooldown: 1,
+    'resource-pressure': 1,
+    'failure-backoff': 1,
+    'lock-timeout': 1,
+    other: 6
+  })
+  assert.equal(Object.keys(summary.skippedReasons).length, 7, 'the map cannot grow past the closed set + other')
+  assert.ok(JSON.stringify(summary).length < 1000, `report grew to ${JSON.stringify(summary).length} characters`)
+})
+
+test('a non-string or oversized skippedReason is bucketed, not thrown or echoed', () => {
+  const files = {
+    '2026-10-13T09-00-00.000Z-num.json': JSON.stringify({ status: 'skipped', coordination: { skippedReason: 42 } }),
+    '2026-10-13T09-05-00.000Z-arr.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: ['a', 'b'] }
+    }),
+    '2026-10-13T09-10-00.000Z-big.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'y'.repeat(200_000) }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal(summary.skipped, 3)
+  // A number, an array and a 200k string are all "not one of ours": counted, never rendered.
+  assert.deepEqual(summary.skippedReasons, { other: 3 })
+})
+
+test('lastErrorAt is only ever a canonical ISO stamp read from the filename', () => {
+  // The value comes from the run-id prefix, never from the file body, so a record claiming an
+  // absurd startedAt (or an unparseable filename) cannot put free text into the report.
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => ['2026-13-45T99-99-99.000Z-bad.json', '2026-10-13T11-00-00.000Z-ok.json'],
+    readFile: (path) => JSON.stringify({ status: 'error', startedAt: 'not-a-date', error: '/Users/mison/private path' })
+  })
+  assert.equal(summary.lastErrorAt, '2026-10-13T11:00:00.000Z')
+  const serialized = JSON.stringify(summary)
+  assert.equal(serialized.includes('mison'), false)
+  assert.equal(serialized.includes('99-99'), false, 'an unparseable run id must not become a timestamp')
+})
+
+// The whitelist that names these reasons lives in `skip-reasons.mjs`, shared by the coordinator's
+// producers and this report. It used to be checked here by scanning `coordinator.mjs` for
+// `skippedReason: '<literal>'` — a scan that only saw one spelling, so a reason produced through a
+// variable or a hoisted const drifted past it while the report bucketed it as `other`.
+// `skip-reasons.test.mjs` now guards the relationship structurally; the behavioural half lives in
+// the closed-set tests below.
+
+// ---------------------------------------------------------------------------
+// G5 follow-up, third opening of the same proposition: `upload-backoff.json` and
+// `upload-deferral.json` are ordinary user-writable files whose `sources` object
+// keys were copied straight into the report. #116 bounded `degradedSources`, the
+// previous commit bounded `skippedReasons`; these two are the same shape and are
+// bounded the same way — known source by name, anything else counted as `other`.
+// ---------------------------------------------------------------------------
+
+const futureUntil = new Date(Date.now() + 3_600_000).toISOString()
+const laterUntil = new Date(Date.now() + 7_200_000).toISOString()
+
+test('an unrecognized upload-backoff source is counted, not echoed as a key', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-backoff-keys-'))
+  try {
+    writeFileSync(
+      join(root, 'upload-backoff.json'),
+      JSON.stringify({
+        version: 2,
+        consecutiveFailures: 4,
+        sources: {
+          codex: { pausedUntil: futureUntil, consecutiveFailures: 4 },
+          '/Users/mison/.tokenboard/private': { pausedUntil: laterUntil, consecutiveFailures: 9 },
+          'https://user:tb_upload_SECRET@host': { pausedUntil: futureUntil, consecutiveFailures: 2 }
+        }
+      })
+    )
+    const result = readUploadBackoff(root)
+    assert.deepEqual(Object.keys(result.sources).sort(), ['codex', 'other'])
+    assert.deepEqual(result.sources.codex, { pausedUntil: futureUntil, consecutiveFailures: 4 })
+    assert.equal(result.sources.other.count, 2, 'the number of unnamed pauses is kept')
+    assert.equal(result.sources.other.pausedUntil, laterUntil, 'the latest unnamed deadline is kept')
+    assert.equal(result.sources.other.consecutiveFailures, null)
+    // The aggregate the reader uses for "am I paused" must not shrink because names were folded.
+    assert.equal(result.pausedUntil, laterUntil)
+    const serialized = JSON.stringify(result)
+    assert.equal(serialized.includes('mison'), false, 'no local path may reach the report')
+    assert.equal(serialized.includes('tb_upload_SECRET'), false, 'no credential may reach the report')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('recognized upload-backoff sources keep their names and add no other key', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tokenboard-backoff-known-'))
+  try {
+    writeFileSync(
+      join(root, 'upload-backoff.json'),
+      JSON.stringify({
+        version: 2,
+        sources: {
+          codex: { pausedUntil: futureUntil, consecutiveFailures: 1 },
+          'claude-code': { pausedUntil: laterUntil, consecutiveFailures: 2 },
+          // 'all' is the whole-collector pause the client writes; it is a reportable name too.
+          all: { pausedUntil: futureUntil, consecutiveFailures: 3 }
+        }
+      })
+    )
+    const result = readUploadBackoff(root)
+    assert.deepEqual(Object.keys(result.sources).sort(), ['all', 'claude-code', 'codex'])
+    assert.equal('other' in result.sources, false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the report folds unrecognized server-deferral keys the same way', () => {
+  const base = { activeServer: 'https://tokenboard.example', timezone: 'Asia/Shanghai', source: 'all' }
+  const report = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: base,
+    uploadDeferral: {
+      codex: { resumeNotBefore: futureUntil },
+      '/Users/mison/.codex/sessions': { resumeNotBefore: laterUntil },
+      'https://user:tb_upload_SECRET@host': { resumeNotBefore: futureUntil }
+    }
+  })
+  assert.deepEqual(Object.keys(report.uploadDeferral).sort(), ['codex', 'other'])
+  assert.deepEqual(report.uploadDeferral.codex, { resumeNotBefore: futureUntil })
+  assert.equal(report.uploadDeferral.other.count, 2)
+  assert.equal(report.uploadDeferral.other.resumeNotBefore, laterUntil)
+  assert.equal(JSON.stringify(report).includes('mison'), false)
+  assert.equal(JSON.stringify(report).includes('tb_upload_SECRET'), false)
+
+  const clean = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: base,
+    uploadDeferral: { all: { resumeNotBefore: futureUntil } }
+  })
+  assert.deepEqual(clean.uploadDeferral, { all: { resumeNotBefore: futureUntil } }, 'a known map is untouched')
+})
+
+test('a waiver that could not be verified shows up in the report, not only in the run log', () => {
+  // P2-W's defect was that a failed budget write was recorded in a field nobody reads. The fix has
+  // to be visible where operators actually look, so both new causes get their own named count here.
+  const files = {
+    '2026-10-13T20-00-00.000Z-a.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'waiver-unavailable', starvationAttemptError: 'EROFS: read-only file system' }
+    }),
+    '2026-10-13T20-10-00.000Z-b.json': JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'hard-signals-unreadable', hardEvidenceMissing: ['swap'] }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date('2026-10-14T00:00:00.000Z'),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.skippedReasons, { 'waiver-unavailable': 1, 'hard-signals-unreadable': 1 })
+  // and neither leaks the error text carried in the same record
+  assert.equal(JSON.stringify(summary).includes('EROFS'), false)
+})
+
+// ---------------------------------------------------------------------------
+// R4-3 / visibility (round 6). Two separate holes in the same report:
+//  - a success record stamped ahead of this clock made the age negative, which read as
+//    "collected recently" and silenced the whole starvation notice;
+//  - the probe's "which signal could not be read" answer reached the run log but was
+//    never aggregated, so `tokenboard status` could say *that* the waiver was refused
+//    and *how many times*, but not what is broken — and under the R4-2 split, a blind
+//    probe on an idle (or Windows) host no longer skips at all, so the reason count
+//    would never show it either.
+// ---------------------------------------------------------------------------
+
+function runStamp(ms) {
+  return new Date(ms).toISOString().replace(/:/g, '-')
+}
+
+test('a success record from the future does not silence the starvation notice', () => {
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {}
+  for (let hour = 1; hour <= 6; hour += 1) {
+    const name = `${runStamp(nowMs - hour * 3_600_000)}-skip${hour}.json`
+    files[name] = JSON.stringify({ status: 'skipped', coordination: { skippedReason: 'resource-pressure' } })
+  }
+  // A checkpoint written by a clock that was ahead at the time, or restored from a snapshot.
+  const futureName = `${runStamp(nowMs + 6 * 3_600_000)}-success.json`
+  files[futureName] = JSON.stringify({ status: 'success' })
+
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal(summary.starved, true, 'a timestamp ahead of this clock is not a recent collection')
+  assert.match(summary.notice, /时钟/)
+  assert.equal(summary.lastSuccessAt, new Date(nowMs + 6 * 3_600_000).toISOString(), 'the raw value is still shown')
+  // Round 9 P3-B: the raw future instant does reach the pasteable report, so the record needs a
+  // machine-readable marker rather than a reader parsing dates to learn it cannot be trusted. The
+  // value itself stays untouched — consumers and existing assertions key on it verbatim.
+  assert.equal(summary.lastSuccessInFuture, true)
+})
+
+test('status names which hard signals are not answering', () => {
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {
+    [`${runStamp(nowMs - 3_600_000)}-a.json`]: JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'hard-signals-unreadable', hardEvidenceMissing: ['swap'] }
+    }),
+    [`${runStamp(nowMs - 2 * 3_600_000)}-b.json`]: JSON.stringify({
+      status: 'success',
+      coordination: { hardEvidenceMissing: ['memory'] }
+    }),
+    // anything outside the signal vocabulary is counted, never echoed: this output gets pasted
+    // into issues, and the field is written by a probe whose detail can carry paths.
+    [`${runStamp(nowMs - 3_600_000 - 1000)}-c.json`]: JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'hard-signals-unreadable', hardEvidenceMissing: ['/usr/bin/sysctl'] }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.hardEvidenceMissing, ['memory', 'swap'])
+  assert.equal(summary.hardEvidenceMissingOther, 1)
+  const rendered = JSON.stringify(summary)
+  assert.equal(rendered.includes('sysctl'), false, 'a path must not reach the report')
+  assert.equal(rendered.includes('/usr'), false)
+})
+
+test('a machine whose probes answer carries no blindness field at all', () => {
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {
+    [`${runStamp(nowMs - 3_600_000)}-a.json`]: JSON.stringify({ status: 'success' }),
+    [`${runStamp(nowMs - 2 * 3_600_000)}-b.json`]: JSON.stringify({ status: 'success' })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal('hardEvidenceMissing' in summary, false, 'a healthy week serialises as it did before')
+  assert.equal('hardEvidenceMissingOther' in summary, false)
+})
+
+test('the starvation notice keeps its 24-hour floor, and a fresh success still clears it', () => {
+  // R4-3 forbids silencing the defect by dropping the floor to 0. Two assertions make that
+  // unfalsifiable-by-accident: the constant itself, and the fact that a recent success really does
+  // clear the notice — so removing the floor turns this red instead of merely adding noise.
+  assert.equal(starvationNoticeAfterMs, 24 * 60 * 60 * 1000)
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {}
+  for (let hour = 1; hour <= 6; hour += 1) {
+    files[`${runStamp(nowMs - hour * 3_600_000)}-skip${hour}.json`] = JSON.stringify({
+      status: 'skipped',
+      coordination: { skippedReason: 'resource-pressure' }
+    })
+  }
+  files[`${runStamp(nowMs - 30 * 60 * 1000)}-fresh.json`] = JSON.stringify({ status: 'success' })
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.equal(summary.starved, undefined, 'a collection 30 minutes ago is not starvation')
+  // No marker assertion here on purpose: this fixture returns early (`starved` is absent), so an
+  // `in summary` check would be trivially true and could not catch an unconditional marker. That
+  // assertion lives in `a host that has collected nothing for over a day reports the streak`,
+  // where the notice actually fires.
+})
+
+// ---------------------------------------------------------------------------
+// R7 P3-2. Everything above feeds `collectRecentRunSummary` hand-written fixtures, so the run-log
+// field name is an agreement between `coordinator.mjs` (writer) and `status.mjs` (reader) that no
+// test used to cross from one side to the other: renaming the key the coordinator writes left this
+// file green, which is the same failure R4-4 described one layer up. This case drives the real
+// writer and then reads what landed.
+// ---------------------------------------------------------------------------
+
+test('the record the coordinator writes is the record status aggregates', () => {
+  const nowMs = Date.parse('2026-12-30T12:00:00.000Z')
+  const fs = memoryRuntime()
+  const runs = []
+  coordinatedSync(
+    { kind: 'notify', source: 'codex' },
+    {
+      ...fs,
+      stateDir: '/state',
+      cooldownMs: 0,
+      now: () => nowMs,
+      process: fakeProcess(930),
+      // A real darwin probe with a dead swap reader: the coordinator decides the skip reason and
+      // the record shape itself, nothing here is spelled by hand.
+      resourcePressure: createResourcePressureProbe({
+        platform: 'darwin',
+        env: {},
+        runCommand: (command, args) => {
+          if (String(command).endsWith('/memory_pressure'))
+            return { stdout: 'System-wide memory free percentage: 62%\n' }
+          if (Array.isArray(args) && args.includes('vm.swapusage')) return { error: 'ENOENT', stdout: undefined }
+          return { stdout: '' }
+        },
+        loadAverage: () => [151, 148, 120],
+        cpuCount: 16
+      }),
+      executeSync: (trigger) => {
+        runs.push(trigger.source)
+        return { source: trigger.source }
+      }
+    }
+  )
+  assert.deepEqual(runs, [], 'the gate has to have deferred this run')
+
+  // `.bounded-v1` is the run-log bound marker the writer maintains next to the records, so the
+  // count is over `.json` names only — my first version asserted one file and caught the marker.
+  const written = fs.readdir('/state/runs').filter((name) => name.endsWith('.json'))
+  assert.equal(written.length, 1, 'the coordinator wrote exactly one run record')
+  const record = JSON.parse(fs.readFile(`/state/runs/${written[0]}`, 'utf8'))
+  assert.equal(record.status, 'skipped')
+  assert.deepEqual(record.coordination.hardEvidenceMissing, ['swap'])
+
+  // Second record: what a hand-edited or older-client file looks like, produced by *editing* the
+  // coordinator's own output so the shape stays otherwise real. Anything off the signal vocabulary
+  // must be counted and never echoed.
+  record.coordination.hardEvidenceMissing = ['/usr/local/bin/sysctl']
+  // A distinct reason, so the second record cannot be mistaken for a second count of the first one.
+  record.coordination.skippedReason = 'resource-pressure'
+  fs.writeFile('/state/runs/2026-12-30T11-45-00.000Z-foreign.json', JSON.stringify(record), { mode: 0o600 })
+
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: (dir) => fs.readdir(dir),
+    readFile: (path) => fs.readFile(path, 'utf8')
+  })
+  assert.deepEqual(summary.hardEvidenceMissing, ['swap'], 'the written key has to be the read key')
+  assert.equal(summary.hardEvidenceMissingOther, 1)
+  assert.equal(summary.skippedReasons['hard-signals-unreadable'], 1)
+  assert.equal(summary.skippedReasons['resource-pressure'], 1)
+  const rendered = JSON.stringify(summary)
+  assert.equal(rendered.includes('sysctl'), false, 'no path may reach the report')
+  assert.equal(rendered.includes('/usr'), false)
+})
+
+test('hardEvidenceMissing is a window union, not a claim about right now', () => {
+  // R7 P3-1: the docs now state a 7-day window, so the window has to be falsifiable in both
+  // directions. Reviewer fixture A reproduced here: the probe failed six days ago, the last five
+  // days are clean, and the field still reports it — which is the intended semantics (narrowing to
+  // the newest run would make a twice-a-day flake that self-heals invisible).
+  const nowMs = Date.parse('2026-10-14T00:00:00.000Z')
+  const files = {
+    [`${runStamp(nowMs - 6 * 24 * 3_600_000)}-old.json`]: JSON.stringify({
+      status: 'success',
+      coordination: { hardEvidenceMissing: ['memory'] }
+    }),
+    [`${runStamp(nowMs - 3_600_000)}-clean.json`]: JSON.stringify({ status: 'success', coordination: {} }),
+    // outside the documented window, so it must not appear
+    [`${runStamp(nowMs - 8 * 24 * 3_600_000)}-ancient.json`]: JSON.stringify({
+      status: 'success',
+      coordination: { hardEvidenceMissing: ['io'] }
+    })
+  }
+  const summary = collectRecentRunSummary('/state/runs', {
+    now: new Date(nowMs),
+    readdir: () => Object.keys(files),
+    readFile: (path) => files[basename(path)]
+  })
+  assert.deepEqual(summary.hardEvidenceMissing, ['memory'], 'six days in, eight days out')
 })

@@ -189,9 +189,43 @@ skipped trigger's signal stays queued for the next hook run to acknowledge.
 A hook trigger is also skipped while the host reports resource pressure: free memory under 10%,
 swap at or above 90% used, Linux I/O PSI at or above 60, or load average over two per CPU. The
 signal is queued the same way and the scheduled run, which is never gated, collects it. The
-probe fails open, so an unreadable metric never stops a sync. Thresholds are tunable with
-`TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT`, `TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT` and
-`TOKENBOARD_RESOURCE_IO_AVG10_MAX`; `TOKENBOARD_RESOURCE_GUARD=off` disables the guard.
+load rule uses the smaller of the 1- and 5-minute averages, so a single compile or install does
+not starve the hook for the evening while a genuinely saturated machine is still deferred.
+
+Memory, swap and I/O are hard signals: a real breach always defers. A hard probe that answers without
+producing a reading is not evidence of health, but it is not evidence of pressure either, so the guard
+answers two questions separately — this round defers only for a real breach, and the waiver a soft
+breach buys requires the hard signals to have actually answered. Refusing that waiver is reported
+under its own reason `hard-signals-unreadable`, which is how an operator tells "the host is busy" from
+"we could not tell". A signal the machine genuinely does not have is not a failed probe: macOS
+answering `total = 0.00M` (swap turned off), Linux with `SwapTotal: 0` or a kernel without PSI, and
+Windows having no load average are recorded as not applicable and collect as normal. On macOS the swap
+probe tries `/usr/sbin/sysctl`, then `/usr/bin/sysctl`, `/sbin/sysctl` and the bare name. The accepted
+residual is stated rather than hidden: a host whose hard probes stay broken *and* which really is busy
+still never collects from a hook (the scheduled run is the backstop), because starting a multi-GB scan
+on an unverified floor is the worse bet — and it is diagnosable rather than silent.
+`recentRuns.hardEvidenceMissing` names the signals that failed to answer at some point inside
+**the recent 7-day window** (a union over the window, not the current state: the field keeps appearing
+after the probe recovers, until that failure ages out of the window), and `hard-signals-unreadable`
+counts in `skippedReasons`. Windows has no soft signal at all, so a dead memory probe there surfaces
+only through those two fields. A waiver whose budget file cannot be written is not granted at all: `waiver-unavailable`. Load is a soft signal: it is not enough
+to defer a run once nothing has been collected for 48 hours (a machine with no usable record at
+all counts as having reached that point), because on a permanently loaded host the soft signal
+alone means the hook never runs. A probe that throws fails open, so the guard itself never becomes a
+reason to collect nothing; a probe that answers without a reading does not block an idle machine but
+does cost a soft breach its waiver, and its signal name is reported.
+Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT` (default 10),
+`TOKENBOARD_RESOURCE_SWAP_USED_MAX_PERCENT` (default 90), `TOKENBOARD_RESOURCE_IO_AVG10_MAX`
+(default 60), `TOKENBOARD_RESOURCE_LOAD_PER_CPU_MAX` (default 2, fractions allowed),
+`TOKENBOARD_RESOURCE_STALE_AFTER_MS` (default 172800000 — 48 hours; past this much time with nothing
+collected the soft signal stops deferring) and `TOKENBOARD_RESOURCE_WAIVER_GAP_MS` (default 1800000 —
+30 minutes; the minimum spacing between two soft-signal waivers, so one starved window buys a bounded
+number of scans). `TOKENBOARD_RESOURCE_GUARD=off` disables the guard. All six are environment
+variables only — unlike `notifyCooldownMs` and `notifyFailureBackoffMs`, none of them has a
+config.json key, so writing one into the config file does nothing. "Nothing collected" counts both
+writers: a finished scheduled run that did not skip this source resets the window too. Each granted
+waiver is recorded in `starvation-attempt.json` under the config directory, separately from
+`last-failure.json`, so losing a lock race never triggers the endpoint failure backoff.
 
 A hook run that fails for a reason a rerun would repeat (an unreachable endpoint a TLS
 handshake cannot complete, a broken provider) writes a private failure checkpoint, and further
@@ -271,7 +305,22 @@ node scripts/status.mjs
 
 If the binary is already current but the skill tree is missing or damaged, the automatic refresh has nothing to trigger: run `tokenboard self-update skill` explicitly (add `--tag` to pin a release). It refuses a skill tree inside a git checkout unless `--force` is passed, because the swap would leave that worktree dirty and block future upgrades.
 
-The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `scheduleTimes`, the recorded `gatewayRouting` switch when set (normalized, or `invalid` when sync would refuse it) with its `gatewayRoutingBudgetMs` when set, device-link presence, and hook status, including `antigravityCli`. A deprecated install (a git-mode client — recorded `clientType: git` or a detected checkout — or any `perSource` entry still on `ts`/`git`) also reports `tsCollectorDeprecated` with a `message` and shape-specific `migrate` guidance (the upgrade command for a git client; the profile-scoped perSource cleanup for map-only installs; issue #59: setup, sync and install refuse the git client since v0.6.0). It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore` only.
+When the hook has been deferred repeatedly without any collection, `recentRuns` adds
+`skippedSinceLastSuccess`, `skippedSinceLastSuccessReasons`, `lastSkippedAt`, `lastSkippedReason`,
+`lastSuccessAt` (plus `lastSuccessInFuture` when that record is ahead of this clock),
+`starved` and a one-line `notice`; a round that bought a waiver records
+`starvationWaiver`, and the signals that were not answering are aggregated as
+`hardEvidenceMissing` (signal names seen inside the recent 7-day window — a union, so it does not
+claim the probe is broken right now; names only, never paths or error text, with anything unrecognised counted as
+`hardEvidenceMissingOther`). Those keys appear only when there is something to
+report, so a normally throttled week keeps the shape it had before. A success record stamped ahead of
+this clock is not treated as a recent collection: the starvation notice still fires, `lastSuccessAt`
+keeps the recorded value verbatim, and the record gains `lastSuccessInFuture: true` so a reader does
+not have to compare dates to learn the value cannot be trusted. The two waiver-safety causes
+`hard-signals-unreadable` and `waiver-unavailable` are counted there by name, which is what makes a
+silently unreadable probe or a read-only state directory visible rather than a run-log field nobody reads.
+
+The JSON output includes configuration-presence flags, `clientType` (`git` or `binary`), `scheduleTimes`, the recorded `gatewayRouting` switch when set (normalized, or `invalid` when sync would refuse it) with its `gatewayRoutingBudgetMs` when set, device-link presence, and hook status, including `antigravityCli`. A deprecated install (a git-mode client — recorded `clientType: git` or a detected checkout — or any `perSource` entry still on `ts`/`git`) also reports `tsCollectorDeprecated` with a `message` and shape-specific `migrate` guidance (the upgrade command for a git client; the profile-scoped perSource cleanup for map-only installs; issue #59: setup, sync and install refuse the git client since v0.6.0). It must not print upload tokens, install claims, device identifiers, endpoints, local paths, or error text. An active upload pause appears as `uploadBackoff` (instants and counts only), and an active server `Retry-After` floor appears as `uploadDeferral` keyed by source with `resumeNotBefore`. Keys that are not one of the 21 usage sources (or `all`) are never echoed: they collapse into a single `other` entry carrying `count` and the latest instant, so a hand-edited state file cannot put a path or a credential into this report, and folding a name away cannot shorten a reported pause.
 
 For a `clientType: binary` install it also reports a `client` block: whether the client is present on disk and its version, plus `ccusagePresent`/`ccusageVersion` for a `ccusage` copy an earlier release left beside it (the client no longer installs or uses one). A missing client or a version that does not match what the config claims is the signal that the install is not what the config claims; `status.mjs` reports the versions but does not print the paths they live at.
 

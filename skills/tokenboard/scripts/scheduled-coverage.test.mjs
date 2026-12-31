@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { sourceCoveredByScheduledRun } from './scheduled-coverage.mjs'
+import { lastVerifiedScheduledCollectMs, sourceCoveredByScheduledRun } from './scheduled-coverage.mjs'
 import { writeScheduledSyncState } from './scheduled-sync-state.mjs'
-import { memoryRuntime } from './coordinator-test-helpers.mjs'
+import { memoryRuntime, normalizeMemoryPath } from './coordinator-test-helpers.mjs'
 
 const stateDir = '/state'
 const source = 'codex'
@@ -234,4 +234,50 @@ test('a run that skipped another source still covers this one', () => {
 // not change on the day the skill upgrades.
 test('a state file without the degraded marker keeps its old verdict', () => {
   assert.equal(covered(stateFs()), true)
+})
+
+// ---------------------------------------------------------------------------
+// N1-B regression gate. `lastVerifiedScheduledCollectMs` refusing to answer without an
+// explicit `maxAgeMs` is the only thing keeping the starvation window and the coverage
+// window from collapsing back onto one constant: if it defaulted, the documented 48h
+// would silently behave as 24h again, and every existing case would still pass because
+// they all sample inside both bounds.
+// ---------------------------------------------------------------------------
+
+test('the scheduled collector refuses to answer without its own age bound', () => {
+  // Two hours old, not one minute: a sample that small is rejected by *any* fallback a maintainer
+  // might reintroduce (`maxAgeMs = 1`, `= 30_000`), which would make this assertion pass for the
+  // wrong reason. Hour-scale plus the explicit pair below is what separates "no bound supplied"
+  // from "bound happened to be tiny".
+  const completedMs = Date.parse('2026-11-27T10:00:00.000Z')
+  const current = Date.parse('2026-11-27T12:31:00.000Z')
+  const files = {
+    '/state/scheduled-sync-state.json': JSON.stringify({
+      schemaVersion: 'tokenboard-scheduled-sync/v1',
+      source: 'all',
+      status: 'success',
+      startedAt: new Date(completedMs - 60_000).toISOString(),
+      updatedAt: new Date(completedMs).toISOString(),
+      completedAt: new Date(completedMs).toISOString()
+    })
+  }
+  // The implementation builds this path with `path.join(stateDir, name)`, which on Windows arrives as
+  // `\state\scheduled-sync-state.json`. A fixture keyed by the POSIX literal silently misses, and
+  // because three of the four assertions below expect `undefined`, that miss reads as four passes —
+  // so the key is normalised, and the positive case is asserted first to fail loudly if it ever
+  // breaks again.
+  const readFile = (path) => {
+    const key = normalizeMemoryPath(path)
+    if (!(key in files)) throw Object.assign(new Error('ENOENT: ' + key), { code: 'ENOENT' })
+    return files[key]
+  }
+  const clock = () => current
+  const ask = (maxAgeMs) =>
+    lastVerifiedScheduledCollectMs({ stateDir: '/state', source: 'codex', maxAgeMs, now: clock, readFile })
+
+  assert.equal(ask(24 * 3_600_000), completedMs, 'the fixture has to be readable on this platform first')
+  assert.equal(ask(undefined), undefined, 'no maxAgeMs must yield no evidence, not the coverage default')
+  assert.equal(ask(0), undefined, 'a zero bound is not a bound')
+  // the discriminating pair: same row, same clock, only the bound differs
+  assert.equal(ask(60_000), undefined, 'a two-hour row is outside a one-minute bound')
 })

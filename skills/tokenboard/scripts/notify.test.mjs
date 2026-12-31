@@ -2094,3 +2094,37 @@ test('executeTokenBoardSync saturates the outer bound at the int32 ceiling', () 
   })
   assert.equal(calls[1].timeout, maxHookSyncTimeoutMs - 30_000, 'below the ceiling the full headroom applies')
 })
+
+test('the resource knobs are read from the env the caller passed, not the ambient one', () => {
+  // `runNotify` resolves five settings from `options.env`; until this line the coordinator fell back
+  // to `process.env`, so an embedder's env reached everything except the starvation gate.
+  const files = new Map()
+  const memoryFileOps = (map) => ({
+    exists: (path) => map.has(path),
+    readFile: (path) => {
+      if (!map.has(path)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return map.get(path)
+    },
+    writeFile: () => {},
+    unlink: () => {},
+    rename: () => {},
+    link: () => {},
+    readdir: () => []
+  })
+  // The coordinator catches the throw into the run result rather than letting it escape the hook,
+  // so the observable proof that the caller's env was read is the error text naming the knob: with
+  // the ambient-only fallback this would have been a normal run.
+  const result = runNotify({
+    argv: ['--source', 'codex'],
+    env: { TOKENBOARD_RESOURCE_WAIVER_GAP_MS: 'not-a-number' },
+    stateDir: '/state',
+    ...memoryFileOps(files),
+    now: () => Date.parse('2026-05-22T10:00:30.000Z'),
+    mkdir: () => {},
+    process: { pid: 4401, kill: () => true },
+    resourcePressure: () => ({ pressured: false, starved: true, detail: 'load 9/cpu' }),
+    scheduleTrailing: () => true,
+    executeSync: () => ({})
+  })
+  assert.match(result.error, /TOKENBOARD_RESOURCE_WAIVER_GAP_MS/)
+})
