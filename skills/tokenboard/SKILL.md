@@ -220,9 +220,10 @@ Thresholds are tunable with `TOKENBOARD_RESOURCE_MEMORY_FREE_MIN_PERCENT` (defau
 `TOKENBOARD_RESOURCE_STALE_AFTER_MS` (default 172800000 — 48 hours; past this much time with nothing
 collected the soft signal stops deferring) and `TOKENBOARD_RESOURCE_WAIVER_GAP_MS` (default 1800000 —
 30 minutes; the minimum spacing between two soft-signal waivers, so one starved window buys a bounded
-number of scans). `TOKENBOARD_RESOURCE_GUARD=off` disables the guard. All six are environment
-variables only — unlike `notifyCooldownMs` and `notifyFailureBackoffMs`, none of them has a
-config.json key, so writing one into the config file does nothing. "Nothing collected" counts both
+number of scans). `TOKENBOARD_RESOURCE_GUARD=off` disables the guard. All seven, including
+`TOKENBOARD_RESOURCE_GUARD`, are environment variables only — unlike `notifyCooldownMs` and
+`notifyFailureBackoffMs`, none of them has a config.json key, so writing one into the config file
+does nothing. "Nothing collected" counts both
 writers: a finished scheduled run that did not skip this source resets the window too. Each granted
 waiver is recorded in `starvation-attempt.json` under the config directory, separately from
 `last-failure.json`, so losing a lock race never triggers the endpoint failure backoff.
