@@ -10,7 +10,8 @@ import (
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 )
 
-// RenderGoldenLines turns a case table into the exact partial lines a released client prints.
+// RenderGoldenLines turns a case table into the exact partial lines the current renderer produces.
+// It is the format contract, not a capture from a shipped build — see cmd/gen-partial-golden.
 //
 // The golden exists because the line format is a contract between two languages that each spell it
 // out by hand: Go builds it in `sessionscan.RenderPartialLine`, `skills/tokenboard/scripts/sync.mjs`
