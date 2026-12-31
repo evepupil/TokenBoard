@@ -270,8 +270,9 @@ func (g *Gap) PartialDiagnostic(source string) string {
 }
 
 // PartialDiagnostic is the shared renderer behind the per-root and per-source forms: one short line,
-// the sum of pruned directories, and the union of categories in a fixed order. Both walkers render
-// through `sessionscan.RenderPartialLine`, so the category vocabulary has one owner.
+// the sum of pruned directories, and the union of categories in a fixed order. Every renderer of this
+// line (sessionwalk, sessionscan, and the tool-source discovery walk) goes through
+// `sessionscan.RenderPartialLine`, so the category vocabulary has one owner.
 func PartialDiagnostic(source string, gaps []*Gap) string {
 	cut := 0
 	seen := map[string]bool{}

@@ -217,10 +217,11 @@ func TestCollectFilesWithoutATallyStillCollects(t *testing.T) {
 
 // TestWalkCeilingsKeepTheirShippedValues is a guard, not a new behaviour: this round reports the
 // ceilings and deliberately does not resize them, because whether a real install ever hits them is
-// exactly what the new line is there to find out. The ceilings are Go-side additions (discover.go:17-19:
-// "The Rust walk is unbounded"), and the behavioural comparison chain that once made a resize a parity
-// question retired with the shadow dual-run in v0.7.0 — so the reason to wait is measurement, not parity.
-// A resize must therefore be a decision recorded somewhere else, with this test changed on purpose.
+// exactly what the new line is there to find out. The same two constants also sit in the frozen v0.5.0
+// rollback tree (its discover.go:19-20), so resizing them changes what the shipped client and the
+// rollback point count as pruned at the same boundary. What retired in v0.7.0 was the shadow dual-run
+// that used to *detect* such a divergence, not the constraint itself — a resize must therefore be a
+// decision recorded somewhere else, with this test changed on purpose.
 func TestWalkCeilingsKeepTheirShippedValues(t *testing.T) {
 	if maxWalkDepth != 16 {
 		t.Fatalf("maxWalkDepth = %d, want 16: changing a ceiling is out of scope for the signal", maxWalkDepth)

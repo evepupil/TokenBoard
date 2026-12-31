@@ -368,8 +368,9 @@ func ReadLines(filePath string, onSkippedLine func(bytes int), yield func(line s
 	}
 }
 
-// G6 closure: the single source of truth for the three compact-line category words. Both walkers
-// render through `RenderPartialLine`, so renaming a word here changes both sides together instead of
+// G6 closure: the single source of truth for the three compact-line category words. All three
+// renderers (sessionwalk, this scanner, and the tool-source discovery walk) go through
+// `RenderPartialLine`, so renaming a word here changes them together instead of
 // leaving one green while the skill's closed set silently drops its line. Any word outside this list
 // is rejected by the skill's `partialSourceReasons`, which reads as `complete: true` - the exact
 // failure mode the closed-set guards exist to prevent.
