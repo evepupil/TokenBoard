@@ -324,9 +324,12 @@ describe('model pricing source', () => {
   // byte stream -- migrations 0025/0038 are the precedent for real reshapes) shrinks the catalogue
   // instead of overflowing it, so nothing above refuses it. The sync succeeds and rewrites
   // `model_count` down to the collapsed size; the next day's healthy catalogue then has to outgrow
-  // that smaller baseline through the same day-aware allowance, which at the measured ~200 entries/
-  // day takes roughly 50 days to climb back to full size (49 days: allowance still short; 50 days:
-  // just clears). This is the shape the guard below exists to prevent.
+  // that smaller baseline through the same day-aware allowance, which at this gate's own constant
+  // (`modelPricingGrowthEntriesPerDay = 200`) takes roughly 50 days to climb back to full size
+  // (49 days: allowance still short; 50 days: just clears). The 200 is the allowance constant, not
+  // an observation -- measured catalogue churn is far smaller (about 32-64 entries/day; see
+  // `docs/model-pricing.md`, "Sync size guards"). This is the shape the guard below
+  // exists to prevent.
   test('refuses a sudden collapse and names the shrink gate', () => {
     const message = thrownMessage(() =>
       normalizeModelsDevPayload(pricedCatalogue(500), {
