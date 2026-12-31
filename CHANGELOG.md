@@ -10,10 +10,13 @@
 MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `vX.Y.Z`（tag）与 `X.Y.Z`
 （代码内），不使用截短写法。
 
+## [Unreleased]
+
 ## [0.11.0] - 2026-12-31
 
 > 版本面：本节收录 `#108`–`#124` 中改变用户可见结果的条目（纯测试与仓库卫生的 `#106`、`#110`、`#111` 不列）。
-> 本节标注 `serverVersion` 0.7.0 的 Web 面条目，随**报告 0.7.0 的那批部署**上线：`#114` 与 `#118` 改了
+> 本节的 Web/API 面条目（按 **PR** 认定：`#108` / `#114` / `#118`，不按条目上有没有写 `serverVersion` 认定——
+> `#114` 与 `#118` 的条目就没写那个标记）都已随**报告 0.7.0 的那批部署**上线：`#114` 与 `#118` 改了
 > `apps/web` 的用户可见行为却没有各自 bump 版本面，本版的 `serverVersion` 0.7.1 是对这两次的**补账**，
 > 不代表 0.7.1 引入了新的服务端面（发版前实测线上 `/api/public/version` 仍为 `serverVersion 0.7.0` /
 > `clientVersion 0.10.0`）。客户端条目的发布载体是 `v0.11.0` release（Go 二进制 + skill 资产）。
@@ -21,13 +24,13 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 ### Added
 
 - **`/api/v1/health` 从此报告模型定价同步的健康度（`serverVersion` 0.7.0；Web/API 面，随 Worker 部署生效、不随 release 发布）。** 新增 `modelPricing` 字段：`{ enabled, status, lastSuccessAt, modelCount, hoursSinceSuccess }`。此前一次同步挂掉只留下 cron 路径里一条 `console.error` 和一个没人读的 `status` 列。告警判据取 `enabled && (hoursSinceSuccess === null || hoursSinceSuccess > 48)`：`enabled` 让故意关掉同步的部署不被误报成故障；`null` 分支覆盖「从没成功过」「库读不到」「时间戳在未来（时钟不可信，负年龄永远不大于阈值）」三类——只比阈值恰好会让这三类永不告警。诊断读与同文件的 schema 探针同口径容错：库读不到就报 `unknown` 并返回 200，健康检查不会因此变成 500；每次请求多一次单行索引读，与探针同量级、同受 `health-read` 限流。库里存的失败原文（含上游 URL 与响应片段）**不会**出现在响应里，这端点是匿名的；代价是被闸拒绝与上游故障在 health 上同形（都是 `failed` + 老的 `lastSuccessAt`），要区分只能读 `model_pricing_sync_state.last_error` 或 Worker 日志。**这是可轮询的面，不是推送的告警**：本仓库没有任何同步故障的推送渠道（目录塌方与零价翻转都只到 `console.error`，webhook 是日报渠道），所以它把「停摆」变成问得出，而不是自动被发现。口径见 `docs/model-pricing.md` 的「Noticing that the sync stopped」。（PR #108）
-- **定价目录同步新增下行（骤缩）闸**：上游回一份合法但大幅缩水的目录时同步予以拒绝（不是「成功并把基线改小」），拒绝消息带第三个判别位 `gate=shrink`，与既有的 `gate=relative|absolute`、`forced=yes|no` 并列。此前只有上行闸：一次骤缩会被当成同步成功、把基线冻在低值，之后要按天自愈约 50 天才能长回来（实测形状 10,431 → 500），而 `hoursSinceSuccess` 随之归零，让上一条那套「停摆 48 小时」告警永不触发。`force` 像跳过相对增长余量一样跳过这道地板——两者都是对日常波动的猜测，不像绝对上限那样是兼容性限制。（PR #114）
+- **定价目录同步新增下行（骤缩）闸**：上游回一份合法但大幅缩水的目录时同步予以拒绝（不是「成功并把基线改小」），拒绝消息带第三个判别位 `gate=shrink`，与既有的 `gate=relative|absolute`、`forced=yes|no` 并列。此前只有上行闸：一次骤缩会被当成同步成功、把基线冻在低值，之后要按天自愈约 50 天才能长回来（按 10,431 → 500 这个形状推算——500 取自下行闸的坍缩用例载荷，不是实测到的上游目录大小），而 `hoursSinceSuccess` 随之归零，让上一条那套「停摆 48 小时」告警永不触发。`force` 像跳过相对增长余量一样跳过这道地板——两者都是对日常波动的猜测，不像绝对上限那样是兼容性限制。（PR #114）
 - **目录价压住内置语料价时打一行 stderr 诊断**：客户端在「目录判 $0、内置语料却有正价」这种组合上播一行可见性诊断，**不改计费语义**——这类键今天谁赢仍是现行口径，「$0 与内置正价谁该赢」是待拍板的产品决策，登记在 `docs/reviews/CATALOGUE-LOCK-AND-COLLECTION-REVIEW-2026-12-30.md` 的发版后待办。（PR #115）
-- **定时同步会如实报出本轮未采完的来源**：状态文件与 `tokenboard status` 现在有 `degradedSources` 与 `complete: false`，不再在某个来源超时的轮次里仍显示 success；输出保持脱敏（只有来源名与原因类别，不含路径与 stderr 原文）。（PR #116）
+- **定时同步会如实报出本轮未采完的来源**：状态文件带上 `degradedSources`（同波还有 `partialSources`），`tokenboard status` 据此派生出 `complete: false` 与一行 notice。**`status` 字段本身没变**——退出码 0 的轮次仍记 `success`（`sync.mjs` 的 `recordState(exitCode === 0 ? 'success' : 'failed', …)`），未采完由这些旁挂字段表达，读的人要判的是 `complete === false` 而不是 `status`；输出保持脱敏（只有来源名与原因类别，不含路径与 stderr 原文）。（PR #116）
 - **剪枝信号不再只落在 stderr 里**：有条目被跳过时客户端播一行机器可解析的 `Partial <source> source: scan gap (…)`，`tokenboard status` 与定时状态文件按来源报出**被剪掉的条目数与原因类别**（`partialSources`）；本 skill 认不出的行**只累加条数**进 `partialOther`、绝不明文回显；`complete: false` 现在同时看「降级」与「剪枝」两张表——此前一整片子树没读仍能被报成采完。夜采是否算「覆盖」同样把剪枝算进去（剪掉的正是 hook 还欠的历史），而资源饥饿的让步计时**有意不看**剪枝，否则天天被剪枝的机器会每个放行间隔起一次多 GB 扫描。这条行式是 Go 渲染与 skill 解析之间的跨语言约定、两侧没有共享代码，所以两侧各自单看曾经**完全无声**；现在由两份守卫钉住：Go 侧改词/加空格/挪括号会让 `clients/go/internal/fixtures` 的 `TestPartialLineGoldenMatchesFile` 比着冻结金样本变红，skill 侧改坏解析器会让 `sync.test.mjs` 的 `a partial line whose shell survives but whose shape moved is counted, not lost` 变红（该表现列 8 种形状改法，逐条断言计入 `partialOther` 而不是被丢弃；#121 另补「带括号的不相关行」夹具，让守卫对误路由形状的漂移也有牙）。**v0.11.0 是首个会播该行的客户端 release**（此前没有任何已发布 tag 带过它），`README.md`、`skills/tokenboard/SKILL.md`、`scheduled-coverage.mjs` 与 `status.mjs` 四处写的就是这个边界。（PR #120，守卫 PR #121）
 - **工具源三条静默剪枝现在播同一条 `Partial` 行**：`adapters/tools/discover.go` 的深度超限、被拒的 `os.ReadDir`、以及「先按名升序再截断」导致日期命名目录丢掉最新那批，过去全部静默，现在各自记一次剪枝事件并播行。**上限数值（16 / 100_000）、上传协议与服务端 upsert 均未动**；服务端仍缺工具源的单调守卫，那条与其余未决项一起登记在 `docs/specs/go-client-spec.md` §3 第 5 条。（PR #122）
-- **资源压力闸门把硬信号与软信号分开**：内存/交换/IO 超标一律延后采集；只有负载（软信号）超标时，若本机已连续 48 小时没有任何一轮采集完成，则让步放行一次扫描，并按 30 分钟间隔限量（`defaultStarvationAttemptGapMs`，即频率上限 48 次/天）。此前满载机器会**永久采不到**：本机 2026-12-21~12-30 的 1,024 条运行记录里只有 31 次成功，`resource-pressure` 挡掉 381 次、`lock-timeout` 367 次，且 2026-12-27 起成功数为 0。探针取不到硬证据时只取消让步资格，不把它当成「只剩软信号」而放行。（PR #119）
-- **资源压力的旋钮面补齐**：`TOKENBOARD_RESOURCE_*` 现在有 7 个环境变量（`README.md` 的旋钮表同批更新）——开关 `..._GUARD`、四个阈值 `..._MEMORY_FREE_MIN_PERCENT` / `..._SWAP_USED_MAX_PERCENT` / `..._IO_AVG` / 本版新增的 `..._LOAD_PER_CPU_MAX`、陈旧窗口 `..._STALE_AFTER_MS` 与让步间隔 `..._WAIVER_GAP_MS`（后两个随本版新增；此前负载阈值是唯一没有覆盖入口的判据）。另有让步节流记录 `starvation-attempt.json`。跳过原因集合收敛为单一来源 `skip-reasons.mjs`，`tokenboard status` 把未知原因归入 `other` 并计数，不再静默丢分类。这些旋钮有意保持 env-only（不走 config.json），理由登记在 `docs/reviews/CATALOGUE-LOCK-AND-COLLECTION-REVIEW-2026-12-30.md` 的发版后待办。（PR #119）
+- **资源压力闸门把硬信号与软信号分开**：内存/交换/IO 超标一律延后采集；只有负载（软信号）超标时，若本机已连续 48 小时没有任何一轮采集完成，则让步放行一次扫描，并按 30 分钟间隔限量（`defaultStarvationAttemptGapMs`，即频率上限 48 次/天）。此前满载机器会在 **hook 路径**上**永久采不到**（这道资源闸只挂在 hook 路径——`resource-pressure.mjs` 自述「the scheduled sync never passes through it」——定时同步不经它，因此不是整机采不到；下面的 1,024 条也是协调器自己的运行记录环）：本机 2026-12-21~12-30 的 1,024 条运行记录里只有 31 次成功，`resource-pressure` 挡掉 381 次、`lock-timeout` 367 次，且 2026-12-27 起成功数为 0。探针取不到硬证据时只取消让步资格，不把它当成「只剩软信号」而放行。（PR #119）
+- **资源压力的旋钮面补齐**：`TOKENBOARD_RESOURCE_*` 现在有 7 个环境变量（`README.md` 的旋钮表同批更新）——开关 `..._GUARD`、四个阈值 `..._MEMORY_FREE_MIN_PERCENT` / `..._SWAP_USED_MAX_PERCENT` / `..._IO_AVG10_MAX` / 本版新增的 `..._LOAD_PER_CPU_MAX`、陈旧窗口 `..._STALE_AFTER_MS` 与让步间隔 `..._WAIVER_GAP_MS`（后两个随本版新增；此前负载阈值是唯一没有覆盖入口的判据）。另有让步节流记录 `starvation-attempt.json`。跳过原因集合收敛为单一来源 `skip-reasons.mjs`，`tokenboard status` 把未知原因归入 `other` 并计数，不再静默丢分类。这些旋钮有意保持 env-only（不走 config.json），理由登记在 `docs/reviews/CATALOGUE-LOCK-AND-COLLECTION-REVIEW-2026-12-30.md` 的发版后待办。（PR #119）
 
 ### Changed
 
@@ -44,7 +47,7 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 - **hook 采集不再因扫描深度/条目上限被用户目录里的深层副本整个来源报废**：`sessionwalk` 原本在撞上天花板时让**整个来源失败**，而同仓 `sessionscan` 是「跳过 + 上报」，两处 walker 语义相反。本机实测 claude-code 的 hook 采集自 2026-12-28T16:21Z 起 43 次失败、仅 1 次成功，Claude Code 的日内数据一条没上传。超限子树改为跳过并打响亮诊断（按来源聚合的 `partialSources` 见本节 Added），且剪枝不会让 cursor 过度确认——障碍「出现后清除」的周期若与 warm 判定错开，会把从未读过的会话推过水位。（PR #117）
 - **定价目录翻页在中间页换代（HTTP 400）时从第 0 页重启一次**，不再整轮失败并写 backoff——一次上游换代会让这一轮白烧掉退避窗口。（PR #115）
 - **进程内 memoize 定价 Prepare**：一次 `--source all` 原本要准备 15 次动态定价配置（claude 1 + codex 1 + DSH 1 + 工具源 12），每次都重读缓存文件、重新归一约 9,909 行、重建合并配置；现在同一次 sync 只准备一次（memo 键覆盖结果依赖的全部输入，失效路径另有测试钉住）。写盘失败的降级视图**不进** memo——否则状态目录长期不可写的机器会把「每轮一次全目录翻页」变成「每个来源一次」，直压 endpoint 的 IP 限流。（PR #115）
-- **凭据锁族的四处口径收口**：`uninstall` 的删除段进同一把锁（此前可以在别的写者持锁时删配置，留下「报告说删净了、但又能看到文件」的形状）；补 own-pid 回收规则（pid 被别的进程复用时不再死等到超时）；config 与 device-link 的 rename 装进有界重试；reconnect 写回改为锁内重读合并。Windows 真机上「CI 红、本地绿」的根因经四轮复评确认为 ext4 会复用 dev/ino 而 APFS 不会，已按此修用例。（PR #112）
+- **凭据锁族的口径收口**（`#112` 的行为级修复共 **13 项**，下面列主要四条，全清单见 `git log -1 --format=%B a2cc8d98 | grep '^\* fix(skill):'`）：`uninstall` 的删除段进同一把锁（此前可以在别的写者持锁时删配置，留下「报告说删净了、但又能看到文件」的形状）；补 own-pid 回收规则（pid 被别的进程复用时不再死等到超时）；config 与 device-link 的 rename 装进有界重试；reconnect 写回改为锁内重读合并。「CI 红、本地绿」的根因经四轮复评确认为：ext4 会把重建后的文件给成**与被删记录相同的 dev/ino**、而 APFS 基本不复用 inode，于是按 dev/ino 区分「我们的锁没了」与「我们的文件被就地改写」这个区别根本不存在——**观测在 ubuntu CI runner 上**（本地 APFS 看不见，故三次本地跑都是绿的），处置是**改实现**：锁的释放改为只按内容判定（unlink 一律要求本租约的 pid+token 相符）。同波在 Windows CI 上红的另外两条是另一件事——夹具用 POSIX 字面量路径键当映射键，而实现按平台 `join` 推导存储路径，只改夹具、无实现变更。（PR #112）
 - **hook 热路径不再每个事件重复起进程身份探针**：身份缓存 TTL 从 1 秒提到 15 秒（`hooks.mjs` 的 `processIdentityCacheTtlMs`），Windows 上自进程走 kill-0 短路；自更新 / 解压 / 版本探测等子进程全部加上时限与 SIGKILL；trailing lock 的「先建后写」窗口加栅栏。（PR #113）
 - **服务端拒绝 `modelId` 为 `.` / `..` 以及含 U+2028 / U+2029 的键**：此前服务端比客户端宽，这样的键一旦进目录，会让客户端**整页**解码失败（不只是那一行），采集端因此长期停在「目录降级 + 退避」的形状里。（PR #114）
 - **排行榜缓存不再按访问者分叉**：排名谓词原先把访问者的 `user_id` 绑进语句，于是每个登录访问者在 30 秒窗口内各自触发一次全窗聚合——对多用户平台是 O(viewers) 的 D1 读放大，看页面的人数决定库的开销。现在一次全窗聚合服务所有访问者，高亮移到缓存之外按 slug 装饰。三条自证用例落在真实数据库上：五类调用者与旧谓词等价、两个人的标记不互相串、TTL 未放宽。（PR #118）
