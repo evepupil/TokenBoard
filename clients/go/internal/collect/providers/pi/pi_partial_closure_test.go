@@ -76,8 +76,14 @@ func TestCollectCountsDeniedFilesAsItems(t *testing.T) {
 	// Capability probe, so one condition covers every platform that ignores the mode bit (Windows,
 	// where chmod only flips the read-only attribute) as well as a root user. If the read still
 	// succeeds, nothing was denied and this case would assert nothing.
+	//
+	// The probe file must be closed before skipping: an open handle makes the deferred
+	// `t.TempDir` removal fail on Windows (`unlinkat ... used by another process`), which turns a
+	// skip into a red test - observed on win11-dev, not on CI's Linux/macOS legs.
 	if _, err := os.ReadDir(locked); err == nil {
-		if _, err := os.Open(filepath.Join(locked, "a.jsonl")); err == nil {
+		probe, probeErr := os.Open(filepath.Join(locked, "a.jsonl"))
+		if probeErr == nil {
+			_ = probe.Close()
 			t.Skip("filesystem does not deny reads under a 0400 directory for this user")
 		}
 	}
