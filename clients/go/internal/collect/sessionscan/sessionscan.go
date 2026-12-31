@@ -19,9 +19,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/mtime"
+	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
 
 const (
@@ -142,22 +144,8 @@ func scanDirectory(currentDir string, options Options, depth int, visit func(Sca
 	return nil
 }
 
-// readDirectoryEntries lists a directory, bounding the listing before it is
-// PartialLine renders the compact per-source pruned-subtree line for a sessionscan walk: the same
-// shape `sessionwalk` produces, so one parser on the skill side covers both walkers.
-//
-// Only depth cuts are counted. A `symlink` skip is the policy refusing a link (not a lost subtree the
-// tool owns), and `max-size` is one oversized file rather than a directory of them - folding either
-// in would report a different fact than the one the walk established. Sources that turn truncation
-// into a failure (DeepSeek Harness) never call this: their round is already loud.
-func PartialLine(source string, depthCuts int) string {
-	if depthCuts <= 0 {
-		return ""
-	}
-	return fmt.Sprintf("Partial %s source: scan gap (%d subtree(s) pruned: depth)", source, depthCuts)
-}
-
-// sorted. ok=false means the directory was skipped (reported via OnSkipped).
+// readDirectoryEntries lists a directory, bounding the listing before it is sorted. ok=false means
+// the directory was skipped (reported via OnSkipped).
 func readDirectoryEntries(currentDir string, options Options) ([]os.DirEntry, bool, error) {
 	maxEntries := options.MaxDirectoryEntries
 	if maxEntries == 0 {
@@ -376,4 +364,53 @@ func ReadLines(filePath string, onSkippedLine func(bytes int), yield func(line s
 			return readErr
 		}
 	}
+}
+
+// G6 closure: the single source of truth for the three compact-line category words. Both walkers
+// render through `RenderPartialLine`, so renaming a word here changes both sides together instead of
+// leaving one green while the skill's closed set silently drops its line. Any word outside this list
+// is rejected by the skill's `partialSourceReasons`, which reads as `complete: true` - the exact
+// failure mode the closed-set guards exist to prevent.
+var PartialCategoryWords = []string{"depth", "entries", "rootcut"}
+
+// RenderPartialLine renders the compact, path-free per-source line from a map of category counts.
+// Called by `sessionwalk.PartialDiagnostic` (cursor/walker gaps) and `sessionscan.PartialLine`
+// (bounded lookback gaps), so there is one definition of the format and one place to change it.
+func RenderPartialLine(source string, cuts int, categories map[string]bool) string {
+	if cuts <= 0 || len(categories) == 0 {
+		return ""
+	}
+	// G6 closure 8(d): the slug must be a contract.Source member. A display label ("Pi",
+	// "Grok Build") or an ad-hoc name would be dropped whole by the skill's closed set, so the line
+	// would vanish without a trace - refuse it here where the producer can be found.
+	if !isContractSource(source) {
+		return ""
+	}
+	words := make([]string, 0, len(PartialCategoryWords))
+	for _, word := range PartialCategoryWords {
+		if categories[word] {
+			words = append(words, word)
+		}
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Partial %s source: scan gap (%d subtree(s) pruned: %s)",
+		source, cuts, strings.Join(words, "|"))
+}
+
+// PartialLine is the sessionscan entry point: `cuts` is the number of directories the bounded walk
+// skipped, and `categories` names which ceilings fired. Keeping the count and categories as separate
+// arguments means they cannot drift apart the way a hard-coded "depth" string could (Go review P3-b).
+func PartialLine(source string, cuts int, categories map[string]bool) string {
+	return RenderPartialLine(source, cuts, categories)
+}
+
+func isContractSource(source string) bool {
+	for _, candidate := range contract.AllSources() {
+		if string(candidate) == source {
+			return true
+		}
+	}
+	return false
 }

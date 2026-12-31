@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/redact"
 )
 
@@ -237,14 +238,14 @@ func (g *Gap) Diagnostic(source string) string {
 	return redact.LocalPaths(line)
 }
 
-// PruneCategories names which ceilings cut this tree, in the fixed order the skill parses.
+// PruneCategories names which ceilings cut this tree, in the order `PartialCategoryWords` fixes.
 // Only the two reasons in record() can create a cut, so a gap with CutDirs > 0 always yields at
 // least one category; no path, count, or limit appears here.
 func (g *Gap) PruneCategories() []string {
 	if g == nil {
 		return nil
 	}
-	categories := make([]string, 0, 3)
+	categories := []string{}
 	if g.DepthCuts > 0 {
 		categories = append(categories, "depth")
 	}
@@ -269,9 +270,8 @@ func (g *Gap) PartialDiagnostic(source string) string {
 }
 
 // PartialDiagnostic is the shared renderer behind the per-root and per-source forms: one short line,
-// the sum of pruned directories, and the union of categories in a fixed order. Keeping the format in
-// one place matters because two callers emit it - the cursor scan (several roots per source) and the
-// Codex scoped collection - and the skill parses exactly this shape.
+// the sum of pruned directories, and the union of categories in a fixed order. Both walkers render
+// through `sessionscan.RenderPartialLine`, so the category vocabulary has one owner.
 func PartialDiagnostic(source string, gaps []*Gap) string {
 	cut := 0
 	seen := map[string]bool{}
@@ -284,17 +284,7 @@ func PartialDiagnostic(source string, gaps []*Gap) string {
 			seen[category] = true
 		}
 	}
-	if len(seen) == 0 {
-		return ""
-	}
-	categories := make([]string, 0, 3)
-	for _, category := range []string{"depth", "entries", "rootcut"} {
-		if seen[category] {
-			categories = append(categories, category)
-		}
-	}
-	return fmt.Sprintf("Partial %s source: scan gap (%d subtree(s) pruned: %s)",
-		source, cut, strings.Join(categories, "|"))
+	return sessionscan.RenderPartialLine(source, cut, seen)
 }
 
 // quotePath makes a root safe to paste into a shell when it holds spaces. A path holding a
