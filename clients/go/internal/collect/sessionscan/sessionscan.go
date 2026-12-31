@@ -377,7 +377,8 @@ var PartialCategoryWords = []string{"depth", "entries", "rootcut"}
 
 // RenderPartialLine renders the compact, path-free per-source line from a set of categories.
 // Called by `sessionwalk.PartialDiagnostic` (cursor/walker gaps) and through `PartialTally` below
-// (bounded lookback gaps), so there is one definition of the format and one place to change it.
+// (bounded scan gaps: the session scanners and the tool-source discovery walk), so there is one
+// definition of the format and one place to change it.
 //
 // `<n>` is the number of **items** the walk passed over, not the number of directories: a skipped
 // directory and a single session log the scan could not even `lstat` are each one item. That is

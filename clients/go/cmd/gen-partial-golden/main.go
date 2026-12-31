@@ -1,6 +1,9 @@
 // Command gen-partial-golden renders the cross-language partial-line golden: it feeds the case table
 // in internal/collect/sessionscan/testdata/partial-golden-cases.txt through the *real* renderer
-// (`sessionscan.RenderPartialLine`) and writes the exact lines a released client emits.
+// (`sessionscan.RenderPartialLine`) and writes the exact lines that renderer produces today. Not a
+// capture from a shipped build: no release through v0.10.0 prints this line yet (the tally and the
+// renderer landed after that tag), so the golden pins the *shape*, and its first real producer ships
+// with the next client release.
 //
 // The golden is consumed twice: `sessionscan`'s TestPartialLineGoldenMatchesFile keeps this file in
 // step with the renderer, and `skills/tokenboard/scripts/skip-reasons.test.mjs` parses every line with
