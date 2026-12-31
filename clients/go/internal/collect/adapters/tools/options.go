@@ -90,9 +90,14 @@ func (o Options) debugf(line string) {
 // malformed line or an unrecorded shape is skipped, with the per-file line
 // under Debug only (S4 plan: "逐文件解析失败 = 跳过 + 可选 debug 日志"). A file
 // that cannot be *read* is different: silently skipping it under-counts the
-// user's usage, which AGENTS.md forbids ("真实读取失败必须报错，禁止静默丢数据").
-// The caller prints the recorded lines on stderr once the load returns, so the
-// row is missing but visible rather than missing and silent.
+// user's usage, which AGENTS.md forbids. The rule now reads
+// "真实读取失败必须报错或记入可见的剪枝上报，禁止静默丢数据", and this channel
+// takes the report half: the failure is one transcript, not a refused directory
+// listing, so there is no scan gap to count it against — the visible-pruning
+// branch belongs to the walkers in sessionscan / sessionwalk /
+// adapters/tools/discover.go. The caller prints the recorded lines on stderr
+// once the load returns, so the row is missing but visible rather than missing
+// and silent.
 func (o Options) readErrorf(identity, line string) {
 	if o.ReadErrors != nil {
 		*o.ReadErrors = append(*o.ReadErrors, ReadError{Identity: identity, Line: line})
