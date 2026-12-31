@@ -134,7 +134,7 @@ flowchart LR
 - Go 客户端（`clientType: binary`）在进程内复刻 `ccusage 20.0.33` 的读取与计价逻辑并逐行与冻结基线对齐；Node.js 采集器（`clientType: git`）已退役（保留至 v0.7.0 删除）。
 - 未安装的工具在 `--source all` 运行时自动跳过，不视为错误；真读不到东西时按影响面分三层上报，都不静默：
   - **整源不可用**（本机没有这个工具的存储）→ stderr 的 `Skipping unavailable <source> source: …`，本轮不算该源采到，也不记故障。
-  - **有界扫描剪掉了一段目录树**（目录列举被系统拒绝，或撞上深度/条目上限）→ 这一轮照常交付，stderr 播一行 `Partial <source> source: scan gap (N item(s) pruned: …)`，并由 `tokenboard status` 计入 `partialSources`。两个例外：`openclaw` 自有的会话树 walk 把被拒的列举当整源失败上报（`Skipping openclaw source: …`，进 `degradedSources`），只有深度/条目上限记为剪枝；工具族共用的 `adapters/tools/discover.go` 三条剪枝（深度、条目、被拒的列举）全部走这一层。
+  - **有界扫描剪掉了一段目录树**（目录列举被系统拒绝，或撞上深度/条目上限）→ 这一轮照常交付，stderr 播一行 `Partial <source> source: scan gap (N item(s) pruned: …)`，并由 `tokenboard status` 计入 `partialSources`。一处例外：`openclaw` 自有的会话树 walk 把被拒的列举当整源失败上报（`Skipping openclaw source: …`，进 `degradedSources`），只有深度/条目上限记为剪枝；工具族共用的 `adapters/tools/discover.go` 三条剪枝（深度、条目、被拒的列举）全部走这一层。
   - **单个文件读不到**（权限、I/O）→ stderr 的 `Failed to read …` 行：只给人读，不进状态文件，也不进 `degradedSources`/`partialSources`；丢的是那一个文件的行，其余照常。
   - 这三层不是「任何读取异常都会报错」：仍有「读不到就当没有」的形态存在，例如 copilot 的 `session-state` 根列不出来时按没有会话处理。逐处三分清单见 `docs/specs/go-client-spec.md` §3 第 5 条。
 - 工具族来源不安装 Hook，且不支持 `--until` 窗口参数。
@@ -249,7 +249,7 @@ pnpm --filter @tokenboard/web exec wrangler secret put WEBHOOK_ENCRYPTION_KEY
 ### 隐私与安全护栏
 
 - **严格零正文上传**：所有本地读取器仅提取 `token`、`model`、`timestamp`、去重哈希与会话数；绝不读取或上传任何对话正文、Prompt/Completion、工具参数、本地路径、邮箱或明文上传 Token。
-- **最小读取面**：OpenCode 通过只读方式打开 SQLite 并在 SQL 内部使用 `json_extract` 投影字段，完整消息 blob 从不进入采集器进程；SQLite 优先使用 Node 内置 `node:sqlite`，缺失时回退 `sqlite3`（可用 `TOKENBOARD_SQLITE_BIN` 显式指定）。目录扫描严格限制深度、不跟随符号链接并跳过超限文件，但「撞上上限」与「列举被拒」在各处的处置并不一致，别把它读成只有 DeepSeek Harness 是例外：DeepSeek Harness 的压缩日志超限、目录扫描被深度/条目上限截断、以及列不出来的会话目录都会让该来源失败（不静默丢数据），普通日志流式读取、不设大小上限；Antigravity 三端（CLI / GUI / IDE）同样把目录列举超过条目上限和被系统拒绝的列举当硬失败——该路径连「目录不存在」也先转成 error，再由 `--source all` 认成未安装跳过；其余有界扫描（Claude Code / Codex 的钩子增量、工具族发现）撞上深度或条目上限只剪掉那段子树并播 `Partial …` 行，可被系统拒绝的那次列举仍会让这一轮该源失败。逐处三分清单见 `docs/specs/go-client-spec.md` §3 第 5 条。
+- **最小读取面**：OpenCode 通过只读方式打开 SQLite 并在 SQL 内部使用 `json_extract` 投影字段，完整消息 blob 从不进入采集器进程；SQLite 优先使用 Node 内置 `node:sqlite`，缺失时回退 `sqlite3`（可用 `TOKENBOARD_SQLITE_BIN` 显式指定）。目录扫描严格限制深度、不跟随符号链接并跳过超限文件，但「撞上上限」与「列举被拒」在各处的处置并不一致，别把它读成只有 DeepSeek Harness 是例外：DeepSeek Harness 的压缩日志超限、目录扫描被深度/条目上限截断、以及列不出来的会话目录都会让该来源失败（不静默丢数据），普通日志流式读取、不设大小上限；Antigravity 三端（CLI / GUI / IDE）同样把目录列举超过条目上限和被系统拒绝的列举当硬失败——该路径连「目录不存在」也先转成 error，再由 `--source all` 认成未安装跳过；其余有界扫描按「上限」与「被拒」分得很开：`sessionwalk`（Claude Code / Codex 的钩子增量）与 openclaw 自有的 walk 撞上深度或条目上限只剪掉那段子树并播 `Partial …` 行，可被系统拒绝的那次列举仍会让这一轮该源失败；工具族共用的 `adapters/tools/discover.go` 则三条剪枝（深度、条目、被拒的列举）全部记为 gap、该轮照常交付。逐处三分清单见 `docs/specs/go-client-spec.md` §3 第 5 条。
 - **子进程凭据剥离**：调用第三方工具或升级脚本前自动剔除 `TOKENBOARD_UPLOAD_TOKEN`、`TOKENBOARD_PAIRING_CODE` 等敏感环境变量；上传请求强制 HTTPS（仅 loopback 放行）且禁止自动跟随重定向。
 - **敏感设备凭据保护**：`~/.tokenboard/device-link.json` 为本机敏感恢复凭据，安装流程永不打印 claim，设备重连必须显式传入 `--use-device-link`；历史无 `device_id` 的旧 Token 归入 `legacy` 设备并在汇总视图中自动去重。
 
