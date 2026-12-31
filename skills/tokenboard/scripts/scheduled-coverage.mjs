@@ -22,8 +22,12 @@ import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync
 //     `failed` (a failed run may still have collected the source, but that cannot be told
 //     apart from one that never reached it; a duplicate scan is the accepted cost)
 //   - the file's own `source` field matches the file it was read from
-//   - the row does not mark the requested source as skipped this round (`degradedSources`, see
-//     `skippedRequestedSource`): a run that skipped that source never scanned it
+//   - neither column marks the requested source as skipped or pruned this round:
+//     `degradedSources` means the source delivered nothing (`degradedRequestedSource`, which the
+//     starvation clock also uses), and `partialSources` means a bounded walk cut subtrees out of it
+//     (`prunedOrSkippedRequestedSource`). Coverage uses the union of the two: a pruned region is
+//     exactly what the queued hook still owes, while the starvation clock deliberately credits the
+//     delivered round to avoid a scan storm.
 //   - the request predates the run's start (`requestedAt <= startedAt`): a signal that
 //     arrived while the run was already scanning may describe sessions written after that
 //     scan began, and only the run *started after* the request is guaranteed to include it
@@ -151,6 +155,12 @@ function degradedRequestedSource(state, source) {
 // machine has never read, which is permanent data loss wearing a green round; the accepted cost is
 // one extra retry scan. The marker stays per-source, so the other twenty sources are unaffected.
 function prunedOrSkippedRequestedSource(state, source) {
+  // `partialOther` is the residue of a partial line this skill could not name - an unknown source
+  // slug or an unknown category word from a newer client. It carries no source, so it cannot be
+  // attributed to the requested one, and this gate's stated preference is the uncertain answer:
+  // refuse the row (cost: one duplicate scan) rather than credit a round that says it cut subtrees
+  // somewhere. The starvation clock deliberately keeps ignoring both partial columns.
+  if (Number.isSafeInteger(state.partialOther) && state.partialOther > 0) return true
   return degradedRequestedSource(state, source) || listsSource(state.partialSources, source)
 }
 

@@ -17,8 +17,8 @@ const degradedSourceReasons = new Set(['scan-timeout', 'source-error'])
 // Kept deliberately separate from `degradedSourceReasons`: the two columns answer different questions
 // ("delivered nothing" vs "delivered most of it"), and merging them is what would make a partial
 // collection read as a missing one.
-const partialCategoryWords = ['depth', 'entries', 'rootcut']
-const partialSourceReasons = new Set([
+export const partialCategoryWords = ['depth', 'entries', 'rootcut']
+export const partialSourceReasons = new Set([
   'depth',
   'entries',
   'rootcut',
@@ -66,6 +66,9 @@ export function writeScheduledSyncState(input, providedRuntime) {
   // Collapsing the two would make "no failures" and "nobody looked" read the same.
   const degradedSources = canonicalDegradedSources(input?.degradedSources)
   const partialSources = canonicalPartialSources(input?.partialSources)
+  // A count of partial signals this skill could not name (see `createCollectorWatch`). Kept as a
+  // number, never as the unknown text, and omitted when it is not a positive integer.
+  const partialOther = canonicalPartialOther(input?.partialOther)
   const collection = canonicalCollectionSummary(input?.collection)
   const runtime = providedRuntime || productionRuntime()
   const path = scheduledSyncStatePath(stateDir, source)
@@ -80,6 +83,7 @@ export function writeScheduledSyncState(input, providedRuntime) {
     ...(typeof input?.error === 'string' && input.error.trim() ? { error: input.error } : {}),
     ...(degradedSources ? { degradedSources } : {}),
     ...(partialSources ? { partialSources } : {}),
+    ...(partialOther ? { partialOther } : {}),
     ...(collection ? { collection } : {})
   }
 
@@ -129,6 +133,7 @@ export function isScheduledSyncState(value) {
     (value.error === undefined || (typeof value.error === 'string' && value.error.length > 0)) &&
     (value.degradedSources === undefined || isDegradedSourceList(value.degradedSources)) &&
     (value.partialSources === undefined || isPartialSourceList(value.partialSources)) &&
+    (value.partialOther === undefined || (Number.isSafeInteger(value.partialOther) && value.partialOther > 0)) &&
     (value.collection === undefined || isCollectionSummary(value.collection))
   )
 }
@@ -224,12 +229,24 @@ function canonicalDegradedSources(value) {
 // G6 step 2: same shape as the degraded column, separate meaning. A source pruned under two roots
 // unions its categories, always joined in `partialCategoryWords` order, so the persisted value is one
 // of the seven canonical strings and the reader can hold it to a closed set.
+function canonicalPartialOther(value) {
+  // `0` and absence mean the same thing to every consumer ("nothing went unreported"), and the row
+  // omits it rather than storing a claim. Anything else that is present is a caller bug, so it is
+  // refused here instead of being dropped on the floor: silently losing this count is exactly the
+  // invisible-partial failure G6 exists to remove.
+  if (value === undefined || value === 0) return undefined
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid TokenBoard scheduled sync partial other count: ${String(value)}`)
+  }
+  return value
+}
+
 function canonicalPartialSources(value) {
   if (value === undefined) return null
   if (!Array.isArray(value)) {
     throw new Error('Invalid TokenBoard scheduled sync partial sources: an array is required')
   }
-  const words = new Map()
+  const merged = new Map()
   for (const entry of value) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new Error('Invalid TokenBoard scheduled sync partial source: an entry must be an object')
@@ -240,13 +257,19 @@ function canonicalPartialSources(value) {
     if (typeof entry.reason !== 'string' || !partialSourceReasons.has(entry.reason)) {
       throw new Error(`Invalid TokenBoard scheduled sync partial source reason for ${entry.source}`)
     }
-    const seen = words.get(entry.source) || new Set()
+    const count = entry.count
+    if (count !== undefined && (!Number.isSafeInteger(count) || count <= 0)) {
+      throw new Error(`Invalid TokenBoard scheduled sync partial source count for ${entry.source}`)
+    }
+    const previous = merged.get(entry.source)
+    const seen = previous?.words ?? new Set()
     for (const word of entry.reason.split('|')) seen.add(word)
-    words.set(entry.source, seen)
+    merged.set(entry.source, { words: seen, count: (previous?.count ?? 0) + (count ?? 0) })
   }
-  return [...words].map(([source, set]) => ({
+  return [...merged].map(([source, entry]) => ({
     source,
-    reason: partialCategoryWords.filter((word) => set.has(word)).join('|')
+    reason: partialCategoryWords.filter((word) => entry.words.has(word)).join('|'),
+    ...(entry.count > 0 ? { count: entry.count } : {})
   }))
 }
 
@@ -287,9 +310,10 @@ function isPartialSourceList(value) {
   const seen = new Set()
   return value.every((entry) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
-    if (Object.keys(entry).length !== 2) return false
+    if (Object.keys(entry).length !== 2 && Object.keys(entry).length !== 3) return false
     if (typeof entry.source !== 'string' || !degradedSourceNames.has(entry.source)) return false
     if (typeof entry.reason !== 'string' || !partialSourceReasons.has(entry.reason)) return false
+    if (entry.count !== undefined && (!Number.isSafeInteger(entry.count) || entry.count <= 0)) return false
     if (seen.has(entry.source)) return false
     seen.add(entry.source)
     return true

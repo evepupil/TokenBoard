@@ -19,7 +19,7 @@ import { hookStatus } from './hooks.mjs'
 import { readNotifyWorkerErrors } from './notify.mjs'
 import { hardPressureReasons } from './resource-pressure.mjs'
 import { scheduledRetryLegacyStatePath, scheduledRetryStatePath } from './scheduled-retry.mjs'
-import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
+import { partialSourceReasons, readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
 import { readClientVersionState } from './client-version-state.mjs'
 import { listServerDeferrals } from './upload-deferral.mjs'
 import { usageSources } from './usage-sources.mjs'
@@ -451,7 +451,17 @@ function publicScheduledSync(value) {
   // G6 step 3: the pruned-scan column. Same shape, so the same projector is reused - the state reader
   // already refused anything off the closed set, and `partialSources` is deliberately kept out of
   // `degradedSources` so a mostly-complete round is never reported as a missing one.
-  const partialSources = Array.isArray(value.partialSources) ? publicDegradedSources(value.partialSources) : null
+  // Closed-set projection here as well as in `readScheduledSyncState`: a hand-edited file that got
+  // past the reader must not inject a free-text reason into a report pasted into an issue. Unknown
+  // reasons are counted as `partialOther` (not echoed), the same shape as `degradedSources`.
+  const partialSources = Array.isArray(value.partialSources) ? publicPartialSources(value.partialSources) : null
+  // Two sources feed one number: the count the round itself recorded for partial lines this skill
+  // could not name (`sync.mjs` -> state -> here), and reasons this reader found off the closed set
+  // (a hand-edited file, or one written by a future skill whose set differs). Both are counts, so
+  // no unknown text is ever echoed, and `complete` answers false for either.
+  const partialOther =
+    (Number.isSafeInteger(value.partialOther) && value.partialOther > 0 ? value.partialOther : 0) +
+    (partialSources?.other ?? 0)
   const collection =
     value.collection && typeof value.collection === 'object' ? publicCollection(value.collection) : null
   // `complete` is absent rather than `false` when the row carries no marker. It answers "was this
@@ -467,42 +477,69 @@ function publicScheduledSync(value) {
     ...(value.completedAt ? { completedAt: value.completedAt } : {}),
     ...(Number.isSafeInteger(value.exitCode) ? { exitCode: value.exitCode } : {}),
     ...(degradedSources ? { degradedSources } : {}),
-    ...(partialSources ? { partialSources } : {}),
+    ...(partialSources ? { partialSources: partialSources.known } : {}),
+    ...(partialOther > 0 ? { partialOther } : {}),
     // `complete` now asks both columns: a round that skipped a source outright and a round whose
     // walk cut subtrees both failed to collect everything, and #117 made the second one exit 0 with
     // an empty `degradedSources`. Absent stays absent when the row carries neither marker, and the
     // `complete === false` (not `!complete`) rule below still holds: no marker means unknown, not
     // incomplete.
-    ...(degradedSources || partialSources
-      ? { complete: (degradedSources?.length ?? 0) === 0 && (partialSources?.length ?? 0) === 0 }
+    ...(degradedSources || partialSources || partialOther > 0
+      ? {
+          complete:
+            (degradedSources?.length ?? 0) === 0 && (partialSources?.known.length ?? 0) === 0 && partialOther === 0
+        }
       : {}),
     ...(collection ? { collection } : {}),
     ...(degradedSources && degradedSources.length > 0
-      ? { notice: degradedNotice(degradedSources, partialSources) }
+      ? { notice: degradedNotice(degradedSources, partialSources?.known, partialOther) }
       : {}),
     // Pruning on its own still deserves a line, or the only trace of a half-read tree is a key
-    // nobody reads.
-    ...(!(degradedSources && degradedSources.length > 0) && partialSources && partialSources.length > 0
-      ? { notice: partialNotice(partialSources) }
+    // nobody reads. That includes a round whose only partial signal could not be named: the count
+    // alone would be invisible to anyone reading the notices.
+    ...(!(degradedSources && degradedSources.length > 0) &&
+    ((partialSources?.known.length ?? 0) > 0 || partialOther > 0)
+      ? { notice: partialNotice(partialSources?.known ?? [], partialOther) }
       : {})
   }
 }
 
 // One line for a human reading the report: `status: "success"` with a lost source is precisely the
 // claim this wave exists to stop, and the notice is what makes it visible without diffing fields.
-function partialNotice(partialSources) {
+function partialNotice(partialSources, partialOther = 0) {
   const names = partialSources.map((entry) => entry.source).join('、')
-  return `定时采集中部分来源被剪枝（未读完的子树）：${names}`
+  const prefix = names ? `定时采集中部分来源被剪枝（未读完的子树）：${names}` : '定时采集中出现剪枝信号'
+  return `${prefix}${unnamedPartialText(partialOther)}`
 }
 
-function degradedNotice(degradedSources, partialSources) {
+// A partial signal this skill could not name still says the walk was cut, so it has to show up in
+// the line a human reads - as a count only.
+function unnamedPartialText(partialOther) {
+  return partialOther > 0 ? `；另有 ${partialOther} 条剪枝信号未能归类` : ''
+}
+
+function degradedNotice(degradedSources, partialSources, partialOther = 0) {
   const names = degradedSources.map((entry) => entry.source).join('、')
-  // When a round both lost a source outright and cut subtrees elsewhere, one line has to say both;
-  // the two lists are never merged, so a pruned source is not reported as a missing one.
+  // When a round both lost a source outright and cut subtrees elsewhere, one line has to say both.
+  // The two lists are never merged - that would report a mostly-collected source as a missing one -
+  // and a source named by both is stated once, with its degraded cause: the dedupe is per name in
+  // the notice, not a merge of the columns.
   const pruned = (partialSources || []).filter((entry) => !degradedSources.some((bad) => bad.source === entry.source))
   const prunedText =
     pruned.length > 0 ? `；另有 ${pruned.map((entry) => entry.source).join('、')} 被剪枝（子树未读完）` : ''
-  return `本轮 ${names} 未采完，数据偏低${prunedText}`
+  return `本轮 ${names} 未采完，数据偏低${prunedText}${unnamedPartialText(partialOther)}`
+}
+
+function publicPartialSources(entries) {
+  const known = []
+  let other = 0
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || typeof entry.source !== 'string' || typeof entry.reason !== 'string')
+      continue
+    if (partialSourceReasons.has(entry.reason)) known.push({ source: entry.source, reason: entry.reason })
+    else other += 1
+  }
+  return { known, other }
 }
 
 function publicDegradedSources(entries) {

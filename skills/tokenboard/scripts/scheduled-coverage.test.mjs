@@ -300,6 +300,31 @@ test('a run that pruned the requested source does not cover it', () => {
   )
 })
 
+test('a partial signal this skill cannot name still refuses coverage', () => {
+  // G6 closure item 14: `partialOther` is a count with no source attached, so it cannot be matched
+  // to the requested source. Coverage takes the uncertain answer - a queued signal loses one
+  // duplicate scan, while crediting the row would drop a region nobody has ever read.
+  assert.equal(covered(stateFs({ partialOther: 1 })), false)
+  assert.equal(covered(stateFs({ partialOther: 0 })), true, 'a zero count is not a signal')
+})
+
+test('an unattributed partial signal still counts as a collection for the starvation clock', () => {
+  // The asymmetry is the whole design (G6 step 3 ruling), so the carried field must not leak into
+  // the clock's question: it ignores both partial columns and looks only at `degradedSources`.
+  const fs = stateFs({ partialOther: 4 })
+  assert.equal(
+    lastVerifiedScheduledCollectMs({
+      stateDir,
+      source,
+      maxAgeMs: 24 * 3600_000,
+      now: () => Date.parse(now),
+      readFile: fs.readFile
+    }),
+    Date.parse(now),
+    'a pruned round delivered most of the tree, so it credits the gap'
+  )
+})
+
 test('a run that pruned another source still covers this one', () => {
   assert.equal(
     covered(

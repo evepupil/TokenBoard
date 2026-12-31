@@ -2093,6 +2093,11 @@ test('a machine whose probes answer carries no blindness field at all', () => {
     readdir: () => Object.keys(files),
     readFile: (path) => files[basename(path)]
   })
+  // This assertion stays here and is NOT vacuous: `hardEvidenceMissing` is written in the summary
+  // layer of `collectRecentRunSummary` before `starvationFrom` can return early, so an unconditional
+  // key would redden this (mutation M53: 3 cases). It is a different layer from
+  // `lastSuccessInFuture`, which only exists inside the starvation notice, which is why the
+  // `in summary` check in the 24-hour-floor case had to move to a notice-firing fixture.
   assert.equal('hardEvidenceMissing' in summary, false, 'a healthy week serialises as it did before')
   assert.equal('hardEvidenceMissingOther' in summary, false)
 })
@@ -2295,4 +2300,107 @@ test('an unwitnessed row still carries no complete key', () => {
     scheduledSync: row
   })
   assert.equal('complete' in status.scheduledSync, false, 'absence is unknown, not false')
+})
+
+// ---------------------------------------------------------------------------
+// G6 closure items 7 / 14. Two columns naming the same source must be reported once with the
+// degraded cause (not merged into `degradedSources`, and not repeated in the notice); and a
+// `partialSources` reason off the closed set must not reach `status.mjs` even if a hand-edited state
+// file got past the reader - it counts as `partialOther` and keeps `complete: false`.
+// ---------------------------------------------------------------------------
+
+test('a source in both degraded and partial columns is named once, with the degraded cause', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      ...partialRow,
+      degradedSources: [{ source: 'claude-code', reason: 'scan-timeout' }],
+      // Both columns name claude-code; the degraded notice must not repeat it as pruned.
+      partialSources: [
+        { source: 'claude-code', reason: 'depth' },
+        { source: 'codex', reason: 'entries' }
+      ]
+    }
+  })
+  assert.equal(status.scheduledSync.complete, false)
+  assert.deepEqual(status.scheduledSync.degradedSources, [{ source: 'claude-code', reason: 'scan-timeout' }])
+  assert.deepEqual(status.scheduledSync.partialSources, [
+    { source: 'claude-code', reason: 'depth' },
+    { source: 'codex', reason: 'entries' }
+  ])
+  assert.match(status.scheduledSync.notice, /claude-code 未采完/)
+  assert.match(status.scheduledSync.notice, /codex 被剪枝/)
+  assert.equal((status.scheduledSync.notice.match(/claude-code/g) || []).length, 1, 'no duplicate naming')
+})
+
+test('an unknown partial reason is counted as partialOther and never echoed', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      ...partialRow,
+      partialSources: [
+        { source: 'claude-code', reason: 'depth' },
+        { source: 'codex', reason: '/Users/dev/.codex/sessions was huge' }
+      ]
+    }
+  })
+  assert.equal(status.scheduledSync.complete, false)
+  assert.deepEqual(status.scheduledSync.partialSources, [{ source: 'claude-code', reason: 'depth' }])
+  assert.equal(status.scheduledSync.partialOther, 1)
+  const rendered = JSON.stringify(status)
+  assert.equal(rendered.includes('Users/dev'), false, 'a free-text reason must not reach the report')
+  assert.equal(rendered.includes('was huge'), false)
+})
+
+test('a state row carrying its own partialOther count is reported and blocks completeness', () => {
+  // This is the wiring item 14 asks for: the count the collector round recorded in the state file
+  // (an unknown slug or word from a newer client) reaches `status` even when nothing survived the
+  // closed set, so a rename cannot quietly read as a clean round.
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: { ...partialRow, partialSources: [], partialOther: 3 }
+  })
+  assert.equal(status.scheduledSync.complete, false)
+  assert.equal(status.scheduledSync.partialOther, 3)
+  assert.match(status.scheduledSync.notice, /3 条剪枝信号未能归类/)
+})
+
+test('a degraded round also reports its unattributed partial count', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: {
+      ...partialRow,
+      degradedSources: [{ source: 'qwen', reason: 'source-error' }],
+      partialSources: [],
+      partialOther: 2
+    }
+  })
+  assert.equal(status.scheduledSync.complete, false)
+  assert.match(status.scheduledSync.notice, /qwen 未采完/)
+  assert.match(status.scheduledSync.notice, /2 条剪枝信号未能归类/)
+})
+
+test('a zero or absent partialOther is not a claim of hidden pruning', () => {
+  const status = buildStatus({
+    configPath: '/home/user/.tokenboard/config.json',
+    config: {},
+    hooks: {},
+    deviceLink: {},
+    scheduledSync: { ...partialRow, partialSources: [], partialOther: 0 }
+  })
+  assert.equal('partialOther' in status.scheduledSync, false)
+  assert.equal(status.scheduledSync.complete, true, 'a watched round that lost nothing is complete')
+  assert.equal('notice' in status.scheduledSync, false)
 })

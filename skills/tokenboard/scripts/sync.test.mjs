@@ -31,9 +31,10 @@ import {
   recordScheduledFailure,
   runSyncInvocation,
   runSync,
-  writeRedactedOutput
+  writeRedactedOutput,
+  partialCategoryWords
 } from './sync.mjs'
-import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync-state.mjs'
+import { readScheduledSyncState, scheduledSyncStatePath, writeScheduledSyncState } from './scheduled-sync-state.mjs'
 import { buildDefaultSince, readSince } from './sync-options.mjs'
 import { clientBinaryPath, recoverOrphanedBinary } from './client-binary.mjs'
 import { transientSyncExitCode } from './scheduled-retry.mjs'
@@ -3093,8 +3094,8 @@ test('a pruned scan is recorded as a partial source and stays out of the degrade
     code: 0
   })
   assert.deepEqual(result.partialSources, [
-    { source: 'claude-code', reason: 'depth' },
-    { source: 'codex', reason: 'entries|rootcut' }
+    { source: 'claude-code', reason: 'depth', count: 14 },
+    { source: 'codex', reason: 'entries|rootcut', count: 1 }
   ])
   assert.deepEqual(
     result.degradedSources,
@@ -3114,8 +3115,8 @@ test('the same source pruned under two roots unions its categories', async () =>
   })
   assert.deepEqual(
     result.partialSources,
-    [{ source: 'codex', reason: 'depth|entries' }],
-    'canonical order, not first-seen order'
+    [{ source: 'codex', reason: 'depth|entries', count: 4 }],
+    'canonical order, counts summed, not first-seen order'
   )
 })
 
@@ -3130,7 +3131,11 @@ test('a partial line that is not exactly the compact shape is dropped entirely',
   assert.deepEqual(result.partialSources, [])
 })
 
-test('a partial line with an unknown word or an unknown slug is dropped, not echoed', async () => {
+test('a partial line with an unknown word or an unknown slug is counted, never echoed', async () => {
+  // G6 closure item 14: the closed set still decides what is *written down* - no free text from a
+  // newer client may reach a report that gets pasted into issues - but silence is not the price.
+  // Each unnameable line increments `partialOther`, so `complete` turns false and the nightly
+  // coverage gate refuses the row, instead of a rename quietly becoming "nothing was pruned".
   const { result } = await captureCollector({
     stderr: [
       'Partial codex source: scan gap (2 subtree(s) pruned: symlink)',
@@ -3140,6 +3145,29 @@ test('a partial line with an unknown word or an unknown slug is dropped, not ech
     code: 0
   })
   assert.deepEqual(result.partialSources, [], 'the closed set holds: nothing free-text reaches the state file')
+  assert.equal(result.partialOther, 3, 'three unnameable partial signals, none of them dropped quietly')
+  assert.doesNotMatch(JSON.stringify(result), /symlink|some-new-tool/)
+})
+
+test('a partial line whose words are only partly known keeps the known part and counts the rest', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (4 subtree(s) pruned: depth|quantum)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 4 }])
+  assert.equal(result.partialOther, 1)
+})
+
+test('a clean round writes no partialOther claim', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (1 subtree(s) pruned: depth)'],
+    code: 0
+  })
+  assert.equal(
+    result.partialOther,
+    undefined,
+    'a fully named line is not an unreported signal, so the field stays absent'
+  )
 })
 
 test('a round nobody watched writes no partial marker at all', async () => {
@@ -3158,4 +3186,84 @@ test('a round nobody watched writes no partial marker at all', async () => {
     }
   )
   assert.equal(result.partialSources, undefined)
+})
+
+// ---------------------------------------------------------------------------
+// G6 closure F-C: multiple Codex homes are a supported configuration, so the same source emits one
+// `Partial codex source:` line per home. The watch must aggregate them into one partialSources entry
+// (counts summed, categories unioned), not produce N entries and not assume one line per source.
+// ---------------------------------------------------------------------------
+
+test('multiple homes of one source aggregate into a single partial entry', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (3 subtree(s) pruned: depth)',
+      'Partial codex source: scan gap (7 subtree(s) pruned: entries|rootcut)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth|entries|rootcut', count: 10 }])
+})
+
+test('the aggregated partial entry survives the scheduled state round trip', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tokenboard-scheduled-fc-'))
+  try {
+    const written = writeScheduledSyncState({
+      stateDir,
+      source: 'all',
+      status: 'success',
+      updatedAt: '2026-12-23T16:41:00.000Z',
+      partialSources: [{ source: 'codex', reason: 'depth|entries|rootcut', count: 10 }],
+      partialOther: 2
+    })
+    assert.deepEqual(written.partialSources, [{ source: 'codex', reason: 'depth|entries|rootcut', count: 10 }])
+    assert.equal(written.partialOther, 2, 'the unattributed count has to survive being written down')
+    assert.deepEqual(readScheduledSyncState(scheduledSyncStatePath(stateDir)), written)
+    assert.throws(
+      () => writeScheduledSyncState({ stateDir, source: 'all', status: 'success', partialOther: -1 }),
+      /partial other count/,
+      'a negative count is a caller bug, not something to drop quietly'
+    )
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// G6 closure item 5/11: the compact line's category vocabulary is spelled in four places (Go's
+// sessionscan/sessionwalk renderers, this module's parser, and the state file's closed set). The
+// failure direction is silent `complete: true` - a new client word would be dropped by the closed set
+// here rather than reported. So the parser's list is asserted against the Go source, and unknown
+// words fall into `partialOther` instead of vanishing.
+// ---------------------------------------------------------------------------
+
+test('the partial category vocabulary matches the Go renderer and unknown words are counted', async () => {
+  const goSource = readFileSync(
+    new URL('../../../clients/go/internal/collect/sessionscan/sessionscan.go', import.meta.url),
+    'utf8'
+  )
+  const declared = /var PartialCategoryWords = \[\]string\{([^}]*)\}/.exec(goSource)
+  assert.ok(declared, 'Go must declare PartialCategoryWords as the single source of truth')
+  const goWords = declared[1]
+    .split(',')
+    .map((word) => word.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
+  assert.deepEqual(partialCategoryWords, goWords, 'skill parser drifted from the Go vocabulary')
+
+  const { partialSourceReasons } = await import('./scheduled-sync-state.mjs')
+  // The state closed set is exactly the non-empty canonical joins of the same words.
+  const joins = []
+  for (let mask = 1; mask < 1 << goWords.length; mask += 1) {
+    joins.push(goWords.filter((unused, index) => (mask & (1 << index)) !== 0).join('|'))
+  }
+  assert.deepEqual([...partialSourceReasons].sort(), joins.sort(), 'state closed set drifted')
+})
+
+test('an unknown category word is counted as partialOther, never dropped', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (2 subtree(s) pruned: depth|symlink)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 2 }])
+  assert.equal(result.partialOther, 1)
 })

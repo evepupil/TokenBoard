@@ -253,6 +253,7 @@ export async function runSyncInvocation({
         // `degradedSources: []` is the claim that nothing was skipped.
         ...(Array.isArray(runReport.degradedSources) ? { degradedSources: runReport.degradedSources } : {}),
         ...(Array.isArray(runReport.partialSources) ? { partialSources: runReport.partialSources } : {}),
+        ...(Number.isSafeInteger(runReport.partialOther) ? { partialOther: runReport.partialOther } : {}),
         ...(runReport.collection && typeof runReport.collection === 'object'
           ? { collection: runReport.collection }
           : {})
@@ -562,6 +563,7 @@ export async function runSync({ flags, invocation, logs, report = null, collectP
   if (report) {
     report.degradedSources = result.degradedSources
     report.partialSources = result.partialSources
+    report.partialOther = result.partialOther
     report.collection = result.collection
   }
 
@@ -748,10 +750,13 @@ const skippedSourcePattern = /^Skipping (unavailable )?(\S+) source: (.*)$/
 // scan (`sessionwalk.PartialDiagnostic`). It is a *second* list, never folded into `degradedSources`:
 // that column means "this source delivered nothing", while a pruned scan delivered most of the tree,
 // and conflating them would have `status.mjs` report a partial collection as a total one.
-// The category words are a closed set; a line naming anything else is dropped whole rather than
-// echoed, because the only thing this report may carry is a slug and one of these words.
-const partialSourcePattern = /^Partial (\S+) source: scan gap \(\d+ subtree\(s\) pruned: ([^)]*)\)$/
-const partialCategoryWords = ['depth', 'entries', 'rootcut']
+// The category words and the source slugs are closed sets, because the only thing this report may
+// carry is a slug and one of these words - nothing off them is echoed. But dropping an off-set line
+// silently would recreate the defect this column removes: a newer client naming a source or a word
+// this mirror does not know would leave `complete: true` and `partialSources: []`. So such a line is
+// counted as `partialOther` instead - a number, never the unknown text.
+const partialSourcePattern = /^Partial (\S+) source: scan gap \((\d+) subtree\(s\) pruned: ([^)]*)\)$/
+export const partialCategoryWords = ['depth', 'entries', 'rootcut']
 // The payload is `json.MarshalIndent(…, "", "  ")`, so its top-level numbers sit at exactly two
 // spaces. Only `upserted`/`skipped` are read; `timings` and the self-update payload are ignored.
 const collectorPayloadCountPattern = /^ {2}"(upserted|skipped)":\s*(\d+),?\s*$/
@@ -760,26 +765,35 @@ const degradedSourceNames = new Set(usageSources)
 export function createCollectorWatch() {
   const reasons = new Map()
   const partials = new Map()
+  let partialOther = 0
   let counts = null
   return {
     observeStderr(line) {
       const partial = partialSourcePattern.exec(line)
       if (partial) {
         const source = partial[1]
-        if (!degradedSourceNames.has(source)) return
-        const seen = new Set(String(partial[2]).split('|'))
+        const count = Number(partial[2])
+        const seen = new Set(String(partial[3]).split('|'))
         const known = [...seen].filter((word) => partialCategoryWords.includes(word))
-        if (known.length === 0 || known.length !== seen.size) return
-        // Same source pruned under two roots (a source has `sessions` and `archived_sessions`): the
-        // categories union, always re-emitted in canonical order so the stored value is stable and
-        // the state reader can hold it to a closed set of joins. Replacing instead of unioning here
-        // is what this comment exists to prevent - the second line's single category silently
-        // discarded the first, and only the two-root fixture caught it.
-        const merged = partials.get(source) || []
-        partials.set(
-          source,
-          partialCategoryWords.filter((word) => seen.has(word) || merged.includes(word))
-        )
+        // Anything this mirror cannot name - an unknown source slug, an unknown category word, or a
+        // count the client should never have printed - still says "a bounded walk cut subtrees this
+        // round", so it is counted rather than dropped. The count is all that is kept; the unknown
+        // text never reaches the state file, `status` or a notice.
+        if (!degradedSourceNames.has(source) || known.length === 0 || known.length !== seen.size) {
+          partialOther += 1
+          if (!degradedSourceNames.has(source) || known.length === 0) return
+        }
+        if (!Number.isSafeInteger(count) || count <= 0) return
+        // F-C: a supported multi-home configuration (TOKENBOARD_CODEX_HOMES) runs the same source's
+        // scoped collect once per home, so the client prints several `Partial codex source: ...` lines
+        // for one round. One entry per source, `<n>` summed and categories unioned in canonical order
+        // - never a list that grows with the number of homes, and never dropping the first line's
+        // category in favour of the second's.
+        const previous = partials.get(source)
+        partials.set(source, {
+          count: (previous?.count ?? 0) + count,
+          words: new Set([...(previous?.words ?? []), ...seen])
+        })
         return
       }
       const match = skippedSourcePattern.exec(line)
@@ -807,7 +821,15 @@ export function createCollectorWatch() {
         degradedSources: [...reasons].map(([source, reason]) => ({ source, reason })),
         // `[]` is the claim "the round was watched and nothing was pruned", mirroring
         // `degradedSources`; a writer that never watched passes no key at all.
-        partialSources: [...partials].map(([source, words]) => ({ source, reason: words.join('|') })),
+        // Omitted when zero: the field is a claim that something went unreported, and writing a
+        // bare `partialOther: 0` into every row would make "watched and clean" and "older file"
+        // indistinguishable for nothing gained.
+        ...(partialOther ? { partialOther } : {}),
+        partialSources: [...partials].map(([source, entry]) => ({
+          source,
+          reason: partialCategoryWords.filter((word) => entry.words.has(word)).join('|'),
+          count: entry.count
+        })),
         ...(counts ? { collection: counts } : {})
       }
     }
