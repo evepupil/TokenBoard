@@ -60,21 +60,21 @@ clients/go/
 3. **usage-core 全部校验语义**：来源枚举（`usageSources`，当前 21 个，含 12 个 ccusage 工具来源）、cacheRead≤total、costUnavailable 来源 costUsd 必须 0、token/cost 上限、时区校验（嵌入 `time/tzdata`；金样本覆盖 Intl 边界，如 `Etc/GMT+5` 反号）。Intl 接受的偏移标识符（`±HH`、`±HHMM`、`±HH:MM`，时 00–23、分 00–59）由 `contract.LoadLocation` 以固定偏移支持，日期归属与 Intl 一致；ICU 缩写（如 `CST`、`EST`）依赖 CLDR 表、Go 无法复刻，仍按 `Invalid timezone` fail-closed 拒绝。**时区接受集偏差不止一种（2026-10-24 实测双向对照）**：Intl 接受而 Go 拒绝——`US/Pacific-New`、`SystemV/EST5`、`SystemV/YST9YDT`、`Canada/East-Saskatchewan`（方向安全：拒绝而非算错）；Go 接受而 Intl 拒绝——`posixrules`（tzdata 里真实存在的一个文件；方向危险：会采集成功、却因服务端用 Intl 校验而永久 400，5 次后进入 24h 上传暂停）。`local`/`factory`/`posixrules` 已列入 `goOnlyZoneNames` 显式拒绝，并有表驱动测试；新增此类名称须同时补测试与本节。
 4. **env 契约不变**：`TOKENBOARD_ENDPOINT/UPLOAD_TOKEN/TIMEZONE/SOURCE/SINCE/UNTIL/HOOK_MODE/STATE_DIR/FAIL_ON_SOURCE_ERROR/CCUSAGE_CONFIG/CODEX_SYMLINK_ROOTS_JSON/…` 与 TS 逐一同名同义；`transientSyncExitCode=75` 保留。
 5. **stderr 行为契约**：skill 脚本按行解析 stderr（脱敏、进度、跳过形态），Go 输出格式对齐。
-   - **剪枝上报行（2026-12-31，Wave G6；闭轮修订）**：`Partial <source> source: scan gap (<n> subtree(s) pruned: <cats>)`。
+   - **剪枝上报行（2026-12-31，Wave G6；闭轮第 2 轮修订）**：`Partial <source> source: scan gap (<n> item(s) pruned: <cats>)`。
      `<source>` 必须是 `contract.Source` 的闭集 slug（**不是** provider 的展示名 `label`——`Pi`/`Grok Build`/`DeepSeek Harness` 这类拼写会被 `sync.mjs` 的闭集直接丢掉，反向变异 `MS8` 钉住这一点）；
-     `<n>` 是被剪掉的目录数；`<cats>` 只取 `depth`/`entries`/`rootcut` 三个词的规范序拼接。
-     词表与行式**只有一个源头**：`sessionscan.PartialCategoryWords` 与 `sessionscan.RenderPartialLine`，
-     `sessionwalk.PartialDiagnostic` 和 `sessionscan.PartialLine` 都委托给它们，移除旧日"两个独立函数各写一次"的冲突；
+     `<n>` 是被剪掉的**条目数**：一个条目是被跳过的目录，**也可能是单个读不到的会话日志**（mode `0400` 的目录能列不能读，其下三个日志就是三个条目）；单位词因此写作 `item(s)` 而不是 `subtree(s)`，两者曾经是同一件事、现在不是。它是"读了多少"的量级提示，不是丢失用量数——被拒的目录可能藏一万行，被拒的单文件只藏一行。`<cats>` 只取 `depth`/`entries`/`rootcut` 三个词的规范序拼接，其中 **`rootcut` 只可能来自 `sessionwalk`**（根自身被剪），`sessionscan` 侧永远不会产出它。
+     词表、行式与**计数规则**只有一个源头：`sessionscan.PartialCategoryWords`、`sessionscan.RenderPartialLine`，以及 `sessionscan.PartialTally`（`Skip(reason)` 决定"算不算一个条目 + 归哪一类"）。
+     `sessionwalk.PartialDiagnostic` 与 providers（`pi`、`grok-build`）都走这一处；第 2 轮之前 `providers/pi.go` 与 `providers/grokbuild.go` 各有一份逐字相同的 `partialCategoryForReason`，把 grok 那份砍掉 `max-entries`/`unreadable` 两个包**全绿**（MU2/MU3），所以映射层必须单源——现在改一处会同时让 pi 与 grok-build 的用例红。
      技能侧 `sync.mjs` 与 `scheduled-sync-state.mjs` 的对应闭集由跨副本一致性断言逐项对齐（任一侧加词/改名即红）。
      **该行不得含任何路径、目录名或文件名**：面向人的长诊断（`Gap.Diagnostic` 的 `under <root>` + `find`/`ls` 模板，以及 `Skipping <Label> session path (<reason>): <path>`）继续单独播，两者分工是「给人定位 / 给机器归因」，不互相替代。
      **生产者清单（非穷尽，见下方 F-B 未覆盖项）**：`sessioncursor.CollectChangedSessionFiles`（claude-code 钩子增量、codex 作用域采集经 `OnProjectionDiagnostic`）、`providers/pi`、`providers/grok-build`。
-     `sessionscan` 侧统计 `max-depth`（→`depth`）、`max-entries`（→`entries`）与 `unreadable`（`chmod 000`，整目录读不了→`entries`）——这三类都让**整片子树没读且轮次成功**，与 `sessionwalk` 同一形状，必须上报；
-     `symlink` 是策略性拒绝、`max-size` 是单文件超限，都不是"一整片子树没读"，计入会让上报说错事实（`MS7` 钉住）；
-     `vanished` 是文件在扫描中轮转消失，不算剪枝。
+     计入的判定按 **reason** 而不是按粒度（`PartialCategoryForReason`）：`max-depth`→`depth`；`max-entries` 与 `unreadable`→`entries`，其中 `unreadable` 同时覆盖"目录列不了"与"单个日志读不到"两种现场，因为两者都是被拒的历史、静默丢掉任一都会让上报重新看不见（F-A 实测的两类漏报就是 `max-entries` 与 `unreadable`）。
+     不计入的三类：`symlink` 是扫描策略性拒绝链接（计入会让上报说成一个没发生的丢失，`MS7`、`TestGrokBuildDoesNotCallASymlinkSkipAPartial` 钉住）；`max-size` 是单文件字节预算，另有带路径的人读诊断；`vanished` 是轮转消失——注意 `sessionscan.ignorableScanError` 把 `ENOTDIR`（路径不再是目录）也归到 `vanished` 而不是 `unreadable`，所以"用一个文件占住目录位置"在 Windows 上造不出 `unreadable` 行。
+     **`unreadable` 的端到端覆盖只在 POSIX**：Windows 上 `os.Chmod` 只翻只读属性、root 无视 mode 位，两个 chmod 形状（`TestCollectReportsUnreadableDirectoryAsPartialLine`、`TestCollectCountsDeniedFilesAsItems`）用能力探针跳过；该平台上保证类别正确的是**不 skip 的** `TestPartialTallyCarriesTheRule` / `TestGrokBuildUsesTheSharedPartialRule`（纯映射，跨平台）与 `max-entries` 那条端到端用例（Windows CI 实测 PASS）。
      **DeepSeek Harness 不发这行**——它把扫描截断转成来源失败（`deepseekharness.go:248-252`），轮次记 `failed` 本来就可见，再报"部分成功"只会弱化它。
      **每源每 home 一行、skill 侧聚合**：Codex 支持多个 home（`TOKENBOARD_CODEX_HOMES`），每个 home 各扫一次根循环，因此同一个 `codex` slug 可以出现多行 `Partial codex source: …`；
      `sync.mjs` 对同源多行按 `<n>` 相加、类别并集后写一条 `partialSources` 记录（不是假设"每源只会出现一行"）。
-     播发位置在"来源即将失败"的判定**之后**：失败的轮次不得同时声称部分采集（`TestFailedRoundPrintsNoPartialLine`、`MS9`）。
+     播发位置在**两条失败出口之后**（"没扫到任何会话"与 `aggregate.Snapshots()` 被契约拒绝）：失败的轮次不得同时声称部分采集。第 2 轮之前它只挡了前者，`Snapshots()` 失败仍会先出行（独立席用 `usage.input=1e15` 实测），且当时没有任何既有用例变色——现在由 `TestFailedSnapshotRoundPrintsNoPartialLine`（pi、grok-build 各一条）钉住，把播发挪回原位必须红。
      消费方三处**有意不对称**：`status.mjs` 的 `complete` 看 `degradedSources` 与 `partialSources` 两列、夜采覆盖判定也看两列（剪掉的子树正是 hook 还欠的部分，判成覆盖等于永久丢数据），而 G5 的饥饿计时只看 `degradedSources`（否则天天被剪枝的机器会每个放行间隔起一次多 GB 扫描，最坏约 48 次/天）——谓词拆成 `degradedRequestedSource` 与 `prunedOrSkippedRequestedSource` 就是为了不让"改覆盖"顺手改掉饥饿。
      **未能归类的行计入 `partialOther`（G6 闭轮第 5/11/14 条）**：`sync.mjs` 碰到本 skill 不认识来源 slug 或类别词的行（新版本客户端先行）时，能记的部分照常进 `partialSources`，不能记的部分**只累加一个条数**（绝不 echo 原文），随状态文件落盘；`status.mjs` 把它并进 `partialOther` 字段并在 notice 里说"N 条剪枝信号未能归类"，`scheduled-coverage.mjs` 见到它就判该轮不覆盖（无法归因 ⇒ 取保守方向，代价是一次重复扫描），饥饿计时照旧不看。加这个计数是为了堵住"改一个词 ⇒ 整行被闭集丢弃 ⇒ 上报层重新变回看不见"这条路，跨副本一致性断言（M1/M2/M3b/M3c 变异）负责让加词这件事必须显式发生。
      **未覆盖的既有缺陷 F-B（另立 G7，owner 控制者，非本波引入）**：`adapters/tools/discover.go` 的有界扫描（`maxWalkDepth`、`os.ReadDir` 出错静默 return、条目超 10 万截断、`CollectFiles` 只返回 `[]string` 不带 gap 信息）调用方包括 amp/codebuff/droid/gemini/kimi/qwen 与 copilot，walk 结果直接喂 `[]Entry`；它同样会让"一整片子树没读"而轮次成功，但**不在本波的上报范围**。本清单不是穷尽声明。
