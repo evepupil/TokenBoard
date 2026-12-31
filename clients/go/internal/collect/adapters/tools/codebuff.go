@@ -66,7 +66,7 @@ func LoadCodebuff(o Options) ([]Entry, error) {
 	for _, root := range DedupePaths(projectRoots) {
 		files = append(files, CollectFiles(root, func(name string) bool {
 			return name == "chat-messages.json"
-		})...)
+		}, o.Gaps)...)
 	}
 	sort.Strings(files)
 

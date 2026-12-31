@@ -67,7 +67,7 @@ func LoadKimi(o Options) ([]Entry, error) {
 	files := []string{}
 	for _, root := range roots {
 		sessions := filepath.Join(root, "sessions")
-		for _, file := range CollectFiles(sessions, func(name string) bool { return name == "wire.jsonl" }) {
+		for _, file := range CollectFiles(sessions, func(name string) bool { return name == "wire.jsonl" }, o.Gaps) {
 			if kimiWireDepth(sessions, file) {
 				files = append(files, file)
 			}

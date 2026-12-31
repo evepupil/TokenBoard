@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 )
 
@@ -37,6 +38,10 @@ type Options struct {
 	// slice field would be appended to in a copy and the caller would never
 	// see the line. nil discards the record (a unit test of one adapter).
 	ReadErrors *[]ReadError
+	// Gaps is where a discovery walk records the ceilings it pruned under (see
+	// CollectFiles). Like ReadErrors it is a pointer because Options travels by
+	// value; nil discards the record, which is what a direct adapter call wants.
+	Gaps *sessionscan.PartialTally
 }
 
 // ReadError is one recorded read failure. Identity is the full path, used only
