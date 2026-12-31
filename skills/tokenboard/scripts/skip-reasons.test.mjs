@@ -295,4 +295,3 @@ test('the partial category vocabulary agrees across Go, the watch parser and the
   }
   assert.deepEqual([...partialSourceReasons].sort(), [...expected].sort(), 'state reader closed set drifted')
 })
-
