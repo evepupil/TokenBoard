@@ -464,11 +464,11 @@ function publicScheduledSync(value) {
     (partialSources?.other ?? 0)
   const collection =
     value.collection && typeof value.collection === 'object' ? publicCollection(value.collection) : null
-  // `complete` is absent rather than `false` when the row carries no marker. It answers "was this
-  // round watched, and did it lose a source", and a row written before the field existed — or one
-  // whose child inherited the terminal, so nothing was watched — knows neither half. Consumers must
-  // therefore test `complete === false` and not `!complete`: the latter reads "unknown" as
-  // "incomplete", which is the exact confusion this field exists to remove.
+  // `complete` is absent rather than `false` when the row carries no marker: it answers "was this
+  // round watched, and did it lose a source", and a row written before this field existed, or one
+  // whose child inherited the terminal, knows neither half. An empty `partialSources` reads
+  // "watched, nothing pruned" only where the client prints `Partial <source> source: scan gap (…)`;
+  // on an earlier client it means "nobody reported". Test `complete === false`, not `!complete`.
   return {
     status: value.status,
     source: value.source,
