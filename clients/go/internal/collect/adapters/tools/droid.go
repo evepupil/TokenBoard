@@ -47,7 +47,7 @@ func LoadDroid(o Options) ([]Entry, error) {
 	for _, root := range roots {
 		files = append(files, CollectFiles(root, func(name string) bool {
 			return strings.HasSuffix(name, ".settings.json")
-		})...)
+		}, o.Gaps)...)
 	}
 	sort.Strings(files)
 

@@ -58,7 +58,7 @@ func SourcePaths(o tools.Options) ([]SourceFile, error) {
 		if tools.IsDirectory(otelDir) {
 			for _, path := range tools.CollectFiles(otelDir, func(name string) bool {
 				return strings.HasSuffix(name, ".jsonl")
-			}) {
+			}, o.Gaps) {
 				add(KindOtel, path)
 			}
 		}

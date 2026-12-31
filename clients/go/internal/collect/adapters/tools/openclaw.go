@@ -27,6 +27,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
+
 	_ "modernc.org/sqlite"
 
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
@@ -67,7 +69,7 @@ func LoadOpenclaw(o Options) ([]Entry, error) {
 	sqliteEntries := []Entry{}
 	for _, root := range roots {
 		sqliteEntries = append(sqliteEntries, openclawAgentEntries(root, o)...)
-		files, err := openclawCollectSessionFiles(root)
+		files, err := openclawCollectSessionFiles(root, o.Gaps, defaultWalkLimits)
 		if err != nil {
 			return nil, err
 		}
@@ -179,29 +181,37 @@ func openclawExistingDirectories(raw string) []string {
 
 // openclawCollectSessionFiles is collect_session_files (paths.rs:44-73): a
 // recursive walk that refuses symlinks, sorted by path. Unlike the shared
-// CollectFiles helper it propagates read errors, as the Rust walk does.
-func openclawCollectSessionFiles(root string) ([]string, error) {
+// CollectFiles helper it propagates read errors, as the Rust walk does - a denied
+// listing here fails the source rather than becoming a counted gap, which is the
+// louder of the two outcomes and stays that way.
+//
+// It carries the same two ceilings as CollectFiles and records cuts on the same
+// tally, because a second implementation of a silent bound is the same hole in a
+// different place.
+func openclawCollectSessionFiles(root string, gaps *sessionscan.PartialTally, limits walkLimits) ([]string, error) {
 	if !isDirectory(root) {
 		return nil, nil
 	}
 	files := []string{}
-	if err := openclawWalkSessionFiles(root, 0, &files); err != nil {
+	if err := openclawWalkSessionFiles(root, 0, gaps, limits, &files); err != nil {
 		return nil, err
 	}
 	sort.Strings(files)
 	return files, nil
 }
 
-func openclawWalkSessionFiles(dir string, depth int, files *[]string) error {
-	if depth > maxWalkDepth {
+func openclawWalkSessionFiles(dir string, depth int, gaps *sessionscan.PartialTally, limits walkLimits, files *[]string) error {
+	if depth > limits.depth {
+		gaps.Skip("max-depth")
 		return nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
-	if len(entries) > maxWalkEntries {
-		entries = entries[:maxWalkEntries]
+	if len(entries) > limits.entries {
+		gaps.Skip("max-entries")
+		entries = entries[:limits.entries]
 	}
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
@@ -209,7 +219,7 @@ func openclawWalkSessionFiles(dir string, depth int, files *[]string) error {
 		case entry.Type()&os.ModeSymlink != 0:
 			continue
 		case entry.IsDir():
-			if err := openclawWalkSessionFiles(path, depth+1, files); err != nil {
+			if err := openclawWalkSessionFiles(path, depth+1, gaps, limits, files); err != nil {
 				return err
 			}
 		case entry.Type().IsRegular() && openclawIsSessionFile(entry.Name()):

@@ -30,6 +30,7 @@ import (
 	// import would not (TestCopilotAdapterIsImportedFromAProductionFile).
 	_ "github.com/MisonL/TokenBoard/clients/go/internal/collect/adapters/copilot"
 	"github.com/MisonL/TokenBoard/clients/go/internal/collect/adapters/tools"
+	"github.com/MisonL/TokenBoard/clients/go/internal/collect/sessionscan"
 	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 	"github.com/MisonL/TokenBoard/clients/go/internal/nativepricing"
 	"github.com/MisonL/TokenBoard/clients/go/internal/pricing"
@@ -80,6 +81,11 @@ type nativeToolRunner struct {
 	// that happen to share a base name (e.g. a `logs.json` in each project dir)
 	// are still reported separately rather than merged into one.
 	reportedReadErrors map[string]bool
+	// reportedGaps keeps one partial line per source across the two reports one
+	// Collect runs. Both scan the same tree, so an untouched tally would print the
+	// same gap twice, and `sync.mjs` sums the `<n>` of every line it sees for a
+	// source - a duplicate line reports a hole twice the size of the real one.
+	reportedGaps map[string]bool
 }
 
 type nativeToolPricing struct {
@@ -92,7 +98,7 @@ func newNativeToolRunner(prepared pricing.PreparedConfig, homeDir string, env fu
 		env = func(string) string { return "" }
 	}
 	return &nativeToolRunner{prepared: prepared, homeDir: homeDir, envFn: env, debug: debug,
-		pricing: map[string]nativeToolPricing{}, reportedReadErrors: map[string]bool{}}
+		pricing: map[string]nativeToolPricing{}, reportedReadErrors: map[string]bool{}, reportedGaps: map[string]bool{}}
 }
 
 // reportReadErrors prints the read failures the adapter recorded, each once
@@ -110,6 +116,42 @@ func (runner *nativeToolRunner) reportReadErrors(readErrors []tools.ReadError) {
 		runner.reportedReadErrors[entry.Identity] = true
 		runner.debug(entry.Line)
 	}
+}
+
+// gapSourceForCommand maps one ccusage subcommand name back to the contract source its
+// partial line has to name. The two differ in exactly one case (`gemini-cli` runs as
+// `gemini`), and the slug is a closed set on the skill side: an off-set slug is counted as
+// `partialOther` there and loses its attribution, so an unmapped command prints nothing
+// rather than printing a line nobody can attribute.
+func gapSourceForCommand(command string) (contract.Source, bool) {
+	for _, source := range contract.CcusageToolSources() {
+		if name, ok := contract.CcusageToolCommand(source); ok && name == command {
+			return source, true
+		}
+	}
+	return "", false
+}
+
+// reportGap prints the discovery walk's gap line, once per source per Collect, on the same
+// operator sink as the read failures. It is called only after the round produced a report,
+// so a round the caller records as `failed` never also claims partial success.
+func (runner *nativeToolRunner) reportGap(gaps *sessionscan.PartialTally, command string) {
+	if runner.debug == nil || gaps == nil {
+		return
+	}
+	source, ok := gapSourceForCommand(command)
+	if !ok {
+		return
+	}
+	line := gaps.Line(string(source))
+	if line == "" {
+		return
+	}
+	if runner.reportedGaps[string(source)] {
+		return
+	}
+	runner.reportedGaps[string(source)] = true
+	runner.debug(line)
 }
 
 // toolEnvLookup layers the provider probe over the process environment the way
@@ -170,6 +212,10 @@ func (runner *nativeToolRunner) Run(ctx context.Context, _ string, args []string
 	// for the daily report is not repeated for the session one: both scan the
 	// same files.
 	var readErrors []tools.ReadError
+	// The discovery ceilings are counted for this invocation and printed only if the
+	// round delivers; a new tally per report keeps a failed daily run from leaking its
+	// cuts into the session line.
+	gaps := sessionscan.NewPartialTally()
 	opts := tools.Options{
 		Env:        runner.toolEnvLookup(options.Env),
 		Timezone:   call.timezone,
@@ -177,6 +223,7 @@ func (runner *nativeToolRunner) Run(ctx context.Context, _ string, args []string
 		Corpus:     resolved.corpus,
 		Debug:      runner.debug,
 		ReadErrors: &readErrors,
+		Gaps:       gaps,
 	}
 	if runner.homeDir != "" {
 		opts.HomeDir = func() (string, error) { return runner.homeDir, nil }
@@ -232,6 +279,7 @@ func (runner *nativeToolRunner) Run(ctx context.Context, _ string, args []string
 	if err != nil {
 		return nil, fmt.Errorf("ccusage tool native report: %w", err)
 	}
+	runner.reportGap(gaps, call.command)
 	return decoded, nil
 }
 

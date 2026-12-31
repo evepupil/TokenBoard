@@ -46,7 +46,7 @@ func TestCollectFilesIsSortedAndSkipsSymlinks(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	files := CollectFiles(root, func(name string) bool { return strings.HasSuffix(name, ".json") })
+	files := CollectFiles(root, func(name string) bool { return strings.HasSuffix(name, ".json") }, nil)
 	want := []string{
 		filepath.Join(root, "a", "y.json"),
 		filepath.Join(root, "b", "x.json"),
@@ -57,7 +57,7 @@ func TestCollectFilesIsSortedAndSkipsSymlinks(t *testing.T) {
 }
 
 func TestCollectFilesMissingRootIsEmpty(t *testing.T) {
-	if files := CollectFiles(filepath.Join(t.TempDir(), "absent"), func(string) bool { return true }); len(files) != 0 {
+	if files := CollectFiles(filepath.Join(t.TempDir(), "absent"), func(string) bool { return true }, nil); len(files) != 0 {
 		t.Fatalf("files = %q, want none", files)
 	}
 }

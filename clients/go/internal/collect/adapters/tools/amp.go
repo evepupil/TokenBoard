@@ -27,7 +27,7 @@ func LoadAmp(o Options) ([]Entry, error) {
 	for _, root := range roots {
 		files := CollectFiles(filepath.Join(root, "threads"), func(name string) bool {
 			return strings.HasSuffix(name, ".json")
-		})
+		}, o.Gaps)
 		for _, file := range files {
 			if err := o.ContextErr(); err != nil {
 				return nil, err

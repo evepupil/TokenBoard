@@ -50,7 +50,7 @@ func LoadGemini(o Options) ([]Entry, error) {
 				return true
 			}
 			return false
-		})...)
+		}, o.Gaps)...)
 	}
 	sort.Strings(files)
 	files = DedupePaths(files)

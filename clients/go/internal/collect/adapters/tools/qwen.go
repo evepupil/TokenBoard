@@ -51,7 +51,7 @@ func LoadQwen(o Options) ([]Entry, error) {
 		if !isDirectory(projects) {
 			continue
 		}
-		for _, file := range CollectFiles(projects, func(name string) bool { return strings.HasSuffix(name, ".jsonl") }) {
+		for _, file := range CollectFiles(projects, func(name string) bool { return strings.HasSuffix(name, ".jsonl") }, o.Gaps) {
 			if qwenIsChatFile(projects, file) {
 				files = append(files, file)
 			}
