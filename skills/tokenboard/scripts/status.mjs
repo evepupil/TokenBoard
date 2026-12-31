@@ -466,9 +466,11 @@ function publicScheduledSync(value) {
     value.collection && typeof value.collection === 'object' ? publicCollection(value.collection) : null
   // `complete` is absent rather than `false` when the row carries no marker: it answers "was this
   // round watched, and did it lose a source", and a row written before this field existed, or one
-  // whose child inherited the terminal, knows neither half. An empty `partialSources` reads
-  // "watched, nothing pruned" only where the client prints `Partial <source> source: scan gap (…)`;
-  // on an earlier client it means "nobody reported". Test `complete === false`, not `!complete`.
+  // whose child inherited the terminal, knows neither half. v0.11.0 is the first client release that
+  // prints `Partial <source> source: scan gap (…)`: an empty `partialSources` reads "watched, nothing
+  // pruned" there, while on v0.10.0 and earlier it means "nobody reported" — the version-capability
+  // gate that would separate an empty list from a missing key is still not implemented.
+  // Test `complete === false`, not `!complete`.
   return {
     status: value.status,
     source: value.source,
