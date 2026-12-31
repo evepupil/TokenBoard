@@ -755,7 +755,7 @@ const skippedSourcePattern = /^Skipping (unavailable )?(\S+) source: (.*)$/
 // silently would recreate the defect this column removes: a newer client naming a source or a word
 // this mirror does not know would leave `complete: true` and `partialSources: []`. So such a line is
 // counted as `partialOther` instead - a number, never the unknown text.
-const partialSourcePattern = /^Partial (\S+) source: scan gap \((\d+) subtree\(s\) pruned: ([^)]*)\)$/
+const partialSourcePattern = /^Partial (\S+) source: scan gap \(([^)\s]+) item\(s\) pruned: ([^)]*)\)$/
 export const partialCategoryWords = ['depth', 'entries', 'rootcut']
 // The payload is `json.MarshalIndent(…, "", "  ")`, so its top-level numbers sit at exactly two
 // spaces. Only `upserted`/`skipped` are read; `timings` and the self-update payload are ignored.

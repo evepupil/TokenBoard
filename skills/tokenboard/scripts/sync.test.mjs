@@ -3086,8 +3086,8 @@ test('a skipped source travels from the collector stream into the state file on 
 test('a pruned scan is recorded as a partial source and stays out of the degraded column', async () => {
   const { result } = await captureCollector({
     stderr: [
-      'Partial claude-code source: scan gap (14 subtree(s) pruned: depth)',
-      'Partial codex source: scan gap (1 subtree(s) pruned: entries|rootcut)',
+      'Partial claude-code source: scan gap (14 item(s) pruned: depth)',
+      'Partial codex source: scan gap (1 item(s) pruned: entries|rootcut)',
       'Skipping qwen source: qwen daily exited with code 2',
       'Skipping unavailable amp source: not installed'
     ],
@@ -3108,8 +3108,8 @@ test('a pruned scan is recorded as a partial source and stays out of the degrade
 test('the same source pruned under two roots unions its categories', async () => {
   const { result } = await captureCollector({
     stderr: [
-      'Partial codex source: scan gap (3 subtree(s) pruned: entries)',
-      'Partial codex source: scan gap (1 subtree(s) pruned: depth)'
+      'Partial codex source: scan gap (3 item(s) pruned: entries)',
+      'Partial codex source: scan gap (1 item(s) pruned: depth)'
     ],
     code: 0
   })
@@ -3125,7 +3125,7 @@ test('a partial line that is not exactly the compact shape is dropped entirely',
   // producer (an older client, or the long diagnostic misrouted). Dropping the line is the safe
   // answer: keeping it could carry a path into a report that is pasted into issues.
   const { result } = await captureCollector({
-    stderr: ['Partial codex source: scan gap (1 subtree(s) pruned: depth) under /Users/dev/.codex/sessions'],
+    stderr: ['Partial codex source: scan gap (1 item(s) pruned: depth) under /Users/dev/.codex/sessions'],
     code: 0
   })
   assert.deepEqual(result.partialSources, [])
@@ -3138,9 +3138,9 @@ test('a partial line with an unknown word or an unknown slug is counted, never e
   // coverage gate refuses the row, instead of a rename quietly becoming "nothing was pruned".
   const { result } = await captureCollector({
     stderr: [
-      'Partial codex source: scan gap (2 subtree(s) pruned: symlink)',
-      'Partial some-new-tool source: scan gap (1 subtree(s) pruned: depth)',
-      'Partial claude-code source: scan gap (0 subtree(s) pruned: )'
+      'Partial codex source: scan gap (2 item(s) pruned: symlink)',
+      'Partial some-new-tool source: scan gap (1 item(s) pruned: depth)',
+      'Partial claude-code source: scan gap (0 item(s) pruned: )'
     ],
     code: 0
   })
@@ -3153,16 +3153,34 @@ test('a partial line with an impossible count is counted as drift, not treated a
   // Go's renderer returns an empty string for cuts <= 0, so a zero here means the producer changed.
   // Silently ignoring it would read as "nothing was pruned", which is the failure mode of item 14.
   const { result } = await captureCollector({
-    stderr: ['Partial codex source: scan gap (0 subtree(s) pruned: depth)'],
+    stderr: ['Partial codex source: scan gap (0 item(s) pruned: depth)'],
     code: 0
   })
   assert.deepEqual(result.partialSources, [])
   assert.equal(result.partialOther, 1)
 })
 
+test('a negative or non-numeric item count is counted as partialOther, not dropped', async () => {
+  // G6 round 2 item 4: the old pattern required `\d+`, so `pruned: -3` matched nothing at all and the
+  // line vanished without a count - the one outcome the closed set was built to avoid. The count
+  // token is now read as text and only accepted when it is a positive integer; anything else says
+  // "a bounded walk passed over history" and must still show up as one unattributed signal.
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (-3 item(s) pruned: depth)',
+      'Partial claude-code source: scan gap (1.5 item(s) pruned: entries)',
+      'Partial pi source: scan gap (many item(s) pruned: depth)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+  assert.equal(result.partialOther, 3)
+  assert.doesNotMatch(JSON.stringify(result), /-3|1\.5|many/)
+})
+
 test('a partial line whose words are only partly known keeps the known part and counts the rest', async () => {
   const { result } = await captureCollector({
-    stderr: ['Partial codex source: scan gap (4 subtree(s) pruned: depth|quantum)'],
+    stderr: ['Partial codex source: scan gap (4 item(s) pruned: depth|quantum)'],
     code: 0
   })
   assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 4 }])
@@ -3171,7 +3189,7 @@ test('a partial line whose words are only partly known keeps the known part and 
 
 test('a clean round writes no partialOther claim', async () => {
   const { result } = await captureCollector({
-    stderr: ['Partial codex source: scan gap (1 subtree(s) pruned: depth)'],
+    stderr: ['Partial codex source: scan gap (1 item(s) pruned: depth)'],
     code: 0
   })
   assert.equal(
@@ -3208,8 +3226,8 @@ test('a round nobody watched writes no partial marker at all', async () => {
 test('multiple homes of one source aggregate into a single partial entry', async () => {
   const { result } = await captureCollector({
     stderr: [
-      'Partial codex source: scan gap (3 subtree(s) pruned: depth)',
-      'Partial codex source: scan gap (7 subtree(s) pruned: entries|rootcut)'
+      'Partial codex source: scan gap (3 item(s) pruned: depth)',
+      'Partial codex source: scan gap (7 item(s) pruned: entries|rootcut)'
     ],
     code: 0
   })
@@ -3272,7 +3290,7 @@ test('the partial category vocabulary matches the Go renderer and unknown words 
 
 test('an unknown category word is counted as partialOther, never dropped', async () => {
   const { result } = await captureCollector({
-    stderr: ['Partial codex source: scan gap (2 subtree(s) pruned: depth|symlink)'],
+    stderr: ['Partial codex source: scan gap (2 item(s) pruned: depth|symlink)'],
     code: 0
   })
   assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 2 }])

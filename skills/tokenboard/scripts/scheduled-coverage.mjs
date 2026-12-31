@@ -24,7 +24,7 @@ import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync
 //   - the file's own `source` field matches the file it was read from
 //   - neither column marks the requested source as skipped or pruned this round:
 //     `degradedSources` means the source delivered nothing (`degradedRequestedSource`, which the
-//     starvation clock also uses), and `partialSources` means a bounded walk cut subtrees out of it
+//     starvation clock also uses), and `partialSources` means a bounded walk passed over items of it (a directory, or logs it could not read)
 //     (`prunedOrSkippedRequestedSource`). Coverage uses the union of the two: a pruned region is
 //     exactly what the queued hook still owes, while the starvation clock deliberately credits the
 //     delivered round to avoid a scan storm.

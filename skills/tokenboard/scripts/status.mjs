@@ -480,7 +480,7 @@ function publicScheduledSync(value) {
     ...(partialSources ? { partialSources: partialSources.known } : {}),
     ...(partialOther > 0 ? { partialOther } : {}),
     // `complete` now asks both columns: a round that skipped a source outright and a round whose
-    // walk cut subtrees both failed to collect everything, and #117 made the second one exit 0 with
+    // walk passed over items both failed to collect everything, and #117 made the second one exit 0 with
     // an empty `degradedSources`. Absent stays absent when the row carries neither marker, and the
     // `complete === false` (not `!complete`) rule below still holds: no marker means unknown, not
     // incomplete.
@@ -508,7 +508,7 @@ function publicScheduledSync(value) {
 // claim this wave exists to stop, and the notice is what makes it visible without diffing fields.
 function partialNotice(partialSources, partialOther = 0) {
   const names = partialSources.map((entry) => entry.source).join('、')
-  const prefix = names ? `定时采集中部分来源被剪枝（未读完的子树）：${names}` : '定时采集中出现剪枝信号'
+  const prefix = names ? `定时采集中部分来源被剪枝（有条目未读完）：${names}` : '定时采集中出现剪枝信号'
   return `${prefix}${unnamedPartialText(partialOther)}`
 }
 
@@ -526,7 +526,7 @@ function degradedNotice(degradedSources, partialSources, partialOther = 0) {
   // the notice, not a merge of the columns.
   const pruned = (partialSources || []).filter((entry) => !degradedSources.some((bad) => bad.source === entry.source))
   const prunedText =
-    pruned.length > 0 ? `；另有 ${pruned.map((entry) => entry.source).join('、')} 被剪枝（子树未读完）` : ''
+    pruned.length > 0 ? `；另有 ${pruned.map((entry) => entry.source).join('、')} 被剪枝（有条目未读完）` : ''
   return `本轮 ${names} 未采完，数据偏低${prunedText}${unnamedPartialText(partialOther)}`
 }
 
