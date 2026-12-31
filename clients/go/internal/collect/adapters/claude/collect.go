@@ -384,9 +384,12 @@ func streamChain(ctx context.Context, files []SessionFile, parse func(string) []
 // ccusage: its loaders do `let Ok(content) = fs::read(path) else { return
 // empty }` (lib.rs:505, daily.rs:298) and silently treat an unreadable
 // transcript as an empty one. TokenBoard's collection contract is
-// "a real read failure must be reported, never silently dropped"
-// (AGENTS.md), so an unreadable file fails the whole collection instead of
-// under-counting the user's usage.
+// "a real read failure must be reported, or recorded as a visible pruning
+// gap — never silently dropped" (AGENTS.md). This is a single transcript, so it
+// takes the report half: the pruning-gap half belongs to the bounded walkers
+// when a directory listing is refused, and it does not cover a file this
+// function was handed. So an unreadable file fails the whole collection instead
+// of under-counting the user's usage.
 func streamFile(ctx context.Context, file SessionFile, parse func(string) []Entry, cost CostFunc, index *Dedupe, stderr func(string)) error {
 	handle, err := os.Open(file.Path)
 	if err != nil {

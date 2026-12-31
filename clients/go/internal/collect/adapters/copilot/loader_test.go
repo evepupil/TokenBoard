@@ -313,8 +313,11 @@ func TestCopilotSessionReportShape(t *testing.T) {
 // handling (loader.rs:49-68): one unreadable file loses its rows while the
 // other files still load. The failure is *reported*, not debug-only: a file
 // that cannot be read silently under-counts the user's usage, which the project
-// rules forbid ("真实读取失败必须报错"). Only a file that vanished since
-// discovery keeps the quiet debug path.
+// rules forbid ("真实读取失败必须报错或记入可见的剪枝上报"). This is a single
+// file, so it takes the report half — the pruning-report half is what the
+// bounded walkers owe a directory listing they were refused, and this adapter's
+// discovery walk hands that to `tools.Options.Gaps` instead. Only a file that
+// vanished since discovery keeps the quiet debug path.
 func TestCopilotFailedFileIsSkippedAndReported(t *testing.T) {
 	home := t.TempDir()
 	writeOTel(t, home,

@@ -10,7 +10,7 @@
 - `2026-11-05-claude-native-parity.md` — Claude Code 原生适配器 parity 与性能证据。
 - `2026-11-08-codex-native-parity.md` — Codex 原生适配器 parity 与性能证据。
 - `2026-11-09-copilot-native-parity.md` — copilot 原生适配器（S4b）parity。
-- `2026-11-09-tools-native-parity.md` — 12 个工具适配器（S4a）原生 parity。
+- `2026-11-09-tools-native-parity.md` — 12 个工具适配器（S4a）原生 parity；R6 的扫描上限边界已于 2026-12-31 转为可观测剪枝（原行按约定不改，追加更新行）。
 - `2026-11-10-native-vs-ccusage-benchmark.md` — native vs ccusage 性能对比（S5 收尾）。
 - `2026-11-10-bench-artifacts/` — 基准原始输出与复现说明（见目录内 README）。
 - `2026-11-10-s5-flip-coverage.md` — 翻转前的费用覆盖复核。

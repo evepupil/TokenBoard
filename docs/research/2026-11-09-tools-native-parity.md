@@ -63,6 +63,7 @@ gofmt -l × go vet  → 干净
 | R4 | Rust 源码路径 | `/tmp/ccusage-src-1308c416` 早被清理 | 计划文档的该路径引用已失效 |
 | R5 | amp/zcode FindAt 测试 | 使用现有 corpus 调度窗口而非自建夹具 | 若 S1 `find_at` 自身回归，S4a 测试不会单独报警 |
 | R6 | `CollectFiles` 深度上限 | 16 层、每目录 10 万项，远高于真实布局 | 极端深树少收，需 S4 报告记边界 |
+| R6 · 2026-12-31 更新 | 同上（追加，不改上行的历史结论） | 上限数值未变：实测 `clients/go/internal/collect/adapters/tools/discover.go:34-37` 仍是 `maxWalkDepth = 16` / `maxWalkEntries = 100_000`。上行「远高于真实布局」这个前提没有任何测量支撑，当前树的注释已改成「没有测量说真实安装不会撞上去」（`discover.go:17-26`）；那句原文的源头在冻结回滚点 `v0.5.0:clients/go/internal/collect/adapters/tools/discover.go:15-17`（"sized far above any real tool layout so they never change a normal result"），按仓库约定不回改冻结点，所以更正只写在本仓文档这一行 | 上行的「需 S4 报告记边界」已由 `05cce371`（PR #122）落地：三条剪枝（深度超限、条目截断、被拒的目录列举）各记一次 `sessionscan.PartialTally` 事件，并播跨语言的 `Partial <source> source: scan gap (…)` 行，由 skill 计入 `partialSources`——命中率从此可观测，数值本身仍待实测后再调（`TestWalkCeilingsKeepTheirShippedValues` 钉住当前值） |
 | R7 | `breakdown` 排序用 `>` | ±0 边界与 `total_cmp` 语义不同 | 非 NaN 数据路径无影响 |
 
 ## 5. 审查覆盖
