@@ -28,12 +28,13 @@ import { readScheduledSyncState, scheduledSyncStatePath } from './scheduled-sync
 //     (`prunedOrSkippedRequestedSource`). Coverage uses the union of the two: a pruned region is
 //     exactly what the queued hook still owes, while the starvation clock deliberately credits the
 //     delivered round to avoid a scan storm.
-//     The `partialSources` half of that test is only as good as the client that wrote the row: an
-//     empty list reads as "watched, nothing pruned" solely on a client that prints the
-//     `Partial <source> source: scan gap (…)` line at all. Before the first client release carrying
-//     this signal no such line exists, so the empty list means "nobody reported" and a round that in
-//     fact pruned still looks covered here. The version-capability gate that would tell the two apart
-//     is not implemented (see `docs/specs/go-client-spec.md` §3 item 5).
+//     The `partialSources` half of that test is only as good as the client that wrote the row, and
+//     that boundary is a released version now: v0.11.0 is the first client that prints the
+//     `Partial <source> source: scan gap (…)` line, so an empty list reads as "watched, nothing
+//     pruned" only on v0.11.0 or newer. On v0.10.0 and earlier no such line exists, the empty list
+//     means "nobody reported", and a round that in fact pruned still looks covered here. The
+//     version-capability gate that would tell the two apart from the row itself is still not
+//     implemented (see `docs/specs/go-client-spec.md` §3 item 5).
 //   - the request predates the run's start (`requestedAt <= startedAt`): a signal that
 //     arrived while the run was already scanning may describe sessions written after that
 //     scan began, and only the run *started after* the request is guaranteed to include it
