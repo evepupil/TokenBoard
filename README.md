@@ -136,6 +136,7 @@ flowchart LR
   - **整源不可用**（本机没有这个工具的存储）→ stderr 的 `Skipping unavailable <source> source: …`，本轮不算该源采到，也不记故障。
   - **有界扫描剪掉了一段目录树**（目录列举被系统拒绝，或撞上深度/条目上限）→ 这一轮照常交付，stderr 播一行 `Partial <source> source: scan gap (N item(s) pruned: …)`，并由 `tokenboard status` 计入 `partialSources`。一处例外：`openclaw` 自有的会话树 walk 把被拒的列举当整源失败上报（`Skipping openclaw source: …`，进 `degradedSources`），只有深度/条目上限记为剪枝；工具族共用的 `adapters/tools/discover.go` 三条剪枝（深度、条目、被拒的列举）全部走这一层。
   - **单个文件读不到**（权限、I/O）→ 只有工具族（含 copilot）的适配层走这一层：stderr 记一行 `Failed to read …`，只给人读，不进状态文件，也不进 `degradedSources`/`partialSources`，丢的是那一个文件的行，其余照常。同样是一个文件读不到，别的来源不是这个形状：claude-code 会让整源失败并计入 `degradedSources`（stderr 是 `Skipping claude-code source: …`），`pi` 与 `grok-build` 则把它算进上一层那条剪枝行的条目数，因此进 `partialSources`。
+  - Antigravity 三源整体失败时不产上面任何一种行：它们走专用诊断 `Antigravity collection: source=… status=failed category=…`（`cli.go:1756-1759`），且带 `fatal: true` 让整轮判失败，因此**既不进 `degradedSources` 也不进 `partialSources`**——这两个列表为空只代表「没有源以那种形状被跳过」，不代表每个源都采全了。
   - 这三层不是「任何读取异常都会报错」：仍有「读不到就当没有」的形态存在，例如 copilot 的 `session-state` 根列不出来时按没有会话处理。逐处三分清单见 `docs/specs/go-client-spec.md` §3 第 5 条。
 - 工具族来源不安装 Hook，且不支持 `--until` 窗口参数。
 
