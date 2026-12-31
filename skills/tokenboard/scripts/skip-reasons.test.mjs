@@ -357,6 +357,9 @@ test('an unrelated line starting with Partial is neither recorded nor counted', 
   const { createCollectorWatch } = await import('./sync.mjs')
   const watch = createCollectorWatch()
   watch.observeStderr('Partial upgrades available for unrelated tooling')
+  // The same word plus a parenthesis: the shell pattern must still refuse it, because only the
+  // `source: scan gap (` anchor makes a line a pruning signal.
+  watch.observeStderr('Partial upgrades (details suppressed)')
   const result = watch.result()
   assert.deepEqual(result.partialSources, [])
   assert.equal(result.partialOther, undefined)

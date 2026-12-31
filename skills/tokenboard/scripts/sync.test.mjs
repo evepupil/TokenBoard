@@ -3192,7 +3192,8 @@ test('a trailing path is still discarded and an unrelated Partial line is not co
   const { result } = await captureCollector({
     stderr: [
       'Partial codex source: scan gap (3 item(s) pruned: depth) under /Users/dev/.codex/sessions',
-      'Partial upgrades available for unrelated tooling'
+      'Partial upgrades available for unrelated tooling',
+      'Partial upgrades (details suppressed)'
     ],
     code: 0
   })
