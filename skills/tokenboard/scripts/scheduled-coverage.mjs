@@ -150,16 +150,16 @@ function degradedRequestedSource(state, source) {
   return listsSource(state.degradedSources, source)
 }
 
-// Coverage's question is wider: a round that skipped the source **or** cut subtrees of it still owes
-// those regions. Crediting a pruned row would drop the queued signal for a part of the tree this
+// Coverage's question is wider: a round that skipped the source **or** passed over items of it (a
+// cut directory, or logs it could not read) still owes that history. Crediting a pruned row would drop the queued signal for a part of the tree this
 // machine has never read, which is permanent data loss wearing a green round; the accepted cost is
 // one extra retry scan. The marker stays per-source, so the other twenty sources are unaffected.
 function prunedOrSkippedRequestedSource(state, source) {
   // `partialOther` is the residue of a partial line this skill could not name - an unknown source
   // slug or an unknown category word from a newer client. It carries no source, so it cannot be
   // attributed to the requested one, and this gate's stated preference is the uncertain answer:
-  // refuse the row (cost: one duplicate scan) rather than credit a round that says it cut subtrees
-  // somewhere. The starvation clock deliberately keeps ignoring both partial columns.
+  // refuse the row (cost: one duplicate scan) rather than credit a round that says it passed over
+  // history somewhere. The starvation clock deliberately keeps ignoring both partial columns.
   if (Number.isSafeInteger(state.partialOther) && state.partialOther > 0) return true
   return degradedRequestedSource(state, source) || listsSource(state.partialSources, source)
 }

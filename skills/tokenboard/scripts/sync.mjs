@@ -746,8 +746,9 @@ export async function runCollectorProcess(invocation, logs, options = {}) {
 // it embeds absolute session paths, and both values are printed by `status.mjs`, whose output is
 // pasted into issues.
 const skippedSourcePattern = /^Skipping (unavailable )?(\S+) source: (.*)$/
-// G6 step 2: the compact per-source line the client prints when a bounded walk cut subtrees out of a
-// scan (`sessionwalk.PartialDiagnostic`). It is a *second* list, never folded into `degradedSources`:
+// G6 step 2: the compact per-source line the client prints when a bounded walk passed over items of
+// a scan (`sessionscan.PartialTally`, `sessionwalk.PartialDiagnostic`) - an item is a skipped directory or
+// a single log whose read was denied. It is a *second* list, never folded into `degradedSources`:
 // that column means "this source delivered nothing", while a pruned scan delivered most of the tree,
 // and conflating them would have `status.mjs` report a partial collection as a total one.
 // The category words and the source slugs are closed sets, because the only thing this report may
@@ -776,8 +777,8 @@ export function createCollectorWatch() {
         const seen = new Set(String(partial[3]).split('|'))
         const known = [...seen].filter((word) => partialCategoryWords.includes(word))
         // Anything this mirror cannot name - an unknown source slug, an unknown category word, or a
-        // count the client should never have printed - still says "a bounded walk cut subtrees this
-        // round", so it is counted rather than dropped. The count is all that is kept; the unknown
+        // count the client should never have printed - still says "a bounded walk passed over history
+        // this round", so it is counted rather than dropped. The count is all that is kept; the unknown
         // text never reaches the state file, `status` or a notice.
         const named = degradedSourceNames.has(source) && known.length > 0 && known.length === seen.size
         const counted = Number.isSafeInteger(count) && count > 0

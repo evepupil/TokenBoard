@@ -520,7 +520,7 @@ function unnamedPartialText(partialOther) {
 
 function degradedNotice(degradedSources, partialSources, partialOther = 0) {
   const names = degradedSources.map((entry) => entry.source).join('、')
-  // When a round both lost a source outright and cut subtrees elsewhere, one line has to say both.
+  // When a round both lost a source outright and passed over items elsewhere, one line has to say both.
   // The two lists are never merged - that would report a mostly-collected source as a missing one -
   // and a source named by both is stated once, with its degraded cause: the dedupe is per name in
   // the notice, not a merge of the columns.

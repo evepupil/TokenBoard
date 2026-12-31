@@ -283,8 +283,8 @@ test('the scheduled collector refuses to answer without its own age bound', () =
 })
 
 // ---------------------------------------------------------------------------
-// G6 step 3. A round that only *pruned* subtrees is the shape #117 created: exit 0, nothing in
-// `degradedSources`, and a subtree the machine has never read. Coverage must refuse it (that region
+// G6 step 3. A round that only *pruned* items is the shape #117 created: exit 0, nothing in
+// `degradedSources`, and history the machine has never read (a whole directory, or single logs). Coverage must refuse it (that region
 // is exactly what the queued hook still has to collect), while the starvation clock must still credit
 // the round - otherwise a host pruned every day buys a multi-GB scan every waiver gap.
 // ---------------------------------------------------------------------------
