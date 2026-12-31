@@ -422,14 +422,15 @@ func PartialLine(source string, cuts int, categories map[string]bool) string {
 // the OS denied - either a directory whose listing failed or a single log that could not be opened).
 // Not counted: `symlink` is the scanner refusing a link by policy, `vanished` means the log rotated
 // away mid-scan (including a path that stopped being a directory, which `ignorableScanError` maps
-// here rather than to `unreadable`). `max-size` is the per-file byte budget, excluded because what
-// it drops is bounded and known: the one named file, whose size is on disk and which already has its
-// own path-carrying diagnostic. A depth or entries ceiling, or a denied read, instead leaves a whole
-// stretch of history unaccounted for at an unknown size. Counting a bounded budget the same way
-// would keep any machine that permanently holds one oversized log reporting "never fully collected",
-// which is what makes this line actionable at all.
-// TestGrokBuildDoesNotCallASymlinkSkipAPartial and TestCollectDoesNotCallASymlinkSkipAPartial hold
-// the symlink line; TestGrokBuildDoesNotCallAMaxSizeFileAPartial holds the max-size one.
+// here rather than to `unreadable`), and `max-size` is the per-file byte budget. What separates
+// `max-size` from the counted reasons is the size of the hole it leaves: the check drops exactly one
+// named file whose byte size was just read, while a depth or entries ceiling stops the walk early and
+// a denied read drops a log or a whole listing, each with an unknown amount of history behind it.
+// Counting a bounded budget the same way would keep any machine that permanently holds one oversized
+// log reporting "never fully collected", which is what makes this line actionable at all. (Every
+// reason also gets a path-carrying human diagnostic, so that is not part of the distinction.)
+// TestGrokBuildDoesNotCallASymlinkSkipAPartial and TestCollectDoesNotCallASymlinkSkipAPartial
+// (providers/pi) hold the symlink line; TestGrokBuildDoesNotCallAMaxSizeFileAPartial the max-size one.
 func PartialCategoryForReason(reason string) string {
 	switch reason {
 	case "max-depth":
