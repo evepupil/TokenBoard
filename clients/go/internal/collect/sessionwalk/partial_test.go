@@ -41,7 +41,7 @@ func TestGapPartialDiagnosticNoPath(t *testing.T) {
 		Samples:        []string{"d1/d2/deep-project"},
 	}
 	line := gap.PartialDiagnostic("claude-code")
-	want := "Partial claude-code source: scan gap (2 subtree(s) pruned: depth|entries)"
+	want := "Partial claude-code source: scan gap (2 item(s) pruned: depth|entries)"
 	if line != want {
 		t.Fatalf("got %q want %q", line, want)
 	}

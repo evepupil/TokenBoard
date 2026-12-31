@@ -21,7 +21,7 @@ func TestPartialLineRefusesNonContractSlug(t *testing.T) {
 			continue // DSH turns truncation into a source failure and never emits this line
 		}
 		got := PartialLine(string(source), 2, map[string]bool{"depth": true, "entries": true})
-		if !strings.HasPrefix(got, "Partial "+string(source)+" source: scan gap (2 subtree(s) pruned: depth|entries)") {
+		if !strings.HasPrefix(got, "Partial "+string(source)+" source: scan gap (2 item(s) pruned: depth|entries)") {
 			t.Fatalf("PartialLine(%q) = %q, want the closed-set slug and canonical categories", source, got)
 		}
 	}

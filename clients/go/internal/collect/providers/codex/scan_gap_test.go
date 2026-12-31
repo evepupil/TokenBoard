@@ -140,7 +140,7 @@ func TestReadSessionRootsReportsACutSubtreeAndKeepsScanning(t *testing.T) {
 	if len(partial) != 1 {
 		t.Fatalf("Partial lines = %q, want exactly one per source", partial)
 	}
-	if partial[0] != "Partial codex source: scan gap (1 subtree(s) pruned: depth)" {
+	if partial[0] != "Partial codex source: scan gap (1 item(s) pruned: depth)" {
 		t.Fatalf("Partial line = %q, want the compact path-free form", partial[0])
 	}
 	if strings.Contains(partial[0], home) || strings.Contains(partial[0], "rollout") {

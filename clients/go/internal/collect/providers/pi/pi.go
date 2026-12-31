@@ -62,18 +62,14 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	// appears in more than one fork.
 	seenEntryIDs := map[string]bool{}
 	scannedFiles := 0
-	depthCuts := 0
-	partialCategories := map[string]bool{}
+	// G6: one tally for the whole scan, so the round can say once, per source and without a path,
+	// that the bounded walk passed over history. Which reasons count lives in `sessionscan.PartialTally`,
+	// not here, so the rule cannot drift between providers.
+	partial := sessionscan.NewPartialTally()
 	err = sessionscan.Scan(root, sessionscan.Options{
 		Matches: func(name string) bool { return strings.HasSuffix(name, ".jsonl") },
 		OnSkipped: func(path, reason string) {
-			// G6: count the subtree cuts so the round can say it once, per source, without a path.
-			if reason == "max-depth" || reason == "max-entries" || reason == "unreadable" {
-				depthCuts++
-				if category := partialCategoryForReason(reason); category != "" {
-					partialCategories[category] = true
-				}
-			}
+			partial.Skip(reason)
 			if options.Stderr != nil {
 				options.Stderr("Skipping " + label + " session path (" + reason + "): " + path)
 			}
@@ -95,15 +91,24 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	if scannedFiles == 0 {
 		return nil, errors.New("No " + label + " sessions found: " + root)
 	}
-	// One line per source for the whole scan, and only for a round that is otherwise delivered:
-	// the totals below are a floor rather than an exact count. Placed after the empty-tree failure so
-	// a round the caller will record as `failed` never also claims partial success - that case is
-	// already loud on its own. The `Skipping … (max-depth)` lines above stay for humans; they carry
-	// paths and `sync.mjs` cannot attribute them.
-	if line := sessionscan.PartialLine(string(source), depthCuts, partialCategories); line != "" && options.Stderr != nil {
+	// Both failures above (no sessions at all, and a row the contract refuses) return before this
+	// point, so the line only ever accompanies a round that delivers: a round the caller records as
+	// `failed` must not also claim partial success. The earlier placement sat before
+	// `aggregate.Snapshots()`, which is exactly the hole
+	// TestFailedSnapshotRoundPrintsNoPartialLine closes - and no existing case noticed it, because
+	// they all failed the *scan*, not the aggregate.
+	//
+	// The delivered totals are a floor rather than an exact count. The path-carrying
+	// `Skipping ... (max-depth)` lines above stay for humans; they carry paths and `sync.mjs` cannot
+	// attribute them.
+	snapshots, err := aggregate.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	if line := partial.Line(string(source)); line != "" && options.Stderr != nil {
 		options.Stderr(line)
 	}
-	return aggregate.Snapshots()
+	return snapshots, nil
 }
 
 // readUsageEvents yields one usage event per usage-carrying entry.
@@ -308,21 +313,4 @@ func defaultAgentDir() string {
 		return ""
 	}
 	return filepath.Join(home, ".pi", "agent")
-}
-
-// G6 closure F-A: which ceilings cut a subtree. `symlink` is a policy refusal and `max-size` is a
-// single oversized file; neither is a directory of session history the walk lost, so neither produces
-// a `Partial` line. `unreadable` is a directory whose listing failed (a denied read, or a path that
-// is not a directory on the platforms where that is observable): the whole subtree was skipped while
-// the round still succeeded, so it is reported in the `entries` category below rather than
-// disappearing from the report.
-func partialCategoryForReason(reason string) string {
-	switch reason {
-	case "max-depth":
-		return "depth"
-	case "max-entries", "unreadable":
-		return "entries"
-	default:
-		return ""
-	}
 }

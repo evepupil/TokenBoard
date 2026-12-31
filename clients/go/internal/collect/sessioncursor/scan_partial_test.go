@@ -24,14 +24,14 @@ func TestPartialDiagnosticShape(t *testing.T) {
 		{
 			name: "depth cut only",
 			gaps: []*sessionwalk.Gap{{CutDirs: 3, DepthCuts: 3}},
-			want: "Partial claude-code source: scan gap (3 subtree(s) pruned: depth)",
+			want: "Partial claude-code source: scan gap (3 item(s) pruned: depth)",
 		},
 		{
 			// #117's new classification: the root's own listing tripped the cap, so `rootcut`
 			// has to be visible next to `entries` rather than collapsing into it.
 			name: "entries cut at the root",
 			gaps: []*sessionwalk.Gap{{CutDirs: 1, EntryCuts: 1, RootCut: true}},
-			want: "Partial codex source: scan gap (1 subtree(s) pruned: entries|rootcut)",
+			want: "Partial codex source: scan gap (1 item(s) pruned: entries|rootcut)",
 		},
 		{
 			name: "several roots sum and union in a fixed order",
@@ -39,7 +39,7 @@ func TestPartialDiagnosticShape(t *testing.T) {
 				{CutDirs: 2, EntryCuts: 2, RootCut: true, ConfiguredRoot: "/Users/someone/.codex/sessions"},
 				{CutDirs: 5, DepthCuts: 5},
 			},
-			want: "Partial codex source: scan gap (7 subtree(s) pruned: depth|entries|rootcut)",
+			want: "Partial codex source: scan gap (7 item(s) pruned: depth|entries|rootcut)",
 		},
 		{name: "no gap means no line", gaps: nil, want: ""},
 		{name: "empty gap list means no line", gaps: []*sessionwalk.Gap{}, want: ""},

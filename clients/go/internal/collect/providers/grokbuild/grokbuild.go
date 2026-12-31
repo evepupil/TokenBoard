@@ -63,19 +63,13 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 
 	roots := sessionRoots(options.GrokHome, options.Env)
 	scannedFiles := 0
-	depthCuts := 0
-	partialCategories := map[string]bool{}
+	// G6: one tally across both roots; the counted reason set lives in `sessionscan.PartialTally`.
+	partial := sessionscan.NewPartialTally()
 	for _, root := range roots {
 		err := sessionscan.Scan(root, sessionscan.Options{
 			Matches: func(name string) bool { return name == usageFileName },
 			OnSkipped: func(path, reason string) {
-				// G6: count the subtree cuts so the round can say it once, per source, without a path.
-				if reason == "max-depth" || reason == "max-entries" || reason == "unreadable" {
-					depthCuts++
-					if category := partialCategoryForReason(reason); category != "" {
-						partialCategories[category] = true
-					}
-				}
+				partial.Skip(reason)
 				if options.Stderr != nil {
 					options.Stderr("Skipping " + label + " session path (" + reason + "): " + path)
 				}
@@ -99,13 +93,18 @@ func Collect(options Options) ([]contract.Snapshot, error) {
 	if scannedFiles == 0 {
 		return nil, errors.New("No " + label + " sessions found: " + strings.Join(roots, ", "))
 	}
-	// One line per source across both roots (sessions + archived_sessions): the walk cut these
-	// subtrees, so the totals that follow are a floor, not an exact count. The path-carrying
-	// `Skipping … (max-depth)` lines above stay for humans; `sync.mjs` cannot attribute them.
-	if line := sessionscan.PartialLine(string(source), depthCuts, partialCategories); line != "" && options.Stderr != nil {
+	// Only a round that delivers gets the line: both failures above return first, and a `failed` round
+	// must not also claim partial success. The delivered totals are a floor, not an exact count; the
+	// path-carrying `Skipping ... (max-depth)` lines above stay for humans, and `sync.mjs` cannot
+	// attribute them.
+	snapshots, err := aggregate.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	if line := partial.Line(string(source)); line != "" && options.Stderr != nil {
 		options.Stderr(line)
 	}
-	return aggregate.Snapshots()
+	return snapshots, nil
 }
 
 // readUsageEvents yields one usage event per completed turn.
@@ -256,20 +255,4 @@ func defaultHome() string {
 		return ""
 	}
 	return filepath.Join(home, ".grok")
-}
-
-// G6 closure F-A: which ceilings cut a subtree. `symlink` is a policy refusal and `max-size` is a
-// single oversized file; neither is a directory of session history the walk lost, so neither produces
-// a `Partial` line. `unreadable` is a directory whose listing failed (chmod 000): the whole subtree
-// was skipped with the round succeeding, so it is reported as `rootcut` or `entries` below rather
-// than disappearing from the report.
-func partialCategoryForReason(reason string) string {
-	switch reason {
-	case "max-depth":
-		return "depth"
-	case "max-entries", "unreadable":
-		return "entries"
-	default:
-		return ""
-	}
 }
