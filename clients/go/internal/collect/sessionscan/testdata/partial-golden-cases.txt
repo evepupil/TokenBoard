@@ -1,0 +1,17 @@
+# Input for the cross-language partial-line golden. One case per line:
+#   <slug>|<cut count>|<category>,<category>,...
+# Categories are members of sessionscan.PartialCategoryWords, in any order - the renderer sorts them
+# canonically. `cmd/gen-partial-golden` turns this into partial-line-golden.txt, which
+# skills/tokenboard/scripts must be able to parse. Adding a case here means regenerating the golden.
+codex|1|depth
+codex|3|entries
+codex|7|rootcut
+codex|2|depth,entries
+codex|4|entries,rootcut
+codex|5|depth,rootcut
+codex|11|depth,entries,rootcut
+claude-code|9|entries,depth
+pi|1|depth
+pi|3|entries
+grok-build|2|depth,entries
+antigravity-cli|6|rootcut,entries,depth

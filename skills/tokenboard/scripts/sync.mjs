@@ -757,6 +757,18 @@ const skippedSourcePattern = /^Skipping (unavailable )?(\S+) source: (.*)$/
 // this mirror does not know would leave `complete: true` and `partialSources: []`. So such a line is
 // counted as `partialOther` instead - a number, never the unknown text.
 const partialSourcePattern = /^Partial (\S+) source: scan gap \(([^)\s]+) item\(s\) pruned: ([^)]*)\)$/
+// The shell of the same contract, for the case where only its inner shape moved. Each of the eight
+// drift shapes pinned in `sync.test.mjs` (unit word renamed, spacing moved in four ways, `pruned:`
+// un-glued, its colon dropped, a trailing explanation) matched nothing at all under the strict
+// pattern, so a pruned round went back to reading `complete: true` with no count anywhere: the strict
+// pattern attributes, and without it the line simply vanished. Matching the shell turns that silence
+// into `partialOther`.
+// Two bounds are deliberate. It keeps the whole `source: scan gap (` anchor rather than `^Partial\b`,
+// because an unrelated client line starting with the same word would then be counted as pruning.
+// And it requires the line to END with `)`, so a producer that leaked a path
+// (`... pruned: depth) under /Users/...`) is still discarded outright - counting it would put a
+// near-miss line into the same report that must never carry a path.
+const partialShellPattern = /^Partial\s+\S+\s+source:\s+scan gap\s*\((.*)\)$/
 export const partialCategoryWords = ['depth', 'entries', 'rootcut']
 // The payload is `json.MarshalIndent(…, "", "  ")`, so its top-level numbers sit at exactly two
 // spaces. Only `upserted`/`skipped` are read; `timings` and the self-update payload are ignored.
@@ -799,6 +811,14 @@ export function createCollectorWatch() {
           count: (previous?.count ?? 0) + count,
           words: new Set([...(previous?.words ?? []), ...seen])
         })
+        return
+      }
+      // The strict shape above is the only route to an attributed entry. A line that is recognisably
+      // this contract but whose shape moved is counted, never echoed - and a line that does not even
+      // match the shell (an unrelated `Partial ...` message, or one carrying a trailing path) falls
+      // through and stays invisible by design.
+      if (partialShellPattern.test(line)) {
+        partialOther += 1
         return
       }
       const match = skippedSourcePattern.exec(line)

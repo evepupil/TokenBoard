@@ -3149,6 +3149,60 @@ test('a partial line with an unknown word or an unknown slug is counted, never e
   assert.doesNotMatch(JSON.stringify(result), /symlink|some-new-tool/)
 })
 
+// G6 contract round: shape drift inside a recognised shell. These are the shapes that used to match
+// nothing at all - neither an entry nor a count - so a client-side rename or whitespace change made a
+// pruned round look complete again. The shell anchor turns each into one `partialOther`.
+test('a partial line whose shell survives but whose shape moved is counted, not lost', async () => {
+  const drifts = [
+    'Partial codex source: scan gap (3 entry(s) pruned: depth)',
+    'Partial codex source: scan gap (3 item(s)  pruned: depth)',
+    'Partial codex source: scan gap (3 item(s)pruned: depth)',
+    'Partial codex source: scan gap(3 item(s) pruned: depth)',
+    'Partial codex  source: scan gap (3 item(s) pruned: depth)',
+    'Partial codex source: scan gap (3 item(s) pruned)',
+    'Partial codex source: scan gap ( 3 item(s) pruned: depth)',
+    'Partial codex source: scan gap (3 item(s) pruned: depth) (details suppressed)'
+  ]
+  for (const line of drifts) {
+    const { result } = await captureCollector({ stderr: [line], code: 0 })
+    assert.deepEqual(
+      result.partialSources,
+      [],
+      `a drifted shape must not be attributed as if it were the released one: ${line}`
+    )
+    assert.equal(result.partialOther, 1, `shell drift went uncounted: ${line}`)
+  }
+})
+
+// A trailing separator is the one drift where the source and count stay usable: the known category is
+// still attributed and the unknown residue is still counted. That is item 14's rule, not an exception.
+test('a trailing category separator keeps the known category and counts the residue', async () => {
+  const { result } = await captureCollector({
+    stderr: ['Partial codex source: scan gap (3 item(s) pruned: depth|)'],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [{ source: 'codex', reason: 'depth', count: 3 }])
+  assert.equal(result.partialOther, 1)
+})
+
+// Two directions of the same anchor, pinned together: a line with a trailing path is still discarded
+// outright (the original reason the pattern is exact), and an unrelated message that merely starts
+// with the same word is neither recorded nor counted.
+test('a trailing path is still discarded and an unrelated Partial line is not counted', async () => {
+  const { result } = await captureCollector({
+    stderr: [
+      'Partial codex source: scan gap (3 item(s) pruned: depth) under /Users/dev/.codex/sessions',
+      'Partial upgrades available for unrelated tooling',
+      'Partial upgrades (details suppressed)'
+    ],
+    code: 0
+  })
+  assert.deepEqual(result.partialSources, [])
+  assert.equal(result.partialOther, undefined, 'neither line is a pruning signal this parser may claim')
+  const rendered = JSON.stringify(result)
+  assert.equal(rendered.includes('Users/dev'), false, 'a path-bearing near-miss must not reach the report')
+})
+
 test('a partial line with an impossible count is counted as drift, not treated as clean', async () => {
   // Go's renderer returns an empty string for cuts <= 0, so a zero here means the producer changed.
   // Silently ignoring it would read as "nothing was pruned", which is the failure mode of item 14.

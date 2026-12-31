@@ -66,6 +66,10 @@ clients/go/
      词表、行式与**计数规则**只有一个源头：`sessionscan.PartialCategoryWords`、`sessionscan.RenderPartialLine`，以及 `sessionscan.PartialTally`（`Skip(reason)` 决定"算不算一个条目 + 归哪一类"）。
      `sessionwalk.PartialDiagnostic` 与 providers（`pi`、`grok-build`）都走这一处；第 2 轮之前 `providers/pi.go` 与 `providers/grokbuild.go` 各有一份逐字相同的 `partialCategoryForReason`，把 grok 那份砍掉 `max-entries`/`unreadable` 两个包**全绿**，所以映射层必须单源——现在改一处会同时让 pi 与 grok-build 的用例红：`providers/pi` 的 `TestPartialTallyCarriesTheRule`、`providers/grokbuild` 的 `TestGrokBuildUsesTheSharedPartialRule`，以及端到端的 `TestCollectCountsDeniedFilesAsItems` / `TestCollectReportsUnreadableDirectoryAsPartialLine`。
      技能侧 `sync.mjs` 与 `scheduled-sync-state.mjs` 的对应闭集由同一份跨副本断言逐项对齐（任一侧加词/改名即红）。
+     **行式（模板串本身）也是同一份契约，两侧只靠字面量各写一遍**：`skip-reasons.test.mjs` 因此从 Go 源里取出
+     `fmt.Sprintf("Partial %s source: …")` 的格式串与 `PartialCategoryWords`，实例化一行真实输出喂给
+     `createCollectorWatch()`，断它被解析成 `partialSources`（不写期望串）——改任一侧的单位词、空格或粘合词都会让这条红；
+     同一条断言还要求占位符恰好三个（多一个 `%s` 就是往上报里塞路径）、且行内不含 `/` 或 `\`。
      **该行不得含任何路径、目录名或文件名**：面向人的长诊断（`Gap.Diagnostic` 的 `under <root>` + `find`/`ls` 模板，以及 `Skipping <Label> session path (<reason>): <path>`）继续单独播，两者分工是「给人定位 / 给机器归因」，不互相替代。
      **生产者清单（非穷尽，见下方 F-B 未覆盖项）**：`sessioncursor.CollectChangedSessionFiles`（claude-code 钩子增量、codex 作用域采集经 `OnProjectionDiagnostic`）、`providers/pi`、`providers/grok-build`。
      计入的判定按 **reason** 而不是按粒度（`PartialCategoryForReason`）：`max-depth`→`depth`；`max-entries` 与 `unreadable`→`entries`，其中 `unreadable` 同时覆盖"目录列不了"与"单个日志读不到"两种现场，因为两者都是被拒的历史、静默丢掉任一都会让上报重新看不见（F-A 实测的两类漏报就是 `max-entries` 与 `unreadable`）。
