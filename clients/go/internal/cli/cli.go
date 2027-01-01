@@ -441,15 +441,17 @@ func runSync(
 // LoadCatalogue entirely.
 //
 // Only the sources that call pricing.Prepare inside their Collect read the
-// catalogue: claude-code, codex, deepseek-harness and the ccusage tool family
-// (contract.CcusageToolSources). A run whose selected sources are none of
-// those (grok-build, pi, opencode, the antigravity family) never consulted the
-// catalogue before the prewarm existed, and it still must not: no network
-// pagination, no dynamic-config write and no extra stderr narration. The gate
-// reads the same expandSources(options.Source, options.HookMode) list that
-// collectAll uses, so it narrows exactly with the run (hook-mode "all" is
-// claude-code+codex, both pricing sources, so a hook run keeps its offline
-// cache read).
+// catalogue while holding the lock: claude-code, codex, deepseek-harness and
+// the ccusage tool family (contract.CcusageToolSources). A run whose selected
+// sources are none of those (grok-build, pi, opencode, the antigravity family)
+// never prepared pricing before the prewarm existed, and it still must not
+// prewarm on its behalf: no network pagination, no dynamic-config write and no
+// extra stderr narration. (The daily sync tail's routing diagnostics still
+// read the catalogue offline through pricing.ReadOnlyPrepare, hook mode forced,
+// independent of this gate.) The gate reads the same
+// expandSources(options.Source, options.HookMode) list that collectAll uses,
+// so it narrows exactly with the run (hook-mode "all" is claude-code+codex,
+// both pricing sources, so a hook run keeps its offline cache read).
 //
 // It uses the same PrepareInput the four pricing providers pass (claude-code,
 // codex, deepseek-harness, ccusagetool): the current env's endpoint, hook mode
@@ -461,8 +463,8 @@ func runSync(
 // The result and any error are deliberately discarded: a failed prewarm leaves
 // the providers' own Prepare to report or fall back exactly as before, and it
 // cannot change the command's exit code. Hook mode resolves the catalogue
-// offline (cache or bundled static, no network), so the call there is a cache
-// read and is left unconditional.
+// offline (cache or bundled static, no network), so for a hook-mode run the
+// gated call is a cache read and stays in place.
 //
 // The state directory is vetted with state.EnsurePrivateDir first, the same
 // guard state.Acquire would apply a moment later: pricing writes the cache and

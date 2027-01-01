@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/MisonL/TokenBoard/clients/go/internal/contract"
 )
 
 // The pricing catalogue refresh (pricing.Prepare -> LoadCatalogue pagination)
@@ -123,5 +125,42 @@ func TestSyncSkipsPricingPrewarmForNonPricingSources(t *testing.T) {
 	defer mu.Unlock()
 	if requests != 0 {
 		t.Fatalf("model-pricing requests = %d, want 0 (grok-build does not consume the pricing catalogue, so the prewarm must skip it); stderr=%q", requests, stderr)
+	}
+}
+
+// sourcesConsumePricing must match exactly the providers that call
+// pricing.Prepare inside Collect: claude-code, codex, deepseek-harness and the
+// twelve ccusage tool sources (contract.CcusageToolSources). Everything else
+// (the antigravity family, opencode, pi, grok-build) reads no catalogue.
+func TestSourcesConsumePricingMatchesThePricingProviders(t *testing.T) {
+	pricingSources := map[contract.Source]bool{
+		contract.SourceClaudeCode:      true,
+		contract.SourceCodex:           true,
+		contract.SourceDeepSeekHarness: true,
+	}
+	for _, tool := range contract.CcusageToolSources() {
+		pricingSources[tool] = true
+	}
+	for _, source := range contract.AllSources() {
+		got := sourcesConsumePricing([]contract.Source{source})
+		if got != pricingSources[source] {
+			t.Errorf("sourcesConsumePricing([%s]) = %v, want %v", source, got, pricingSources[source])
+		}
+	}
+	// The mixed lists the CLI actually hands over: "all" (every source) and the
+	// hook-mode "all" (claude-code + codex) both consume pricing; a run that is
+	// only non-pricing sources does not, and one mixed list with a single
+	// pricing source does.
+	if !sourcesConsumePricing(contract.AllSources()) {
+		t.Error("sourcesConsumePricing(all) = false, want true")
+	}
+	if !sourcesConsumePricing(expandSources("all", true)) {
+		t.Error("sourcesConsumePricing(hook all) = false, want true")
+	}
+	if sourcesConsumePricing([]contract.Source{contract.SourceGrokBuild, contract.SourcePi}) {
+		t.Error("sourcesConsumePricing([grok-build pi]) = true, want false")
+	}
+	if !sourcesConsumePricing([]contract.Source{contract.SourceGrokBuild, contract.SourceCodex}) {
+		t.Error("sourcesConsumePricing([grok-build codex]) = false, want true")
 	}
 }
