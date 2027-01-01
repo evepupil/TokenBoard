@@ -12,6 +12,10 @@ MINOR 版本变化，不兼容变化会在条目里写明。版本一律写作 `
 
 ## [Unreleased]
 
+### Changed
+
+- **客户端把定价目录的刷新挪到采集锁之外**（Go 客户端面，随下一个客户端 release 发布）：`tokenboard sync` / `preview` 现在在拿 `collector-run.lock` 之前先跑一次 `pricing.Prepare` 的 prewarm（与四个定价 provider 同形的 `PrepareInput`），锁内 provider 的 Prepare 命中进程内 memo，不再在持锁期间翻页。此前一次过期的目录刷新要在锁内翻 11 页（实测 ~25s，遇游标失效重启可达 ~50s），而 `withRunLock` 只等 35s——hook 撞上就拿不到锁。prewarm 只对会在 Collect 里调 `pricing.Prepare` 的来源生效（claude-code、codex、deepseek-harness、ccusage 工具 12 源），其余来源（grok-build、pi、opencode、antigravity 三端）行为不变。prewarm 的结果与错误被丢弃（不改退出码）；配置了 endpoint 时它会把定价的 stderr 叙述在锁前输出（`prepared ccusage config` 一行会多出现一次），锁内 provider 的 Prepare 仍按原路径报告或回退。（PR #128）
+
 ## [0.11.0] - 2026-12-31
 
 > 版本面：本节收录 `#108`–`#124` 中改变用户可见结果的条目（纯测试与仓库卫生的 `#106`、`#110`、`#111` 不列）。
