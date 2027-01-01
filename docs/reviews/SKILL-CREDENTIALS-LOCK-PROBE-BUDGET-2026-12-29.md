@@ -2,8 +2,7 @@
 
 被评稿：分支 `fix/credentials-lock-liveness`，提交 `0ecce9fe`、`df3f574f`（第一轮）与
 `c9cf897b`、`873b816c`（第二轮），基线 `b0827e73`（master）。
-评审材料、diff 包与席位报告原文在 plan workspace `.superpowers/sdd/2026-12-29-catalogue-and-lock/`
-（git-ignored，不落仓库）；本文件是结论与登记项。
+评审材料、diff 包与席位报告原文留在当轮的 plan 工作区（git-ignored，不入库）；本文件是结论与登记项。
 
 ## 修的是什么
 

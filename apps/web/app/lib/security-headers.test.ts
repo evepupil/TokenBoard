@@ -72,7 +72,8 @@ describe('inline style attributes', () => {
   test('no component renders a style attribute', async () => {
     const { readdir, readFile } = await import('node:fs/promises')
     const { join } = await import('node:path')
-    const root = new URL('../', import.meta.url).pathname
+    const { fileURLToPath } = await import('node:url')
+    const root = fileURLToPath(new URL('../', import.meta.url))
 
     async function walk(dir: string): Promise<string[]> {
       const entries = await readdir(dir, { withFileTypes: true })
