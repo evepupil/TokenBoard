@@ -5,7 +5,7 @@
 // prints this line (`git grep -c 'scan gap' v0.10.0 -- clients/go` is empty, and the renderer landed
 // in `4bd31aa2`, which is after that tag).
 //
-// The golden is consumed twice: `sessionscan`'s TestPartialLineGoldenMatchesFile keeps this file in
+// The golden is consumed twice: the `clients/go/internal/fixtures` package's TestPartialLineGoldenMatchesFile keeps this file in
 // step with the renderer, and `skills/tokenboard/scripts/skip-reasons.test.mjs` parses every line with
 // the shipped watch. That second consumer is the point - the format is written by Go and matched by a
 // hand-written regular expression in JavaScript, and before this golden a rename of the unit word on
@@ -14,7 +14,7 @@
 // Usage:
 //
 //	cd clients/go && go run ./cmd/gen-partial-golden -write
-//	go test ./internal/collect/sessionscan -run TestPartialLineGolden -count=1
+//	go test ./internal/fixtures -run TestPartialLineGoldenMatchesFile -count=1
 //
 // Review the diff before committing: a changed golden means the skill parser has to change in the
 // same commit.
