@@ -265,9 +265,10 @@ G4（目录刷新移出 `withRunLock`）随 G3-B 一起落，仍归控制者。
 
 > 2027-01-02 更新（追加，不改上面的历史结论）：本节 2026-12-31 的快照之后又收掉了几项——**G4** 已由
 > PR #128 落地（`f837bc0e`：`sync`/`preview` 在 `withRunLock` 之前 prewarm 定价目录，锁内 provider
-> 命中 memo；只对 claude-code / codex / deepseek-harness / ccusage 工具 12 源生效）；**W 后续小项**
-> （`security-headers.test.ts:75` 的 win32 路径取法）已由 PR #126 落地（`819944c8`）；**G9**（评审期间
-> 不得 amend）已由 PR #127 写进 `AGENTS.md`（`4f657f56`）。下面各条原文保留作当时登记，仍未做的以
+> 命中 memo；只对在 Collect 里调 `pricing.Prepare` 的来源生效：claude-code / codex / deepseek-harness /
+> ccusage 工具 12 源）；**W 后续小项**（`security-headers.test.ts:75` 的 win32 路径取法）已由 PR #126
+> 落地（`819944c8`）；评审期不得 amend 的成文规则（工作台账里叫 G9 的那条，本记录未单列编号）已由
+> PR #127 写进 `AGENTS.md`（`4f657f56`）。下面各条原文保留作当时登记，仍未做的以
 > 2026-12-31 之后的最新提交为准。
 
 - **G4**：把定价目录刷新移出 `withRunLock` 临界区（`cli.go:252-253` 只等 35s，
