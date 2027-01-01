@@ -274,6 +274,12 @@ func TestSyncFatalPartialUploadsBeforeReportingFailure(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
 			return
 		}
+		// The prewarm's catalogue GET is not an upload: keep it out of the
+		// counter this test uses to prove the partial snapshots were posted.
+		if r.URL.Path == "/api/v1/model-pricing" {
+			http.NotFound(w, r)
+			return
+		}
 		ingested.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
 	}))
