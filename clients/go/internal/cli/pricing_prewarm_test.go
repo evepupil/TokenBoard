@@ -78,3 +78,50 @@ func TestSyncPrewarmsPricingCatalogueBeforeCollectorLock(t *testing.T) {
 		t.Fatalf("collector-run.lock existed while the catalogue was being fetched; the pricing refresh must run before the lock is taken; stderr=%q", stderr)
 	}
 }
+
+// The prewarm is gated on the selected sources: only the four providers that
+// call pricing.Prepare consume the catalogue (claude-code, codex,
+// deepseek-harness, the ccusage tool family). A grok-build-only run never read
+// the pricing catalogue before the prewarm existed and must not start doing
+// so: no /api/v1/model-pricing request, no ~25s pagination ahead of the lock,
+// no extra stderr narration. The handler counts any catalogue request so a
+// regression here shows up as requests != 0 rather than as a silent slow run.
+func TestSyncSkipsPricingPrewarmForNonPricingSources(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/model-pricing" {
+			mu.Lock()
+			requests++
+			mu.Unlock()
+			http.Error(w, "not expected", http.StatusInternalServerError)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"upserted": 1})
+	}))
+	defer server.Close()
+
+	code, stdout, stderr := run(t, map[string]string{
+		"TOKENBOARD_TIMEZONE":     "UTC",
+		"TOKENBOARD_STATE_DIR":    stateDir,
+		"TOKENBOARD_ENDPOINT":     server.URL,
+		"TOKENBOARD_UPLOAD_TOKEN": "tb_x",
+		"TOKENBOARD_GROK_HOME":    grokHomeFixture(t),
+	}, "sync", "--source", "grok-build")
+	if code != ExitOK {
+		t.Fatalf("code = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != 0 {
+		t.Fatalf("model-pricing requests = %d, want 0 (grok-build does not consume the pricing catalogue, so the prewarm must skip it); stderr=%q", requests, stderr)
+	}
+}

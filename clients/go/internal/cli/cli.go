@@ -216,7 +216,7 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 	case "preview":
 		// Same reason as sync: the pricing catalogue refresh must not paginate
 		// while the collector lock is held (see prewarmPricing).
-		prewarmPricing(env, stateDir, stderr)
+		prewarmPricing(options, env, stateDir, stderr)
 		return runLocked(func(runEnv Env) int {
 			outcome, abortErr := collectAll(ctx, options, runEnv, stateDir, "", stderr)
 			if abortErr != nil {
@@ -425,7 +425,7 @@ func runSync(
 		fmt.Fprintln(stderr, err.Error())
 		return ExitFailure
 	}
-	prewarmPricing(env, stateDir, stderr)
+	prewarmPricing(options, env, stateDir, stderr)
 	return runLocked(func(runEnv Env) int {
 		return syncLocked(ctx, options, runEnv, stateDir, startedAt, stdout, stderr)
 	})
@@ -439,6 +439,17 @@ func runSync(
 // turn a concurrent hook into a lock timeout; prepared here first, the provider
 // prepares inside the lock hit pricing.Prepare's in-process memo and skip
 // LoadCatalogue entirely.
+//
+// Only the sources that call pricing.Prepare inside their Collect read the
+// catalogue: claude-code, codex, deepseek-harness and the ccusage tool family
+// (contract.CcusageToolSources). A run whose selected sources are none of
+// those (grok-build, pi, opencode, the antigravity family) never consulted the
+// catalogue before the prewarm existed, and it still must not: no network
+// pagination, no dynamic-config write and no extra stderr narration. The gate
+// reads the same expandSources(options.Source, options.HookMode) list that
+// collectAll uses, so it narrows exactly with the run (hook-mode "all" is
+// claude-code+codex, both pricing sources, so a hook run keeps its offline
+// cache read).
 //
 // It uses the same PrepareInput the four pricing providers pass (claude-code,
 // codex, deepseek-harness, ccusagetool): the current env's endpoint, hook mode
@@ -459,7 +470,10 @@ func runSync(
 // ahead of the lock must not let a refused state directory (link, reparse
 // point, group/world accessible) be written through before withRunLock
 // reports it.
-func prewarmPricing(env Env, stateDir string, stderr io.Writer) {
+func prewarmPricing(options Options, env Env, stateDir string, stderr io.Writer) {
+	if !sourcesConsumePricing(expandSources(options.Source, options.HookMode)) {
+		return
+	}
 	if err := state.EnsurePrivateDir(stateDir); err != nil {
 		return
 	}
@@ -475,6 +489,24 @@ func prewarmPricing(env Env, stateDir string, stderr io.Writer) {
 		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
 		Stderr:         pricingStderr,
 	})
+}
+
+// sourcesConsumePricing reports whether any of the selected sources reads the
+// pricing catalogue inside its provider Collect (pricing.Prepare): claude-code,
+// codex, deepseek-harness and the twelve ccusage tool sources do; grok-build,
+// pi, opencode and the antigravity family never prepare pricing.
+func sourcesConsumePricing(sources []contract.Source) bool {
+	tools := contract.CcusageToolSources()
+	for _, source := range sources {
+		switch source {
+		case contract.SourceClaudeCode, contract.SourceCodex, contract.SourceDeepSeekHarness:
+			return true
+		}
+		if contains(tools, source) {
+			return true
+		}
+	}
+	return false
 }
 
 // uploadConfigFor builds the uploader configuration. Kept as one function so the
