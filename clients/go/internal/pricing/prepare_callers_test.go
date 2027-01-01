@@ -18,7 +18,7 @@ package pricing
 // Prepare(PrepareInput{…}), and a function value (f := pricing.Prepare) all
 // evade name-based matching, and a prebuilt input built in a different
 // function evades the .Now scan. Tightening past this turns into an import
-// graph; the cheap property we want is that the four known sites and the
+// graph; the cheap property we want is that the known sites and the
 // guard's own file stay under review when someone touches them.
 // Legitimate prebuilt inputs WITHOUT Now stay green (cmd/parity and
 // cmd/bench-collect style): needing a conditional or staged input is not a
@@ -26,7 +26,7 @@ package pricing
 // non-inline input, no guard change is required; if it needs Now, that is the
 // F4 regression this guard exists to point at.
 //
-// The exact production SITE SET is also pinned: adding a fifth pricing.Prepare
+// The exact production SITE SET is also pinned: adding a new pricing.Prepare
 // call anywhere fails the set comparison and forces the author (and review)
 // to see the memo-shape rule. Style follows the repo's other source-scanning
 // guards (cmd/tokenboard/main_test.go, ccusagetool/import_test.go).
@@ -48,6 +48,7 @@ import (
 // appears twice). Adding, removing, or moving a call site must update this
 // list AND keeps the Now rules above.
 var productionPrepareSites = []string{
+	"internal/cli/cli.go",
 	"internal/collect/providers/ccusagetool/ccusagetool.go",
 	"internal/collect/providers/claudecode/native.go",
 	"internal/collect/providers/codex/provider.go",

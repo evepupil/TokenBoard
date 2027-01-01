@@ -63,6 +63,14 @@ func (u *recordedUpload) handler(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"existing": []any{}})
 		return
 	}
+	// The CLI prewarms the pricing catalogue ahead of the run lock, so every
+	// sync/preview against this stub also sends a GET to the pricing endpoint.
+	// It is not an upload: answer without a catalogue (the prewarm falls back to
+	// the bundled static pricing) and without counting an ingest batch.
+	if r.URL.Path == "/api/v1/model-pricing" {
+		http.NotFound(w, r)
+		return
+	}
 	u.ingests++
 	var body struct {
 		Snapshots []contract.Snapshot `json:"snapshots"`

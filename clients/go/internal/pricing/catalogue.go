@@ -435,20 +435,21 @@ func FetchCatalogue(
 // trip backs off for only TimeoutBackoff (P2-1) instead of the ten-minute
 // failure window.
 //
-// What this budget does NOT claim: respect for the collector run lock. That
-// lock (cli.go withRunLock) waits only 35s before a hook times out or yields,
-// and even the HEALTHY ~25s pass already spends ~71% of that window, with
-// F3's restart putting ~50s on the table for a merely unlucky first pass. The
-// fix is not to shrink this budget below a healthy refresh (that would turn
-// normal syncs into mass timeouts — worse than the original problem); it is to
-// move catalogue pagination OUT of the withRunLock critical section entirely.
-// That structural change is REGISTERED AND OWNED: the controller is taking it
-// as a separate wave (G4 / round-3 P2-2), cost estimate: hoisting the
-// LoadCatalogue fetch ahead of lock acquisition (a prewarm step) — a change in
-// cli.go's sync entry path plus the routing prewarm it must then tolerate,
-// not in this package. Until that wave lands, treat 35s as an amplification
-// risk this bound limits (200s+ unbounded → ≤90s per pass) but does not
-// eliminate.
+// What this budget does NOT claim: respect for the collector run lock by
+// itself. That lock (cli.go withRunLock) waits only 35s before a hook times
+// out or yields, and even the HEALTHY ~25s pass would spend ~71% of that
+// window, with F3's restart putting ~50s on the table for a merely unlucky
+// first pass. Shrinking this budget below a healthy refresh is not the fix
+// (that would turn normal syncs into mass timeouts); the refresh was instead
+// moved OUT of the withRunLock critical section for the CLI's sync and preview
+// paths. cli.go's prewarmPricing runs pricing.Prepare with the same
+// PrepareInput the pricing providers pass, before withRunLock acquires
+// collector-run.lock; the provider prepare inside the lock then finds that
+// core in the prepare memo (Prepare) and skips LoadCatalogue, so no pagination
+// runs while the lock is held on that path. A prewarm failure is ignored and
+// the provider's own prepare reports or falls back as it did before. This
+// bound still caps every pagination pass, including one a non-CLI caller (or a
+// path the prewarm did not cover) triggers.
 //
 // Per-source ordering (round-4 N5(c), stated precisely): claude-code builds
 // its scan budget BEFORE preparing, so its ~180s worst case is INSIDE the

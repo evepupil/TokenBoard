@@ -214,6 +214,9 @@ func dispatch(ctx context.Context, options Options, env Env, stdout, stderr io.W
 		// takes the collector lock, writes routing state or writes diagnostics.
 		return runRoutingStatus(ctx, options, env, stateDir, stdout, stderr)
 	case "preview":
+		// Same reason as sync: the pricing catalogue refresh must not paginate
+		// while the collector lock is held (see prewarmPricing).
+		prewarmPricing(options, env, stateDir, stderr)
 		return runLocked(func(runEnv Env) int {
 			outcome, abortErr := collectAll(ctx, options, runEnv, stateDir, "", stderr)
 			if abortErr != nil {
@@ -249,6 +252,10 @@ const collectorLockTokenEnv = "TOKENBOARD_COLLECTOR_LOCK_TOKEN"
 // withRunLock serializes the command on collector-run.lock. The TS CLI takes
 // this lock for all three commands, not just sync, so a preview cannot race
 // a running sync's cursor writes.
+//
+// Callers of sync and preview warm the pricing catalogue (prewarmPricing)
+// before this lock is acquired: the catalogue refresh paginates the network
+// and must not eat the 35s wait below.
 func withRunLock(stateDir string, stderr io.Writer, env Env, body func(Env) int) int {
 	lock, err := state.Acquire(filepath.Join(stateDir, "collector-run.lock"), 35*time.Second)
 	if err != nil {
@@ -418,9 +425,90 @@ func runSync(
 		fmt.Fprintln(stderr, err.Error())
 		return ExitFailure
 	}
+	prewarmPricing(options, env, stateDir, stderr)
 	return runLocked(func(runEnv Env) int {
 		return syncLocked(ctx, options, runEnv, stateDir, startedAt, stdout, stderr)
 	})
+}
+
+// prewarmPricing runs the pricing catalogue refresh ahead of withRunLock.
+// The refresh paginates the model-pricing endpoint when the cache is stale
+// (measured 11 pages / ~25s on the production catalogue, and up to two passes
+// when the server expires a cursor mid-pass, bounded by PaginationBudget). Done
+// inside the lock body it would consume the 35s collector-run.lock wait and
+// turn a concurrent hook into a lock timeout; prepared here first, the provider
+// prepares inside the lock hit pricing.Prepare's in-process memo and skip
+// LoadCatalogue entirely.
+//
+// Only the sources that call pricing.Prepare inside their Collect read the
+// catalogue while holding the lock: claude-code, codex, deepseek-harness and
+// the ccusage tool family (contract.CcusageToolSources). A run whose selected
+// sources are none of those (grok-build, pi, opencode, the antigravity family)
+// never prepared pricing before the prewarm existed, and it still must not
+// prewarm on its behalf: no network pagination, no dynamic-config write and no
+// extra stderr narration. (The daily sync tail's routing diagnostics still
+// read the catalogue offline through pricing.ReadOnlyPrepare, hook mode forced,
+// independent of this gate.) The gate reads the same
+// expandSources(options.Source, options.HookMode) list that collectAll uses,
+// so it narrows exactly with the run (hook-mode "all" is claude-code+codex,
+// both pricing sources, so a hook run keeps its offline cache read).
+//
+// It uses the same PrepareInput the four pricing providers pass (claude-code,
+// codex, deepseek-harness, ccusagetool): the current env's endpoint, hook mode
+// and explicit config, the resolved state directory, no fetcher and no Now (the
+// memo key includes both, so a value here would miss the memo and re-fetch in
+// the lock). The stderr narration is forwarded only when an endpoint is
+// configured, matching the providers' pricingStderr rule.
+//
+// The result and any error are deliberately discarded: a failed prewarm leaves
+// the providers' own Prepare to report or fall back exactly as before, and it
+// cannot change the command's exit code. Hook mode resolves the catalogue
+// offline (cache or bundled static, no network), so for a hook-mode run the
+// gated call is a cache read and stays in place.
+//
+// The state directory is vetted with state.EnsurePrivateDir first, the same
+// guard state.Acquire would apply a moment later: pricing writes the cache and
+// the dynamic config with a plain MkdirAll that follows symlinks, and running
+// ahead of the lock must not let a refused state directory (link, reparse
+// point, group/world accessible) be written through before withRunLock
+// reports it.
+func prewarmPricing(options Options, env Env, stateDir string, stderr io.Writer) {
+	if !sourcesConsumePricing(expandSources(options.Source, options.HookMode)) {
+		return
+	}
+	if err := state.EnsurePrivateDir(stateDir); err != nil {
+		return
+	}
+	endpoint := strings.TrimSpace(env("TOKENBOARD_ENDPOINT"))
+	var pricingStderr func(string)
+	if endpoint != "" {
+		pricingStderr = func(line string) { fmt.Fprintln(stderr, line) }
+	}
+	_, _ = pricing.Prepare(pricing.PrepareInput{
+		Endpoint:       endpoint,
+		StateDir:       stateDir,
+		HookMode:       env("TOKENBOARD_HOOK_MODE") == "1",
+		ExplicitConfig: env("TOKENBOARD_CCUSAGE_CONFIG"),
+		Stderr:         pricingStderr,
+	})
+}
+
+// sourcesConsumePricing reports whether any of the selected sources reads the
+// pricing catalogue inside its provider Collect (pricing.Prepare): claude-code,
+// codex, deepseek-harness and the twelve ccusage tool sources do; grok-build,
+// pi, opencode and the antigravity family never prepare pricing.
+func sourcesConsumePricing(sources []contract.Source) bool {
+	tools := contract.CcusageToolSources()
+	for _, source := range sources {
+		switch source {
+		case contract.SourceClaudeCode, contract.SourceCodex, contract.SourceDeepSeekHarness:
+			return true
+		}
+		if contains(tools, source) {
+			return true
+		}
+	}
+	return false
 }
 
 // uploadConfigFor builds the uploader configuration. Kept as one function so the
